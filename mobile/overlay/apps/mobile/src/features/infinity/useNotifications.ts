@@ -11,26 +11,40 @@ import { appAtomRegistry } from "../../state/atom-registry";
 import { mobilePreferencesAtom, saveMobilePreferences } from "../../state/preferences";
 import { environmentShell } from "../../state/shell";
 import { searchThreadShellsAtom } from "../../state/threads";
-import { isApprovalQuestion, isQuestionExpired } from "./momento-api-client.mjs";
-import { parseT3ThreadHref } from "./t3-composer-bridge.mjs";
+import {
+  isApprovalQuestion,
+  isQuestionExpired,
+  isReadyForTestQuestion,
+} from "./momento-api-client.mjs";
+import { deriveWidgetScope, parseT3ThreadHref } from "./t3-composer-bridge.mjs";
 import {
   DEFAULT_NOTIFICATION_PREFERENCES,
   NOTIFICATION_CHANNELS,
   createNotificationEngine,
+  createPendingDeepLinkStore,
   ingestLiveEnvironmentThreadShells,
   momentoPausedToCandidate,
   momentoQuestionToCandidate,
   normalizeNotificationPreferences,
+  parseNotificationTapPayload,
   readAutoPromptAttempted,
+  resolveNotificationTapDestination,
   shouldAutoPromptNotificationPermission,
+  type InboxThreadRef,
   type NotificationCandidate,
   type NotificationCategory,
   type NotificationDispatch,
   type NotificationPreferences,
   type NotificationPreferencesPatch,
+  type PendingNotificationTarget,
   type StoredInfinityNotifications,
 } from "./notifications";
-import { getMomentoSnapshot, hasMomentoSynced, subscribeMomento } from "./useMomento";
+import {
+  client as momentoClient,
+  getMomentoSnapshot,
+  hasMomentoSynced,
+  subscribeMomento,
+} from "./useMomento";
 
 export type NotificationPermissionState =
   | "checking"
@@ -47,6 +61,107 @@ export type NotificationPermissionSnapshot = {
 // Single unified notification engine across Momento and all T3 environments so
 // an item surfaced in both never notifies twice.
 const engine = createNotificationEngine();
+
+export const pendingDeepLinkStore = createPendingDeepLinkStore();
+
+export function getPendingNotificationTarget(): PendingNotificationTarget | null {
+  return pendingDeepLinkStore.getSnapshot();
+}
+
+export function peekPendingNotificationTarget(): PendingNotificationTarget | null {
+  return pendingDeepLinkStore.peek();
+}
+
+export function consumePendingNotificationTarget(
+  questionId?: string,
+): PendingNotificationTarget | null {
+  return pendingDeepLinkStore.consume(questionId);
+}
+
+export function clearPendingNotificationTarget(): void {
+  pendingDeepLinkStore.clear();
+}
+
+export function subscribePendingNotificationTarget(listener: () => void): () => void {
+  return pendingDeepLinkStore.subscribe(listener);
+}
+
+export function findInboxThread(
+  threads: ReadonlyArray<{
+    readonly environmentId?: string | null;
+    readonly id?: string | null;
+    readonly title?: string | null;
+    readonly archivedAt?: string | null;
+    readonly updatedAt?: string | null;
+  }>,
+): InboxThreadRef | null {
+  let best: { ref: InboxThreadRef; updatedAt: string } | null = null;
+  for (const thread of threads) {
+    if (typeof thread.archivedAt === "string" && thread.archivedAt.trim()) continue;
+    const envId = typeof thread.environmentId === "string" ? thread.environmentId.trim() : "";
+    const threadId = typeof thread.id === "string" ? thread.id.trim() : "";
+    if (!envId || !threadId) continue;
+    if (deriveWidgetScope({ threadTitle: thread.title }) !== "inbox") continue;
+    const updatedAt = typeof thread.updatedAt === "string" ? thread.updatedAt : "";
+    if (!best || updatedAt > best.updatedAt) {
+      best = { ref: { environmentId: envId, threadId }, updatedAt };
+    }
+  }
+  return best ? best.ref : null;
+}
+
+/**
+ * Handle a tap on an Infinity / Momento notification (foreground, warm resume, or cold launch).
+ * Returns `true` when the notification carried Infinity deep-link metadata and was handled.
+ */
+export function handleInfinityNotificationResponse(
+  response: unknown,
+  navigate: (href: string) => void,
+  options?: {
+    readonly handledResponseIds?: Set<string>;
+    readonly now?: number;
+  },
+): boolean {
+  const payload = parseNotificationTapPayload(response);
+  if (!payload) return false;
+  if (!payload.questionId && !payload.approvalId) return false;
+
+  const handledIds = options?.handledResponseIds;
+  if (payload.responseId && handledIds?.has(payload.responseId)) {
+    return true;
+  }
+
+  const destination = readNotificationPreferences().tapDestination;
+  const threads = appAtomRegistry.get(searchThreadShellsAtom);
+  const inboxThread = Array.isArray(threads) ? findInboxThread(threads) : null;
+  const resolved = resolveNotificationTapDestination({
+    payload,
+    destination,
+    inboxThread,
+    now: options?.now,
+  });
+
+  if (resolved.pendingTarget) {
+    pendingDeepLinkStore.set(resolved.pendingTarget);
+    const questionId = resolved.pendingTarget.questionId;
+    const hasInSnapshot = getMomentoSnapshot().questions.some((q) => q?.id === questionId);
+    if (!hasInSnapshot && typeof (momentoClient as { getQuestion?: unknown }).getQuestion === "function") {
+      void (momentoClient as { getQuestion: (id: string) => Promise<unknown> })
+        .getQuestion(questionId)
+        .catch(() => {});
+    }
+  }
+
+  if (resolved.deepLink) {
+    navigate(resolved.deepLink);
+  }
+
+  if (payload.responseId && handledIds) {
+    handledIds.add(payload.responseId);
+  }
+
+  return true;
+}
 
 let permissionSnapshot: NotificationPermissionSnapshot = {
   state: Platform.OS === "android" || Platform.OS === "ios" ? "checking" : "unsupported",
@@ -300,6 +415,8 @@ export async function sendTestInfinityNotification(): Promise<
 
 const adapterDeps = {
   isApprovalQuestion: (q: unknown) => isApprovalQuestion(q as Parameters<typeof isApprovalQuestion>[0]),
+  isReadyForTestQuestion: (q: unknown) =>
+    isReadyForTestQuestion(q as Parameters<typeof isReadyForTestQuestion>[0]),
   isQuestionExpired: (q: unknown, now?: number) =>
     isQuestionExpired(q as Parameters<typeof isQuestionExpired>[0], now),
   parseT3ThreadHref,

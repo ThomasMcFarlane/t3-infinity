@@ -1,11 +1,18 @@
 export type NotificationCategory = "questions" | "approvals" | "alerts" | "prompts";
 
+export type NotificationTapDestination = "inbox" | "thread";
+
+export type NotificationTab = "questions" | "approvals";
+
+export type NotificationItemKind = "question" | "approval" | "sign_off";
+
 export type NotificationPreferences = {
   readonly enabled: boolean;
   readonly questions: boolean;
   readonly approvals: boolean;
   readonly alerts: boolean;
   readonly prompts: boolean;
+  readonly tapDestination: NotificationTapDestination;
 };
 
 export type NotificationPreferencesPatch = Partial<NotificationPreferences>;
@@ -20,6 +27,7 @@ export const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferences = Object.
   approvals: true,
   alerts: true,
   prompts: true,
+  tapDestination: "inbox",
 });
 
 export const DEFAULT_SEEN_CACHE_LIMIT = 2000;
@@ -78,6 +86,10 @@ export function channelIdForCategory(category: NotificationCategory): string {
   return NOTIFICATION_CHANNELS[category].id;
 }
 
+export function normalizeNotificationTapDestination(raw: unknown): NotificationTapDestination {
+  return raw === "thread" ? "thread" : "inbox";
+}
+
 export function normalizeNotificationPreferences(
   raw?: Partial<Record<keyof NotificationPreferences, unknown>> | null,
 ): NotificationPreferences {
@@ -88,6 +100,7 @@ export function normalizeNotificationPreferences(
     approvals: typeof raw.approvals === "boolean" ? raw.approvals : DEFAULT_NOTIFICATION_PREFERENCES.approvals,
     alerts: typeof raw.alerts === "boolean" ? raw.alerts : DEFAULT_NOTIFICATION_PREFERENCES.alerts,
     prompts: typeof raw.prompts === "boolean" ? raw.prompts : DEFAULT_NOTIFICATION_PREFERENCES.prompts,
+    tapDestination: normalizeNotificationTapDestination(raw.tapDestination),
   };
 }
 
@@ -510,6 +523,7 @@ export type MomentoQuestionLike = {
 
 export type MomentoQuestionAdapterDeps = {
   readonly isApprovalQuestion: (question: MomentoQuestionLike) => boolean;
+  readonly isReadyForTestQuestion?: (question: MomentoQuestionLike) => boolean;
   readonly isQuestionExpired: (question: MomentoQuestionLike, now?: number) => boolean;
   readonly parseT3ThreadHref?: (href: string) => {
     ok: boolean;
@@ -572,6 +586,9 @@ export function momentoQuestionToCandidate(
   now = Date.now(),
 ): NotificationCandidate {
   const approval = deps.isApprovalQuestion(question);
+  const readyForTest = !approval && Boolean(deps.isReadyForTestQuestion?.(question));
+  const itemKind: NotificationItemKind = approval ? "approval" : readyForTest ? "sign_off" : "question";
+  const tab: NotificationTab = approval ? "approvals" : "questions";
   const expired = deps.isQuestionExpired(question, now);
   const firstPrompt = question.prompts?.[0];
   const project = nonEmpty(question.project);
@@ -589,17 +606,25 @@ export function momentoQuestionToCandidate(
     nonEmpty(question.body) ??
     "Tap to open in T3 Infinity.";
   const target = resolveDeepLink(question, deps);
-  const data: Record<string, unknown> = {};
+  const questionId = nonEmpty(question.id);
+  const approvalId = nonEmpty(question.approval?.approval_id) ?? nonEmpty(question.approval?.id);
+  const data: Record<string, unknown> = {
+    tab,
+    itemKind,
+  };
   if (target.deepLink) data.deepLink = target.deepLink;
   if (target.environmentId) data.environmentId = target.environmentId;
-  if (target.threadId) data.threadId = target.threadId;
-  if (nonEmpty(question.id)) data.questionId = nonEmpty(question.id);
-  if (nonEmpty(question.approval?.approval_id)) data.approvalId = nonEmpty(question.approval?.approval_id);
+  if (target.threadId) {
+    data.threadId = target.threadId;
+    data.sourceThreadId = target.threadId;
+  }
+  if (questionId) data.questionId = questionId;
+  if (approvalId) data.approvalId = approvalId;
 
   return {
     category: approval ? "approvals" : "questions",
-    questionId: nonEmpty(question.id),
-    approvalId: nonEmpty(question.approval?.approval_id) ?? nonEmpty(question.approval?.id),
+    questionId,
+    approvalId,
     issueId: nonEmpty(question.issue_id) ?? nonEmpty(question.issueId),
     promptId: nonEmpty(firstPrompt?.id),
     status: nonEmpty(question.status),
@@ -831,6 +856,258 @@ export function ingestLiveEnvironmentThreadShells(
   return dispatches;
 }
 
+export type NotificationTapPayload = {
+  readonly questionId?: string | null;
+  readonly approvalId?: string | null;
+  readonly tab: NotificationTab;
+  readonly itemKind: NotificationItemKind;
+  readonly sourceThreadId?: string | null;
+  readonly environmentId?: string | null;
+  readonly deepLink?: string | null;
+  readonly category?: string | null;
+  readonly responseId?: string | null;
+};
+
+export type PendingNotificationTarget = {
+  readonly questionId: string;
+  readonly approvalId?: string | null;
+  readonly tab: NotificationTab;
+  readonly itemKind: NotificationItemKind;
+  readonly sourceThreadId?: string | null;
+  readonly environmentId?: string | null;
+  readonly targetDeepLink?: string | null;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+};
+
+export type InboxThreadRef = {
+  readonly environmentId: string;
+  readonly threadId: string;
+};
+
+export const DEFAULT_PENDING_DEEPLINK_TTL_MS = 30_000;
+
+function readNotificationDataRecord(input: unknown): {
+  data: Record<string, unknown> | null;
+  responseId: string | null;
+} {
+  if (!input || typeof input !== "object") return { data: null, responseId: null };
+  const record = input as Record<string, unknown>;
+  const notification = record.notification;
+  if (notification && typeof notification === "object") {
+    const request = (notification as Record<string, unknown>).request;
+    if (request && typeof request === "object") {
+      const req = request as Record<string, unknown>;
+      const content = req.content;
+      const data =
+        content && typeof content === "object"
+          ? (content as Record<string, unknown>).data
+          : null;
+      return {
+        data: data && typeof data === "object" ? (data as Record<string, unknown>) : null,
+        responseId: nonEmpty(req.identifier),
+      };
+    }
+  }
+  return { data: record, responseId: null };
+}
+
+function normalizeNotificationTab(rawTab: unknown, category: string | null): NotificationTab {
+  if (rawTab === "approvals" || rawTab === "approval") return "approvals";
+  if (rawTab === "questions" || rawTab === "question" || rawTab === "input") return "questions";
+  return category === "approvals" ? "approvals" : "questions";
+}
+
+function normalizeNotificationItemKind(
+  rawKind: unknown,
+  tab: NotificationTab,
+): NotificationItemKind {
+  if (rawKind === "approval") return "approval";
+  if (rawKind === "sign_off" || rawKind === "sign-off" || rawKind === "ready_for_test") {
+    return "sign_off";
+  }
+  if (rawKind === "question") return "question";
+  return tab === "approvals" ? "approval" : "question";
+}
+
+function normalizeSafeThreadDeepLink(raw: unknown): string | null {
+  const value = nonEmpty(raw);
+  if (!value || value.startsWith("//") || value.includes("?") || value.includes("#")) {
+    return null;
+  }
+  const parts = value.split("/");
+  if (parts.length !== 4 || parts[0] !== "" || parts[1] !== "threads") return null;
+  try {
+    const envId = decodeURIComponent(parts[2] ?? "");
+    const threadId = decodeURIComponent(parts[3] ?? "");
+    return encodeThreadDeepLink(envId, threadId);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Parse a notification response (from `expo-notifications`) or raw extras payload
+ * (from a native background service such as `mo-kzsau5`) into the shared deep-link contract.
+ */
+export function parseNotificationTapPayload(input: unknown): NotificationTapPayload | null {
+  const { data, responseId } = readNotificationDataRecord(input);
+  if (!data) return null;
+  const questionId = nonEmpty(data.questionId);
+  const approvalId = nonEmpty(data.approvalId);
+  const sourceThreadId = nonEmpty(data.sourceThreadId) ?? nonEmpty(data.threadId);
+  const environmentId = nonEmpty(data.environmentId);
+  const deepLink =
+    normalizeSafeThreadDeepLink(data.deepLink) ??
+    (environmentId && sourceThreadId ? encodeThreadDeepLink(environmentId, sourceThreadId) : null);
+  const category = nonEmpty(data.category);
+  if (!questionId && !approvalId && !sourceThreadId && !deepLink) return null;
+  const tab = normalizeNotificationTab(data.tab, category);
+  const itemKind = normalizeNotificationItemKind(data.itemKind, tab);
+  return {
+    questionId,
+    approvalId,
+    tab,
+    itemKind,
+    sourceThreadId,
+    environmentId,
+    deepLink,
+    category,
+    responseId,
+  };
+}
+
+/**
+ * Resolve where a notification tap should navigate based on the user's
+ * `tapDestination` preference ("inbox" vs "thread").
+ */
+export function resolveNotificationTapDestination(input: {
+  readonly payload: NotificationTapPayload;
+  readonly destination: NotificationTapDestination;
+  readonly inboxThread?: InboxThreadRef | null;
+  readonly now?: number;
+  readonly ttlMs?: number;
+}): {
+  readonly deepLink: string | null;
+  readonly resolvedMode: "inbox" | "thread" | "none";
+  readonly pendingTarget: PendingNotificationTarget | null;
+} {
+  const { payload, destination, inboxThread } = input;
+  const now = input.now ?? Date.now();
+  const ttlMs = input.ttlMs ?? DEFAULT_PENDING_DEEPLINK_TTL_MS;
+  const inboxDeepLink =
+    inboxThread?.environmentId && inboxThread?.threadId
+      ? encodeThreadDeepLink(inboxThread.environmentId, inboxThread.threadId)
+      : null;
+  const threadDeepLink =
+    payload.deepLink ??
+    (payload.environmentId && payload.sourceThreadId
+      ? encodeThreadDeepLink(payload.environmentId, payload.sourceThreadId)
+      : null);
+
+  let deepLink: string | null = null;
+  let resolvedMode: "inbox" | "thread" | "none" = "none";
+
+  if (destination === "inbox") {
+    if (inboxDeepLink) {
+      deepLink = inboxDeepLink;
+      resolvedMode = "inbox";
+    } else if (threadDeepLink) {
+      deepLink = threadDeepLink;
+      resolvedMode = "thread";
+    }
+  } else {
+    if (threadDeepLink) {
+      deepLink = threadDeepLink;
+      resolvedMode = "thread";
+    } else if (inboxDeepLink) {
+      deepLink = inboxDeepLink;
+      resolvedMode = "inbox";
+    }
+  }
+
+  const pendingTarget: PendingNotificationTarget | null = payload.questionId
+    ? {
+        questionId: payload.questionId,
+        approvalId: payload.approvalId ?? null,
+        tab: payload.tab,
+        itemKind: payload.itemKind,
+        sourceThreadId: payload.sourceThreadId ?? null,
+        environmentId: payload.environmentId ?? null,
+        targetDeepLink: deepLink,
+        createdAt: now,
+        expiresAt: now + ttlMs,
+      }
+    : null;
+
+  return { deepLink, resolvedMode, pendingTarget };
+}
+
+export type PendingDeepLinkStore = {
+  set(target: PendingNotificationTarget): void;
+  peek(now?: number): PendingNotificationTarget | null;
+  consume(questionId?: string, now?: number): PendingNotificationTarget | null;
+  clear(): void;
+  getSnapshot(): PendingNotificationTarget | null;
+  subscribe(listener: () => void): () => void;
+};
+
+/**
+ * One-shot TTL store for notification tap deep-link targets. Survives thread
+ * navigation resets during cold launch and async Momento hydration.
+ */
+export function createPendingDeepLinkStore(options?: {
+  readonly now?: () => number;
+}): PendingDeepLinkStore {
+  const clock = options?.now ?? (() => Date.now());
+  let current: PendingNotificationTarget | null = null;
+  const listeners = new Set<() => void>();
+
+  function emit(): void {
+    for (const listener of listeners) listener();
+  }
+
+  function peek(now = clock()): PendingNotificationTarget | null {
+    if (!current) return null;
+    if (now >= current.expiresAt) {
+      current = null;
+      emit();
+      return null;
+    }
+    return current;
+  }
+
+  return {
+    set(target) {
+      current = target;
+      emit();
+    },
+    peek,
+    consume(questionId, now = clock()) {
+      const active = peek(now);
+      if (!active) return null;
+      if (questionId && active.questionId !== questionId) return null;
+      current = null;
+      emit();
+      return active;
+    },
+    clear() {
+      if (!current) return;
+      current = null;
+      emit();
+    },
+    getSnapshot() {
+      return current;
+    },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}
+
 export type NotificationLocale = "en-GB" | "th";
 
 export function resolveNotificationLocale(locale?: string | null): NotificationLocale {
@@ -866,6 +1143,11 @@ export type NotificationSettingsStrings = {
   readonly promptsLabel: string;
   readonly promptsSubtitle: string;
   readonly sectionDiagnostics: string;
+  readonly sectionTapDestination: string;
+  readonly tapDestinationInbox: string;
+  readonly tapDestinationInboxSubtitle: string;
+  readonly tapDestinationThread: string;
+  readonly tapDestinationThreadSubtitle: string;
   readonly sendTest: string;
   readonly sendingTest: string;
   readonly sendTestValue: string;
@@ -911,6 +1193,11 @@ export const NOTIFICATION_SETTINGS_STRINGS: Readonly<
     promptsLabel: "Turns",
     promptsSubtitle: "Finished agent turns and thread updates.",
     sectionDiagnostics: "Diagnostics",
+    sectionTapDestination: "Notification tap destination",
+    tapDestinationInbox: "Inbox",
+    tapDestinationInboxSubtitle: "Open Inbox and show the question or approval",
+    tapDestinationThread: "Source thread",
+    tapDestinationThreadSubtitle: "Open the source thread and show the question or approval",
     sendTest: "Send test notification",
     sendingTest: "Sending test notification...",
     sendTestValue: "Posts a local notification using the Alerts channel.",
@@ -953,6 +1240,11 @@ export const NOTIFICATION_SETTINGS_STRINGS: Readonly<
     promptsLabel: "เทิร์น",
     promptsSubtitle: "รอบการทำงานของเอเจนต์ที่เสร็จสิ้นและการอัปเดตเธรด",
     sectionDiagnostics: "การวินิจฉัย",
+    sectionTapDestination: "ปลายทางเมื่อแตะการแจ้งเตือน",
+    tapDestinationInbox: "กล่องขาเข้า",
+    tapDestinationInboxSubtitle: "เปิดกล่องขาเข้าและแสดงคำถามหรือรายการอนุมัติ",
+    tapDestinationThread: "เธรดต้นทาง",
+    tapDestinationThreadSubtitle: "เปิดเธรดต้นทางและแสดงคำถามหรือรายการอนุมัติ",
     sendTest: "ส่งการแจ้งเตือนทดสอบ",
     sendingTest: "กำลังส่งการแจ้งเตือนทดสอบ...",
     sendTestValue: "ส่งการแจ้งเตือนในเครื่องผ่านช่องการแจ้งเตือนระบบ",

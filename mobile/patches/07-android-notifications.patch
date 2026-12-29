@@ -90,7 +90,7 @@ diff --git a/apps/mobile/src/persistence/mobile-preferences.ts b/apps/mobile/src
 index 3f4b341..b93d015 100644
 --- a/apps/mobile/src/persistence/mobile-preferences.ts
 +++ b/apps/mobile/src/persistence/mobile-preferences.ts
-@@ -143,6 +143,15 @@ export interface Preferences {
+@@ -143,6 +143,16 @@ export interface Preferences {
    readonly liveActivitiesEnabled?: boolean;
    /** Push only approvals, questions and failures; finished turns stay quiet. */
    readonly notificationsOnlyWhenNeeded?: boolean;
@@ -101,6 +101,7 @@ index 3f4b341..b93d015 100644
 +    readonly approvals?: boolean;
 +    readonly alerts?: boolean;
 +    readonly prompts?: boolean;
++    readonly tapDestination?: "inbox" | "thread";
 +    readonly autoPromptAttempted?: boolean;
 +  };
    readonly themeId?: MobileThemeId;
@@ -114,7 +115,7 @@ index 3f4b341..b93d015 100644
      themeId?: MobileThemeId;
      lightThemeId?: MobileThemeId;
      darkThemeId?: MobileThemeId;
-@@ -381,6 +391,17 @@ function sanitizePreferences(parsed: Preferences): Preferences {
+@@ -381,6 +391,20 @@ function sanitizePreferences(parsed: Preferences): Preferences {
    if (typeof parsed.notificationsOnlyWhenNeeded === "boolean") {
      preferences.notificationsOnlyWhenNeeded = parsed.notificationsOnlyWhenNeeded;
    }
@@ -126,9 +127,33 @@ index 3f4b341..b93d015 100644
 +      ...(typeof raw.approvals === "boolean" ? { approvals: raw.approvals } : {}),
 +      ...(typeof raw.alerts === "boolean" ? { alerts: raw.alerts } : {}),
 +      ...(typeof raw.prompts === "boolean" ? { prompts: raw.prompts } : {}),
++      ...(raw.tapDestination === "inbox" || raw.tapDestination === "thread"
++        ? { tapDestination: raw.tapDestination }
++        : {}),
 +      ...(typeof raw.autoPromptAttempted === "boolean" ? { autoPromptAttempted: raw.autoPromptAttempted } : {}),
 +    };
 +  }
    if (
      typeof parsed.themeId === "string" &&
      (MOBILE_THEME_IDS as readonly string[]).includes(parsed.themeId)
+diff --git a/apps/mobile/src/features/agent-awareness/notificationNavigation.ts b/apps/mobile/src/features/agent-awareness/notificationNavigation.ts
+--- a/apps/mobile/src/features/agent-awareness/notificationNavigation.ts
++++ b/apps/mobile/src/features/agent-awareness/notificationNavigation.ts
+@@ -4,6 +4,7 @@ import { whenRootNavigationReady } from "../../lib/rootNavigation";
+ import { consumeAndroidLaunchIntent } from "../../native/androidLaunchIntent";
+ import { setAndroidThreadOnScreen } from "./androidNotifications";
+ import { foregroundNotificationBehavior } from "./foregroundNotificationBehavior";
++import { handleInfinityNotificationResponse } from "../infinity/useNotifications";
+ import { routeAgentNotificationResponseOnce, threadDeepLinkOnScreen } from "./notificationPayload";
+ import { consumeLastAgentNotificationResponse } from "./notificationResponseConsumer";
+ 
+@@ -29,6 +30,9 @@ export function installAgentNotificationNavigation(navigate: (href: string) => v
+   });
+ 
+   const handleResponse = (response: Notifications.NotificationResponse): void => {
++    if (handleInfinityNotificationResponse(response, navigate, { handledResponseIds })) {
++      return;
++    }
+     routeAgentNotificationResponseOnce({ handledResponseIds, response, navigate });
+   };
+   const subscription = Notifications.addNotificationResponseReceivedListener(handleResponse);

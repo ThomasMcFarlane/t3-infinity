@@ -8,14 +8,18 @@ import {
   NOTIFICATION_SETTINGS_STRINGS,
   channelIdForCategory,
   createNotificationEngine,
+  createPendingDeepLinkStore,
   createSeenIdCache,
   getCanonicalNotificationId,
   ingestLiveEnvironmentThreadShells,
   momentoPausedToCandidate,
   momentoQuestionToCandidate,
   normalizeNotificationPreferences,
+  normalizeNotificationTapDestination,
+  parseNotificationTapPayload,
   readAutoPromptAttempted,
   resolveNotificationLocale,
+  resolveNotificationTapDestination,
   shouldAutoPromptNotificationPermission,
   shouldDeliverNotification,
   stableHash,
@@ -39,6 +43,7 @@ test("mo-952msw: Android channels and default preferences cover all categories",
     approvals: true,
     alerts: true,
     prompts: true,
+    tapDestination: "inbox",
   });
   assert.equal(channelIdForCategory("approvals"), "infinity-approvals");
   assert.equal(channelIdForCategory("questions"), "infinity-questions");
@@ -1032,4 +1037,247 @@ test("mo-0alc22: disabling Turns persists across re-hydration and strictly suppr
     otherCategoryDispatches.map((d) => d.category).sort(),
     ["alerts", "approvals", "questions"],
   );
+});
+
+test("mo-064j5y: notification payload carries questionId, tab, itemKind, sourceThreadId, and environmentId", () => {
+  const deps = {
+    ...adapterDeps,
+    isReadyForTestQuestion: (q) => q?.kind === "sign_off",
+  };
+
+  const questionCand = momentoQuestionToCandidate(
+    {
+      id: "moq-101",
+      status: "open",
+      title: "Pick an option",
+      thread_link: "t3-thread://env-hq0/thread-abc",
+      prompts: [{ id: "p1", prompt: "Which colour?" }],
+    },
+    deps,
+  );
+  assert.equal(questionCand.data.questionId, "moq-101");
+  assert.equal(questionCand.data.tab, "questions");
+  assert.equal(questionCand.data.itemKind, "question");
+  assert.equal(questionCand.data.sourceThreadId, "thread-abc");
+  assert.equal(questionCand.data.threadId, "thread-abc");
+  assert.equal(questionCand.data.environmentId, "env-hq0");
+  assert.equal(questionCand.data.deepLink, "/threads/env-hq0/thread-abc");
+
+  const approvalCand = momentoQuestionToCandidate(
+    {
+      id: "moq-202",
+      status: "open",
+      kind: "pod_raise",
+      thread_link: "t3-thread://env-hq1/thread-xyz",
+      approval: { approval_id: "apr-202", title: "Raise RAM" },
+    },
+    deps,
+  );
+  assert.equal(approvalCand.data.questionId, "moq-202");
+  assert.equal(approvalCand.data.approvalId, "apr-202");
+  assert.equal(approvalCand.data.tab, "approvals");
+  assert.equal(approvalCand.data.itemKind, "approval");
+  assert.equal(approvalCand.data.sourceThreadId, "thread-xyz");
+  assert.equal(approvalCand.data.environmentId, "env-hq1");
+
+  const signOffCand = momentoQuestionToCandidate(
+    {
+      id: "moq-303",
+      status: "open",
+      kind: "sign_off",
+      environment_id: "env-hq0",
+      thread_id: "thread-rft",
+    },
+    deps,
+  );
+  assert.equal(signOffCand.data.questionId, "moq-303");
+  assert.equal(signOffCand.data.tab, "questions");
+  assert.equal(signOffCand.data.itemKind, "sign_off");
+  assert.equal(signOffCand.data.sourceThreadId, "thread-rft");
+  assert.equal(signOffCand.data.environmentId, "env-hq0");
+});
+
+test("mo-064j5y: parseNotificationTapPayload supports expo responses and raw mo-kzsau5 extras", () => {
+  const fromExpo = parseNotificationTapPayload({
+    notification: {
+      request: {
+        identifier: "notif-1",
+        content: {
+          data: {
+            questionId: "moq-1",
+            tab: "approvals",
+            itemKind: "approval",
+            sourceThreadId: "th-1",
+            environmentId: "env-1",
+          },
+        },
+      },
+    },
+  });
+  assert.deepEqual(fromExpo, {
+    questionId: "moq-1",
+    approvalId: null,
+    tab: "approvals",
+    itemKind: "approval",
+    sourceThreadId: "th-1",
+    environmentId: "env-1",
+    deepLink: "/threads/env-1/th-1",
+    category: null,
+    responseId: "notif-1",
+  });
+
+  const fromRaw = parseNotificationTapPayload({
+    questionId: "moq-2",
+    tab: "questions",
+    itemKind: "sign_off",
+    threadId: "th-2",
+    environmentId: "env-2",
+    category: "questions",
+  });
+  assert.deepEqual(fromRaw, {
+    questionId: "moq-2",
+    approvalId: null,
+    tab: "questions",
+    itemKind: "sign_off",
+    sourceThreadId: "th-2",
+    environmentId: "env-2",
+    deepLink: "/threads/env-2/th-2",
+    category: "questions",
+    responseId: null,
+  });
+
+  assert.equal(parseNotificationTapPayload({}), null);
+});
+
+test("mo-064j5y: resolveNotificationTapDestination respects inbox vs thread mode with safe fallbacks", () => {
+  const payload = parseNotificationTapPayload({
+    questionId: "moq-99",
+    tab: "approvals",
+    itemKind: "approval",
+    sourceThreadId: "src-thread",
+    environmentId: "env-hq0",
+  });
+  const inboxThread = { environmentId: "env-hq0", threadId: "inbox-thread" };
+
+  const inboxResult = resolveNotificationTapDestination({
+    payload,
+    destination: "inbox",
+    inboxThread,
+    now: 1000,
+    ttlMs: 5000,
+  });
+  assert.equal(inboxResult.resolvedMode, "inbox");
+  assert.equal(inboxResult.deepLink, "/threads/env-hq0/inbox-thread");
+  assert.equal(inboxResult.pendingTarget.questionId, "moq-99");
+  assert.equal(inboxResult.pendingTarget.tab, "approvals");
+  assert.equal(inboxResult.pendingTarget.itemKind, "approval");
+  assert.equal(inboxResult.pendingTarget.expiresAt, 6000);
+
+  const threadResult = resolveNotificationTapDestination({
+    payload,
+    destination: "thread",
+    inboxThread,
+    now: 1000,
+    ttlMs: 5000,
+  });
+  assert.equal(threadResult.resolvedMode, "thread");
+  assert.equal(threadResult.deepLink, "/threads/env-hq0/src-thread");
+  assert.equal(threadResult.pendingTarget.targetDeepLink, "/threads/env-hq0/src-thread");
+
+  // Missing source thread in "thread" mode falls back to Inbox.
+  const noSourcePayload = parseNotificationTapPayload({
+    questionId: "moq-100",
+    tab: "questions",
+    itemKind: "question",
+  });
+  const fallbackInbox = resolveNotificationTapDestination({
+    payload: noSourcePayload,
+    destination: "thread",
+    inboxThread,
+    now: 1000,
+  });
+  assert.equal(fallbackInbox.resolvedMode, "inbox");
+  assert.equal(fallbackInbox.deepLink, "/threads/env-hq0/inbox-thread");
+
+  // Missing Inbox thread in "inbox" mode falls back to source thread.
+  const fallbackThread = resolveNotificationTapDestination({
+    payload,
+    destination: "inbox",
+    inboxThread: null,
+    now: 1000,
+  });
+  assert.equal(fallbackThread.resolvedMode, "thread");
+  assert.equal(fallbackThread.deepLink, "/threads/env-hq0/src-thread");
+});
+
+test("mo-064j5y: pending deep-link store survives resets, expires on TTL, and consumes one-shot", () => {
+  let now = 10_000;
+  const store = createPendingDeepLinkStore({ now: () => now });
+  let notifications = 0;
+  const unsubscribe = store.subscribe(() => {
+    notifications += 1;
+  });
+
+  store.set({
+    questionId: "moq-cold",
+    tab: "questions",
+    itemKind: "question",
+    targetDeepLink: "/threads/env-hq0/inbox-1",
+    createdAt: now,
+    expiresAt: now + 30_000,
+  });
+  assert.equal(notifications, 1);
+  assert.equal(store.peek()?.questionId, "moq-cold");
+  // Non-matching consume leaves target intact.
+  assert.equal(store.consume("other-id"), null);
+  assert.equal(store.peek()?.questionId, "moq-cold");
+  // Matching consume is one-shot.
+  assert.equal(store.consume("moq-cold")?.questionId, "moq-cold");
+  assert.equal(store.peek(), null);
+  assert.equal(store.consume("moq-cold"), null);
+
+  // Expired target is cleared on peek/consume.
+  store.set({
+    questionId: "moq-expired",
+    tab: "approvals",
+    itemKind: "approval",
+    createdAt: now,
+    expiresAt: now + 1000,
+  });
+  now += 1001;
+  assert.equal(store.peek(), null);
+  assert.equal(store.getSnapshot(), null);
+  unsubscribe();
+});
+
+test("mo-064j5y: tapDestination preference normalizes safely and has en-GB & th copy", () => {
+  assert.equal(normalizeNotificationTapDestination("inbox"), "inbox");
+  assert.equal(normalizeNotificationTapDestination("thread"), "thread");
+  assert.equal(normalizeNotificationTapDestination("invalid"), "inbox");
+  assert.equal(normalizeNotificationTapDestination(undefined), "inbox");
+  assert.equal(normalizeNotificationPreferences({ tapDestination: "thread" }).tapDestination, "thread");
+  assert.equal(normalizeNotificationPreferences({ tapDestination: "bad" }).tapDestination, "inbox");
+
+  assert.equal(NOTIFICATION_SETTINGS_STRINGS["en-GB"].sectionTapDestination, "Notification tap destination");
+  assert.equal(NOTIFICATION_SETTINGS_STRINGS["en-GB"].tapDestinationInbox, "Inbox");
+  assert.equal(NOTIFICATION_SETTINGS_STRINGS["en-GB"].tapDestinationThread, "Source thread");
+  assert.ok(NOTIFICATION_SETTINGS_STRINGS.th.sectionTapDestination.length > 0);
+  assert.ok(NOTIFICATION_SETTINGS_STRINGS.th.tapDestinationInbox.length > 0);
+  assert.ok(NOTIFICATION_SETTINGS_STRINGS.th.tapDestinationThread.length > 0);
+
+  const settingsSrc = readFileSync(
+    new URL("../overlay/apps/mobile/src/features/infinity/InfinityNotificationsSettings.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(settingsSrc, /updatePreferences\(\{\s*tapDestination:\s*option\.value\s*\}\)/);
+  assert.doesNotMatch(settingsSrc, /bg-surface\b|bg-surface-raised\b/);
+  assert.match(settingsSrc, /bg-card/);
+  assert.match(settingsSrc, /min-w-0/);
+
+  const patchSrc = readFileSync(
+    new URL("../patches/07-android-notifications.patch", import.meta.url),
+    "utf8",
+  );
+  assert.match(patchSrc, /tapDestination\?: "inbox" \| "thread"/);
+  assert.match(patchSrc, /handleInfinityNotificationResponse/);
 });

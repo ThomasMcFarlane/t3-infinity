@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
   Keyboard,
   Pressable,
@@ -19,6 +19,12 @@ import { Asked, QuestionText, ThreadLink } from "./QuestionText";
 import { deriveWidgetScope, parseT3ThreadHref } from "./t3-composer-bridge.mjs";
 import { useInlineVoiceDock } from "../voice-input/GlobalVoiceInputControl";
 import { isMomentoApiIconUrl, MOMENTO_ORIGIN, useMomento } from "./useMomento";
+import {
+  clearPendingNotificationTarget,
+  consumePendingNotificationTarget,
+  getPendingNotificationTarget,
+  subscribePendingNotificationTarget,
+} from "./useNotifications";
 import { parseApprovalCard } from "./approvalCard";
 import {
   resolveProjectKey,
@@ -152,6 +158,11 @@ export function InfinityPill(props: Props) {
   });
   const root = useRef<ViewInstance>(null);
   const [anchor, setAnchor] = useState<Anchor>();
+  const pendingTarget = useSyncExternalStore(
+    subscribePendingNotificationTarget,
+    getPendingNotificationTarget,
+    getPendingNotificationTarget,
+  );
   const [seen, setSeen] = useState<Seen>(() => JSON.parse(Storage.getItemSync(seenKey) ?? "{}"));
   const { height, width } = useWindowDimensions();
   const insets = useSafeAreaInsets();
@@ -313,6 +324,7 @@ export function InfinityPill(props: Props) {
   const displayRows = hasActiveProjectFilter
     ? rows.filter((row) => {
         if (row.tab !== "input" && row.tab !== "approval") return true;
+        if (pendingTarget && row.id === `question:${pendingTarget.questionId}`) return true;
         return matchesSelectedProjects(row.project || null, activeSelectedProjects);
       })
     : rows;
@@ -398,6 +410,61 @@ export function InfinityPill(props: Props) {
       }
     };
   }, []);
+  useEffect(() => {
+    if (!focused || !pendingTarget) return;
+    if (Date.now() >= pendingTarget.expiresAt) {
+      clearPendingNotificationTarget();
+      return;
+    }
+    const targetRowId = `question:${pendingTarget.questionId}`;
+    const matched = rows.find((row) => row.id === targetRowId);
+    if (!matched) return;
+
+    let cancelled = false;
+    let frameId: number | null = null;
+    const openMatched = (attempt = 0) => {
+      if (cancelled) return;
+      const openNow = () => {
+        const consumed = consumePendingNotificationTarget(pendingTarget.questionId);
+        if (!consumed) return;
+        const latest = { ...JSON.parse(Storage.getItemSync(seenKey) ?? "{}"), [matched.id]: matched.revision };
+        Storage.setItemSync(seenKey, JSON.stringify(latest));
+        setSeen(latest);
+        clearClosing();
+        setShowReason(false);
+        setShowProjectPicker(false);
+        setProjectSearchQuery("");
+        setDrawer({ tab: matched.tab, selected: matched.id });
+      };
+      if (overlay) {
+        openNow();
+        return;
+      }
+      root.current?.measureInWindow((left, top, measuredWidth, measuredHeight) => {
+        if (cancelled) return;
+        if (!measuredWidth || !measuredHeight) {
+          if (attempt < 10) {
+            frameId = requestAnimationFrame(() => openMatched(attempt + 1));
+          }
+          return;
+        }
+        setAnchor({
+          left,
+          width: measuredWidth,
+          bottom: top + measuredHeight,
+          barHeight: measuredHeight,
+          windowWidth: width,
+          windowHeight: height,
+        });
+        openNow();
+      });
+    };
+    openMatched();
+    return () => {
+      cancelled = true;
+      if (frameId !== null) cancelAnimationFrame(frameId);
+    };
+  }, [focused, pendingTarget, rows, overlay, width, height, threadKey]);
   const clearClosing = () => {
     if (closeTimerRef.current) {
       clearTimeout(closeTimerRef.current);
