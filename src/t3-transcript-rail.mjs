@@ -23,6 +23,10 @@ import { projectKeyForProject, repoSlugsForProject, extractRowText, formatRowTim
 
 const INBOX_TITLE_RE = /^inbox(?:\b|\s|$)/i;
 const USER_MOVE_EVENTS = Object.freeze(["wheel", "touchmove", "pointerdown", "keydown"]);
+const EMPTY_RAIL_LIST = Object.freeze([]);
+const THREAD_LOOKUP_CACHE = new WeakMap();
+const INBOX_THREAD_LOOKUP_CACHE = new WeakMap();
+let lastInboxThreadLookupState = null;
 
 let sharedMarkerCache = null;
 export function getSharedMarkerCache() {
@@ -84,17 +88,22 @@ export function isInboxThreadShell(thread) {
   return typeof thread?.title === "string" && INBOX_TITLE_RE.test(thread.title.trim());
 }
 
+function threadMatchesKey(thread, trimmedKey) {
+  if (!thread) return false;
+  const id = thread.id ?? thread.threadId;
+  if (!id) return false;
+  const key = thread.environmentId ? `${thread.environmentId}:${id}` : String(id);
+  return key === trimmedKey || String(id) === trimmedKey;
+}
+
 export function detectInboxThread(threadKey, threadShells) {
   if (typeof threadKey !== "string" || !threadKey.trim() || !Array.isArray(threadShells)) {
     return false;
   }
   const trimmedKey = threadKey.trim();
-  for (const thread of threadShells) {
-    if (!thread) continue;
-    const id = thread.id ?? thread.threadId;
-    if (!id) continue;
-    const key = thread.environmentId ? `${thread.environmentId}:${id}` : String(id);
-    if (key === trimmedKey || String(id) === trimmedKey) {
+  for (let i = 0; i < threadShells.length; i += 1) {
+    const thread = threadShells[i];
+    if (threadMatchesKey(thread, trimmedKey)) {
       return isInboxThreadShell(thread);
     }
   }
@@ -217,7 +226,21 @@ export function buildProjectLookup(projects) {
   };
 }
 
+function sameThreadLookupProjection(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    (a.id ?? a.threadId ?? null) === (b.id ?? b.threadId ?? null)
+    && (a.environmentId ?? null) === (b.environmentId ?? null)
+    && (a.projectId ?? null) === (b.projectId ?? null)
+    && (a.title ?? null) === (b.title ?? null)
+  );
+}
+
 export function buildThreadLookup(threadShells) {
+  if (Array.isArray(threadShells) && THREAD_LOOKUP_CACHE.has(threadShells)) {
+    return THREAD_LOOKUP_CACHE.get(threadShells);
+  }
   const byKey = new Map();
   const byId = new Map();
   for (const thread of Array.isArray(threadShells) ? threadShells : []) {
@@ -231,7 +254,41 @@ export function buildThreadLookup(threadShells) {
     const key = String(id);
     byId.set(key, byId.has(key) ? null : thread);
   }
-  return { byKey, byId };
+  const lookup = { byKey, byId };
+  if (Array.isArray(threadShells)) {
+    THREAD_LOOKUP_CACHE.set(threadShells, lookup);
+  }
+  return lookup;
+}
+
+function buildIncrementalInboxThreadLookup(threadShells) {
+  if (!Array.isArray(threadShells) || threadShells.length === 0) {
+    return buildThreadLookup(EMPTY_RAIL_LIST);
+  }
+  if (INBOX_THREAD_LOOKUP_CACHE.has(threadShells)) {
+    return INBOX_THREAD_LOOKUP_CACHE.get(threadShells);
+  }
+  if (lastInboxThreadLookupState && lastInboxThreadLookupState.shells.length === threadShells.length) {
+    const prevShells = lastInboxThreadLookupState.shells;
+    let changed = false;
+    for (let i = 0; i < threadShells.length; i += 1) {
+      if (threadShells[i] === prevShells[i]) continue;
+      if (!sameThreadLookupProjection(threadShells[i], prevShells[i])) {
+        changed = true;
+        break;
+      }
+    }
+    if (!changed) {
+      const reused = lastInboxThreadLookupState.lookup;
+      lastInboxThreadLookupState = { shells: threadShells, lookup: reused };
+      INBOX_THREAD_LOOKUP_CACHE.set(threadShells, reused);
+      return reused;
+    }
+  }
+  const lookup = buildThreadLookup(threadShells);
+  lastInboxThreadLookupState = { shells: threadShells, lookup };
+  INBOX_THREAD_LOOKUP_CACHE.set(threadShells, lookup);
+  return lookup;
 }
 
 /**
@@ -376,13 +433,14 @@ export function mapT3RowsToRailEntries({
   markerCache = null,
   projects = [],
   threadShells = [],
+  threadLookup: providedThreadLookup = null,
   attentionEntries = [],
   faviconCache = null,
   resolvedFavicons = null,
 }) {
   if (!Array.isArray(rows) || rows.length === 0) return [];
   const projectLookup = includeIcons ? buildProjectLookup(projects) : null;
-  const threadLookup = includeIcons ? buildThreadLookup(threadShells) : null;
+  const threadLookup = includeIcons ? (providedThreadLookup ?? buildThreadLookup(threadShells)) : null;
   const needsIds = includeIcons
     ? collectNeedsAttentionIds(attentionEntries, threadLookup, projectLookup)
     : null;
@@ -624,10 +682,25 @@ export function T3TranscriptRail({
   onBeforeJumpRef.current = onBeforeJump;
   onWheelRef.current = onWheel;
 
-  const isInbox = useMemo(
-    () => detectInboxThread(threadKey, threadShells),
-    [threadKey, threadShells],
-  );
+  const lastThreadMatchIdxRef = useRef(-1);
+  const isInbox = useMemo(() => {
+    if (typeof threadKey !== "string" || !threadKey.trim() || !Array.isArray(threadShells)) {
+      return false;
+    }
+    const trimmedKey = threadKey.trim();
+    const cachedIdx = lastThreadMatchIdxRef.current;
+    if (cachedIdx >= 0 && cachedIdx < threadShells.length && threadMatchesKey(threadShells[cachedIdx], trimmedKey)) {
+      return isInboxThreadShell(threadShells[cachedIdx]);
+    }
+    for (let i = 0; i < threadShells.length; i += 1) {
+      if (threadMatchesKey(threadShells[i], trimmedKey)) {
+        lastThreadMatchIdxRef.current = i;
+        return isInboxThreadShell(threadShells[i]);
+      }
+    }
+    lastThreadMatchIdxRef.current = -1;
+    return false;
+  }, [threadKey, threadShells]);
 
   // Subscribe to generic t3.widget.v1 timeline_marker postMessage events.
   useEffect(() => {
@@ -662,6 +735,15 @@ export function T3TranscriptRail({
     };
   }, [isInbox, faviconCache]);
 
+  const effectiveProjects = isInbox ? projects : EMPTY_RAIL_LIST;
+  const effectiveAttentionEntries = isInbox ? attentionEntries : EMPTY_RAIL_LIST;
+  const effectiveFaviconCache = isInbox ? faviconCache : null;
+  const effectiveFaviconRevision = isInbox ? faviconRevision : 0;
+  const effectiveThreadLookup = useMemo(
+    () => (isInbox ? buildIncrementalInboxThreadLookup(threadShells) : null),
+    [isInbox, isInbox ? threadShells : EMPTY_RAIL_LIST],
+  );
+
   const model = useMemo(() => {
     const entries = mapT3RowsToRailEntries({
       rows,
@@ -669,10 +751,10 @@ export function T3TranscriptRail({
       activeThreadEnvironmentId,
       includeIcons: isInbox,
       markerCache,
-      projects,
-      threadShells,
-      attentionEntries,
-      faviconCache,
+      projects: effectiveProjects,
+      threadLookup: effectiveThreadLookup,
+      attentionEntries: effectiveAttentionEntries,
+      faviconCache: effectiveFaviconCache,
       resolvedFavicons: resolvedFaviconsRef.current,
     });
     // Only a user scroll that marks a source seen needs a persistent set.
@@ -684,12 +766,12 @@ export function T3TranscriptRail({
     activeThreadEnvironmentId,
     isInbox,
     markerCache,
-    projects,
-    threadShells,
-    attentionEntries,
-    faviconCache,
+    effectiveProjects,
+    effectiveThreadLookup,
+    effectiveAttentionEntries,
+    effectiveFaviconCache,
     markerRevision,
-    faviconRevision,
+    effectiveFaviconRevision,
   ]);
 
   // Subscribe to upstream project-favicon atoms ($8n) for every project shown on the rail

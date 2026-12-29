@@ -440,35 +440,88 @@ function setBoundedFaviconEntry(map, key, value, {
   return true;
 }
 
+const CACHED_STRING_RECORD_SIGNATURES = new WeakSet();
+const THREAD_TITLES_SIGNATURE_CACHE = new WeakMap();
+const THREAD_TITLE_ROW_CACHE = new WeakMap();
+let lastThreadTitlesState = null;
+
+export function markImmutableStringRecordForSignatureCache(record) {
+  if (record && typeof record === "object") {
+    CACHED_STRING_RECORD_SIGNATURES.add(record);
+  }
+}
+
+function extractThreadTitleEntry(thread) {
+  if (!thread || typeof thread !== "object") return null;
+  if (THREAD_TITLE_ROW_CACHE.has(thread)) {
+    return THREAD_TITLE_ROW_CACHE.get(thread);
+  }
+  const rawId = thread.id ?? thread.threadId;
+  const threadId = typeof rawId === "string" ? rawId.trim() : "";
+  let entry = null;
+  if (threadId && isSafeMapKey(threadId)) {
+    const envId = typeof thread.environmentId === "string" ? thread.environmentId.trim() : "";
+    const chatKey = envId && isSafeMapKey(`${envId}:${threadId}`) ? `${envId}:${threadId}` : null;
+    const title = cleanHumanThreadTitle(thread.title, { threadId, chatKey });
+    if (title) {
+      entry = { threadId, chatKey, title };
+    }
+  }
+  THREAD_TITLE_ROW_CACHE.set(thread, entry);
+  return entry;
+}
+
+function sameThreadTitleEntries(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.threadId === b.threadId && a.chatKey === b.chatKey && a.title === b.title;
+}
+
 export function buildThreadTitlesMap(threadShells) {
   if (!Array.isArray(threadShells) || threadShells.length === 0) return null;
   if (THREAD_TITLES_CACHE.has(threadShells)) {
     return THREAD_TITLES_CACHE.get(threadShells);
   }
+  // Fast incremental check: when a single thread updates a non-title field (timestamp,
+  // runtime status, messages), reuse the previous titles map and its cached signature
+  // without allocating a new 11,000-key object or sorting 11,000 keys.
+  if (lastThreadTitlesState && lastThreadTitlesState.shells.length === threadShells.length) {
+    const prevShells = lastThreadTitlesState.shells;
+    let titleContentChanged = false;
+    for (let i = 0; i < threadShells.length; i += 1) {
+      if (threadShells[i] === prevShells[i]) continue;
+      if (!sameThreadTitleEntries(extractThreadTitleEntry(threadShells[i]), extractThreadTitleEntry(prevShells[i]))) {
+        titleContentChanged = true;
+        break;
+      }
+    }
+    if (!titleContentChanged) {
+      const reused = lastThreadTitlesState.result;
+      lastThreadTitlesState = { shells: threadShells, result: reused };
+      THREAD_TITLES_CACHE.set(threadShells, reused);
+      return reused;
+    }
+  }
   const titles = {};
   let count = 0;
-  for (const thread of threadShells) {
-    if (!thread || typeof thread !== "object") continue;
-    const rawId = thread.id ?? thread.threadId;
-    const threadId = typeof rawId === "string" ? rawId.trim() : "";
-    if (!threadId || !isSafeMapKey(threadId)) continue;
-    const envId = typeof thread.environmentId === "string" ? thread.environmentId.trim() : "";
-    const chatKey = envId ? `${envId}:${threadId}` : null;
-    const title = cleanHumanThreadTitle(thread.title, { threadId, chatKey });
-    if (!title) continue;
-    if (chatKey && isSafeMapKey(chatKey)) {
-      titles[chatKey] = title;
+  for (let i = 0; i < threadShells.length; i += 1) {
+    const entry = extractThreadTitleEntry(threadShells[i]);
+    if (!entry) continue;
+    if (entry.chatKey) {
+      titles[entry.chatKey] = entry.title;
       count += 1;
     }
-    if (!Object.prototype.hasOwnProperty.call(titles, threadId)) {
-      titles[threadId] = title;
+    if (!Object.prototype.hasOwnProperty.call(titles, entry.threadId)) {
+      titles[entry.threadId] = entry.title;
       count += 1;
     }
   }
   const result = count > 0 ? titles : null;
   if (result) {
     PRE_SANITISED_THREAD_TITLES.add(result);
+    CACHED_STRING_RECORD_SIGNATURES.add(result);
   }
+  lastThreadTitlesState = { shells: threadShells, result };
   THREAD_TITLES_CACHE.set(threadShells, result);
   return result;
 }
@@ -564,6 +617,10 @@ export function buildProjectIconsMetadata(
 
 export function serialiseStringRecordSignature(record) {
   if (!record || typeof record !== "object") return "";
+  const isCacheable = CACHED_STRING_RECORD_SIGNATURES.has(record) || PRE_SANITISED_THREAD_TITLES.has(record);
+  if (isCacheable && THREAD_TITLES_SIGNATURE_CACHE.has(record)) {
+    return THREAD_TITLES_SIGNATURE_CACHE.get(record);
+  }
   const keys = Object.keys(record).sort();
   if (keys.length === 0) return "";
   const hasher = createStreamingHash();
@@ -572,7 +629,38 @@ export function serialiseStringRecordSignature(record) {
     hasher.update(key);
     hasher.update(record[key]);
   }
-  return hasher.digest();
+  const sig = hasher.digest();
+  if (isCacheable) {
+    THREAD_TITLES_SIGNATURE_CACHE.set(record, sig);
+  }
+  return sig;
+}
+
+const THREAD_PROJ_ROW_CACHE = new WeakMap();
+let lastThreadProjectMetaState = null;
+
+function extractThreadProjectRow(thread) {
+  if (!thread || typeof thread !== "object") return null;
+  if (THREAD_PROJ_ROW_CACHE.has(thread)) {
+    return THREAD_PROJ_ROW_CACHE.get(thread);
+  }
+  let entry = null;
+  if (thread.projectId) {
+    const rawId = thread.id ?? thread.threadId;
+    const tid = typeof rawId === "string" ? rawId.trim() : "";
+    if (tid) {
+      const envId = typeof thread.environmentId === "string" ? thread.environmentId.trim() : "";
+      entry = { tid, envId, projectId: String(thread.projectId) };
+    }
+  }
+  THREAD_PROJ_ROW_CACHE.set(thread, entry);
+  return entry;
+}
+
+function sameThreadProjectRow(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.tid === b.tid && a.envId === b.envId && a.projectId === b.projectId;
 }
 
 export function buildThreadProjectMetaMap(threadShells, projectMetaById) {
@@ -588,19 +676,42 @@ export function buildThreadProjectMetaMap(threadShells, projectMetaById) {
   if (byMeta && byMeta.has(projectMetaById)) {
     return byMeta.get(projectMetaById);
   }
-  const map = new Map();
-  for (const thread of threadShells) {
-    if (!thread || typeof thread !== "object" || !thread.projectId) continue;
-    const projMeta = projectMetaById.get(String(thread.projectId));
-    if (!projMeta) continue;
-    const tid = typeof (thread.id ?? thread.threadId) === "string" ? (thread.id ?? thread.threadId).trim() : "";
-    if (!tid) continue;
-    const envId = typeof thread.environmentId === "string" ? thread.environmentId.trim() : "";
-    if (envId) {
-      map.set(`${envId}:${tid}`, projMeta);
+  if (
+    lastThreadProjectMetaState
+    && lastThreadProjectMetaState.projectMetaById === projectMetaById
+    && lastThreadProjectMetaState.shells.length === threadShells.length
+  ) {
+    const prevShells = lastThreadProjectMetaState.shells;
+    let changed = false;
+    for (let i = 0; i < threadShells.length; i += 1) {
+      if (threadShells[i] === prevShells[i]) continue;
+      if (!sameThreadProjectRow(extractThreadProjectRow(threadShells[i]), extractThreadProjectRow(prevShells[i]))) {
+        changed = true;
+        break;
+      }
     }
-    if (!map.has(tid)) {
-      map.set(tid, projMeta);
+    if (!changed) {
+      const reused = lastThreadProjectMetaState.result;
+      lastThreadProjectMetaState = { shells: threadShells, projectMetaById, result: reused };
+      if (!byMeta) {
+        byMeta = new WeakMap();
+        THREAD_PROJECT_META_CACHE.set(threadShells, byMeta);
+      }
+      byMeta.set(projectMetaById, reused);
+      return reused;
+    }
+  }
+  const map = new Map();
+  for (let i = 0; i < threadShells.length; i += 1) {
+    const row = extractThreadProjectRow(threadShells[i]);
+    if (!row) continue;
+    const projMeta = projectMetaById.get(row.projectId);
+    if (!projMeta) continue;
+    if (row.envId) {
+      map.set(`${row.envId}:${row.tid}`, projMeta);
+    }
+    if (!map.has(row.tid)) {
+      map.set(row.tid, projMeta);
     }
   }
   let signature = "";
@@ -623,6 +734,7 @@ export function buildThreadProjectMetaMap(threadShells, projectMetaById) {
     signature = hasher.digest();
   }
   const result = { threadProjectMeta: map, threadProjectMetaSignature: signature };
+  lastThreadProjectMetaState = { shells: threadShells, projectMetaById, result };
   if (!byMeta) {
     byMeta = new WeakMap();
     THREAD_PROJECT_META_CACHE.set(threadShells, byMeta);
@@ -1942,103 +2054,145 @@ export function isThreadShellActive(thread) {
   return false;
 }
 
-/**
- * Collect the full thread chain (current thread + ancestors + descendants +
- * siblings sharing the same parent/root) from the host thread shells list,
- * preserving explicit environment IDs to isolate `envA:tid` from `envB:tid`.
- */
-export function collectThreadChainKeys(threadShells, {
-  chatKey = null,
-  threadId = null,
-  environmentId = null,
-} = {}) {
-  if (!Array.isArray(threadShells) || threadShells.length === 0) return [];
+const THREAD_LINEAGE_ROW_CACHE = new WeakMap();
+const THREAD_LINEAGE_GRAPH_CACHE = new WeakMap();
+let lastThreadLineageGraphState = null;
 
-  const nonEnvPrefix = (val) => (
+function nonEnvChainPrefix(val) {
+  return (
     val.startsWith("mcp:")
     || val.startsWith("thread:")
     || val.startsWith("t3-thread:")
     || val.startsWith("http:")
     || val.startsWith("https:")
   );
-  const parseRef = (raw, fallbackEnv = null) => {
-    if (typeof raw !== "string") return null;
-    const trimmed = raw.trim();
-    if (!trimmed) return null;
-    const colonIdx = trimmed.indexOf(":");
-    if (colonIdx > 0 && colonIdx < trimmed.length - 1 && !nonEnvPrefix(trimmed)) {
-      const env = trimmed.slice(0, colonIdx).trim();
-      const bare = trimmed.slice(colonIdx + 1).trim();
-      if (env && bare) return { env, bare, full: `${env}:${bare}` };
+}
+
+function parseChainRef(raw, fallbackEnv = null) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx > 0 && colonIdx < trimmed.length - 1 && !nonEnvChainPrefix(trimmed)) {
+    const env = trimmed.slice(0, colonIdx).trim();
+    const bare = trimmed.slice(colonIdx + 1).trim();
+    if (env && bare) return { env, bare, full: `${env}:${bare}` };
+  }
+  const cleanEnv = typeof fallbackEnv === "string" && fallbackEnv.trim() ? fallbackEnv.trim() : null;
+  return {
+    env: cleanEnv,
+    bare: trimmed,
+    full: cleanEnv ? `${cleanEnv}:${trimmed}` : trimmed,
+  };
+}
+
+function extractThreadLineageRow(thread) {
+  if (!thread || typeof thread !== "object") return null;
+  if (THREAD_LINEAGE_ROW_CACHE.has(thread)) {
+    return THREAD_LINEAGE_ROW_CACHE.get(thread);
+  }
+  const id = typeof thread.id === "string"
+    ? thread.id.trim()
+    : (typeof thread.source?.id === "string" ? thread.source.id.trim() : "");
+  if (!id) {
+    THREAD_LINEAGE_ROW_CACHE.set(thread, null);
+    return null;
+  }
+  const env = typeof thread.environmentId === "string" && thread.environmentId.trim()
+    ? thread.environmentId.trim()
+    : (typeof thread.source?.environmentId === "string" && thread.source.environmentId.trim()
+      ? thread.source.environmentId.trim()
+      : null);
+  const ref = parseChainRef(id, env);
+  if (!ref) {
+    THREAD_LINEAGE_ROW_CACHE.set(thread, null);
+    return null;
+  }
+  const parentRefs = [];
+  const seen = new Set();
+  const push = (val, envHint = ref.env) => {
+    const pRef = parseChainRef(val, envHint);
+    if (!pRef) return;
+    const k = `${pRef.env ?? ""}\0${pRef.bare}`;
+    if (seen.has(k)) return;
+    seen.add(k);
+    parentRefs.push(pRef);
+  };
+  const delegatedCandidates = [
+    thread.delegatedFrom,
+    thread.source?.delegatedFrom,
+    thread.metadata?.delegatedFrom,
+    thread.source?.metadata?.delegatedFrom,
+  ];
+  for (const del of delegatedCandidates) {
+    if (typeof del === "string") {
+      push(del, ref.env);
+    } else if (del && typeof del === "object") {
+      const parentEnv = del.environmentId ?? del.parentEnvironmentId ?? ref.env;
+      const parentId = del.threadId ?? del.parentThreadId ?? del.id;
+      if (typeof parentId === "string") push(parentId, parentEnv);
     }
-    const cleanEnv = typeof fallbackEnv === "string" && fallbackEnv.trim() ? fallbackEnv.trim() : null;
-    return {
-      env: cleanEnv,
-      bare: trimmed,
-      full: cleanEnv ? `${cleanEnv}:${trimmed}` : trimmed,
-    };
-  };
-  const keyOf = (thread) => {
-    const id = typeof thread?.id === "string"
-      ? thread.id.trim()
-      : (typeof thread?.source?.id === "string" ? thread.source.id.trim() : "");
-    if (!id) return null;
-    const env = typeof thread?.environmentId === "string" && thread.environmentId.trim()
-      ? thread.environmentId.trim()
-      : (typeof thread?.source?.environmentId === "string" && thread.source.environmentId.trim()
-        ? thread.source.environmentId.trim()
-        : null);
-    return parseRef(id, env);
-  };
-  const extractParentRefs = (thread, childEnv) => {
-    const out = [];
-    const seen = new Set();
-    const push = (val, envHint = childEnv) => {
-      const ref = parseRef(val, envHint);
-      if (!ref) return;
-      const k = `${ref.env ?? ""}\0${ref.bare}`;
-      if (seen.has(k)) return;
-      seen.add(k);
-      out.push(ref);
-    };
-    const delegatedCandidates = [
-      thread?.delegatedFrom,
-      thread?.source?.delegatedFrom,
-      thread?.metadata?.delegatedFrom,
-      thread?.source?.metadata?.delegatedFrom,
-    ];
-    for (const del of delegatedCandidates) {
-      if (typeof del === "string") {
-        push(del, childEnv);
-      } else if (del && typeof del === "object") {
-        const parentEnv = del.environmentId ?? del.parentEnvironmentId ?? childEnv;
-        const parentId = del.threadId ?? del.parentThreadId ?? del.id;
-        if (typeof parentId === "string") push(parentId, parentEnv);
+  }
+  const directParents = [
+    thread.parentThreadId,
+    thread.parent_thread_id,
+    thread.source?.parentThreadId,
+    thread.source?.parent_thread_id,
+  ];
+  for (const p of directParents) {
+    if (typeof p === "string") push(p, ref.env);
+  }
+  const lineageCandidates = [
+    thread.lineage,
+    thread.source?.lineage,
+    thread.metadata?.lineage,
+    thread.source?.metadata?.lineage,
+  ];
+  for (const lin of lineageCandidates) {
+    if (!lin || typeof lin !== "object" || Array.isArray(lin)) continue;
+    const parentEnv = lin.parentEnvironmentId ?? ref.env;
+    if (typeof lin.parentThreadId === "string") push(lin.parentThreadId, parentEnv);
+    if (typeof lin.parent_thread_id === "string") push(lin.parent_thread_id, parentEnv);
+  }
+  const row = { ref, parentRefs };
+  THREAD_LINEAGE_ROW_CACHE.set(thread, row);
+  return row;
+}
+
+function sameThreadLineageRow(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.ref.full !== b.ref.full || a.ref.bare !== b.ref.bare || a.ref.env !== b.ref.env) return false;
+  if (a.parentRefs.length !== b.parentRefs.length) return false;
+  for (let i = 0; i < a.parentRefs.length; i += 1) {
+    if (a.parentRefs[i].full !== b.parentRefs[i].full || a.parentRefs[i].bare !== b.parentRefs[i].bare) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function getThreadLineageGraph(threadShells) {
+  if (THREAD_LINEAGE_GRAPH_CACHE.has(threadShells)) {
+    return THREAD_LINEAGE_GRAPH_CACHE.get(threadShells);
+  }
+  if (lastThreadLineageGraphState && lastThreadLineageGraphState.shells.length === threadShells.length) {
+    const prevShells = lastThreadLineageGraphState.shells;
+    let lineageChanged = false;
+    for (let i = 0; i < threadShells.length; i += 1) {
+      if (threadShells[i] === prevShells[i]) continue;
+      if (!sameThreadLineageRow(extractThreadLineageRow(threadShells[i]), extractThreadLineageRow(prevShells[i]))) {
+        lineageChanged = true;
+        break;
       }
     }
-    const directParents = [
-      thread?.parentThreadId,
-      thread?.parent_thread_id,
-      thread?.source?.parentThreadId,
-      thread?.source?.parent_thread_id,
-    ];
-    for (const p of directParents) {
-      if (typeof p === "string") push(p, childEnv);
+    if (!lineageChanged) {
+      const reused = lastThreadLineageGraphState.graph;
+      lastThreadLineageGraphState = { shells: threadShells, graph: reused };
+      THREAD_LINEAGE_GRAPH_CACHE.set(threadShells, reused);
+      return reused;
     }
-    const lineageCandidates = [
-      thread?.lineage,
-      thread?.source?.lineage,
-      thread?.metadata?.lineage,
-      thread?.source?.metadata?.lineage,
-    ];
-    for (const lin of lineageCandidates) {
-      if (!lin || typeof lin !== "object" || Array.isArray(lin)) continue;
-      const parentEnv = lin.parentEnvironmentId ?? childEnv;
-      if (typeof lin.parentThreadId === "string") push(lin.parentThreadId, parentEnv);
-      if (typeof lin.parent_thread_id === "string") push(lin.parent_thread_id, parentEnv);
-    }
-    return out;
-  };
+  }
 
   const refsByFull = new Map();
   const refsByBare = new Map();
@@ -2053,19 +2207,25 @@ export function collectThreadChainKeys(threadShells, {
     childrenByFull.get(parentFull).add(childFull);
   };
 
-  const threadRefs = [];
-  for (const thread of threadShells) {
-    const ref = keyOf(thread);
-    if (!ref) continue;
+  const rows = [];
+  for (let i = 0; i < threadShells.length; i += 1) {
+    const row = extractThreadLineageRow(threadShells[i]);
+    if (!row) continue;
+    const { ref } = row;
     refsByFull.set(ref.full, ref);
-    if (!refsByBare.has(ref.bare)) refsByBare.set(ref.bare, []);
-    refsByBare.get(ref.bare).push(ref);
-    threadRefs.push({ thread, ref });
+    let bareList = refsByBare.get(ref.bare);
+    if (!bareList) {
+      bareList = [];
+      refsByBare.set(ref.bare, bareList);
+    }
+    bareList.push(ref);
+    rows.push(row);
   }
 
-  for (const { thread, ref } of threadRefs) {
-    const parentRefs = extractParentRefs(thread, ref.env);
-    for (const pRef of parentRefs) {
+  for (let i = 0; i < rows.length; i += 1) {
+    const { ref, parentRefs } = rows[i];
+    for (let j = 0; j < parentRefs.length; j += 1) {
+      const pRef = parentRefs[j];
       if (refsByFull.has(pRef.full)) {
         addEdge(pRef.full, ref.full);
         continue;
@@ -2084,12 +2244,36 @@ export function collectThreadChainKeys(threadShells, {
     }
   }
 
+  const graph = { refsByBare, parentsByFull, childrenByFull, chainCache: new Map() };
+  lastThreadLineageGraphState = { shells: threadShells, graph };
+  THREAD_LINEAGE_GRAPH_CACHE.set(threadShells, graph);
+  return graph;
+}
+
+/**
+ * Collect the full thread chain (current thread + ancestors + descendants +
+ * siblings sharing the same parent/root) from the host thread shells list,
+ * preserving explicit environment IDs to isolate `envA:tid` from `envB:tid`.
+ */
+export function collectThreadChainKeys(threadShells, {
+  chatKey = null,
+  threadId = null,
+  environmentId = null,
+} = {}) {
+  if (!Array.isArray(threadShells) || threadShells.length === 0) return [];
   const activeInputRefs = [
-    parseRef(chatKey, environmentId),
-    parseRef(threadId, environmentId),
+    parseChainRef(chatKey, environmentId),
+    parseChainRef(threadId, environmentId),
   ].filter(Boolean);
   if (activeInputRefs.length === 0) return [];
 
+  const graph = getThreadLineageGraph(threadShells);
+  const queryKey = `${chatKey ?? ""}\0${threadId ?? ""}\0${environmentId ?? ""}`;
+  if (graph.chainCache.has(queryKey)) {
+    return graph.chainCache.get(queryKey);
+  }
+
+  const { refsByBare, parentsByFull, childrenByFull } = graph;
   const seeds = new Set();
   for (const input of activeInputRefs) {
     seeds.add(input.full);
@@ -2105,8 +2289,8 @@ export function collectThreadChainKeys(threadShells, {
   // all descendants and siblings sharing any ancestor/parent/root.
   const ancestors = new Set(seeds);
   const upQueue = [...seeds];
-  while (upQueue.length > 0) {
-    const current = upQueue.shift();
+  for (let idx = 0; idx < upQueue.length; idx += 1) {
+    const current = upQueue[idx];
     const parents = parentsByFull.get(current);
     if (!parents) continue;
     for (const p of parents) {
@@ -2119,8 +2303,8 @@ export function collectThreadChainKeys(threadShells, {
 
   const chain = new Set(ancestors);
   const downQueue = [...ancestors];
-  while (downQueue.length > 0) {
-    const current = downQueue.shift();
+  for (let idx = 0; idx < downQueue.length; idx += 1) {
+    const current = downQueue[idx];
     const children = childrenByFull.get(current);
     if (!children) continue;
     for (const c of children) {
@@ -2131,9 +2315,12 @@ export function collectThreadChainKeys(threadShells, {
     }
   }
 
-  // Remove pure active seed keys? Keeping them in chain is harmless and ensures
-  // callers always have the complete chain; filter empty strings only.
-  return [...chain].filter(Boolean);
+  const result = [...chain].filter(Boolean);
+  if (graph.chainCache.size >= 64) {
+    graph.chainCache.clear();
+  }
+  graph.chainCache.set(queryKey, result);
+  return result;
 }
 
 function resolveCurrentThreadShell(threadShells, { chatKey = null, threadId = null, environmentId = null } = {}) {
@@ -5346,12 +5533,64 @@ export function ComposerWidgetSlot({
   const isHostedInsetVoice = Boolean(
     !hasNativeBottomPill && hostedPaneId && voiceDockActive && voiceJoinMode === "inset" && hasReservedVoiceSlot,
   );
-  const context = {
+  const context = useMemoHook(() => ({
     ...baseContext,
     voiceJoined: isVoiceJoinCandidate,
     voiceJoinMode,
     voiceDockWidth: voiceJoinMode === "inset" ? measuredVoiceDockWidth : null,
-  };
+  }), [
+    chatKey,
+    threadId,
+    environmentId,
+    workspacePath,
+    resolvedProjectKey,
+    projectAliases,
+    projectName,
+    projectIconUrl,
+    threadTitle,
+    threadTitles,
+    threadTitlesSignature,
+    projectIcons,
+    projectIconsSignature,
+    threadProjectMeta,
+    threadProjectMetaSignature,
+    resolvedIsThreadRunning,
+    currentActivity,
+    threadChainKeys,
+    scope,
+    theme,
+    voiceDockActive,
+    pinnedWidgetIdsKey,
+    isVoiceJoinCandidate,
+    voiceJoinMode,
+    measuredVoiceDockWidth,
+  ]);
+
+  const shellPendingBgTasks = currentShell?.pendingBackgroundTasks ?? null;
+  const shellRunningSubagentCount = currentShell?.runningSubagentCount;
+  const shellTurnStatus = currentShell?.runtime?.status;
+  const nativePillContext = useMemoHook(() => ({
+    ...context,
+    pendingBackgroundTasks: [...(shellPendingBgTasks ?? []), ...(pendingBackgroundTasks ?? [])],
+    projectedSubagents,
+    childSubagentShells,
+    reopenedRemoteTaskIds,
+    runningSubagentCount: shellRunningSubagentCount,
+    turnStatus: shellTurnStatus,
+    provider: resolvedThreadProvider,
+    model: resolvedThreadModel,
+  }), [
+    context,
+    shellPendingBgTasks,
+    pendingBackgroundTasks,
+    projectedSubagents,
+    childSubagentShells,
+    reopenedRemoteTaskIds,
+    shellRunningSubagentCount,
+    shellTurnStatus,
+    resolvedThreadProvider,
+    resolvedThreadModel,
+  ]);
 
   const hostedDefaultWidgets = hostedPaneId
     ? slotWidgets.filter((widget) => widget.kind === "url" && widget.isDefault && (showLegacyMomentoPill || !isMomentoBottomPillWidget(widget)))
@@ -5504,17 +5743,7 @@ export function ComposerWidgetSlot({
         widgetId: widget.widgetId,
         momentoOrigin: extractMomentoOriginFromWidget(widget),
         // Keep host work out of the shared context sent to embedded widgets.
-        context: {
-          ...context,
-          pendingBackgroundTasks: [...(currentShell?.pendingBackgroundTasks ?? []), ...(pendingBackgroundTasks ?? [])],
-          projectedSubagents,
-          childSubagentShells,
-          reopenedRemoteTaskIds,
-          runningSubagentCount: currentShell?.runningSubagentCount,
-          turnStatus: currentShell?.runtime?.status,
-          provider: resolvedThreadProvider,
-          model: resolvedThreadModel,
-        },
+        context: nativePillContext,
         hostApprovalsStore,
         voiceDockStore,
         attentionStore,
