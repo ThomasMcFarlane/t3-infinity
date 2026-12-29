@@ -433,4 +433,63 @@ describe("runtime-versions-proxy", () => {
     abortFetcher.stopBackgroundRefresh();
     assert.strictEqual(aborted, true, "stopBackgroundRefresh must abort in-flight upstream request");
   });
+
+  test("mo-kaj2gq R3: stopBackgroundRefresh settles multi-upstream fetchSnapshot with null and empty upstream respects staleUntil", async () => {
+    // 1. Two upstreams hanging: stopBackgroundRefresh() must abort both AND resolve fetchSnapshot() with null.
+    const abortedUrls = [];
+    const multiFetcher = createRuntimeVersionsUpstreamFetcher({
+      upstreams: [
+        "http://t3-eu2:9479/api/runtime-versions",
+        "http://t3-eu3:9479/api/runtime-versions",
+      ],
+      fetchTimeoutMs: 10_000,
+      fetchImpl: async (url, init) => new Promise((_resolve, reject) => {
+        init.signal?.addEventListener("abort", () => {
+          abortedUrls.push(url);
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      }),
+    });
+    const pending = multiFetcher.fetchSnapshot();
+    await new Promise((r) => setTimeout(r, 15));
+    multiFetcher.stopBackgroundRefresh();
+    const settled = await Promise.race([
+      pending,
+      new Promise((r) => setTimeout(() => r("HUNG"), 500)),
+    ]);
+    assert.strictEqual(settled, null, "Two-upstream race must settle to null on stopBackgroundRefresh");
+    assert.strictEqual(abortedUrls.length, 2, "Both upstream requests must be aborted");
+
+    // 2. Empty upstream keeps telemetry within staleUntil, then expires after staleUntil.
+    let clock = 1_000_000;
+    let returnEmpty = false;
+    const goodPayload = { nodes: { hq0: { cpuPercent: 18 } }, threads: { t1: { node: "hq0" } } };
+    const emptyPayload = { threads: {} };
+    const staleFetcher = createRuntimeVersionsUpstreamFetcher({
+      upstreams: ["http://t3-eu2:9479/api/runtime-versions"],
+      cacheTtlMs: 1_000,
+      staleWhileRevalidateMs: 180_000,
+      now: () => clock,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => (returnEmpty ? emptyPayload : goodPayload),
+      }),
+    });
+    const first = await staleFetcher.fetchSnapshot();
+    assert.deepStrictEqual(JSON.parse(first.toString("utf8")), goodPayload);
+
+    returnEmpty = true;
+    // Within staleUntil (60s elapsed): empty upstream must not overwrite good telemetry.
+    clock += 60_000;
+    const withinStale = await staleFetcher.refreshFromUpstreams();
+    assert.deepStrictEqual(JSON.parse(withinStale.toString("utf8")), goodPayload);
+
+    // Past staleUntil (>180s elapsed): must expire old telemetry and store the empty payload.
+    clock += 200_000;
+    const afterStale = await staleFetcher.fetchSnapshot();
+    assert.deepStrictEqual(JSON.parse(afterStale.toString("utf8")), emptyPayload);
+  });
 });

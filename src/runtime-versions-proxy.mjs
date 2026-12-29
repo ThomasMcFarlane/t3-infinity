@@ -237,10 +237,15 @@ export function createRuntimeVersionsUpstreamFetcher({
       }
     }
     cancelState.controllers.clear();
+    if (typeof cancelState.onAbort === "function") {
+      const onAbort = cancelState.onAbort;
+      cancelState.onAbort = null;
+      onAbort();
+    }
   }
 
   function raceUpstreamsConcurrently() {
-    const cancelState = { settled: false, controllers: new Set() };
+    const cancelState = { settled: false, controllers: new Set(), onAbort: null };
     activeCancelState = cancelState;
     if (upstreamList.length === 1) {
       return fetchOneUpstream(upstreamList[0], cancelState).finally(() => {
@@ -250,12 +255,23 @@ export function createRuntimeVersionsUpstreamFetcher({
     return new Promise((resolve) => {
       let remaining = upstreamList.length;
       let fallbackResult = null;
+      let resolved = false;
+
+      function settle(result) {
+        if (resolved) return;
+        resolved = true;
+        cancelState.onAbort = null;
+        if (activeCancelState === cancelState) activeCancelState = null;
+        resolve(result);
+      }
+
+      cancelState.onAbort = () => settle(null);
 
       function finish(result) {
         if (cancelState.settled) return;
+        cancelState.onAbort = null;
         abortCancelState(cancelState);
-        if (activeCancelState === cancelState) activeCancelState = null;
-        resolve(result);
+        settle(result);
       }
 
       for (const url of upstreamList) {
@@ -282,8 +298,8 @@ export function createRuntimeVersionsUpstreamFetcher({
     inFlight = (async () => {
       const result = await raceUpstreamsConcurrently();
       if (result) {
-        // Never overwrite a cached payload that has real telemetry with an empty fallback.
-        if (!result.hasTelemetry && cache?.hasTelemetry) {
+        // Keep cached telemetry over an empty fallback only while within the stale window.
+        if (!result.hasTelemetry && cache?.hasTelemetry && now() < cache.staleUntil) {
           return cache.body;
         }
         return storeCache(result);
