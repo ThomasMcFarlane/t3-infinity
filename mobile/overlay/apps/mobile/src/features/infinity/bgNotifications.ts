@@ -128,7 +128,7 @@ export function startBgNotificationsIfAllowed(input: {
     baseUrl: input.baseUrl,
     preferences: input.preferences,
     locale: input.locale,
-    hydrated: input.engine.isSourceHydrated("momento"),
+    ...(input.engine.isSourceHydrated("momento") ? { hydrated: true } : {}),
   });
   pushSeenIdsToNative(input.engine);
   try {

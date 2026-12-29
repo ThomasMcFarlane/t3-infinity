@@ -488,7 +488,7 @@ export function startInfinityNotifications(): () => void {
       baseUrl: MOMENTO_ORIGIN,
       preferences: prefs,
       locale: resolveActiveNotificationLocale(),
-      hydrated: engine.isSourceHydrated("momento"),
+      ...(engine.isSourceHydrated("momento") ? { hydrated: true } : {}),
     });
     if (
       !prefs.enabled ||
@@ -507,6 +507,11 @@ export function startInfinityNotifications(): () => void {
   // Always refresh permission snapshot on startup so cold-start -> Home has accurate state.
   void refreshNotificationPermission();
   handlePreferencesChange();
+  if (AppState.currentState === "active") {
+    stopBgNotifications();
+    clearBgNotificationsAuthPaused();
+    syncSeenIdsFromNative(engine);
+  }
 
   const unsubscribePrefs = appAtomRegistry.subscribe(mobilePreferencesAtom, handlePreferencesChange);
   const unsubscribeCatalog = appAtomRegistry.subscribe(environmentCatalog.catalogValueAtom, () => {

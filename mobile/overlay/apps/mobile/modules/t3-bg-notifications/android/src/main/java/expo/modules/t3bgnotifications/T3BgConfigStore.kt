@@ -46,6 +46,7 @@ data class BgConfigSnapshot(
   val hydrated: Boolean,
   val authPaused: Boolean,
   val authRetryAfterMs: Long = 0L,
+  val intendedRunning: Boolean = false,
 ) {
   fun isAuthPausedActive(nowMs: Long = System.currentTimeMillis()): Boolean {
     return authPaused && nowMs < authRetryAfterMs
@@ -76,6 +77,7 @@ object T3BgConfigStore {
   private const val KEY_HYDRATED = "hydrated"
   private const val KEY_AUTH_PAUSED = "auth_paused"
   private const val KEY_AUTH_RETRY_AFTER_MS = "auth_retry_after_ms"
+  private const val KEY_INTENDED_RUNNING = "intended_running"
   private const val KEY_SEEN_IDS = "seen_ids"
 
   private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
@@ -85,6 +87,7 @@ object T3BgConfigStore {
 
   const val MAX_SEEN_IDS = 2000
   const val AUTH_RETRY_BACKOFF_MS = 15L * 60L * 1000L
+  const val AUTH_ALERT_ID_PREFIX = "alert:momento-paused:"
 
   private val lock = Any()
   @Volatile
@@ -172,6 +175,7 @@ object T3BgConfigStore {
     val hydrated = sp.getBoolean(KEY_HYDRATED, false)
     val authPaused = sp.getBoolean(KEY_AUTH_PAUSED, false)
     val authRetryAfterMs = sp.getLong(KEY_AUTH_RETRY_AFTER_MS, 0L)
+    val intendedRunning = sp.getBoolean(KEY_INTENDED_RUNNING, false)
     BgConfigSnapshot(
       baseUrl = baseUrl,
       authToken = token,
@@ -180,6 +184,7 @@ object T3BgConfigStore {
       hydrated = hydrated,
       authPaused = authPaused,
       authRetryAfterMs = authRetryAfterMs,
+      intendedRunning = intendedRunning,
     )
   }
 
@@ -233,6 +238,7 @@ object T3BgConfigStore {
     // cleanly from transient 401/403 responses.
     editor.putBoolean(KEY_AUTH_PAUSED, false)
     editor.putLong(KEY_AUTH_RETRY_AFTER_MS, 0L)
+    removeSeenIdsWithPrefixLocked(sp, editor, AUTH_ALERT_ID_PREFIX)
 
     if (preferences != null) {
       editor.putBoolean(KEY_ENABLED, preferences.enabled)
@@ -268,24 +274,31 @@ object T3BgConfigStore {
       }
       editor.putBoolean(KEY_AUTH_PAUSED, false)
       editor.putLong(KEY_AUTH_RETRY_AFTER_MS, 0L)
+      removeSeenIdsWithPrefixLocked(sp, editor, AUTH_ALERT_ID_PREFIX)
     }
     editor.apply()
   }
 
   fun clearAuth(context: Context) = synchronized(lock) {
+    val sp = prefs(context)
+    val editor = sp.edit()
     inMemoryToken = null
-    prefs(context).edit()
+    editor
       .remove(KEY_AUTH_TOKEN_ENC)
       .putBoolean(KEY_AUTH_PAUSED, false)
       .putLong(KEY_AUTH_RETRY_AFTER_MS, 0L)
-      .apply()
+    removeSeenIdsWithPrefixLocked(sp, editor, AUTH_ALERT_ID_PREFIX)
+    editor.apply()
   }
 
   fun clearAuthPaused(context: Context) = synchronized(lock) {
-    prefs(context).edit()
+    val sp = prefs(context)
+    val editor = sp.edit()
+    editor
       .putBoolean(KEY_AUTH_PAUSED, false)
       .putLong(KEY_AUTH_RETRY_AFTER_MS, 0L)
-      .apply()
+    removeSeenIdsWithPrefixLocked(sp, editor, AUTH_ALERT_ID_PREFIX)
+    editor.apply()
   }
 
   fun setAuthPaused(
@@ -318,6 +331,47 @@ object T3BgConfigStore {
 
   fun setHydrated(context: Context, hydrated: Boolean) = synchronized(lock) {
     prefs(context).edit().putBoolean(KEY_HYDRATED, hydrated).apply()
+  }
+
+  fun setIntendedRunning(context: Context, intended: Boolean) = synchronized(lock) {
+    prefs(context).edit().putBoolean(KEY_INTENDED_RUNNING, intended).apply()
+  }
+
+  fun isIntendedRunning(context: Context): Boolean = synchronized(lock) {
+    prefs(context).getBoolean(KEY_INTENDED_RUNNING, false)
+  }
+
+  fun removeSeenIdsWithPrefix(context: Context, prefix: String): Int = synchronized(lock) {
+    if (prefix.isEmpty()) return 0
+    val sp = prefs(context)
+    val editor = sp.edit()
+    val removed = removeSeenIdsWithPrefixLocked(sp, editor, prefix)
+    if (removed > 0) {
+      editor.apply()
+    }
+    removed
+  }
+
+  private fun removeSeenIdsWithPrefixLocked(
+    sp: SharedPreferences,
+    editor: SharedPreferences.Editor,
+    prefix: String,
+  ): Int {
+    val current = readSeenIdsLinked(sp)
+    var removed = 0
+    val iterator = current.iterator()
+    while (iterator.hasNext()) {
+      if (iterator.next().startsWith(prefix)) {
+        iterator.remove()
+        removed++
+      }
+    }
+    if (removed > 0) {
+      val arr = JSONArray()
+      for (id in current) arr.put(id)
+      editor.putString(KEY_SEEN_IDS, arr.toString())
+    }
+    return removed
   }
 
   fun getSeenIds(context: Context): List<String> = synchronized(lock) {

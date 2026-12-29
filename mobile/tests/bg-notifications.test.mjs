@@ -130,7 +130,8 @@ test("mo-kzsau5: T3BgSyncService and T3BgMomentoClient handle B1-B3, M1, M4, M5,
   // Minor polish: expires_at timestamp check, startForeground failure check, separate connection refs.
   assert.match(client, /extractExpiryMs\(approvalObj, "expires_at"\)/);
   assert.match(client, /extractExpiryMs\(question, "expires_at"\)/);
-  assert.match(service, /if \(!promoteToForeground\(config\.locale\)\)/);
+  assert.match(service, /val promoted = promoteToForeground\(config\.locale\)/);
+  assert.match(service, /if \(!promoted\)/);
   assert.match(service, /activeStreamConnection/);
   assert.match(service, /activePollConnection/);
 
@@ -363,6 +364,7 @@ test("mo-kzsau5: en-GB and th i18n strings cover all background sync keys", asyn
 
 test("mo-kzsau5: useNotifications wires background start, foreground stop, auth recovery (B1), cold start refresh (B4), locale (M3), and seen-ID handoff", () => {
   const hook = readFileSync(join(INFINITY_DIR, "useNotifications.ts"), "utf8");
+  const bg = readFileSync(join(INFINITY_DIR, "bgNotifications.ts"), "utf8");
   const settings = readFileSync(join(INFINITY_DIR, "InfinityNotificationsSettings.tsx"), "utf8");
   assert.match(hook, /stopBgNotifications\(\)/);
   assert.match(hook, /clearBgNotificationsAuthPaused\(\)/);
@@ -374,8 +376,109 @@ test("mo-kzsau5: useNotifications wires background start, foreground stop, auth 
   assert.match(hook, /setNotificationLocale/);
   assert.match(settings, /setNotificationLocale\(activeLocale\)/);
   assert.match(hook, /state === "background" \|\| state === "inactive"/);
+  // Cold start when active stops fallback worker immediately and does not reset native hydrated to false.
+  assert.match(hook, /if \(AppState\.currentState === "active"\)[\s\S]*stopBgNotifications\(\)[\s\S]*clearBgNotificationsAuthPaused\(\)/);
+  assert.match(hook, /\.\.\.\(engine\.isSourceHydrated\("momento"\) \? \{ hydrated: true \} : \{\}\)/);
+  assert.match(bg, /\.\.\.\(input\.engine\.isSourceHydrated\("momento"\) \? \{ hydrated: true \} : \{\}\)/);
   const stopIdx = hook.indexOf("stopBgNotifications()", hook.indexOf('state === "active"'));
   const syncIdx = hook.indexOf("syncSeenIdsFromNative(engine)", hook.indexOf('state === "active"'));
   const snapshotIdx = hook.indexOf("handleMomentoSnapshot()", hook.indexOf('state === "active"'));
   assert.ok(stopIdx > -1 && syncIdx > stopIdx && snapshotIdx > syncIdx);
+});
+
+test("mo-kzsau5 R2: FGS startPending/pendingStop lifecycle (R2-B1), persisted intendedRunning (R2-B2), SSE kind filter (R2-B3), retry backoff, and strict truthy check", () => {
+  const service = readFileSync(join(SRC_DIR, "T3BgSyncService.kt"), "utf8");
+  const store = readFileSync(join(SRC_DIR, "T3BgConfigStore.kt"), "utf8");
+  const client = readFileSync(join(SRC_DIR, "T3BgMomentoClient.kt"), "utf8");
+  const worker = readFileSync(join(SRC_DIR, "T3BgRestartWorker.kt"), "utf8");
+
+  // R2-B1: onStartCommand promotes to foreground BEFORE any early stopSelfCleanly return.
+  const onStartBody = service.slice(
+    service.indexOf("override fun onStartCommand("),
+    service.indexOf("override fun onTimeout("),
+  );
+  const promoteIdx = onStartBody.indexOf("promoteToForeground(config.locale)");
+  const firstStopIdx = onStartBody.indexOf("stopSelfCleanly(startId)");
+  assert.ok(promoteIdx > -1 && firstStopIdx > promoteIdx, "promoteToForeground must precede any stopSelfCleanly");
+  assert.match(service, /private val startPending = AtomicBoolean\(false\)/);
+  assert.match(service, /if \(!shouldCallStopService\)[\s\S]*return/);
+
+  // R2-B2: persisted intendedRunning replaces static shouldRun on START_STICKY restart.
+  assert.match(store, /private const val KEY_INTENDED_RUNNING = "intended_running"/);
+  assert.match(store, /fun setIntendedRunning\(/);
+  assert.match(store, /fun isIntendedRunning\(/);
+  assert.match(service, /T3BgConfigStore\.setIntendedRunning\(context, true\)/);
+  assert.match(service, /T3BgConfigStore\.setIntendedRunning\(context, false\)/);
+  assert.match(onStartBody, /val isIntended = config\.intendedRunning/);
+  assert.match(worker, /!config\.intendedRunning/);
+
+  // Periodic fallback scheduled up front on arm and on startForegroundService failure.
+  const startIfAllowedBody = service.slice(service.indexOf("fun startIfAllowed("), service.indexOf("fun stop("));
+  assert.match(startIfAllowedBody, /T3BgRestartWorker\.schedulePeriodicFallback\(context\)/);
+  assert.match(startIfAllowedBody, /catch \(_: Exception\)[\s\S]*T3BgRestartWorker\.scheduleFallbackPoll/);
+
+  // SSE-triggered poll retry uses bounded backoff instead of waiting for stream EOF.
+  assert.match(service, /scheduleSsePollRetry\(baseUrl, 0\)/);
+  assert.match(service, /MAX_SSE_POLL_RETRIES/);
+  assert.match(service, /cancelPendingRetryPoll\(\)/);
+
+  // R2-B3: SSE server-side types query param and Momento JSON `kind` field filtering.
+  assert.match(client, /const val SSE_EVENT_TYPES_QUERY =/);
+  for (const kind of [
+    "question.opened",
+    "question.created",
+    "question.refreshed",
+    "question.answered",
+    "question.cancelled",
+    "question.dismissed",
+    "question.expired",
+    "approval.created",
+    "approval.resolved",
+  ]) {
+    assert.ok(client.includes(kind), `SSE_EVENT_TYPES_QUERY must include ${kind}`);
+  }
+  assert.match(service, /\/api\/v1\/events\/stream\?types=\$\{T3BgMomentoClient\.SSE_EVENT_TYPES_QUERY\}/);
+  assert.match(client, /json\.optString\("kind", ""\)/);
+
+  // Simulate Momento SSE frame parsing matching T3BgMomentoClient.shouldIgnoreSseEvent semantics.
+  const ignoredEvents = new Set([
+    "lease.heartbeat",
+    "question.draft_updated",
+    "question_draft_updated",
+    "approval.expired",
+    "approval_expired",
+  ]);
+  const shouldIgnoreJsMirror = (eventType, dataPayload) => {
+    const norm = typeof eventType === "string" ? eventType.trim().toLowerCase() : "";
+    if (norm && ignoredEvents.has(norm)) return true;
+    if (dataPayload) {
+      try {
+        const json = JSON.parse(dataPayload);
+        const kind = String(json.kind ?? json.type ?? json.event ?? "").trim().toLowerCase();
+        if (kind && ignoredEvents.has(kind)) return true;
+      } catch {
+        // Ignore non-JSON payloads.
+      }
+    }
+    return false;
+  };
+  assert.equal(
+    shouldIgnoreJsMirror(null, JSON.stringify({ kind: "question.draft_updated", question_id: "q-1" })),
+    true,
+  );
+  assert.equal(
+    shouldIgnoreJsMirror(null, JSON.stringify({ kind: "question.opened", question_id: "q-2" })),
+    false,
+  );
+
+  // Strict truthy check in isTruthyFlagOrPayload and re-armed localised auth alert.
+  const truthyBody = client.slice(
+    client.indexOf("private fun isTruthyFlagOrPayload("),
+    client.indexOf("private fun hasApprovalPromptSignal("),
+  );
+  assert.match(truthyBody, /is String -> value\.trim\(\)\.equals\("true", ignoreCase = true\)/);
+  assert.doesNotMatch(truthyBody, /is JSONArray ->/);
+  assert.doesNotMatch(truthyBody, /is Number ->/);
+  assert.match(client, /Momento ไม่สามารถยืนยันสิทธิ์การแจ้งเตือนพื้นหลังได้/);
+  assert.match(store, /removeSeenIdsWithPrefixLocked\(sp, editor, AUTH_ALERT_ID_PREFIX\)/);
 });

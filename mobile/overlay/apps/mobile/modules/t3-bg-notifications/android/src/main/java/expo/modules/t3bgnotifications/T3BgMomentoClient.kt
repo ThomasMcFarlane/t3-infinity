@@ -26,6 +26,8 @@ object T3BgMomentoClient {
   const val CONNECT_TIMEOUT_MS = 10_000
   const val READ_TIMEOUT_MS = 15_000
   const val MAX_POLL_PAGES = 5
+  const val SSE_EVENT_TYPES_QUERY =
+    "question.opened,question.created,question.refreshed,question.answered,question.cancelled,question.dismissed,question.expired,approval.created,approval.resolved"
 
   enum class PollResult {
     OK,
@@ -127,7 +129,8 @@ object T3BgMomentoClient {
     if (!dataPayload.isNullOrBlank()) {
       try {
         val json = JSONObject(dataPayload)
-        val payloadType = nonEmpty(json.optString("type", ""))
+        val payloadType = nonEmpty(json.optString("kind", ""))
+          ?: nonEmpty(json.optString("type", ""))
           ?: nonEmpty(json.optString("event", ""))
         if (payloadType != null && IGNORED_SSE_EVENTS.contains(payloadType.lowercase(Locale.ROOT))) {
           return true
@@ -177,8 +180,7 @@ object T3BgMomentoClient {
       }
       val code = connection.responseCode
       if (code == 401 || code == 403) {
-        val message = "Momento could not authorise background notifications."
-        handleAuthFailure(context, message, onAuthFailure)
+        handleAuthFailure(context, null, onAuthFailure)
         return null
       }
       if (code !in 200..299) {
@@ -201,22 +203,30 @@ object T3BgMomentoClient {
 
   fun handleAuthFailure(
     context: Context,
-    message: String,
+    message: String? = null,
     onAuthFailure: ((String) -> Unit)? = null,
   ) {
     T3BgConfigStore.setAuthPaused(context, true)
     val config = T3BgConfigStore.readConfig(context)
+    val isThai = config.locale == "th"
+    val resolvedBody = message?.trim()?.takeIf { it.isNotEmpty() }
+      ?: if (isThai) {
+        "Momento ไม่สามารถยืนยันสิทธิ์การแจ้งเตือนพื้นหลังได้"
+      } else {
+        "Momento could not authorise background notifications."
+      }
+    val alertSlug = if (message.isNullOrBlank()) "auth-failed" else slugForAlert(message)
     if (config.hydrated && config.preferences.allowsCategory("alerts")) {
       T3BgNotificationHelper.postIfNew(
         context = context,
-        canonicalId = "alert:momento-paused:${slugForAlert(message)}",
+        canonicalId = "${T3BgConfigStore.AUTH_ALERT_ID_PREFIX}$alertSlug",
         category = "alerts",
-        title = if (config.locale == "th") "การซิงค์ Momento หยุดชั่วคราว" else "Momento sync paused",
-        body = message,
+        title = if (isThai) "การซิงค์ Momento หยุดชั่วคราว" else "Momento sync paused",
+        body = resolvedBody,
         config = config,
       )
     }
-    onAuthFailure?.invoke(message)
+    onAuthFailure?.invoke(resolvedBody)
   }
 
   fun pollQuestions(
@@ -293,7 +303,7 @@ object T3BgMomentoClient {
           continue
         }
         if (code == 401 || code == 403) {
-          handleAuthFailure(context, "Momento could not authorise background notifications.", onAuthFailure)
+          handleAuthFailure(context, null, onAuthFailure)
           return PollResult.AUTH_PAUSED
         }
         if (code !in 200..299) {
@@ -530,9 +540,7 @@ object T3BgMomentoClient {
     return when (value) {
       is Boolean -> value
       is JSONObject -> true
-      is JSONArray -> value.length() > 0
-      is String -> value.trim().isNotEmpty()
-      is Number -> value.toDouble() != 0.0
+      is String -> value.trim().equals("true", ignoreCase = true)
       else -> false
     }
   }

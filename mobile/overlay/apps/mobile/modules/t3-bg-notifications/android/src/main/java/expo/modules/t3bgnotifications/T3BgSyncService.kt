@@ -44,7 +44,9 @@ class T3BgSyncService : Service() {
   private val executor = Executors.newSingleThreadExecutor()
   private val debounceExecutor = Executors.newSingleThreadScheduledExecutor()
   private val pendingDebounceTask = AtomicReference<ScheduledFuture<*>?>(null)
+  private val retryPollTask = AtomicReference<ScheduledFuture<*>?>(null)
   private val ssePollPending = AtomicBoolean(false)
+  private val sseRetryPending = AtomicBoolean(false)
   @Volatile
   private var inFlightPollLatch: CountDownLatch? = null
   @Volatile
@@ -61,21 +63,38 @@ class T3BgSyncService : Service() {
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     val action = intent?.action ?: ACTION_START
-    if (action == ACTION_STOP || pendingStop.get() || !shouldRun.get()) {
+    val config = T3BgConfigStore.readConfig(this)
+
+    // Always call startForeground(...) BEFORE any early stopSelf() return to prevent
+    // Android 15 (API 35+) ActiveServices.bringDownServiceLocked FGS crashes.
+    val promoted = promoteToForeground(config.locale)
+    synchronized(lifecycleLock) {
+      startPending.set(false)
+    }
+    if (!promoted) {
+      if (config.intendedRunning && shouldKeepRunningIgnoringAuthPause(config)) {
+        T3BgRestartWorker.schedulePeriodicFallback(this)
+        T3BgRestartWorker.scheduleFallbackPoll(this, FALLBACK_INITIAL_DELAY_SECONDS)
+      }
       stopSelfCleanly(startId)
       return START_NOT_STICKY
     }
 
-    val config = T3BgConfigStore.readConfig(this)
+    val isIntended = config.intendedRunning
+    if (action == ACTION_STOP || pendingStop.get() || !isIntended) {
+      stopSelfCleanly(startId)
+      return START_NOT_STICKY
+    }
+
     if (!shouldKeepRunning(config)) {
       stopSelfCleanly(startId)
       return START_NOT_STICKY
     }
 
-    if (!promoteToForeground(config.locale)) {
-      stopSelfCleanly(startId)
-      return START_NOT_STICKY
+    synchronized(lifecycleLock) {
+      shouldRun.set(true)
     }
+    T3BgRestartWorker.schedulePeriodicFallback(this)
 
     stopped.set(false)
     running.set(true)
@@ -97,6 +116,7 @@ class T3BgSyncService : Service() {
     disconnectPoll()
     val config = T3BgConfigStore.readConfig(this)
     if (shouldKeepRunningIgnoringAuthPause(config)) {
+      T3BgRestartWorker.schedulePeriodicFallback(this)
       T3BgRestartWorker.scheduleFallbackPoll(this, FALLBACK_INITIAL_DELAY_SECONDS)
     }
     stopSelfCleanly(startId)
@@ -192,10 +212,17 @@ class T3BgSyncService : Service() {
   private fun cancelPendingDebounce() {
     ssePollPending.set(false)
     pendingDebounceTask.getAndSet(null)?.cancel(false)
+    cancelPendingRetryPoll()
+  }
+
+  private fun cancelPendingRetryPoll() {
+    sseRetryPending.set(false)
+    retryPollTask.getAndSet(null)?.cancel(false)
   }
 
   private fun shouldKeepRunningIgnoringAuthPause(config: BgConfigSnapshot): Boolean {
-    return shouldRun.get() &&
+    return !pendingStop.get() &&
+      config.intendedRunning &&
       config.preferences.enabled &&
       config.preferences.hasAnyCategoryEnabled() &&
       !config.baseUrl.isNullOrBlank() &&
@@ -255,6 +282,7 @@ class T3BgSyncService : Service() {
             when (executePollWithLatch(baseUrl, config)) {
               T3BgMomentoClient.PollResult.OK -> {
                 lastPollAtMs = System.currentTimeMillis()
+                cancelPendingRetryPoll()
                 failures = 0
               }
               T3BgMomentoClient.PollResult.RETRY -> {
@@ -328,13 +356,14 @@ class T3BgSyncService : Service() {
           when (executePollWithLatch(baseUrl, latestConfig)) {
             T3BgMomentoClient.PollResult.OK -> {
               lastPollAtMs = System.currentTimeMillis()
+              cancelPendingRetryPoll()
             }
             T3BgMomentoClient.PollResult.AUTH_PAUSED,
             T3BgMomentoClient.PollResult.STOPPED -> {
               stopSelfCleanly()
             }
             T3BgMomentoClient.PollResult.RETRY -> {
-              // Let the main loop's next scheduled poll/reconnect handle retry.
+              scheduleSsePollRetry(baseUrl, 0)
             }
           }
         },
@@ -347,6 +376,46 @@ class T3BgSyncService : Service() {
     }
     if (future != null) {
       pendingDebounceTask.set(future)
+    }
+  }
+
+  private fun scheduleSsePollRetry(baseUrl: String, attempt: Int) {
+    if (stopped.get() || attempt >= MAX_SSE_POLL_RETRIES) return
+    if (!sseRetryPending.compareAndSet(false, true)) return
+    val delayMs = minOf(MAX_SSE_RETRY_DELAY_MS, SSE_RETRY_BACKOFF_MS * (attempt + 1))
+    val future = try {
+      debounceExecutor.schedule(
+        {
+          sseRetryPending.set(false)
+          if (stopped.get()) return@schedule
+          val latestConfig = T3BgConfigStore.readConfig(this)
+          if (!shouldKeepRunning(latestConfig)) {
+            stopSelfCleanly()
+            return@schedule
+          }
+          when (executePollWithLatch(baseUrl, latestConfig)) {
+            T3BgMomentoClient.PollResult.OK -> {
+              lastPollAtMs = System.currentTimeMillis()
+              cancelPendingRetryPoll()
+            }
+            T3BgMomentoClient.PollResult.AUTH_PAUSED,
+            T3BgMomentoClient.PollResult.STOPPED -> {
+              stopSelfCleanly()
+            }
+            T3BgMomentoClient.PollResult.RETRY -> {
+              scheduleSsePollRetry(baseUrl, attempt + 1)
+            }
+          }
+        },
+        delayMs,
+        TimeUnit.MILLISECONDS,
+      )
+    } catch (_: Exception) {
+      sseRetryPending.set(false)
+      null
+    }
+    if (future != null) {
+      retryPollTask.set(future)
     }
   }
 
@@ -370,7 +439,7 @@ class T3BgSyncService : Service() {
 
     var connection: HttpURLConnection? = null
     return try {
-      val url = URL("$baseUrl/api/v1/events/stream")
+      val url = URL("$baseUrl/api/v1/events/stream?types=${T3BgMomentoClient.SSE_EVENT_TYPES_QUERY}")
       connection = (url.openConnection() as HttpURLConnection).apply {
         instanceFollowRedirects = false
         connectTimeout = T3BgMomentoClient.CONNECT_TIMEOUT_MS
@@ -472,6 +541,9 @@ class T3BgSyncService : Service() {
     private const val SSE_READ_TIMEOUT_MS = 65_000
     private const val POLL_INTERVAL_MS = 30_000L
     private const val SSE_POLL_DEBOUNCE_MS = 750L
+    private const val SSE_RETRY_BACKOFF_MS = 12_000L
+    private const val MAX_SSE_RETRY_DELAY_MS = 30_000L
+    private const val MAX_SSE_POLL_RETRIES = 3
     private const val BASE_BACKOFF_MS = 1_000L
     private const val MAX_BACKOFF_MS = 60_000L
     private const val JITTER_MS = 1_000L
@@ -479,8 +551,10 @@ class T3BgSyncService : Service() {
     private const val AUTH_RETRY_DELAY_SECONDS = 900L
     private const val STOP_AWAIT_TIMEOUT_MS = 2_000L
 
+    private val lifecycleLock = Any()
     private val running = AtomicBoolean(false)
     private val shouldRun = AtomicBoolean(false)
+    private val startPending = AtomicBoolean(false)
     private val pendingStop = AtomicBoolean(false)
     private val activeInstance = AtomicReference<T3BgSyncService?>(null)
 
@@ -498,26 +572,49 @@ class T3BgSyncService : Service() {
         stop(context)
         return false
       }
-      T3BgRestartWorker.cancelFallbackPolling(context)
-      pendingStop.set(false)
-      shouldRun.set(true)
-      val intent = Intent(context, T3BgSyncService::class.java).apply {
-        action = if (running.get()) ACTION_REFRESH_CONFIG else ACTION_START
+      val intent = synchronized(lifecycleLock) {
+        T3BgConfigStore.setIntendedRunning(context, true)
+        pendingStop.set(false)
+        shouldRun.set(true)
+        // Schedule periodic 15m WorkManager fallback up front whenever armed.
+        T3BgRestartWorker.schedulePeriodicFallback(context)
+        val actionName = if (running.get()) ACTION_REFRESH_CONFIG else ACTION_START
+        if (!running.get()) {
+          startPending.set(true)
+        }
+        Intent(context, T3BgSyncService::class.java).apply {
+          action = actionName
+        }
       }
       return try {
         ContextCompat.startForegroundService(context, intent)
         true
       } catch (_: Exception) {
-        shouldRun.set(false)
+        synchronized(lifecycleLock) {
+          startPending.set(false)
+        }
+        if (T3BgConfigStore.isIntendedRunning(context)) {
+          T3BgRestartWorker.schedulePeriodicFallback(context)
+          T3BgRestartWorker.scheduleFallbackPoll(context, FALLBACK_INITIAL_DELAY_SECONDS)
+        }
         false
       }
     }
 
     fun stop(context: Context) {
-      shouldRun.set(false)
-      pendingStop.set(true)
+      T3BgConfigStore.setIntendedRunning(context, false)
       T3BgRestartWorker.cancelFallbackPolling(context)
+      val shouldCallStopService = synchronized(lifecycleLock) {
+        shouldRun.set(false)
+        pendingStop.set(true)
+        !startPending.get()
+      }
       activeInstance.get()?.requestStopAndAwait(STOP_AWAIT_TIMEOUT_MS)
+      if (!shouldCallStopService) {
+        // startForegroundService was called and onStartCommand has not run yet.
+        // onStartCommand will call startForeground(...), see pendingStop, and stop cleanly.
+        return
+      }
       try {
         val intent = Intent(context, T3BgSyncService::class.java).apply {
           action = ACTION_STOP

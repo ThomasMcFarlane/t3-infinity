@@ -48,6 +48,7 @@ class T3BgRestartWorker(
   override fun doWork(): Result {
     val config = T3BgConfigStore.readConfig(applicationContext)
     if (
+      !config.intendedRunning ||
       !config.preferences.enabled ||
       !config.preferences.hasAnyCategoryEnabled() ||
       config.baseUrl.isNullOrBlank() ||
