@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Alert, Pressable, View } from "react-native";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Alert, PanResponder, Pressable, View, type LayoutChangeEvent } from "react-native";
 import { AppText as Text, AppTextInput as Input } from "../../components/ui/AppText";
 import { uuidv4 } from "../../lib/uuid";
 import { File } from "expo-file-system";
@@ -18,6 +18,17 @@ import { ReadyForTestIcon } from "./PillBar";
 import { getPromptPaginationState, stepNext, stepPrev } from "./pagination";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { getPillCopy } from "./pillI18n";
+import {
+  formatBytesAsGibInput,
+  formatMillisAsCoresInput,
+  isIntermediateNumericDraft,
+  locationXToRatio,
+  nearestStopIndex,
+  parseCoresInputToMillis,
+  parseGibInputToBytes,
+  sliderRatioToValue,
+  valueToSliderRatio,
+} from "./resourceSlider";
 import {
   DEFAULT_DRAFT_SAVE_DEBOUNCE_MS,
   buildApprovalAnswerBody,
@@ -75,6 +86,118 @@ export function Choice({
         {label}
       </Text>
     </Pressable>
+  );
+}
+
+function ResourceTrackSlider({
+  value,
+  stops,
+  min,
+  max,
+  disabled,
+  accessibilityLabel,
+  accessibilityValueText,
+  onChange,
+  onStep,
+}: {
+  value: number;
+  stops: readonly number[];
+  min: number;
+  max: number;
+  disabled?: boolean;
+  accessibilityLabel: string;
+  accessibilityValueText: string;
+  onChange: (nextValue: number) => void;
+  onStep: (delta: number) => void;
+}) {
+  const [trackWidth, setTrackWidth] = useState(0);
+  const trackWidthRef = useRef(0);
+  const stopsRef = useRef(stops);
+  const minRef = useRef(min);
+  const maxRef = useRef(max);
+  const disabledRef = useRef(Boolean(disabled));
+  const onChangeRef = useRef(onChange);
+
+  useEffect(() => {
+    stopsRef.current = stops;
+    minRef.current = min;
+    maxRef.current = max;
+    disabledRef.current = Boolean(disabled);
+    onChangeRef.current = onChange;
+  }, [stops, min, max, disabled, onChange]);
+
+  const applyLocationX = useCallback((locationX: number) => {
+    if (disabledRef.current) return;
+    const width = trackWidthRef.current;
+    if (width <= 0) return;
+    const ratio = locationXToRatio(locationX, width);
+    const next = sliderRatioToValue(ratio, stopsRef.current, minRef.current, maxRef.current);
+    onChangeRef.current(next);
+  }, []);
+
+  const panResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => !disabledRef.current,
+        onMoveShouldSetPanResponder: (_, gs) =>
+          !disabledRef.current && Math.abs(gs.dx) >= Math.abs(gs.dy) * 0.5,
+        onPanResponderTerminationRequest: () => false,
+        onShouldBlockNativeResponder: () => true,
+        onPanResponderGrant: (evt) => {
+          applyLocationX(evt.nativeEvent.locationX);
+        },
+        onPanResponderMove: (evt) => {
+          applyLocationX(evt.nativeEvent.locationX);
+        },
+      }),
+    [applyLocationX],
+  );
+
+  const handleLayout = useCallback((e: LayoutChangeEvent) => {
+    const w = e.nativeEvent.layout.width;
+    if (w > 0) {
+      trackWidthRef.current = w;
+      setTrackWidth(w);
+    }
+  }, []);
+
+  const ratio = valueToSliderRatio(value, stops);
+  const pct = Math.max(0, Math.min(100, ratio * 100));
+  const thumbLeft = trackWidth > 0 ? Math.max(0, Math.min(trackWidth - 18, ratio * (trackWidth - 18))) : 0;
+
+  return (
+    <View
+      accessible
+      accessibilityRole="adjustable"
+      accessibilityLabel={accessibilityLabel}
+      accessibilityValue={{ text: accessibilityValueText }}
+      accessibilityActions={[{ name: "increment" }, { name: "decrement" }]}
+      onAccessibilityAction={(e) => {
+        if (e.nativeEvent.actionName === "increment") onStep(1);
+        if (e.nativeEvent.actionName === "decrement") onStep(-1);
+      }}
+      onLayout={handleLayout}
+      {...panResponder.panHandlers}
+      className={`h-8 min-w-0 flex-1 justify-center ${disabled ? "opacity-40" : ""}`}
+    >
+      <View
+        pointerEvents="none"
+        className="h-1.5 w-full overflow-hidden rounded-full bg-subtle"
+      >
+        <View
+          className="h-full rounded-full bg-red-500/80"
+          style={{ width: `${Math.max(4, pct)}%` }}
+        />
+      </View>
+      <View
+        pointerEvents="none"
+        className="size-[18px] rounded-full border-2 border-red-400 bg-card"
+        style={{
+          position: "absolute",
+          left: thumbLeft,
+        }}
+      />
+    </View>
   );
 }
 
@@ -421,7 +544,13 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
   );
   const [durationSecs, setDurationSecs] = useState<number>(spec?.requestedSecs ?? 0);
   const [memory, setMemory] = useState(String(memSpec?.requestedBytes ?? ""));
+  const [memoryText, setMemoryText] = useState(
+    memSpec ? formatBytesAsGibInput(memSpec.requestedBytes) : "",
+  );
   const [cpu, setCpu] = useState(String(cpuSpec?.requestedMilli ?? ""));
+  const [cpuText, setCpuText] = useState(
+    cpuSpec ? formatMillisAsCoresInput(cpuSpec.requestedMilli) : "",
+  );
   const [grantScope, setGrantScope] = useState<ApprovalGrantScope | "">(
     grantScopeSpec?.defaultScope ?? "",
   );
@@ -450,15 +579,53 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
   const seconds = durationParsed?.ok ? durationParsed.secs : durationSecs;
   const memoryBytes = Number(memory);
   const cpuMillis = Number(cpu);
+  const memoryError = memSpec
+    ? (() => {
+        const trimmed = memoryText.trim();
+        if (!trimmed) return pillCopy.resourceNumberInvalid;
+        const parsed = parseGibInputToBytes(trimmed, {
+          minBytes: memSpec.minBytes,
+          maxBytes: memSpec.maxBytes,
+        });
+        if (!parsed.ok) {
+          const fmtMin = formatBytes(memSpec.minBytes) ?? `${memSpec.minBytes} B`;
+          const fmtMax = formatBytes(memSpec.maxBytes) ?? `${memSpec.maxBytes} B`;
+          return /^\d/.test(trimmed) || /^\.\d/.test(trimmed)
+            ? pillCopy.resourceRangeError(fmtMin, fmtMax)
+            : pillCopy.resourceNumberInvalid;
+        }
+        return null;
+      })()
+    : null;
+  const cpuError = cpuSpec
+    ? (() => {
+        const trimmed = cpuText.trim();
+        if (!trimmed) return pillCopy.resourceNumberInvalid;
+        const parsed = parseCoresInputToMillis(trimmed, {
+          minMilli: cpuSpec.minMilli,
+          maxMilli: cpuSpec.maxMilli,
+        });
+        if (!parsed.ok) {
+          const fmtMin = `${formatMillisAsCoresInput(cpuSpec.minMilli)} ${pillCopy.coresLabel}`;
+          const fmtMax = `${formatMillisAsCoresInput(cpuSpec.maxMilli)} ${pillCopy.coresLabel}`;
+          return /^\d/.test(trimmed) || /^\.\d/.test(trimmed)
+            ? pillCopy.resourceRangeError(fmtMin, fmtMax)
+            : pillCopy.resourceNumberInvalid;
+        }
+        return null;
+      })()
+    : null;
   const invalid =
     (spec && !durationParsed?.ok) ||
     (memSpec &&
-      (!Number.isSafeInteger(memoryBytes) ||
+      (Boolean(memoryError) ||
+        !Number.isSafeInteger(memoryBytes) ||
         memoryBytes <= 0 ||
         memoryBytes < memSpec.minBytes ||
         memoryBytes > memSpec.maxBytes)) ||
     (cpuSpec &&
-      (!Number.isSafeInteger(cpuMillis) ||
+      (Boolean(cpuError) ||
+        !Number.isSafeInteger(cpuMillis) ||
         cpuMillis <= 0 ||
         cpuMillis < cpuSpec.minMilli ||
         cpuMillis > cpuSpec.maxMilli));
@@ -694,20 +861,15 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
           {memSpec && (() => {
             const formatMem = (bytes: number) =>
               formatBytes(bytes) ?? `${Math.round(bytes / 1024 ** 2)} MiB`;
-            const memIdx = Math.max(
-              0,
-              memSpec.stops.reduce(
-                (best, val, idx) =>
-                  Math.abs(val - memoryBytes) < Math.abs((memSpec.stops[best] ?? val) - memoryBytes)
-                    ? idx
-                    : best,
-                0,
-              ),
-            );
-            const memPct = memSpec.stops.length > 1 ? (memIdx / (memSpec.stops.length - 1)) * 100 : 100;
+            const memIdx = nearestStopIndex(memSpec.stops, memoryBytes);
+            const setMemValue = (nextBytes: number) => {
+              const clamped = Math.max(memSpec.minBytes, Math.min(memSpec.maxBytes, Math.round(nextBytes)));
+              setMemory(String(clamped));
+              setMemoryText(formatBytesAsGibInput(clamped));
+            };
             const stepMem = (delta: number) => {
               const next = memSpec.stops[Math.max(0, Math.min(memSpec.stops.length - 1, memIdx + delta))];
-              if (next !== undefined) setMemory(String(next));
+              if (next !== undefined) setMemValue(next);
             };
             return (
               <View className="min-w-0 gap-1.5 border-b border-input-border/60 pb-2.5">
@@ -715,21 +877,41 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
                   <Text className="min-w-0 shrink text-xs font-t3-medium text-foreground-muted">
                     {memSpec.label} · {pillCopy.memoryLabel}
                   </Text>
-                  <Text className="font-mono text-xs font-t3-bold text-foreground">
-                    {formatMem(memoryBytes)}
-                  </Text>
+                  <View className="min-w-0 shrink-0 flex-row items-center gap-1.5">
+                    <Input
+                      accessibilityLabel={pillCopy.memoryInputLabel}
+                      keyboardType="decimal-pad"
+                      value={memoryText}
+                      onChangeText={(next) => {
+                        setMemoryText(next);
+                        if (isIntermediateNumericDraft(next) && next.trim() === "") return;
+                        const parsed = parseGibInputToBytes(next, {
+                          minBytes: memSpec.minBytes,
+                          maxBytes: memSpec.maxBytes,
+                        });
+                        if (parsed.ok) {
+                          setMemory(String(parsed.value));
+                        }
+                      }}
+                      onBlur={() => {
+                        const parsed = parseGibInputToBytes(
+                          memoryText,
+                          { minBytes: memSpec.minBytes, maxBytes: memSpec.maxBytes },
+                          { clamp: true },
+                        );
+                        if (parsed.ok) {
+                          setMemValue(parsed.value);
+                        } else {
+                          setMemValue(memoryBytes > 0 ? memoryBytes : memSpec.requestedBytes);
+                        }
+                      }}
+                      selectTextOnFocus
+                      className="min-w-[58px] max-w-[84px] border-b border-input-border px-1.5 py-0.5 text-right font-mono text-xs font-t3-bold text-foreground"
+                    />
+                    <Text className="font-mono text-xs text-foreground-muted">GiB</Text>
+                  </View>
                 </View>
-                <View
-                  accessibilityRole="adjustable"
-                  accessibilityLabel={`${memSpec.label} ${pillCopy.memoryLabel}`}
-                  accessibilityValue={{ text: formatMem(memoryBytes) }}
-                  accessibilityActions={[{ name: "increment" }, { name: "decrement" }]}
-                  onAccessibilityAction={(e) => {
-                    if (e.nativeEvent.actionName === "increment") stepMem(1);
-                    if (e.nativeEvent.actionName === "decrement") stepMem(-1);
-                  }}
-                  className="min-w-0 flex-row items-center gap-2"
-                >
+                <View className="min-w-0 flex-row items-center gap-2">
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={pillCopy.decrease(pillCopy.memoryLabel)}
@@ -739,12 +921,16 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
                   >
                     <Text className="font-mono text-sm font-t3-bold text-foreground">−</Text>
                   </Pressable>
-                  <View className="h-1.5 flex-1 overflow-hidden rounded-full bg-subtle">
-                    <View
-                      className="h-full rounded-full bg-red-500/80"
-                      style={{ width: `${Math.max(4, Math.min(100, memPct))}%` }}
-                    />
-                  </View>
+                  <ResourceTrackSlider
+                    value={memoryBytes}
+                    stops={memSpec.stops}
+                    min={memSpec.sliderMinBytes}
+                    max={memSpec.sliderMaxBytes}
+                    accessibilityLabel={`${memSpec.label} ${pillCopy.memoryLabel}`}
+                    accessibilityValueText={formatMem(memoryBytes)}
+                    onChange={setMemValue}
+                    onStep={stepMem}
+                  />
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={pillCopy.increase(pillCopy.memoryLabel)}
@@ -766,26 +952,24 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
                     {formatMem(memSpec.sliderMaxBytes)}
                   </Text>
                 </View>
+                {memoryError && (
+                  <Text className="text-xs text-red-400">{memoryError}</Text>
+                )}
               </View>
             );
           })()}
           {cpuSpec && (() => {
             const formatCpu = (milli: number) =>
               `${(milli / 1000).toFixed(2).replace(/\.?0+$/, "")} CPU`;
-            const cpuIdx = Math.max(
-              0,
-              cpuSpec.stops.reduce(
-                (best, val, idx) =>
-                  Math.abs(val - cpuMillis) < Math.abs((cpuSpec.stops[best] ?? val) - cpuMillis)
-                    ? idx
-                    : best,
-                0,
-              ),
-            );
-            const cpuPct = cpuSpec.stops.length > 1 ? (cpuIdx / (cpuSpec.stops.length - 1)) * 100 : 100;
+            const cpuIdx = nearestStopIndex(cpuSpec.stops, cpuMillis);
+            const setCpuValue = (nextMilli: number) => {
+              const clamped = Math.max(cpuSpec.minMilli, Math.min(cpuSpec.maxMilli, Math.round(nextMilli)));
+              setCpu(String(clamped));
+              setCpuText(formatMillisAsCoresInput(clamped));
+            };
             const stepCpu = (delta: number) => {
               const next = cpuSpec.stops[Math.max(0, Math.min(cpuSpec.stops.length - 1, cpuIdx + delta))];
-              if (next !== undefined) setCpu(String(next));
+              if (next !== undefined) setCpuValue(next);
             };
             return (
               <View className="min-w-0 gap-1.5 border-b border-input-border/60 pb-2.5">
@@ -793,21 +977,41 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
                   <Text className="min-w-0 shrink text-xs font-t3-medium text-foreground-muted">
                     {cpuSpec.label} · {pillCopy.cpuLabel}
                   </Text>
-                  <Text className="font-mono text-xs font-t3-bold text-foreground">
-                    {formatCpu(cpuMillis)}
-                  </Text>
+                  <View className="min-w-0 shrink-0 flex-row items-center gap-1.5">
+                    <Input
+                      accessibilityLabel={pillCopy.cpuInputLabel}
+                      keyboardType="decimal-pad"
+                      value={cpuText}
+                      onChangeText={(next) => {
+                        setCpuText(next);
+                        if (isIntermediateNumericDraft(next) && next.trim() === "") return;
+                        const parsed = parseCoresInputToMillis(next, {
+                          minMilli: cpuSpec.minMilli,
+                          maxMilli: cpuSpec.maxMilli,
+                        });
+                        if (parsed.ok) {
+                          setCpu(String(parsed.value));
+                        }
+                      }}
+                      onBlur={() => {
+                        const parsed = parseCoresInputToMillis(
+                          cpuText,
+                          { minMilli: cpuSpec.minMilli, maxMilli: cpuSpec.maxMilli },
+                          { clamp: true },
+                        );
+                        if (parsed.ok) {
+                          setCpuValue(parsed.value);
+                        } else {
+                          setCpuValue(cpuMillis > 0 ? cpuMillis : cpuSpec.requestedMilli);
+                        }
+                      }}
+                      selectTextOnFocus
+                      className="min-w-[58px] max-w-[84px] border-b border-input-border px-1.5 py-0.5 text-right font-mono text-xs font-t3-bold text-foreground"
+                    />
+                    <Text className="font-mono text-xs text-foreground-muted">{pillCopy.coresLabel}</Text>
+                  </View>
                 </View>
-                <View
-                  accessibilityRole="adjustable"
-                  accessibilityLabel={`${cpuSpec.label} ${pillCopy.cpuLabel}`}
-                  accessibilityValue={{ text: formatCpu(cpuMillis) }}
-                  accessibilityActions={[{ name: "increment" }, { name: "decrement" }]}
-                  onAccessibilityAction={(e) => {
-                    if (e.nativeEvent.actionName === "increment") stepCpu(1);
-                    if (e.nativeEvent.actionName === "decrement") stepCpu(-1);
-                  }}
-                  className="min-w-0 flex-row items-center gap-2"
-                >
+                <View className="min-w-0 flex-row items-center gap-2">
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={pillCopy.decrease(pillCopy.cpuLabel)}
@@ -817,12 +1021,16 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
                   >
                     <Text className="font-mono text-sm font-t3-bold text-foreground">−</Text>
                   </Pressable>
-                  <View className="h-1.5 flex-1 overflow-hidden rounded-full bg-subtle">
-                    <View
-                      className="h-full rounded-full bg-red-500/80"
-                      style={{ width: `${Math.max(4, Math.min(100, cpuPct))}%` }}
-                    />
-                  </View>
+                  <ResourceTrackSlider
+                    value={cpuMillis}
+                    stops={cpuSpec.stops}
+                    min={cpuSpec.sliderMinMilli}
+                    max={cpuSpec.sliderMaxMilli}
+                    accessibilityLabel={`${cpuSpec.label} ${pillCopy.cpuLabel}`}
+                    accessibilityValueText={formatCpu(cpuMillis)}
+                    onChange={setCpuValue}
+                    onStep={stepCpu}
+                  />
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={pillCopy.increase(pillCopy.cpuLabel)}
@@ -844,6 +1052,9 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
                     {formatCpu(cpuSpec.sliderMaxMilli)}
                   </Text>
                 </View>
+                {cpuError && (
+                  <Text className="text-xs text-red-400">{cpuError}</Text>
+                )}
               </View>
             );
           })()}

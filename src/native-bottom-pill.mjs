@@ -3175,7 +3175,16 @@ const PILL_COPY_BY_LOCALE = {
     customDurationLabel: "Custom duration",
     durationSliderLabel: "Duration slider",
     memorySliderLabel: "Memory slider",
+    memoryInputLabel: "Memory (GiB)",
     cpuSliderLabel: "CPU slider",
+    cpuInputLabel: "CPU (cores)",
+    memoryLabel: "memory",
+    cpuLabel: "CPU",
+    coresUnitLabel: "cores",
+    resourceRangeError: (min, max) => `Enter a value between ${min} and ${max}.`,
+    resourceNumberInvalid: "Enter a valid positive number.",
+    decrease: (label) => `Decrease ${label}`,
+    increase: (label) => `Increase ${label}`,
     grantScopeLabel: "Grant scope",
     readyForTestLabel: "Ready for test",
     approve: "Approve",
@@ -3213,7 +3222,16 @@ const PILL_COPY_BY_LOCALE = {
     customDurationLabel: "กำหนดระยะเวลาเอง",
     durationSliderLabel: "ตัวเลื่อนระยะเวลา",
     memorySliderLabel: "ตัวเลื่อนหน่วยความจำ",
+    memoryInputLabel: "หน่วยความจำ (GiB)",
     cpuSliderLabel: "ตัวเลื่อนซีพียู",
+    cpuInputLabel: "ซีพียู (คอร์)",
+    memoryLabel: "หน่วยความจำ",
+    cpuLabel: "ซีพียู",
+    coresUnitLabel: "คอร์",
+    resourceRangeError: (min, max) => `กรุณาระบุค่าระหว่าง ${min} ถึง ${max}`,
+    resourceNumberInvalid: "กรุณาระบุตัวเลขที่มากกว่า 0",
+    decrease: (label) => `ลด${label}`,
+    increase: (label) => `เพิ่ม${label}`,
     grantScopeLabel: "ขอบเขตสิทธิ์",
     readyForTestLabel: "พร้อมทดสอบ",
     approve: "อนุมัติ",
@@ -3902,6 +3920,70 @@ export function nearestStopIndex(stops, secs) {
     }
   }
   return bestIdx;
+}
+
+const BYTES_PER_GIB = 1024 ** 3;
+const MILLI_PER_CORE = 1000;
+
+export function formatBytesAsGibInput(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+  return Number((bytes / BYTES_PER_GIB).toFixed(3)).toString();
+}
+
+export function formatMillisAsCoresInput(milli) {
+  if (!Number.isFinite(milli) || milli <= 0) return "";
+  return Number((milli / MILLI_PER_CORE).toFixed(3)).toString();
+}
+
+function parsePositiveDecimalInput(raw) {
+  const trimmed = String(raw ?? "").trim().replace(",", ".");
+  if (!trimmed) return null;
+  if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmed)) return null;
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return num;
+}
+
+export function parseGibInputToBytes(raw, bounds, { clamp = false } = {}) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) return { ok: false, reason: "empty" };
+  const gib = parsePositiveDecimalInput(trimmed);
+  if (gib === null) return { ok: false, reason: "invalid" };
+  const rawBytes = Math.round(gib * BYTES_PER_GIB);
+  if (!Number.isSafeInteger(rawBytes) || rawBytes <= 0) {
+    return { ok: false, reason: "invalid" };
+  }
+  const minBytes = Math.max(1, Math.round(bounds?.minBytes ?? 1));
+  const maxBytes = Math.max(minBytes, Math.round(bounds?.maxBytes ?? rawBytes));
+  if (clamp) {
+    const clampedValue = Math.max(minBytes, Math.min(maxBytes, rawBytes));
+    return { ok: true, value: clampedValue, clamped: clampedValue !== rawBytes };
+  }
+  if (rawBytes < minBytes || rawBytes > maxBytes) {
+    return { ok: false, reason: "invalid" };
+  }
+  return { ok: true, value: rawBytes, clamped: false };
+}
+
+export function parseCoresInputToMillis(raw, bounds, { clamp = false } = {}) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) return { ok: false, reason: "empty" };
+  const cores = parsePositiveDecimalInput(trimmed);
+  if (cores === null) return { ok: false, reason: "invalid" };
+  const rawMilli = Math.round(cores * MILLI_PER_CORE);
+  if (!Number.isSafeInteger(rawMilli) || rawMilli <= 0) {
+    return { ok: false, reason: "invalid" };
+  }
+  const minMilli = Math.max(1, Math.round(bounds?.minMilli ?? 1));
+  const maxMilli = Math.max(minMilli, Math.round(bounds?.maxMilli ?? rawMilli));
+  if (clamp) {
+    const clampedValue = Math.max(minMilli, Math.min(maxMilli, rawMilli));
+    return { ok: true, value: clampedValue, clamped: clampedValue !== rawMilli };
+  }
+  if (rawMilli < minMilli || rawMilli > maxMilli) {
+    return { ok: false, reason: "invalid" };
+  }
+  return { ok: true, value: rawMilli, clamped: false };
 }
 
 function getDurationControl(approval) {
@@ -7346,7 +7428,11 @@ export function NativeBottomPill({
   const [durationInputById, setDurationInputById] = useState(() => ({}));
   const [durationErrorById, setDurationErrorById] = useState(() => ({}));
   const [memoryBytesById, setMemoryBytesById] = useState(() => ({}));
+  const [memoryInputById, setMemoryInputById] = useState(() => ({}));
+  const [memoryErrorById, setMemoryErrorById] = useState(() => ({}));
   const [cpuMillisById, setCpuMillisById] = useState(() => ({}));
+  const [cpuInputById, setCpuInputById] = useState(() => ({}));
+  const [cpuErrorById, setCpuErrorById] = useState(() => ({}));
   const [grantScopeById, setGrantScopeById] = useState(() => ({}));
   const [uiLocale, setUiLocale] = useState(() => readPersistedUiLocale());
   const pillCopy = getPillCopy(uiLocale);
@@ -12698,6 +12784,18 @@ export function NativeBottomPill({
     if (decision === "approved" && durationSpec && activeDurationError) {
       return;
     }
+    const activeMemoryError = memorySpec && question.id in memoryErrorById
+      ? memoryErrorById[question.id]
+      : null;
+    if (decision === "approved" && memorySpec && activeMemoryError) {
+      return;
+    }
+    const activeCpuError = cpuSpec && question.id in cpuErrorById
+      ? cpuErrorById[question.id]
+      : null;
+    if (decision === "approved" && cpuSpec && activeCpuError) {
+      return;
+    }
     const opChatKey = chatKey;
     inFlightSubmitIdsRef.current.add(question.id);
     setSubmittingById((prev) => ({ ...prev, [question.id]: true }));
@@ -12792,7 +12890,7 @@ export function NativeBottomPill({
         return next;
       });
     }
-  }, [client, chatKey, threadId, widgetId, approvalReasonsById, durationSecsById, durationErrorById, memoryBytesById, cpuMillisById, grantScopeById, recordSettledQuestion, syncQuestionRemovalToAttention]);
+  }, [client, chatKey, threadId, widgetId, approvalReasonsById, durationSecsById, durationErrorById, memoryBytesById, memoryErrorById, cpuMillisById, cpuErrorById, grantScopeById, recordSettledQuestion, syncQuestionRemovalToAttention]);
 
   useEffect(() => {
     setUiLocale(readPersistedUiLocale());
@@ -14728,6 +14826,10 @@ export function NativeBottomPill({
                 const memorySliderIndex = memorySpec
                   ? nearestStopIndex(memorySpec.stops, selectedMemoryBytes)
                   : 0;
+                const memoryInputText = memorySpec
+                  ? (q.id in memoryInputById ? memoryInputById[q.id] : formatBytesAsGibInput(selectedMemoryBytes))
+                  : "";
+                const memoryError = memorySpec && q.id in memoryErrorById ? memoryErrorById[q.id] : null;
                 const cpuControl = getCpuControl(q.approval);
                 const cpuSpec = cpuControl ? resolveCpuControlSpec(cpuControl) : null;
                 const selectedCpuMillis = cpuSpec
@@ -14736,6 +14838,10 @@ export function NativeBottomPill({
                 const cpuSliderIndex = cpuSpec
                   ? nearestStopIndex(cpuSpec.stops, selectedCpuMillis)
                   : 0;
+                const cpuInputText = cpuSpec
+                  ? (q.id in cpuInputById ? cpuInputById[q.id] : formatMillisAsCoresInput(selectedCpuMillis))
+                  : "";
+                const cpuError = cpuSpec && q.id in cpuErrorById ? cpuErrorById[q.id] : null;
                 const grantScopeControl = getGrantScopeControl(q.approval);
                 const grantScopeSpec = grantScopeControl ? resolveGrantScopeControlSpec(grantScopeControl) : null;
                 const storedGrantScope = grantScopeById[q.id];
@@ -15121,38 +15227,132 @@ export function NativeBottomPill({
                                         jsx("span", { className: "mo-ap-control-label", children: memorySpec.label }, "mlbl"),
                                         jsx("span", {
                                           className: "mo-ap-control-readout",
-                                          children: jsx("span", {
-                                            className: "mo-ap-control-val",
-                                            "data-t3-memory-badge": q.id,
-                                            "data-t3-memory-value": String(selectedMemoryBytes),
-                                            children: formatBytes(selectedMemoryBytes) ?? `${selectedMemoryBytes} B`,
-                                          }, "mval"),
+                                          children: [
+                                            jsx("span", {
+                                              className: "mo-ap-control-val",
+                                              "data-t3-memory-badge": q.id,
+                                              "data-t3-memory-value": String(selectedMemoryBytes),
+                                              children: formatBytes(selectedMemoryBytes) ?? `${selectedMemoryBytes} B`,
+                                            }, "mval"),
+                                            jsx("input", {
+                                              type: "text",
+                                              inputMode: "decimal",
+                                              className: `mo-ap-input mo-ap-resource-input${memoryError ? " is-invalid" : ""}`,
+                                              "data-t3-memory-input": q.id,
+                                              "aria-label": pillCopy.memoryInputLabel,
+                                              "aria-invalid": memoryError ? "true" : "false",
+                                              disabled: busy,
+                                              value: memoryInputText,
+                                              onChange: (event) => {
+                                                const nextRaw = String(event?.target?.value ?? "");
+                                                setMemoryInputById((prev) => ({ ...prev, [q.id]: nextRaw }));
+                                                const trimmed = nextRaw.trim();
+                                                if (!trimmed) {
+                                                  setMemoryErrorById((prev) => ({ ...prev, [q.id]: pillCopy.resourceNumberInvalid }));
+                                                  return;
+                                                }
+                                                const parsed = parseGibInputToBytes(nextRaw, {
+                                                  minBytes: memorySpec.minBytes,
+                                                  maxBytes: memorySpec.maxBytes,
+                                                });
+                                                if (parsed.ok) {
+                                                  setMemoryBytesById((prev) => ({ ...prev, [q.id]: parsed.value }));
+                                                  setMemoryErrorById((prev) => ({ ...prev, [q.id]: null }));
+                                                } else {
+                                                  const fmtMin = formatBytes(memorySpec.minBytes) ?? `${memorySpec.minBytes} B`;
+                                                  const fmtMax = formatBytes(memorySpec.maxBytes) ?? `${memorySpec.maxBytes} B`;
+                                                  setMemoryErrorById((prev) => ({
+                                                    ...prev,
+                                                    [q.id]: /^\d/.test(trimmed) || /^\.\d/.test(trimmed)
+                                                      ? pillCopy.resourceRangeError(fmtMin, fmtMax)
+                                                      : pillCopy.resourceNumberInvalid,
+                                                  }));
+                                                }
+                                              },
+                                              onBlur: () => {
+                                                const parsed = parseGibInputToBytes(
+                                                  memoryInputText,
+                                                  { minBytes: memorySpec.minBytes, maxBytes: memorySpec.maxBytes },
+                                                  { clamp: true },
+                                                );
+                                                const committed = parsed.ok ? parsed.value : selectedMemoryBytes;
+                                                setMemoryBytesById((prev) => ({ ...prev, [q.id]: committed }));
+                                                setMemoryInputById((prev) => ({ ...prev, [q.id]: formatBytesAsGibInput(committed) }));
+                                                setMemoryErrorById((prev) => ({ ...prev, [q.id]: null }));
+                                              },
+                                              onKeyDown: (event) => { event?.stopPropagation?.(); },
+                                            }, "minput"),
+                                            jsx("span", { className: "mo-ap-resource-unit", children: "GiB" }, "munit"),
+                                          ],
                                         }, "mreadout"),
                                       ],
                                     }, "mem-header"),
-                                    jsx("input", {
-                                      type: "range",
-                                      className: "mo-ap-range",
-                                      "data-t3-memory-slider": q.id,
-                                      "aria-label": pillCopy.memorySliderLabel,
-                                      "aria-valuetext": formatBytes(selectedMemoryBytes) ?? `${selectedMemoryBytes} B`,
-                                      min: 0,
-                                      max: Math.max(0, memorySpec.stops.length - 1),
-                                      step: 1,
-                                      disabled: busy,
-                                      value: memorySliderIndex,
-                                      onChange: (event) => {
-                                        const rawIdx = Number.parseInt(String(event?.target?.value ?? ""), 10);
-                                        const clampedIdx = Number.isFinite(rawIdx)
-                                          ? Math.max(0, Math.min(memorySpec.stops.length - 1, rawIdx))
-                                          : 0;
-                                        const nextBytes = memorySpec.stops[clampedIdx];
-                                        if (typeof nextBytes === "number" && Number.isFinite(nextBytes) && nextBytes > 0) {
-                                          setMemoryBytesById((prev) => ({ ...prev, [q.id]: nextBytes }));
-                                        }
-                                      },
-                                      onKeyDown: (event) => { event?.stopPropagation?.(); },
-                                    }, "mem-slider"),
+                                    jsx("div", {
+                                      className: "mo-ap-slider-row",
+                                      children: [
+                                        jsx("button", {
+                                          type: "button",
+                                          className: "mo-ap-step-btn",
+                                          "data-t3-memory-dec": q.id,
+                                          "aria-label": pillCopy.decrease(pillCopy.memoryLabel),
+                                          disabled: busy || memorySliderIndex <= 0,
+                                          onClick: (event) => {
+                                            event?.stopPropagation?.();
+                                            const nextIdx = Math.max(0, memorySliderIndex - 1);
+                                            const nextBytes = memorySpec.stops[nextIdx];
+                                            if (typeof nextBytes === "number" && Number.isFinite(nextBytes) && nextBytes > 0) {
+                                              setMemoryBytesById((prev) => ({ ...prev, [q.id]: nextBytes }));
+                                              setMemoryInputById((prev) => ({ ...prev, [q.id]: formatBytesAsGibInput(nextBytes) }));
+                                              setMemoryErrorById((prev) => ({ ...prev, [q.id]: null }));
+                                            }
+                                          },
+                                          children: "−",
+                                        }, "mdec"),
+                                        jsx("input", {
+                                          type: "range",
+                                          className: "mo-ap-range",
+                                          "data-t3-memory-slider": q.id,
+                                          "aria-label": pillCopy.memorySliderLabel,
+                                          "aria-valuetext": formatBytes(selectedMemoryBytes) ?? `${selectedMemoryBytes} B`,
+                                          min: 0,
+                                          max: Math.max(0, memorySpec.stops.length - 1),
+                                          step: 1,
+                                          disabled: busy,
+                                          value: memorySliderIndex,
+                                          onChange: (event) => {
+                                            const rawIdx = Number.parseInt(String(event?.target?.value ?? ""), 10);
+                                            const clampedIdx = Number.isFinite(rawIdx)
+                                              ? Math.max(0, Math.min(memorySpec.stops.length - 1, rawIdx))
+                                              : 0;
+                                            const nextBytes = memorySpec.stops[clampedIdx];
+                                            if (typeof nextBytes === "number" && Number.isFinite(nextBytes) && nextBytes > 0) {
+                                              setMemoryBytesById((prev) => ({ ...prev, [q.id]: nextBytes }));
+                                              setMemoryInputById((prev) => ({ ...prev, [q.id]: formatBytesAsGibInput(nextBytes) }));
+                                              setMemoryErrorById((prev) => ({ ...prev, [q.id]: null }));
+                                            }
+                                          },
+                                          onKeyDown: (event) => { event?.stopPropagation?.(); },
+                                        }, "mem-slider"),
+                                        jsx("button", {
+                                          type: "button",
+                                          className: "mo-ap-step-btn",
+                                          "data-t3-memory-inc": q.id,
+                                          "aria-label": pillCopy.increase(pillCopy.memoryLabel),
+                                          disabled: busy || memorySliderIndex >= memorySpec.stops.length - 1,
+                                          onClick: (event) => {
+                                            event?.stopPropagation?.();
+                                            const nextIdx = Math.min(memorySpec.stops.length - 1, memorySliderIndex + 1);
+                                            const nextBytes = memorySpec.stops[nextIdx];
+                                            if (typeof nextBytes === "number" && Number.isFinite(nextBytes) && nextBytes > 0) {
+                                              setMemoryBytesById((prev) => ({ ...prev, [q.id]: nextBytes }));
+                                              setMemoryInputById((prev) => ({ ...prev, [q.id]: formatBytesAsGibInput(nextBytes) }));
+                                              setMemoryErrorById((prev) => ({ ...prev, [q.id]: null }));
+                                            }
+                                          },
+                                          children: "+",
+                                        }, "minc"),
+                                      ],
+                                    }, "mem-row"),
                                     jsx("div", {
                                       className: "mo-ap-range-meta",
                                       children: [
@@ -15161,6 +15361,14 @@ export function NativeBottomPill({
                                         jsx("span", { children: formatBytes(memorySpec.sliderMaxBytes) ?? `${memorySpec.sliderMaxBytes} B` }, "max"),
                                       ],
                                     }, "mem-bounds"),
+                                    ...(memoryError
+                                      ? [jsx("div", {
+                                        className: "mo-ap-control-error",
+                                        role: "alert",
+                                        "data-t3-memory-error": q.id,
+                                        children: memoryError,
+                                      }, "mem-err")]
+                                      : []),
                                   ],
                                 }, "memory-control")]
                                 : []),
@@ -15177,38 +15385,132 @@ export function NativeBottomPill({
                                         jsx("span", { className: "mo-ap-control-label", children: cpuSpec.label }, "clbl"),
                                         jsx("span", {
                                           className: "mo-ap-control-readout",
-                                          children: jsx("span", {
-                                            className: "mo-ap-control-val",
-                                            "data-t3-cpu-badge": q.id,
-                                            "data-t3-cpu-value": String(selectedCpuMillis),
-                                            children: formatCpuCoresLabel(selectedCpuMillis) ?? `${selectedCpuMillis}m`,
-                                          }, "cval"),
+                                          children: [
+                                            jsx("span", {
+                                              className: "mo-ap-control-val",
+                                              "data-t3-cpu-badge": q.id,
+                                              "data-t3-cpu-value": String(selectedCpuMillis),
+                                              children: formatCpuCoresLabel(selectedCpuMillis) ?? `${selectedCpuMillis}m`,
+                                            }, "cval"),
+                                            jsx("input", {
+                                              type: "text",
+                                              inputMode: "decimal",
+                                              className: `mo-ap-input mo-ap-resource-input${cpuError ? " is-invalid" : ""}`,
+                                              "data-t3-cpu-input": q.id,
+                                              "aria-label": pillCopy.cpuInputLabel,
+                                              "aria-invalid": cpuError ? "true" : "false",
+                                              disabled: busy,
+                                              value: cpuInputText,
+                                              onChange: (event) => {
+                                                const nextRaw = String(event?.target?.value ?? "");
+                                                setCpuInputById((prev) => ({ ...prev, [q.id]: nextRaw }));
+                                                const trimmed = nextRaw.trim();
+                                                if (!trimmed) {
+                                                  setCpuErrorById((prev) => ({ ...prev, [q.id]: pillCopy.resourceNumberInvalid }));
+                                                  return;
+                                                }
+                                                const parsed = parseCoresInputToMillis(nextRaw, {
+                                                  minMilli: cpuSpec.minMilli,
+                                                  maxMilli: cpuSpec.maxMilli,
+                                                });
+                                                if (parsed.ok) {
+                                                  setCpuMillisById((prev) => ({ ...prev, [q.id]: parsed.value }));
+                                                  setCpuErrorById((prev) => ({ ...prev, [q.id]: null }));
+                                                } else {
+                                                  const fmtMin = `${formatMillisAsCoresInput(cpuSpec.minMilli)} ${pillCopy.coresUnitLabel}`;
+                                                  const fmtMax = `${formatMillisAsCoresInput(cpuSpec.maxMilli)} ${pillCopy.coresUnitLabel}`;
+                                                  setCpuErrorById((prev) => ({
+                                                    ...prev,
+                                                    [q.id]: /^\d/.test(trimmed) || /^\.\d/.test(trimmed)
+                                                      ? pillCopy.resourceRangeError(fmtMin, fmtMax)
+                                                      : pillCopy.resourceNumberInvalid,
+                                                  }));
+                                                }
+                                              },
+                                              onBlur: () => {
+                                                const parsed = parseCoresInputToMillis(
+                                                  cpuInputText,
+                                                  { minMilli: cpuSpec.minMilli, maxMilli: cpuSpec.maxMilli },
+                                                  { clamp: true },
+                                                );
+                                                const committed = parsed.ok ? parsed.value : selectedCpuMillis;
+                                                setCpuMillisById((prev) => ({ ...prev, [q.id]: committed }));
+                                                setCpuInputById((prev) => ({ ...prev, [q.id]: formatMillisAsCoresInput(committed) }));
+                                                setCpuErrorById((prev) => ({ ...prev, [q.id]: null }));
+                                              },
+                                              onKeyDown: (event) => { event?.stopPropagation?.(); },
+                                            }, "cinput"),
+                                            jsx("span", { className: "mo-ap-resource-unit", children: pillCopy.coresUnitLabel }, "cunit"),
+                                          ],
                                         }, "creadout"),
                                       ],
                                     }, "cpu-header"),
-                                    jsx("input", {
-                                      type: "range",
-                                      className: "mo-ap-range",
-                                      "data-t3-cpu-slider": q.id,
-                                      "aria-label": pillCopy.cpuSliderLabel,
-                                      "aria-valuetext": formatCpuCoresLabel(selectedCpuMillis) ?? `${selectedCpuMillis}m`,
-                                      min: 0,
-                                      max: Math.max(0, cpuSpec.stops.length - 1),
-                                      step: 1,
-                                      disabled: busy,
-                                      value: cpuSliderIndex,
-                                      onChange: (event) => {
-                                        const rawIdx = Number.parseInt(String(event?.target?.value ?? ""), 10);
-                                        const clampedIdx = Number.isFinite(rawIdx)
-                                          ? Math.max(0, Math.min(cpuSpec.stops.length - 1, rawIdx))
-                                          : 0;
-                                        const nextMilli = cpuSpec.stops[clampedIdx];
-                                        if (typeof nextMilli === "number" && Number.isFinite(nextMilli) && nextMilli > 0) {
-                                          setCpuMillisById((prev) => ({ ...prev, [q.id]: nextMilli }));
-                                        }
-                                      },
-                                      onKeyDown: (event) => { event?.stopPropagation?.(); },
-                                    }, "cpu-slider"),
+                                    jsx("div", {
+                                      className: "mo-ap-slider-row",
+                                      children: [
+                                        jsx("button", {
+                                          type: "button",
+                                          className: "mo-ap-step-btn",
+                                          "data-t3-cpu-dec": q.id,
+                                          "aria-label": pillCopy.decrease(pillCopy.cpuLabel),
+                                          disabled: busy || cpuSliderIndex <= 0,
+                                          onClick: (event) => {
+                                            event?.stopPropagation?.();
+                                            const nextIdx = Math.max(0, cpuSliderIndex - 1);
+                                            const nextMilli = cpuSpec.stops[nextIdx];
+                                            if (typeof nextMilli === "number" && Number.isFinite(nextMilli) && nextMilli > 0) {
+                                              setCpuMillisById((prev) => ({ ...prev, [q.id]: nextMilli }));
+                                              setCpuInputById((prev) => ({ ...prev, [q.id]: formatMillisAsCoresInput(nextMilli) }));
+                                              setCpuErrorById((prev) => ({ ...prev, [q.id]: null }));
+                                            }
+                                          },
+                                          children: "−",
+                                        }, "cdec"),
+                                        jsx("input", {
+                                          type: "range",
+                                          className: "mo-ap-range",
+                                          "data-t3-cpu-slider": q.id,
+                                          "aria-label": pillCopy.cpuSliderLabel,
+                                          "aria-valuetext": formatCpuCoresLabel(selectedCpuMillis) ?? `${selectedCpuMillis}m`,
+                                          min: 0,
+                                          max: Math.max(0, cpuSpec.stops.length - 1),
+                                          step: 1,
+                                          disabled: busy,
+                                          value: cpuSliderIndex,
+                                          onChange: (event) => {
+                                            const rawIdx = Number.parseInt(String(event?.target?.value ?? ""), 10);
+                                            const clampedIdx = Number.isFinite(rawIdx)
+                                              ? Math.max(0, Math.min(cpuSpec.stops.length - 1, rawIdx))
+                                              : 0;
+                                            const nextMilli = cpuSpec.stops[clampedIdx];
+                                            if (typeof nextMilli === "number" && Number.isFinite(nextMilli) && nextMilli > 0) {
+                                              setCpuMillisById((prev) => ({ ...prev, [q.id]: nextMilli }));
+                                              setCpuInputById((prev) => ({ ...prev, [q.id]: formatMillisAsCoresInput(nextMilli) }));
+                                              setCpuErrorById((prev) => ({ ...prev, [q.id]: null }));
+                                            }
+                                          },
+                                          onKeyDown: (event) => { event?.stopPropagation?.(); },
+                                        }, "cpu-slider"),
+                                        jsx("button", {
+                                          type: "button",
+                                          className: "mo-ap-step-btn",
+                                          "data-t3-cpu-inc": q.id,
+                                          "aria-label": pillCopy.increase(pillCopy.cpuLabel),
+                                          disabled: busy || cpuSliderIndex >= cpuSpec.stops.length - 1,
+                                          onClick: (event) => {
+                                            event?.stopPropagation?.();
+                                            const nextIdx = Math.min(cpuSpec.stops.length - 1, cpuSliderIndex + 1);
+                                            const nextMilli = cpuSpec.stops[nextIdx];
+                                            if (typeof nextMilli === "number" && Number.isFinite(nextMilli) && nextMilli > 0) {
+                                              setCpuMillisById((prev) => ({ ...prev, [q.id]: nextMilli }));
+                                              setCpuInputById((prev) => ({ ...prev, [q.id]: formatMillisAsCoresInput(nextMilli) }));
+                                              setCpuErrorById((prev) => ({ ...prev, [q.id]: null }));
+                                            }
+                                          },
+                                          children: "+",
+                                        }, "cinc"),
+                                      ],
+                                    }, "cpu-row"),
                                     jsx("div", {
                                       className: "mo-ap-range-meta",
                                       children: [
@@ -15217,6 +15519,14 @@ export function NativeBottomPill({
                                         jsx("span", { children: formatCpuCoresLabel(cpuSpec.sliderMaxMilli) ?? `${cpuSpec.sliderMaxMilli}m` }, "max"),
                                       ],
                                     }, "cpu-bounds"),
+                                    ...(cpuError
+                                      ? [jsx("div", {
+                                        className: "mo-ap-control-error",
+                                        role: "alert",
+                                        "data-t3-cpu-error": q.id,
+                                        children: cpuError,
+                                      }, "cpu-err")]
+                                      : []),
                                   ],
                                 }, "cpu-control")]
                                 : []),

@@ -2705,15 +2705,64 @@ test("mo-f3t2jh: interactive memory_slider and cpu_slider controls render, stop 
   const cpuCtrl = findOne(tree, (n) => n.props?.["data-t3-cpu-control"] === "q-res-ui-1");
   memSlider = findOne(tree, (n) => n.props?.["data-t3-memory-slider"] === "q-res-ui-1");
   cpuSlider = findOne(tree, (n) => n.props?.["data-t3-cpu-slider"] === "q-res-ui-1");
+  let memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-res-ui-1");
+  let cpuInput = findOne(tree, (n) => n.props?.["data-t3-cpu-input"] === "q-res-ui-1");
+  assert.ok(memInput, "memory numeric input must render");
+  assert.ok(cpuInput, "cpu numeric input must render");
+  assert.equal(memInput.props.value, "8");
+  assert.equal(cpuInput.props.value, "4");
+
+  // Fine-step buttons sync slider + numeric input
+  const memInc = findOne(tree, (n) => n.props?.["data-t3-memory-inc"] === "q-res-ui-1");
+  const cpuDec = findOne(tree, (n) => n.props?.["data-t3-cpu-dec"] === "q-res-ui-1");
+  assert.ok(memInc && cpuDec, "stepper buttons must render");
+  memInc.props.onClick({ stopPropagation() {} });
+  cpuDec.props.onClick({ stopPropagation() {} });
+  tree = renderWith([baseQ]);
+  memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-res-ui-1");
+  cpuInput = findOne(tree, (n) => n.props?.["data-t3-cpu-input"] === "q-res-ui-1");
+  assert.equal(memInput.props.value, "9");
+  assert.equal(cpuInput.props.value, "3.5");
+
+  // Manual human-readable numeric entry syncs back to slider + badge (GiB -> bytes, cores -> millis)
+  memInput.props.onChange({ target: { value: "12.5" } });
+  cpuInput.props.onChange({ target: { value: "5.5" } });
+  tree = renderWith([baseQ]);
+  memBadge = findOne(tree, (n) => n.props?.["data-t3-memory-badge"] === "q-res-ui-1");
+  cpuBadge = findOne(tree, (n) => n.props?.["data-t3-cpu-badge"] === "q-res-ui-1");
+  assert.equal(memBadge.props["data-t3-memory-value"], String(Math.round(12.5 * gib)));
+  assert.equal(cpuBadge.props["data-t3-cpu-value"], "5500");
+
+  // Out-of-range typing clamps cleanly on blur
+  memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-res-ui-1");
+  memInput.props.onChange({ target: { value: "64" } });
+  tree = renderWith([baseQ]);
+  assert.ok(findOne(tree, (n) => n.props?.["data-t3-memory-error"] === "q-res-ui-1"), "out-of-range memory shows error");
+  memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-res-ui-1");
+  memInput.props.onBlur();
+  tree = renderWith([baseQ]);
+  memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-res-ui-1");
+  assert.equal(memInput.props.value, "16");
+
+  // Set back to 8 GiB / 4 cores via input for submission check
+  memInput.props.onChange({ target: { value: "8" } });
+  cpuInput = findOne(tree, (n) => n.props?.["data-t3-cpu-input"] === "q-res-ui-1");
+  cpuInput.props.onChange({ target: { value: "4" } });
+  tree = renderWith([baseQ]);
+
   let stopped = 0;
   const fakeEvent = { stopPropagation() { stopped += 1; }, preventDefault() {} };
   memCtrl.props.onClick(fakeEvent);
   memCtrl.props.onKeyDown(fakeEvent);
   memSlider.props.onKeyDown(fakeEvent);
+  memInput = findOne(tree, (n) => n.props?.["data-t3-memory-input"] === "q-res-ui-1");
+  cpuInput = findOne(tree, (n) => n.props?.["data-t3-cpu-input"] === "q-res-ui-1");
+  memInput.props.onKeyDown(fakeEvent);
+  cpuInput.props.onKeyDown(fakeEvent);
   cpuCtrl.props.onClick(fakeEvent);
   cpuCtrl.props.onKeyDown(fakeEvent);
   cpuSlider.props.onKeyDown(fakeEvent);
-  assert.equal(stopped, 6);
+  assert.equal(stopped, 8);
 
   // Submit Approve -> verifies grantedOverrides sent
   const approveBtn = findOne(tree, (n) => n.props?.["data-t3-momento-decision"] === "approved");
