@@ -169,6 +169,8 @@ export function filterQuestionsByScope(
   options: Context & { subtaskThreadKeys?: string[]; issueIds?: string[]; requireValidRows?: boolean },
 ): Question[];
 export function isApprovalQuestion(question: Question): boolean;
+export function isReadyForTestQuestion(question: Question): boolean;
+export function groupReadyForTestPrompts(question: Question): Prompt[];
 export function hasConflictingQuestionEnvs(question: Question): boolean;
 export function isTransientMomentoSyncError(error: unknown): boolean;
 export function isMomentoAuthError(error: unknown): boolean;

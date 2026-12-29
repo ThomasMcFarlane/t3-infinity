@@ -1,4 +1,5 @@
 import type { Question } from "./momento-api-client.mjs";
+import { getPillCopy } from "./pillI18n.ts";
 
 export type ApprovalDetailRow = { label: string; value: string };
 
@@ -159,10 +160,10 @@ function formatDetailKey(key: string): string {
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
 }
 
-function formatBytes(value: unknown): string | null {
+export function formatBytes(value: unknown): string | null {
   const num = typeof value === "number" ? value : Number(value);
   if (!Number.isFinite(num) || num <= 0) return null;
-  if (num >= 1024 ** 3) return `${(num / 1024 ** 3).toFixed(num % 1024 ** 3 === 0 ? 0 : 1)} GiB`;
+  if (num >= 1024 ** 3) return `${(num / 1024 ** 3).toFixed(3).replace(/\.?0+$/, "")} GiB`;
   if (num >= 1024 ** 2) return `${Math.round(num / 1024 ** 2)} MiB`;
   if (num >= 1024) return `${Math.round(num / 1024)} KiB`;
   return `${Math.round(num)} B`;
@@ -803,4 +804,93 @@ export function parseApprovalCard(question: Question): ParsedApprovalCard {
     rawJson: structured ? JSON.stringify(structured, null, 2) : null,
     promptText,
   };
+}
+
+export function formatDurationShort(secs: number): string {
+  if (!Number.isFinite(secs) || secs <= 0) return "";
+  const rounded = Math.round(secs);
+  if (rounded >= 86400 && rounded % 86400 === 0) return `${rounded / 86400}d`;
+  if (rounded >= 3600 && rounded % 3600 === 0) return `${rounded / 3600}h`;
+  if (rounded >= 60 && rounded % 60 === 0) return `${rounded / 60}m`;
+  return `${rounded}s`;
+}
+
+const DURATION_BARE_NUM_RE = /^(\d+(?:\.\d+)?)$/;
+const DURATION_COMPOUND_RE = /^(?:\d+(?:\.\d+)?\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)\s*)+$/i;
+const DURATION_TOKEN_RE = /(\d+(?:\.\d+)?)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)/gi;
+
+function durationUnitSeconds(unit: string): number {
+  if (unit === "s" || unit.startsWith("sec")) return 1;
+  if (unit === "m" || unit.startsWith("min")) return 60;
+  if (unit === "h" || unit.startsWith("hr") || unit.startsWith("hour")) return 3600;
+  if (unit === "d" || unit.startsWith("day")) return 86400;
+  return 60;
+}
+
+/**
+ * Parse a single inline duration string (e.g. `30s`, `15m`, `2h`, `1h30m`, `1d`)
+ * into whole seconds and validate against optional min/max/allowed bounds.
+ */
+export function parseDurationString(
+  raw: string,
+  options: {
+    minSecs?: number | null;
+    maxSecs?: number | null;
+    allowCustom?: boolean;
+    allowedSecs?: number[] | null;
+    locale?: string | null;
+  } = {},
+): { ok: true; secs: number } | { ok: false; error: string } {
+  const copy = getPillCopy(options.locale);
+  const str = typeof raw === "string" ? raw.trim() : "";
+  if (!str) return { ok: false, error: copy.durationEmpty };
+
+  let totalRawSecs = 0;
+  const bareMatch = str.match(DURATION_BARE_NUM_RE);
+  if (bareMatch && bareMatch[1] !== undefined) {
+    const value = Number.parseFloat(bareMatch[1]);
+    if (!Number.isFinite(value) || value <= 0) {
+      return { ok: false, error: copy.durationPositive };
+    }
+    totalRawSecs = value * 60;
+  } else if (DURATION_COMPOUND_RE.test(str)) {
+    let sawToken = false;
+    let sawPositive = false;
+    DURATION_TOKEN_RE.lastIndex = 0;
+    let token: RegExpExecArray | null;
+    while ((token = DURATION_TOKEN_RE.exec(str)) !== null) {
+      const rawVal = token[1];
+      const rawUnit = token[2];
+      if (rawVal === undefined || rawUnit === undefined) continue;
+      sawToken = true;
+      const value = Number.parseFloat(rawVal);
+      if (!Number.isFinite(value) || value < 0) {
+        return { ok: false, error: copy.durationPositive };
+      }
+      if (value > 0) sawPositive = true;
+      totalRawSecs += value * durationUnitSeconds(rawUnit.toLowerCase());
+      if (!Number.isFinite(totalRawSecs)) return { ok: false, error: copy.durationOutOfRange };
+    }
+    if (!sawToken || !sawPositive) {
+      return { ok: false, error: copy.durationPositive };
+    }
+  } else {
+    return { ok: false, error: copy.durationInvalid };
+  }
+
+  const secs = Math.round(totalRawSecs);
+  if (!Number.isSafeInteger(secs) || secs <= 0) {
+    return { ok: false, error: copy.durationOutOfRange };
+  }
+  const { minSecs = null, maxSecs = null, allowCustom = true, allowedSecs = null } = options;
+  if (typeof minSecs === "number" && Number.isFinite(minSecs) && minSecs > 0 && secs < minSecs) {
+    return { ok: false, error: copy.durationMinError(formatDurationShort(minSecs)) };
+  }
+  if (typeof maxSecs === "number" && Number.isFinite(maxSecs) && maxSecs > 0 && secs > maxSecs) {
+    return { ok: false, error: copy.durationMaxError(formatDurationShort(maxSecs)) };
+  }
+  if (allowCustom === false && Array.isArray(allowedSecs) && allowedSecs.length > 0 && !allowedSecs.includes(secs)) {
+    return { ok: false, error: copy.durationAllowedError };
+  }
+  return { ok: true, secs };
 }

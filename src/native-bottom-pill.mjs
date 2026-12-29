@@ -44,11 +44,13 @@ import {
   filterIssuesByScope,
   filterQuestionsByScope,
   formatElapsedDurationMs,
+  groupReadyForTestPrompts,
   hasMarkdownReviewDraftContent,
   hydrateDraftsFromQuestion,
   isApprovalQuestion,
   isMomentoAuthError,
   isOpaqueThreadId,
+  isReadyForTestQuestion,
   isTransientMomentoSyncError,
   parseScopedThreadId,
   partitionScopedIssues,
@@ -124,6 +126,8 @@ import {
 
 export {
   DEFAULT_DURATION_STOPS_SECS,
+  groupReadyForTestPrompts,
+  isReadyForTestQuestion,
   resolveCpuControlSpec,
   resolveDurationControlSpec,
   resolveGrantScopeControlSpec,
@@ -3161,6 +3165,126 @@ function renderQuestionIcon(jsx, key = "q-ico") {
       jsx("circle", { cx: "12", cy: "12", r: "9" }, "c1"),
       jsx("path", { d: "M9.5 9.2a2.5 2.5 0 0 1 4.8.8c0 1.6-2.3 2-2.3 3.2" }, "p"),
       jsx("circle", { cx: "12", cy: "17", r: ".6", fill: "currentColor" }, "c2"),
+    ],
+  }, key);
+}
+
+const PILL_COPY_BY_LOCALE = {
+  "en-GB": {
+    customDurationPlaceholder: "e.g. 45m",
+    customDurationLabel: "Custom duration",
+    durationSliderLabel: "Duration slider",
+    memorySliderLabel: "Memory slider",
+    cpuSliderLabel: "CPU slider",
+    grantScopeLabel: "Grant scope",
+    readyForTestLabel: "Ready for test",
+    approve: "Approve",
+    requestChanges: "Request changes",
+    all: (n) => `All (${n})`,
+    questionStep: (cur, total) => `Question ${cur} of ${total}`,
+    testPageStep: (cur, total) => `${cur} / ${total}`,
+    requestedPrefix: "Requested",
+    technicalDetails: "Technical details",
+    noOpenQuestions: "No open questions in this scope.",
+    questionFallback: "Question",
+    testsCount: (n) => `${n} tests`,
+    questionCount: (n) => (n === 1 ? "1 question" : `${n} questions`),
+    optionalReasonPlaceholder: "Optional note or reason...",
+    tabRunning: "Running",
+    tabWaiting: "Waiting",
+    tabQuestions: "Questions",
+    tabApprovals: "Approvals",
+    panelActiveAgent: "Active agent",
+    panelWaitingAgents: "Waiting agents",
+    panelApprovals: "Approvals",
+    panelNeedsYou: "Needs you",
+    waitingAria: (n) => `${n} waiting`,
+    questionsAria: (n) => `${n} question${n === 1 ? "" : "s"}`,
+    approvalsAria: (n) => `${n} needs approval`,
+    readyForTestAria: (n) => `${n} ready for test`,
+    expand: "Expand",
+    collapse: "Collapse",
+    noWaitingTasks: "No waiting tasks in this scope.",
+    approvalFallbackTitle: "Approval required",
+    approvalBadge: "Approval",
+  },
+  th: {
+    customDurationPlaceholder: "เช่น 45m",
+    customDurationLabel: "กำหนดระยะเวลาเอง",
+    durationSliderLabel: "ตัวเลื่อนระยะเวลา",
+    memorySliderLabel: "ตัวเลื่อนหน่วยความจำ",
+    cpuSliderLabel: "ตัวเลื่อนซีพียู",
+    grantScopeLabel: "ขอบเขตสิทธิ์",
+    readyForTestLabel: "พร้อมทดสอบ",
+    approve: "อนุมัติ",
+    requestChanges: "ขอแก้ไข",
+    all: (n) => `ทั้งหมด (${n})`,
+    questionStep: (cur, total) => `คำถาม ${cur} จาก ${total}`,
+    testPageStep: (cur, total) => `${cur} / ${total}`,
+    requestedPrefix: "ที่ขอ",
+    technicalDetails: "รายละเอียดเทคนิค",
+    noOpenQuestions: "ไม่มีคำถามที่เปิดอยู่ในขอบเขตนี้",
+    questionFallback: "คำถาม",
+    testsCount: (n) => `${n} รายการทดสอบ`,
+    questionCount: (n) => `${n} คำถาม`,
+    optionalReasonPlaceholder: "หมายเหตุหรือเหตุผลเพิ่มเติม (ไม่บังคับ)...",
+    tabRunning: "กำลังทำงาน",
+    tabWaiting: "กำลังรอ",
+    tabQuestions: "คำถาม",
+    tabApprovals: "รออนุมัติ",
+    panelActiveAgent: "เอเจนต์ที่กำลังทำงาน",
+    panelWaitingAgents: "เอเจนต์ที่กำลังรอ",
+    panelApprovals: "การอนุมัติ",
+    panelNeedsYou: "รอการตอบกลับ",
+    waitingAria: (n) => `กำลังรอ ${n}`,
+    questionsAria: (n) => `คำถาม ${n} รายการ`,
+    approvalsAria: (n) => `รออนุมัติ ${n} รายการ`,
+    readyForTestAria: (n) => `พร้อมทดสอบ ${n} รายการ`,
+    expand: "ขยาย",
+    collapse: "ย่อ",
+    noWaitingTasks: "ไม่มีงานที่กำลังรอในขอบเขตนี้",
+    approvalFallbackTitle: "ต้องได้รับการอนุมัติ",
+    approvalBadge: "อนุมัติ",
+  },
+};
+
+export function resolvePillLocale(rawLocale) {
+  const value = typeof rawLocale === "string" && rawLocale.trim()
+    ? rawLocale.trim().toLowerCase()
+    : (typeof globalThis?.document?.documentElement?.lang === "string"
+      ? globalThis.document.documentElement.lang.trim().toLowerCase()
+      : "en-gb");
+  if (value === "th" || value.startsWith("th-")) return "th";
+  return "en-GB";
+}
+
+export function getPillCopy(rawLocale) {
+  return PILL_COPY_BY_LOCALE[resolvePillLocale(rawLocale)] ?? PILL_COPY_BY_LOCALE["en-GB"];
+}
+
+/**
+ * Dedicated Ready-for-Test / sign-off icon (clipboard with check).
+ * Distinct from Prompts (question circle) and Approvals (shield exclamation),
+ * with no green segment fill per owner specification (mo-tp7pn0).
+ */
+export function renderReadyForTestIcon(jsx, key = "rft-ico") {
+  return jsx("svg", {
+    className: "mo-rft-icon",
+    "data-t3-rft-icon": "true",
+    width: "13",
+    height: "13",
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: "2",
+    strokeLinecap: "round",
+    strokeLinejoin: "round",
+    "aria-hidden": "true",
+    focusable: "false",
+    children: [
+      jsx("rect", { x: "5", y: "4", width: "14", height: "17", rx: "2" }, "r"),
+      jsx("path", { d: "M9 4V2h6v2" }, "top"),
+      jsx("path", { d: "M9 13l2 2 4-4" }, "chk"),
     ],
   }, key);
 }
@@ -7225,6 +7349,7 @@ export function NativeBottomPill({
   const [cpuMillisById, setCpuMillisById] = useState(() => ({}));
   const [grantScopeById, setGrantScopeById] = useState(() => ({}));
   const [uiLocale, setUiLocale] = useState(() => readPersistedUiLocale());
+  const pillCopy = getPillCopy(uiLocale);
   const [submittingById, setSubmittingById] = useState(() => ({}));
   const [submittingHostDecisionById, setSubmittingHostDecisionById] = useState(() => ({}));
   const [approvalError, setApprovalError] = useState(null);
@@ -12785,7 +12910,7 @@ export function NativeBottomPill({
     || (effectiveTab === "approval" && selectedApprovalEntry !== null);
   const selectedInputActivePrompt = (() => {
     if (!selectedInputQuestion) return null;
-    const prompts = Array.isArray(selectedInputQuestion.prompts) ? selectedInputQuestion.prompts : EMPTY_LIST;
+    const prompts = groupReadyForTestPrompts(selectedInputQuestion);
     if (prompts.length === 0) return null;
     const rawStep = stepIndexByQuestionId[selectedInputQuestion.id] ?? 0;
     const stepIndex = Math.max(0, Math.min(prompts.length - 1, rawStep));
@@ -12857,12 +12982,12 @@ export function NativeBottomPill({
   ) ?? "Running";
 
   const panelAriaLabel = renderTab === "own"
-    ? "Active agent"
+    ? pillCopy.panelActiveAgent
     : renderTab === "waiting"
-      ? "Waiting agents"
+      ? pillCopy.panelWaitingAgents
       : renderTab === "approval"
-        ? "Approvals"
-        : "Needs you";
+        ? pillCopy.panelApprovals
+        : pillCopy.panelNeedsYou;
 
   const pausedReason = typeof effectiveLoadError === "string" && effectiveLoadError.trim()
     ? effectiveLoadError.trim()
@@ -13066,7 +13191,7 @@ export function NativeBottomPill({
               className: "ast-qmeta-back",
               "data-t3-pill-back-list": "true",
               onClick: (event) => { stopEvent(event); setTaskSelection(null); },
-              children: [renderBackChevIcon(jsx, "bc"), `All (${taskRows.length})`],
+              children: [renderBackChevIcon(jsx, "bc"), pillCopy.all(taskRows.length)],
             }, "back"),
             renderRowIconLinks(jsx, {
               momentoHref: !selectedTask.hostWork && project && !String(selectedTask.id).startsWith("worker-")
@@ -13096,7 +13221,7 @@ export function NativeBottomPill({
             className: "ast-empty",
             children: hasActiveInboxProjectFilter
               ? inboxFilterStrings.emptyFiltered
-              : (isInboxPill ? inboxFilterStrings.emptyQuestions : "No open questions in this scope."),
+              : (isInboxPill ? inboxFilterStrings.emptyQuestions : pillCopy.noOpenQuestions),
           }, "q-empty"),
         ];
       } else if (!selectedInputQuestion) {
@@ -13107,7 +13232,8 @@ export function NativeBottomPill({
             className: "ast-list",
             "data-t3-pill-questions-list": "true",
             children: visibleRegularQuestions.map((question) => {
-              const qPrompts = Array.isArray(question.prompts) ? question.prompts : EMPTY_LIST;
+              const qPrompts = groupReadyForTestPrompts(question);
+              const isRft = isReadyForTestQuestion(question);
               const promptCount = Math.max(1, qPrompts.length);
               const threadTarget = resolveQuestionThreadTarget(question);
               const threadLabel = resolveQuestionThreadLabel(question, contextRef.current?.threadTitles ?? EMPTY_CONTEXT);
@@ -13121,12 +13247,13 @@ export function NativeBottomPill({
                 setExpandedInputId(question.id);
               };
               return jsx("div", {
-                className: "ast-row",
+                className: `ast-row${isRft ? " is-rft" : ""}`,
                 role: "button",
                 tabIndex: 0,
                 "data-qa-open": question.id,
                 "data-t3-pill-question-row": question.id,
                 "data-t3-pill-question-id": question.id,
+                ...(isRft ? { "data-t3-pill-rft": "true" } : {}),
                 onClick: openDetail,
                 onKeyDown: (event) => {
                   if (event?.key === "Enter" || event?.key === " ") {
@@ -13134,12 +13261,19 @@ export function NativeBottomPill({
                   }
                 },
                 children: [
+                  ...(isRft
+                    ? [jsx("span", {
+                      className: "ast-row-ico mo-rft-row-ico",
+                      "aria-hidden": "true",
+                      children: renderReadyForTestIcon(jsx, "rft-ico"),
+                    }, "rft-ico")]
+                    : []),
                   jsx("span", {
                     className: "ast-row-main",
                     children: [
                       jsx("b", {
-                        title: question.title || "Question",
-                        children: question.title || "Question",
+                        title: question.title || pillCopy.questionFallback,
+                        children: question.title || pillCopy.questionFallback,
                       }, "b"),
                       renderMetaProjectLine(jsx, {
                         projectKey: qProject,
@@ -13162,7 +13296,9 @@ export function NativeBottomPill({
                           children: askedTime.label,
                         }, "asked")]
                         : []),
-                      promptCount === 1 ? "1 question" : `${promptCount} questions`,
+                      isRft
+                        ? (promptCount === 1 ? pillCopy.readyForTestLabel : pillCopy.testsCount(promptCount))
+                        : pillCopy.questionCount(promptCount),
                     ],
                   }, "cnt"),
                 ],
@@ -13173,8 +13309,9 @@ export function NativeBottomPill({
       } else {
         /* SINGLE QUESTION DETAIL VIEW (1:1 Momento parity with < All (N), Right panel, Markdown, multi-line composer) */
         const question = selectedInputQuestion;
+        const isRft = isReadyForTestQuestion(question);
         const qDrafts = getDraftForQuestion(question);
-        const qPrompts = Array.isArray(question.prompts) ? question.prompts : EMPTY_LIST;
+        const qPrompts = groupReadyForTestPrompts(question);
         const rawStep = stepIndexByQuestionId[question.id] ?? 0;
         const stepIndex = qPrompts.length > 0 ? Math.max(0, Math.min(qPrompts.length - 1, rawStep)) : 0;
         const activePrompt = qPrompts[stepIndex] ?? null;
@@ -13271,13 +13408,16 @@ export function NativeBottomPill({
 
         panelChildren = [
           jsx("form", {
-            className: "ast-qview mo-question-card",
+            className: `ast-qview mo-question-card mo-keyline-card${isRft ? " acc-rft" : " acc-blue"}`,
             "data-t3-pill-question-detail": "true",
             "data-t3-pill-question-id": question.id,
+            "data-keyline-card": "true",
+            ...(isRft ? { "data-t3-pill-rft-detail": "true" } : {}),
             onSubmit: (event) => void handleSubmitQuestion(question, event),
             children: [
               jsx("div", {
                 className: "ast-qmeta",
+                "data-t3-pill-breadcrumb": "true",
                 children: [
                   jsx("div", {
                     className: "ast-qmeta-row",
@@ -13293,13 +13433,27 @@ export function NativeBottomPill({
                         },
                         children: [
                           renderBackChevIcon(jsx, "bc"),
-                          `All (${visibleRegularQuestions.length})`,
+                          pillCopy.all(visibleRegularQuestions.length),
                         ],
                       }, "back"),
+                      ...(isRft
+                        ? [jsx("span", {
+                          className: "mo-rft-header-badge",
+                          "data-t3-pill-rft-badge": "true",
+                          children: [
+                            renderReadyForTestIcon(jsx, "rft-hico"),
+                            jsx("span", { children: pillCopy.readyForTestLabel }, "rft-hlbl"),
+                          ],
+                        }, "rft-badge")]
+                        : []),
                       ...(qPrompts.length > 1
                         ? [
                           jsx("span", { className: "ast-qmeta-sep", "aria-hidden": "true", children: "·" }, "sep"),
-                          jsx("span", { className: "ast-qmeta-count", children: `Question ${stepIndex + 1} of ${qPrompts.length}` }, "step"),
+                          jsx("span", {
+                            className: "ast-qmeta-count",
+                            ...(isRft ? { "data-t3-pill-rft-pager": "true" } : {}),
+                            children: isRft ? pillCopy.testPageStep(stepIndex + 1, qPrompts.length) : pillCopy.questionStep(stepIndex + 1, qPrompts.length),
+                          }, "step"),
                         ]
                         : []),
                       ...(askedTime
@@ -14598,10 +14752,17 @@ export function NativeBottomPill({
                 const grantScopeHelper = grantScopeSpec && selectedGrantScope
                   ? getGrantScopeHelper(selectedGrantScope, uiLocale)
                   : null;
+                const keylineAccent = grantScopeSpec
+                  ? "acc-violet"
+                  : (memorySpec || cpuSpec)
+                    ? "acc-red"
+                    : durationSpec
+                      ? "acc-amber"
+                      : "acc-blue";
                 const binaryPromptText = !q.approval && typeof q.prompts?.[0]?.prompt === "string" && q.prompts[0].prompt.trim()
                   ? q.prompts[0].prompt.trim()
                   : "";
-                const cardTitle = q.approval?.title || q.title || "Approval required";
+                const cardTitle = q.approval?.title || q.title || pillCopy.approvalFallbackTitle;
                 const summaryText = q.approval?.summary || q.context || "";
                 const approvalReasonText = typeof q.approval?.reason === "string" && q.approval.reason.trim()
                   ? q.approval.reason.trim()
@@ -14617,7 +14778,7 @@ export function NativeBottomPill({
                 const qThreadTitle = resolveQuestionThreadLabel(q, currentCtx.threadTitles ?? EMPTY_CONTEXT, currentCtx);
                 const qThreadTarget = resolveQuestionThreadTarget(q, currentCtx);
                 const qMomentoHref = buildCanonicalQuestionUrl(momentoOrigin, q.id);
-                const actionBadge = q.approval?.action ? formatActionBadge(q.approval.action) : "Approval";
+                const actionBadge = q.approval?.action ? formatActionBadge(q.approval.action) : pillCopy.approvalBadge;
                 const scopeLabel = grantScopeSpec && selectedGrantScope
                   ? getGrantScopeOptionLabel(selectedGrantScope, uiLocale)
                   : (q.approval
@@ -14629,12 +14790,14 @@ export function NativeBottomPill({
                   : null;
 
                 return jsx("div", {
-                  className: "ast-qview mo-ap-card",
+                  className: `ast-qview mo-ap-card mo-keyline-card ${keylineAccent}`,
                   "data-t3-momento-approval-id": q.id,
                   "data-approval-card": "1",
+                  "data-keyline-card": "true",
                   children: [
                     jsx("div", {
                       className: "ast-qmeta",
+                      "data-t3-pill-breadcrumb": "true",
                       children: [
                         jsx("div", {
                           className: "ast-qmeta-row",
@@ -14805,7 +14968,7 @@ export function NativeBottomPill({
                             children: [
                               jsx("summary", {
                                 className: "mo-ap-tech-summary",
-                                children: "Technical details",
+                                children: pillCopy.technicalDetails,
                               }, "summary"),
                               jsx("dl", {
                                 className: "mo-ap-meta-grid mo-ap-tech-grid",
@@ -14822,11 +14985,11 @@ export function NativeBottomPill({
                           : []),
                         ...(durationSpec || memorySpec || cpuSpec
                           ? [jsx("div", {
-                            className: "mo-ap-controls",
+                            className: "mo-ap-controls is-keyline",
                             children: [
                               ...(durationSpec
                                 ? [jsx("div", {
-                                  className: "mo-ap-control",
+                                  className: "mo-ap-control is-keyline",
                                   "data-t3-duration-control": q.id,
                                   onClick: (event) => { event?.stopPropagation?.(); },
                                   onKeyDown: (event) => { event?.stopPropagation?.(); },
@@ -14844,43 +15007,68 @@ export function NativeBottomPill({
                                               "data-t3-duration-value": String(selectedDurationSecs),
                                               children: formatDurationLabel(selectedDurationSecs),
                                             }, "dval"),
-                                            ...(durationSpec.allowCustom
-                                              ? [jsx("input", {
-                                                type: "text",
-                                                className: `mo-ap-input mo-ap-duration-input${durationError ? " is-invalid" : ""}`,
-                                                "data-t3-duration-input": q.id,
-                                                "aria-label": "Custom duration",
-                                                disabled: busy,
-                                                placeholder: "e.g. 90m",
-                                                value: durationInputText,
-                                                onChange: (event) => {
-                                                  const val = event?.target?.value ?? "";
-                                                  setDurationInputById((prev) => ({ ...prev, [q.id]: val }));
-                                                  const parsed = parseCustomDurationInput(val, {
-                                                    minSecs: durationSpec.minSecs,
-                                                    maxSecs: durationSpec.maxSecs,
-                                                    allowCustom: durationSpec.allowCustom,
-                                                    allowedSecs: durationSpec.stops,
-                                                  });
-                                                  if (parsed.ok) {
-                                                    setDurationSecsById((prev) => ({ ...prev, [q.id]: parsed.secs }));
-                                                    setDurationErrorById((prev) => ({ ...prev, [q.id]: null }));
-                                                  } else {
-                                                    setDurationErrorById((prev) => ({ ...prev, [q.id]: parsed.error }));
-                                                  }
-                                                },
-                                                onKeyDown: (event) => { event?.stopPropagation?.(); },
-                                              }, "custom-input")]
-                                              : []),
                                           ],
                                         }, "readout"),
                                       ],
                                     }, "dur-header"),
+                                    jsx("div", {
+                                      className: "mo-ap-dur-inline",
+                                      children: [
+                                        jsx("div", {
+                                          className: "mo-ap-dur-pills",
+                                          "data-t3-duration-pills": q.id,
+                                          children: durationSpec.stops.map((stopSecs) => {
+                                            const active = stopSecs === selectedDurationSecs;
+                                            return jsx("button", {
+                                              type: "button",
+                                              className: `mo-ap-dur-pill${active ? " is-selected" : ""}`,
+                                              "data-t3-duration-pill": String(stopSecs),
+                                              disabled: busy,
+                                              onClick: (event) => {
+                                                stopEvent(event);
+                                                setDurationSecsById((prev) => ({ ...prev, [q.id]: stopSecs }));
+                                                setDurationInputById((prev) => ({ ...prev, [q.id]: formatDurationInput(stopSecs) }));
+                                                setDurationErrorById((prev) => ({ ...prev, [q.id]: null }));
+                                              },
+                                              children: formatDurationInput(stopSecs),
+                                            }, `dur-pill-${stopSecs}`);
+                                          }),
+                                        }, "dur-pills"),
+                                        ...(durationSpec.allowCustom
+                                          ? [jsx("input", {
+                                            type: "text",
+                                            className: `mo-ap-input mo-ap-duration-input${durationError ? " is-invalid" : ""}`,
+                                            "data-t3-duration-input": q.id,
+                                            "aria-label": pillCopy.customDurationLabel,
+                                            disabled: busy,
+                                            placeholder: pillCopy.customDurationPlaceholder,
+                                            value: durationInputText,
+                                            onChange: (event) => {
+                                              const val = event?.target?.value ?? "";
+                                              setDurationInputById((prev) => ({ ...prev, [q.id]: val }));
+                                              const parsed = parseCustomDurationInput(val, {
+                                                minSecs: durationSpec.minSecs,
+                                                maxSecs: durationSpec.maxSecs,
+                                                allowCustom: durationSpec.allowCustom,
+                                                allowedSecs: durationSpec.stops,
+                                              });
+                                              if (parsed.ok) {
+                                                setDurationSecsById((prev) => ({ ...prev, [q.id]: parsed.secs }));
+                                                setDurationErrorById((prev) => ({ ...prev, [q.id]: null }));
+                                              } else {
+                                                setDurationErrorById((prev) => ({ ...prev, [q.id]: parsed.error }));
+                                              }
+                                            },
+                                            onKeyDown: (event) => { event?.stopPropagation?.(); },
+                                          }, "custom-input")]
+                                          : []),
+                                      ],
+                                    }, "dur-inline"),
                                     jsx("input", {
                                       type: "range",
                                       className: "mo-ap-range",
                                       "data-t3-duration-slider": q.id,
-                                      "aria-label": "Duration slider",
+                                      "aria-label": pillCopy.durationSliderLabel,
                                       "aria-valuetext": formatDurationLabel(selectedDurationSecs),
                                       min: 0,
                                       max: Math.max(0, durationSpec.stops.length - 1),
@@ -14905,7 +15093,7 @@ export function NativeBottomPill({
                                       className: "mo-ap-range-meta",
                                       children: [
                                         jsx("span", { children: formatDurationLabel(durationSpec.sliderMinSecs) }, "min"),
-                                        jsx("span", { children: `Requested: ${formatDurationLabel(durationSpec.requestedSecs)}` }, "req"),
+                                        jsx("span", { children: `${pillCopy.requestedPrefix}: ${formatDurationLabel(durationSpec.requestedSecs)}` }, "req"),
                                         jsx("span", { children: formatDurationLabel(durationSpec.sliderMaxSecs) }, "max"),
                                       ],
                                     }, "dur-bounds"),
@@ -14922,7 +15110,7 @@ export function NativeBottomPill({
                                 : []),
                               ...(memorySpec
                                 ? [jsx("div", {
-                                  className: "mo-ap-control",
+                                  className: "mo-ap-control is-keyline",
                                   "data-t3-memory-control": q.id,
                                   onClick: (event) => { event?.stopPropagation?.(); },
                                   onKeyDown: (event) => { event?.stopPropagation?.(); },
@@ -14946,7 +15134,7 @@ export function NativeBottomPill({
                                       type: "range",
                                       className: "mo-ap-range",
                                       "data-t3-memory-slider": q.id,
-                                      "aria-label": "Memory slider",
+                                      "aria-label": pillCopy.memorySliderLabel,
                                       "aria-valuetext": formatBytes(selectedMemoryBytes) ?? `${selectedMemoryBytes} B`,
                                       min: 0,
                                       max: Math.max(0, memorySpec.stops.length - 1),
@@ -14969,7 +15157,7 @@ export function NativeBottomPill({
                                       className: "mo-ap-range-meta",
                                       children: [
                                         jsx("span", { children: formatBytes(memorySpec.sliderMinBytes) ?? `${memorySpec.sliderMinBytes} B` }, "min"),
-                                        jsx("span", { children: `Requested: ${formatBytes(memorySpec.requestedBytes) ?? `${memorySpec.requestedBytes} B`}` }, "req"),
+                                        jsx("span", { children: `${pillCopy.requestedPrefix}: ${formatBytes(memorySpec.requestedBytes) ?? `${memorySpec.requestedBytes} B`}` }, "req"),
                                         jsx("span", { children: formatBytes(memorySpec.sliderMaxBytes) ?? `${memorySpec.sliderMaxBytes} B` }, "max"),
                                       ],
                                     }, "mem-bounds"),
@@ -14978,7 +15166,7 @@ export function NativeBottomPill({
                                 : []),
                               ...(cpuSpec
                                 ? [jsx("div", {
-                                  className: "mo-ap-control",
+                                  className: "mo-ap-control is-keyline",
                                   "data-t3-cpu-control": q.id,
                                   onClick: (event) => { event?.stopPropagation?.(); },
                                   onKeyDown: (event) => { event?.stopPropagation?.(); },
@@ -15002,7 +15190,7 @@ export function NativeBottomPill({
                                       type: "range",
                                       className: "mo-ap-range",
                                       "data-t3-cpu-slider": q.id,
-                                      "aria-label": "CPU slider",
+                                      "aria-label": pillCopy.cpuSliderLabel,
                                       "aria-valuetext": formatCpuCoresLabel(selectedCpuMillis) ?? `${selectedCpuMillis}m`,
                                       min: 0,
                                       max: Math.max(0, cpuSpec.stops.length - 1),
@@ -15025,7 +15213,7 @@ export function NativeBottomPill({
                                       className: "mo-ap-range-meta",
                                       children: [
                                         jsx("span", { children: formatCpuCoresLabel(cpuSpec.sliderMinMilli) ?? `${cpuSpec.sliderMinMilli}m` }, "min"),
-                                        jsx("span", { children: `Requested: ${formatCpuCoresLabel(cpuSpec.requestedMilli) ?? `${cpuSpec.requestedMilli}m`}` }, "req"),
+                                        jsx("span", { children: `${pillCopy.requestedPrefix}: ${formatCpuCoresLabel(cpuSpec.requestedMilli) ?? `${cpuSpec.requestedMilli}m`}` }, "req"),
                                         jsx("span", { children: formatCpuCoresLabel(cpuSpec.sliderMaxMilli) ?? `${cpuSpec.sliderMaxMilli}m` }, "max"),
                                       ],
                                     }, "cpu-bounds"),
@@ -15042,7 +15230,7 @@ export function NativeBottomPill({
                             className: "mo-ap-input",
                             "data-t3-approval-reason": q.id,
                             disabled: busy,
-                            placeholder: "Optional note or reason...",
+                            placeholder: pillCopy.optionalReasonPlaceholder,
                             value: reasonVal,
                             onChange: (event) => {
                               const val = event?.target?.value ?? "";
@@ -15053,7 +15241,7 @@ export function NativeBottomPill({
                         }, "note-wrap"),
                         ...(grantScopeSpec && selectedGrantScope
                           ? [jsx("div", {
-                            className: "mo-seg-wrap",
+                            className: "mo-seg-wrap is-keyline",
                             "data-t3-grant-scope-control": q.id,
                             onClick: (event) => { event?.stopPropagation?.(); },
                             onKeyDown: (event) => { event?.stopPropagation?.(); },
@@ -15327,7 +15515,7 @@ export function NativeBottomPill({
       /* Waiting tab */
       if (waitingTasks.length === 0) {
         panelChildren = [
-          jsx("div", { className: "ast-empty", children: "No waiting tasks in this scope." }, "w-empty"),
+          jsx("div", { className: "ast-empty", children: pillCopy.noWaitingTasks }, "w-empty"),
         ];
       } else {
         panelChildren = [
@@ -15335,7 +15523,7 @@ export function NativeBottomPill({
             className: "ast-head mo-project-header",
             children: [
               renderClockIcon(jsx, "ico"),
-              jsx("span", { className: "ast-head-title", children: "Waiting" }, "title"),
+              jsx("span", { className: "ast-head-title", children: pillCopy.tabWaiting }, "title"),
               jsx("span", { className: "n", children: String(waitingTasks.length) }, "n"),
             ],
           }, "head"),
@@ -15484,8 +15672,8 @@ export function NativeBottomPill({
         role: "tab",
         tabIndex: effectiveTab === "waiting" ? 0 : -1,
         "aria-selected": renderTab === "waiting" ? "true" : "false",
-        "aria-label": `${waitingCount} waiting`,
-        title: `${waitingCount} waiting`,
+        "aria-label": pillCopy.waitingAria(waitingCount),
+        title: pillCopy.waitingAria(waitingCount),
         onClick: (event) => handleSelectTab("waiting", event),
         children: [
           renderClockIcon(jsx, "ico"),
@@ -15495,23 +15683,45 @@ export function NativeBottomPill({
     );
   }
   if (hasInput) {
+    const rftCount = visibleRegularQuestions.filter((item) => isReadyForTestQuestion(item)).length;
+    const regularOnlyCount = Math.max(0, questionCount - rftCount);
+    const hasOnlyRft = rftCount > 0 && regularOnlyCount === 0;
+    const hasMixedRft = rftCount > 0 && regularOnlyCount > 0;
+    const inputAriaLabel = hasOnlyRft
+      ? pillCopy.readyForTestAria(rftCount)
+      : hasMixedRft
+        ? `${pillCopy.readyForTestAria(rftCount)}, ${pillCopy.questionsAria(regularOnlyCount)}`
+        : pillCopy.questionsAria(questionCount);
     tabItems.push(
       jsx("button", {
         type: "button",
-        className: `ast-tab${renderTab === "input" ? " is-selected" : ""}`,
+        className: `ast-tab${renderTab === "input" ? " is-selected" : ""}${hasOnlyRft ? " is-rft" : ""}`,
         "data-t": "input",
         "data-segment": "needs",
         "data-t3-pill-tab": "input",
+        ...(rftCount > 0 ? { "data-t3-pill-rft-count": String(rftCount) } : {}),
         role: "tab",
         tabIndex: effectiveTab === "input" ? 0 : -1,
         "aria-selected": renderTab === "input" ? "true" : "false",
-        "aria-label": `${questionCount} question${questionCount === 1 ? "" : "s"}`,
-        title: `${questionCount} question${questionCount === 1 ? "" : "s"}`,
+        "aria-label": inputAriaLabel,
+        title: inputAriaLabel,
         onClick: (event) => handleSelectTab("input", event),
-        children: [
-          renderQuestionIcon(jsx, "ico"),
-          jsx("b", { children: String(questionCount) }, "cnt"),
-        ],
+        children: hasOnlyRft
+          ? [
+            renderReadyForTestIcon(jsx, "ico-rft"),
+            jsx("b", { children: String(rftCount) }, "cnt"),
+          ]
+          : hasMixedRft
+            ? [
+              renderReadyForTestIcon(jsx, "ico-rft"),
+              jsx("b", { children: String(rftCount) }, "cnt-rft"),
+              renderQuestionIcon(jsx, "ico"),
+              jsx("b", { children: String(regularOnlyCount) }, "cnt"),
+            ]
+            : [
+              renderQuestionIcon(jsx, "ico"),
+              jsx("b", { children: String(questionCount) }, "cnt"),
+            ],
       }, "tab-input"),
     );
   }
@@ -15527,8 +15737,8 @@ export function NativeBottomPill({
         role: "tab",
         tabIndex: effectiveTab === "approval" ? 0 : -1,
         "aria-selected": renderTab === "approval" ? "true" : "false",
-        "aria-label": `${approvalCount} needs approval`,
-        title: `${approvalCount} needs approval`,
+        "aria-label": pillCopy.approvalsAria(approvalCount),
+        title: pillCopy.approvalsAria(approvalCount),
         onClick: (event) => handleSelectTab("approval", event),
         children: [
           renderApprovalIcon(jsx, "ico"),
@@ -15548,8 +15758,8 @@ export function NativeBottomPill({
       "data-close": effectiveExpanded ? "1" : undefined,
       "data-t3-pill-toggle": "true",
       "aria-expanded": effectiveExpanded ? "true" : "false",
-      "aria-label": effectiveExpanded ? "Collapse" : "Expand",
-      title: effectiveExpanded ? "Collapse" : "Expand",
+      "aria-label": effectiveExpanded ? pillCopy.collapse : pillCopy.expand,
+      title: effectiveExpanded ? pillCopy.collapse : pillCopy.expand,
       onClick: handleToggleExpanded,
       children: renderDownChevIcon(jsx, "chev"),
     }, "pill-chevron")] : []),

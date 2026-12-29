@@ -1128,6 +1128,42 @@ function validResourceRequest(requested, min, max) {
     && (max === undefined || (Number.isSafeInteger(max) && requested <= max));
 }
 
+const READY_FOR_TEST_KINDS = new Set([
+  "ready_for_test",
+  "ready-for-test",
+  "sign_off",
+  "sign-off",
+  "signoff",
+  "test_sign_off",
+  "rft",
+]);
+
+/**
+ * Return true when a Momento question represents a Ready-for-Test / sign-off review item.
+ * Keeps RFT distinct from generic questions and security/resource approvals.
+ */
+export function isReadyForTestQuestion(question) {
+  if (!question || typeof question !== "object") return false;
+  const check = (val) => typeof val === "string" && READY_FOR_TEST_KINDS.has(val.trim().toLowerCase());
+  return (
+    check(question.kind)
+    || check(question.type)
+    || check(question.question_kind)
+    || check(question.host_context?.kind)
+    || check(question.host_context?.type)
+    || check(question.metadata?.kind)
+    || check(question.metadata?.type)
+  );
+}
+
+/**
+ * Return the real prompts array for a Ready-for-Test or regular Momento question.
+ * Momento's schema uses `question.prompts` directly (no synthetic `items`/`test_items` fallback).
+ */
+export function groupReadyForTestPrompts(question) {
+  return Array.isArray(question?.prompts) ? question.prompts.filter(Boolean) : [];
+}
+
 function validApprovalControl(control) {
   if (control?.type === "duration_select") return resolveDurationControlSpec(control) !== null;
   if (control?.type === "memory_slider") return resolveMemoryControlSpec(control) !== null;

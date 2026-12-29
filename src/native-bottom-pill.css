@@ -3937,6 +3937,198 @@
   }
 }
 
+/* ---- Option C: Minimalist Keyline cards, inline duration pills, grant scope & RFT (mo-tp7pn0) ---- */
+/* Uses ONLY the unmodified --ast-* palette/tokens declared above. */
+.t3-native-bottom-pill .mo-keyline-card {
+  border-left: 2px solid var(--ast-hair-strong);
+  min-width: 0;
+  overflow-x: clip;
+}
+.t3-native-bottom-pill .mo-keyline-card.acc-blue {
+  border-left-color: var(--ast-blue);
+}
+.t3-native-bottom-pill .mo-keyline-card.acc-amber {
+  border-left-color: var(--ast-amber);
+}
+.t3-native-bottom-pill .mo-keyline-card.acc-red {
+  border-left-color: var(--ast-red);
+}
+.t3-native-bottom-pill .mo-keyline-card.acc-violet {
+  border-left-color: var(--ast-blue);
+}
+.t3-native-bottom-pill .mo-keyline-card.acc-rft {
+  border-left-color: var(--ast-hair-strong);
+}
+
+.t3-native-bottom-pill .ast-qmeta[data-t3-pill-breadcrumb="true"] {
+  border-bottom: 1px solid var(--ast-hair);
+  min-width: 0;
+  overflow-x: clip;
+}
+
+.t3-native-bottom-pill .mo-keyline-card .ast-qopts:not(.is-grid) {
+  gap: 0;
+}
+.t3-native-bottom-pill .mo-keyline-card .ast-qopts:not(.is-grid) > .ast-qopt {
+  border: 0;
+  border-radius: 0;
+  border-bottom: 1px solid var(--ast-hair);
+  background: transparent;
+}
+.t3-native-bottom-pill .mo-keyline-card .ast-qopts:not(.is-grid) > .ast-qopt:last-child {
+  border-bottom: 0;
+}
+.t3-native-bottom-pill .mo-keyline-card .ast-qopts:not(.is-grid) > .ast-qopt:hover:not(:disabled) {
+  background: var(--ast-fill);
+}
+.t3-native-bottom-pill .mo-keyline-card .ast-qopts:not(.is-grid) > .ast-qopt.is-picked {
+  background: var(--ast-soft);
+}
+
+.t3-native-bottom-pill .mo-ap-controls.is-keyline {
+  gap: 0;
+}
+.t3-native-bottom-pill .mo-ap-control.is-keyline {
+  border: 0;
+  border-radius: 0;
+  border-bottom: 1px solid var(--ast-hair);
+  background: transparent;
+  padding: 8px 0;
+  min-width: 0;
+}
+.t3-native-bottom-pill .mo-ap-control.is-keyline:last-child {
+  border-bottom: 0;
+}
+
+.t3-native-bottom-pill .mo-ap-dur-inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+.t3-native-bottom-pill .mo-ap-dur-pills {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.t3-native-bottom-pill .mo-ap-dur-pill {
+  appearance: none;
+  border: 1px solid var(--ast-hair);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ast-sec);
+  font-family: var(--ast-mono);
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 1.2;
+  padding: 3px 8px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+.t3-native-bottom-pill .mo-ap-dur-pill:hover:not(:disabled) {
+  background: var(--ast-fill);
+  color: var(--ast-text);
+}
+.t3-native-bottom-pill .mo-ap-dur-pill.is-selected {
+  border-color: var(--ast-amber);
+  background: var(--ast-soft);
+  color: var(--ast-text);
+  font-weight: 600;
+}
+.t3-native-bottom-pill .mo-ap-dur-pill:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.t3-native-bottom-pill .mo-ap-dur-inline .mo-ap-duration-input {
+  flex: 0 1 92px;
+  min-width: 68px;
+  max-width: 110px;
+  padding: 3px 7px;
+  font-family: var(--ast-mono);
+  font-size: 11.5px;
+  border: 0;
+  border-bottom: 1px solid var(--ast-hair-strong);
+  border-radius: 0;
+  background: transparent;
+}
+
+.t3-native-bottom-pill .mo-ap-scope-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 4px 0 8px;
+  border-bottom: 1px solid var(--ast-hair);
+  min-width: 0;
+}
+.t3-native-bottom-pill .mo-ap-scope-tab {
+  appearance: none;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--ast-muted);
+  font-family: var(--ast-font);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  padding: 2px 0 4px;
+  cursor: pointer;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.t3-native-bottom-pill .mo-ap-scope-tab:hover:not(:disabled) {
+  color: var(--ast-text);
+}
+.t3-native-bottom-pill .mo-ap-scope-tab.is-selected {
+  color: var(--ast-text);
+  border-bottom-color: var(--ast-blue);
+}
+.t3-native-bottom-pill .mo-ap-scope-tab:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.t3-native-bottom-pill .mo-ap-scope-note {
+  padding-top: 6px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--ast-muted);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.t3-native-bottom-pill .mo-rft-icon {
+  color: var(--ast-sec);
+  flex: none;
+}
+.t3-native-bottom-pill .mo-rft-row-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  flex: 0 0 16px;
+}
+.t3-native-bottom-pill .mo-rft-header-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ast-sec);
+  min-width: 0;
+  flex-shrink: 1;
+  overflow-wrap: anywhere;
+}
+.t3-native-bottom-pill :is(.ast-qopt-label, .ast-qopt-desc, .ast-qtitle, .mo-ap-control-label, .mo-ap-scope-tab, .mo-rft-header-badge) {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 /* ---- Option A: Inbox Compact Projects Popover Button (mo-3k7nfw) ---- */
 .t3-native-bottom-pill .t3-np-inbox-filter-head {
   position: relative;
