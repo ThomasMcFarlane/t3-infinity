@@ -1,7 +1,7 @@
 import { File, Paths } from "expo-file-system";
 import { VideoView, useVideoPlayer } from "expo-video";
 import { useEffect, useState } from "react";
-import { Image } from "react-native";
+import { Image, Modal, Pressable, View, useWindowDimensions } from "react-native";
 import { AppText } from "../../components/ui/AppText";
 import { uuidv4 } from "../../lib/uuid";
 import { collectAuthorizedMediaEntries, type Question, type Media } from "./momento-api-client.mjs";
@@ -10,7 +10,83 @@ import { client } from "./useMomento";
 function Clip({ uri }: { uri: string }) {
   const player = useVideoPlayer(uri);
   return (
-    <VideoView player={player} nativeControls style={{ width: "100%", aspectRatio: 16 / 9 }} />
+    <View className="min-w-0 overflow-hidden rounded-xl border border-input-border/60 bg-subtle/40">
+      <VideoView player={player} nativeControls style={{ width: "100%", aspectRatio: 16 / 9 }} />
+    </View>
+  );
+}
+
+function ImageAttachment({ uri }: { uri: string }) {
+  const [ratio, setRatio] = useState<number>(16 / 9);
+  const [zoomed, setZoomed] = useState(false);
+  const { width, height } = useWindowDimensions();
+
+  useEffect(() => {
+    let active = true;
+    Image.getSize(
+      uri,
+      (w, h) => {
+        if (!active || !w || !h) return;
+        const natural = w / h;
+        if (Number.isFinite(natural) && natural > 0) {
+          setRatio(Math.max(0.56, Math.min(2.2, natural)));
+        }
+      },
+      () => {},
+    );
+    return () => {
+      active = false;
+    };
+  }, [uri]);
+
+  return (
+    <>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="Expand image preview"
+        onPress={() => setZoomed(true)}
+        className="min-w-0 overflow-hidden rounded-xl border border-input-border/60 bg-subtle/40 active:opacity-80"
+      >
+        <Image
+          resizeMode="contain"
+          source={{ uri }}
+          onLoad={(event) => {
+            const source = event.nativeEvent?.source;
+            if (source?.width && source?.height) {
+              const natural = source.width / source.height;
+              if (Number.isFinite(natural) && natural > 0) {
+                setRatio(Math.max(0.56, Math.min(2.2, natural)));
+              }
+            }
+          }}
+          style={{ width: "100%", aspectRatio: ratio, maxHeight: 340 }}
+        />
+      </Pressable>
+      {zoomed && (
+        <Modal
+          visible
+          transparent
+          animationType="fade"
+          onRequestClose={() => setZoomed(false)}
+        >
+          <View className="flex-1 items-center justify-center bg-black/90 p-4">
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Close full-screen image"
+              onPress={() => setZoomed(false)}
+              className="absolute right-4 top-12 z-10 rounded-full bg-black/70 px-3 py-1.5"
+            >
+              <AppText className="text-sm font-t3-bold text-white">Close</AppText>
+            </Pressable>
+            <Image
+              resizeMode="contain"
+              source={{ uri }}
+              style={{ width: width - 24, height: height - 120 }}
+            />
+          </View>
+        </Modal>
+      )}
+    </>
   );
 }
 
@@ -49,16 +125,24 @@ function Attachment({ url, kind }: Media) {
       if (file?.exists) file.delete();
     };
   }, [kind, url]);
-  if (!uri) return <AppText>{uri === null ? "Preview unavailable" : "Loading preview…"}</AppText>;
-  return kind === "video" ? (
-    <Clip uri={uri} />
-  ) : (
-    <Image resizeMode="contain" source={{ uri }} style={{ width: "100%", aspectRatio: 16 / 9 }} />
-  );
+  if (!uri) {
+    return (
+      <AppText className="text-xs text-foreground-muted">
+        {uri === null ? "Preview unavailable" : "Loading preview…"}
+      </AppText>
+    );
+  }
+  return kind === "video" ? <Clip uri={uri} /> : <ImageAttachment uri={uri} />;
 }
 
 export function QuestionMedia({ question, index }: { question: Question; index: number }) {
-  return collectAuthorizedMediaEntries(question, client.origin, { promptIndex: index }).map(
-    (entry) => <Attachment key={entry.kind + entry.url} {...entry} />,
+  const entries = collectAuthorizedMediaEntries(question, client.origin, { promptIndex: index });
+  if (!entries.length) return null;
+  return (
+    <View className="min-w-0 gap-2">
+      {entries.map((entry) => (
+        <Attachment key={entry.kind + entry.url} {...entry} />
+      ))}
+    </View>
   );
 }

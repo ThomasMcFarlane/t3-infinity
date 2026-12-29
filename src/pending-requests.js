@@ -357,6 +357,17 @@ function extractThreadMetadata(thread, projection = null) {
   };
 }
 
+const THREAD_METADATA_SHELL_CACHE = new WeakMap();
+
+function extractShellMetadataCached(thread) {
+  if (!thread || typeof thread !== "object") return extractThreadMetadata(thread);
+  const cached = THREAD_METADATA_SHELL_CACHE.get(thread);
+  if (cached) return cached;
+  const meta = extractThreadMetadata(thread);
+  THREAD_METADATA_SHELL_CACHE.set(thread, meta);
+  return meta;
+}
+
 const MAX_THREAD_METADATA_ENTRIES = 512;
 const MAX_REQUEST_HISTORY_ENTRIES = 512;
 
@@ -367,10 +378,13 @@ function getThreadMetadataMap() {
   return globalThis.__t3ThreadMetadata;
 }
 
-function publishThreadMetadata(key, next) {
+function publishThreadMetadata(key, next, { maxEntries = MAX_THREAD_METADATA_ENTRIES, skipIfAtCap = false } = {}) {
   if (!key || !next) return false;
   const store = getThreadMetadataMap();
   const prev = store.get(key) ?? null;
+  if (!prev && skipIfAtCap && store.size >= maxEntries) {
+    return false;
+  }
   const merged = {
     title: next.title ?? prev?.title ?? null,
     projectId: next.projectId ?? prev?.projectId ?? null,
@@ -396,7 +410,7 @@ function publishThreadMetadata(key, next) {
     store.delete(key);
   }
   store.set(key, merged);
-  while (store.size > MAX_THREAD_METADATA_ENTRIES) {
+  while (store.size > maxEntries) {
     const oldest = store.keys().next().value;
     if (oldest === undefined) break;
     store.delete(oldest);
@@ -422,6 +436,7 @@ function pruneThreadMetadataForConnected(shellByKey, connected) {
 }
 
 let threadMetadataEventScheduled = false;
+let threadMetadataVersion = 0;
 
 function scheduleMicrotask(fn) {
   if (typeof globalThis.queueMicrotask === "function") {
@@ -432,6 +447,7 @@ function scheduleMicrotask(fn) {
 }
 
 function notifyThreadMetadataChanged() {
+  threadMetadataVersion += 1;
   if (threadMetadataEventScheduled) return;
   threadMetadataEventScheduled = true;
   scheduleMicrotask(() => {
@@ -704,6 +720,7 @@ export function createTrialPendingAtom(
       if (matchCount === 1 && matchedKey) return matchedKey;
     }
     if (allowWorktreeSlugs) {
+      ensureWorktreeSlugIndex();
       const slugKeys = worktreeSlugMatches.get(trimmed.toLowerCase());
       if (slugKeys) {
         const filtered = [...slugKeys].filter(matchesEnv);
@@ -741,6 +758,54 @@ export function createTrialPendingAtom(
   // request versions and deadlines, scoped to this atom's lifetime.
   const requestHistory = new Map();
   let previous = [];
+  let cachedShellsRaw = null;
+  let cachedConnectedKey = null;
+  let cachedKnownKey = null;
+  let cachedShellSnapshot = null;
+  let cachedProjectsRaw = null;
+  let cachedProjectById = null;
+  let cachedProjectIndexState = null;
+  let cachedMetadataVersion = -1;
+  let worktreeSlugIndexDirty = true;
+  const projectionExtractionCache = new WeakMap();
+
+  const getExtractedProjection = (projection) => {
+    if (!projection || typeof projection !== "object") {
+      return extractProjectionApprovals(projection);
+    }
+    const hit = projectionExtractionCache.get(projection);
+    if (hit) return hit;
+    const extracted = extractProjectionApprovals(projection);
+    projectionExtractionCache.set(projection, extracted);
+    return extracted;
+  };
+
+  const ensureWorktreeSlugIndex = () => {
+    if (!worktreeSlugIndexDirty || !cachedShellSnapshot) return;
+    worktreeSlugMatches.clear();
+    for (const [key, thread] of cachedShellSnapshot.shellByKey) {
+      if (cachedShellSnapshot.archived.has(key)) continue;
+      const meta = extractShellMetadataCached(thread);
+      for (const slug of extractWorktreeTaskSlugs(thread, meta)) {
+        let set = worktreeSlugMatches.get(slug);
+        if (!set) {
+          set = new Set();
+          worktreeSlugMatches.set(slug, set);
+        }
+        set.add(key);
+      }
+    }
+    worktreeSlugIndexDirty = false;
+  };
+
+  const setKeySignature = (set) => {
+    if (set.size === 0) return "";
+    if (set.size === 1) {
+      for (const v of set) return String(v);
+    }
+    return [...set].sort().join("\0");
+  };
+
   const pendingAtom = makeAtom(get => {
     get(expiryAtom);
     const nowMs = Date.now();
@@ -760,80 +825,214 @@ export function createTrialPendingAtom(
     // Prior requests and mounted cards can request a detail subscription.
     // Only the latest connected, unarchived shells can supply a row.
     const watchKeys = new Set();
-    const watched = new Map();
     for (const request of previous) {
       if (request.kind === "widget_attention" || request.kind === "widget_approval") continue;
       watchKeys.add(request.threadKey);
     }
     for (const card of visibleCards) watchKeys.add(card.threadKey);
-    // Archived threads stay out of Pending: T3 cannot open them until they are unarchived.
-    const archived = new Set();
-    const shellByKey = new Map();
-    latestShellKeys.clear();
-    latestShellKeyByThreadId.clear();
-    nonArchivedLaunchShells = [];
-    worktreeSlugMatches.clear();
-    let metadataChanged = false;
-    for (const thread of get(shellsAtom)) {
-      shellByKey.set(keyFor({ environmentId: thread.environmentId, threadId: thread.id }), thread);
-    }
-    for (const [key, thread] of shellByKey) {
-      const ref = { environmentId: thread.environmentId, threadId: thread.id };
-      const isArchivedShell = (thread.archivedAt ?? thread.source?.archivedAt ?? null) !== null;
-      latestShellKeys.add(key);
-      if (thread.id && !isArchivedShell && (known.has(thread.environmentId) || connected.has(thread.environmentId))) {
-        const existing = latestShellKeyByThreadId.get(thread.id);
-        latestShellKeyByThreadId.set(thread.id, existing === undefined || existing === key ? key : null);
-      }
-      const meta = extractThreadMetadata(thread);
-      if (publishThreadMetadata(key, meta)) {
-        metadataChanged = true;
-      }
-      if (!isArchivedShell) {
-        const launchHex = extractLaunchHex(thread.id);
-        if (launchHex) {
-          nonArchivedLaunchShells.push({ hex: launchHex, key });
-        }
-        for (const slug of extractWorktreeTaskSlugs(thread, meta)) {
-          let set = worktreeSlugMatches.get(slug);
-          if (!set) {
-            set = new Set();
-            worktreeSlugMatches.set(slug, set);
-          }
-          set.add(key);
-        }
-      }
-      if (isArchivedShell) {
-        archived.add(key);
-        continue;
-      }
-      if (!connected.has(thread.environmentId)) continue;
+    const rawShells = get(shellsAtom);
+    const connectedSig = setKeySignature(connected);
+    const knownSig = setKeySignature(known);
+
+    if (
+      !cachedShellSnapshot
+      || rawShells !== cachedShellsRaw
+      || connectedSig !== cachedConnectedKey
+      || knownSig !== cachedKnownKey
+    ) {
+      const prevShells = cachedShellSnapshot?.rawShells ?? null;
+      const canReuseMetadataScan = Boolean(
+        prevShells
+        && Array.isArray(rawShells)
+        && Array.isArray(prevShells)
+        && connectedSig === cachedConnectedKey
+        && knownSig === cachedKnownKey,
+      );
+      let fastIncrementalApplied = false;
       if (
-        thread.source?.pendingRuntimeRequest
-        || thread.hasPendingApprovals
-        || thread.hasPendingUserInput
-        || watchKeys.has(key)
+        canReuseMetadataScan
+        && rawShells.length === prevShells.length
+        && !cachedShellSnapshot.hasDuplicateKeys
       ) {
-        watched.set(key, {
-          ref,
-          id: thread.id,
-          title: thread.title,
-          source: thread.source,
-          settledOverride: thread.settledOverride,
-          updatedAt: thread.updatedAt ?? thread.source?.updatedAt,
-        });
+        const changedIndices = [];
+        let structuralChange = false;
+        for (let i = 0; i < rawShells.length; i += 1) {
+          const nextThread = rawShells[i];
+          const prevThread = prevShells[i];
+          if (nextThread === prevThread) continue;
+          const nextArch = (nextThread.archivedAt ?? nextThread.source?.archivedAt ?? null) !== null;
+          const prevArch = (prevThread.archivedAt ?? prevThread.source?.archivedAt ?? null) !== null;
+          if (
+            nextThread.environmentId !== prevThread.environmentId
+            || nextThread.id !== prevThread.id
+            || nextArch !== prevArch
+          ) {
+            structuralChange = true;
+            break;
+          }
+          changedIndices.push(i);
+        }
+        if (!structuralChange) {
+          const { shellByKey, archived, flagWatched } = cachedShellSnapshot;
+          const overMetadataCap = shellByKey.size > MAX_THREAD_METADATA_ENTRIES;
+          const metadataStore = getThreadMetadataMap();
+          let metadataChanged = false;
+          for (let j = 0; j < changedIndices.length; j += 1) {
+            const thread = rawShells[changedIndices[j]];
+            const key = keyFor({ environmentId: thread.environmentId, threadId: thread.id });
+            shellByKey.set(key, thread);
+            const hasCapacity = metadataStore.size < MAX_THREAD_METADATA_ENTRIES;
+            const alreadyTracked = metadataStore.has(key);
+            if (!overMetadataCap || alreadyTracked || hasCapacity) {
+              const meta = extractShellMetadataCached(thread);
+              if (publishThreadMetadata(key, meta, { skipIfAtCap: overMetadataCap })) {
+                metadataChanged = true;
+              }
+            }
+            if (!archived.has(key) && connected.has(thread.environmentId)) {
+              if (
+                thread.source?.pendingRuntimeRequest
+                || thread.hasPendingApprovals
+                || thread.hasPendingUserInput
+              ) {
+                flagWatched.set(key, {
+                  ref: { environmentId: thread.environmentId, threadId: thread.id },
+                  id: thread.id,
+                  title: thread.title,
+                  source: thread.source,
+                  settledOverride: thread.settledOverride,
+                  updatedAt: thread.updatedAt ?? thread.source?.updatedAt,
+                });
+              } else {
+                flagWatched.delete(key);
+              }
+            }
+          }
+          if (metadataChanged) notifyThreadMetadataChanged();
+          worktreeSlugIndexDirty = true;
+          cachedShellsRaw = rawShells;
+          cachedShellSnapshot.rawShells = rawShells;
+          cachedProjectIndexState = null;
+          fastIncrementalApplied = true;
+        }
+      }
+
+      if (!fastIncrementalApplied) {
+        const changedShells = canReuseMetadataScan ? new Set() : null;
+        if (canReuseMetadataScan) {
+          const minLen = Math.min(rawShells.length, prevShells.length);
+          for (let i = 0; i < minLen; i += 1) {
+            if (rawShells[i] !== prevShells[i]) {
+              changedShells.add(rawShells[i]);
+            }
+          }
+          for (let i = minLen; i < rawShells.length; i += 1) {
+            changedShells.add(rawShells[i]);
+          }
+        }
+        // Archived threads stay out of Pending: T3 cannot open them until they are unarchived.
+        const archived = new Set();
+        const shellByKey = new Map();
+        const flagWatched = new Map();
+        latestShellKeys.clear();
+        latestShellKeyByThreadId.clear();
+        nonArchivedLaunchShells = [];
+        worktreeSlugIndexDirty = true;
+        let metadataChanged = false;
+        let hasDuplicateKeys = false;
+        for (const thread of rawShells) {
+          const k = keyFor({ environmentId: thread.environmentId, threadId: thread.id });
+          if (shellByKey.has(k)) hasDuplicateKeys = true;
+          shellByKey.set(k, thread);
+        }
+        // Prune removed threads on connected environments BEFORE syncing metadata so
+        // freed slots below MAX_THREAD_METADATA_ENTRIES can be populated cleanly.
+        if (pruneThreadMetadataForConnected(shellByKey, connected)) {
+          metadataChanged = true;
+        }
+        const overMetadataCap = shellByKey.size > MAX_THREAD_METADATA_ENTRIES;
+        const metadataStore = getThreadMetadataMap();
+        for (const [key, thread] of shellByKey) {
+          const isArchivedShell = (thread.archivedAt ?? thread.source?.archivedAt ?? null) !== null;
+          latestShellKeys.add(key);
+          if (thread.id && !isArchivedShell && (known.has(thread.environmentId) || connected.has(thread.environmentId))) {
+            const existing = latestShellKeyByThreadId.get(thread.id);
+            latestShellKeyByThreadId.set(thread.id, existing === undefined || existing === key ? key : null);
+          }
+          // Only publish metadata for shells that are new/changed, or when the store is
+          // still below its cap (avoids O(N) eviction thrashing + t3-thread-metadata event
+          // storms when shellByKey.size > MAX_THREAD_METADATA_ENTRIES).
+          const hasCapacity = metadataStore.size < MAX_THREAD_METADATA_ENTRIES;
+          const alreadyTracked = metadataStore.has(key);
+          const shouldSyncMetadata = !canReuseMetadataScan
+            ? (!overMetadataCap || alreadyTracked || hasCapacity)
+            : (
+              changedShells.has(thread)
+                ? (!overMetadataCap || alreadyTracked || hasCapacity)
+                : (!alreadyTracked && hasCapacity)
+            );
+          if (shouldSyncMetadata) {
+            const meta = extractShellMetadataCached(thread);
+            if (publishThreadMetadata(key, meta, { skipIfAtCap: overMetadataCap })) {
+              metadataChanged = true;
+            }
+          }
+          if (!isArchivedShell) {
+            const launchHex = extractLaunchHex(thread.id);
+            if (launchHex) {
+              nonArchivedLaunchShells.push({ hex: launchHex, key });
+            }
+          }
+          if (isArchivedShell) {
+            archived.add(key);
+            continue;
+          }
+          if (!connected.has(thread.environmentId)) continue;
+          if (
+            thread.source?.pendingRuntimeRequest
+            || thread.hasPendingApprovals
+            || thread.hasPendingUserInput
+          ) {
+            flagWatched.set(key, {
+              ref: { environmentId: thread.environmentId, threadId: thread.id },
+              id: thread.id,
+              title: thread.title,
+              source: thread.source,
+              settledOverride: thread.settledOverride,
+              updatedAt: thread.updatedAt ?? thread.source?.updatedAt,
+            });
+          }
+        }
+        if (metadataChanged) notifyThreadMetadataChanged();
+        cachedShellsRaw = rawShells;
+        cachedConnectedKey = connectedSig;
+        cachedKnownKey = knownSig;
+        cachedShellSnapshot = { rawShells, shellByKey, archived, flagWatched, hasDuplicateKeys };
+        cachedProjectIndexState = null;
       }
     }
-    if (pruneThreadMetadataForConnected(shellByKey, connected)) {
-      metadataChanged = true;
+
+    const { shellByKey, archived, flagWatched } = cachedShellSnapshot;
+    const watched = new Map(flagWatched);
+    for (const key of watchKeys) {
+      if (watched.has(key) || archived.has(key)) continue;
+      const thread = shellByKey.get(key);
+      if (!thread || !connected.has(thread.environmentId)) continue;
+      watched.set(key, {
+        ref: { environmentId: thread.environmentId, threadId: thread.id },
+        id: thread.id,
+        title: thread.title,
+        source: thread.source,
+        settledOverride: thread.settledOverride,
+        updatedAt: thread.updatedAt ?? thread.source?.updatedAt,
+      });
     }
-    if (metadataChanged) notifyThreadMetadataChanged();
     const cardsByThread = Map.groupBy(visibleCards, card => card.threadKey);
     const globalApprovalEntries = [];
     for (const [key, thread] of watched) {
       if (isShellSettled(thread)) continue;
       const projection = get(detailAtom(thread.ref))?.projection;
-      const extracted = extractProjectionApprovals(projection);
+      const extracted = getExtractedProjection(projection);
       const threadReqs = readThreadRequests(thread, projection, expired, requestHistory, extracted);
       if (!projection) {
         // Flags start a detail subscription. Only a concrete request or a
@@ -876,7 +1075,14 @@ export function createTrialPendingAtom(
     scheduleExpiry(nextExpiry);
     scheduleGlobalApprovalsPublish(globalApprovalEntries);
     const metadataMap = getThreadMetadataMap();
-    const projectById = buildProjectMap(projectsAtom ? get(projectsAtom) : null);
+    const rawProjects = projectsAtom ? get(projectsAtom) : null;
+    if (rawProjects !== cachedProjectsRaw || !cachedProjectById || threadMetadataVersion !== cachedMetadataVersion) {
+      cachedProjectsRaw = rawProjects;
+      cachedProjectById = buildProjectMap(rawProjects);
+      cachedMetadataVersion = threadMetadataVersion;
+      cachedProjectIndexState = null;
+    }
+    const projectById = cachedProjectById;
     const createProjectTargetIndex = () => ({
       byProjectId: new Map(),
       byOrgRepo: new Map(),
@@ -891,7 +1097,7 @@ export function createTrialPendingAtom(
           ?? null)
         : null;
       if (proj?.isScratch === true) return;
-      const tokens = collectShellProjectTokens(shell, projectById, metadataMap.get(key));
+      const tokens = collectShellProjectTokens(shell, projectById, metadataMap.get(key) ?? extractShellMetadataCached(shell));
       const orgRepoTokens = [];
       const bareTokens = [];
       for (const token of tokens) {
@@ -965,33 +1171,38 @@ export function createTrialPendingAtom(
       return null;
     };
 
-    const liveOrchestratorIndex = createProjectTargetIndex();
-    const settledOrchestratorIndex = createProjectTargetIndex();
-    const liveThreadIndex = createProjectTargetIndex();
-    const activeShellsNewestFirst = [];
-    for (const [k, shell] of shellByKey.entries()) {
-      const isArchived = archived.has(k) || (shell.source?.archivedAt ?? null) !== null;
-      const envKnownOrConnected = known.has(shell.environmentId) || connected.has(shell.environmentId);
-      if (isArchived || !envKnownOrConnected) continue;
-      activeShellsNewestFirst.push({
-        key: k,
-        shell,
-        settled: isShellSettled(shell),
-        ts: shellTimestamp(shell),
-      });
-    }
-    activeShellsNewestFirst.sort((a, b) => b.ts - a.ts || a.key.localeCompare(b.key));
-    for (const { key: k, shell, settled } of activeShellsNewestFirst) {
-      if (isShellOrchestrator(shell)) {
-        if (settled) {
-          registerShellInProjectIndex(settledOrchestratorIndex, shell, k);
-        } else {
-          registerShellInProjectIndex(liveOrchestratorIndex, shell, k);
-        }
-      } else if (!settled) {
-        registerShellInProjectIndex(liveThreadIndex, shell, k);
+    const getProjectIndexes = () => {
+      if (cachedProjectIndexState) return cachedProjectIndexState;
+      const liveOrchestratorIndex = createProjectTargetIndex();
+      const settledOrchestratorIndex = createProjectTargetIndex();
+      const liveThreadIndex = createProjectTargetIndex();
+      const activeShellsNewestFirst = [];
+      for (const [k, shell] of shellByKey.entries()) {
+        const isArchived = archived.has(k) || (shell.source?.archivedAt ?? null) !== null;
+        const envKnownOrConnected = known.has(shell.environmentId) || connected.has(shell.environmentId);
+        if (isArchived || !envKnownOrConnected) continue;
+        activeShellsNewestFirst.push({
+          key: k,
+          shell,
+          settled: isShellSettled(shell),
+          ts: shellTimestamp(shell),
+        });
       }
-    }
+      activeShellsNewestFirst.sort((a, b) => b.ts - a.ts || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+      for (const { key: k, shell, settled } of activeShellsNewestFirst) {
+        if (isShellOrchestrator(shell)) {
+          if (settled) {
+            registerShellInProjectIndex(settledOrchestratorIndex, shell, k);
+          } else {
+            registerShellInProjectIndex(liveOrchestratorIndex, shell, k);
+          }
+        } else if (!settled) {
+          registerShellInProjectIndex(liveThreadIndex, shell, k);
+        }
+      }
+      cachedProjectIndexState = { liveOrchestratorIndex, settledOrchestratorIndex, liveThreadIndex };
+      return cachedProjectIndexState;
+    };
 
     const findLiveLineageAncestor = (startShell) => {
       let cursor = startShell;
@@ -1024,7 +1235,7 @@ export function createTrialPendingAtom(
       const queryTokens = new Set();
       addProjectTokensFromString(projectString, queryTokens);
       if (queryTokens.size === 0) return false;
-      const shellTokens = collectShellProjectTokens(shell, projectById, metadataMap.get(shellKey));
+      const shellTokens = collectShellProjectTokens(shell, projectById, metadataMap.get(shellKey) ?? extractShellMetadataCached(shell));
       if (shellTokens.size === 0) return false;
       const queryOrgRepos = [];
       const queryBare = [];
@@ -1048,13 +1259,17 @@ export function createTrialPendingAtom(
       return queryBare.some((token) => shellBareSet.has(token));
     };
 
-    const findLiveProjectTarget = (projectString, fallbackProjectId = null, extraTokens = null, requiredEnvironmentId = null) =>
-      lookupProjectIndex(liveOrchestratorIndex, projectString, fallbackProjectId, extraTokens, requiredEnvironmentId);
+    const findLiveProjectTarget = (projectString, fallbackProjectId = null, extraTokens = null, requiredEnvironmentId = null) => {
+      const { liveOrchestratorIndex } = getProjectIndexes();
+      return lookupProjectIndex(liveOrchestratorIndex, projectString, fallbackProjectId, extraTokens, requiredEnvironmentId);
+    };
 
-    const findProjectAttentionTarget = (projectString, fallbackProjectId = null, extraTokens = null, requiredEnvironmentId = null) =>
-      lookupProjectIndex(liveOrchestratorIndex, projectString, fallbackProjectId, extraTokens, requiredEnvironmentId)
-      ?? lookupProjectIndex(settledOrchestratorIndex, projectString, fallbackProjectId, extraTokens, requiredEnvironmentId)
-      ?? lookupProjectIndex(liveThreadIndex, projectString, fallbackProjectId, extraTokens, requiredEnvironmentId);
+    const findProjectAttentionTarget = (projectString, fallbackProjectId = null, extraTokens = null, requiredEnvironmentId = null) => {
+      const { liveOrchestratorIndex, settledOrchestratorIndex, liveThreadIndex } = getProjectIndexes();
+      return lookupProjectIndex(liveOrchestratorIndex, projectString, fallbackProjectId, extraTokens, requiredEnvironmentId)
+        ?? lookupProjectIndex(settledOrchestratorIndex, projectString, fallbackProjectId, extraTokens, requiredEnvironmentId)
+        ?? lookupProjectIndex(liveThreadIndex, projectString, fallbackProjectId, extraTokens, requiredEnvironmentId);
+    };
 
     const routedProjectsByThreadKey = new Map();
     const recordRoutedProject = (threadKey, projectString) => {
@@ -1147,7 +1362,7 @@ export function createTrialPendingAtom(
           } else if (isDirectKnown) {
             // Route an open question from a settled or archived child to its live ancestor,
             // else keep non-archived settled thread visible in Pending while its environment is known.
-            const directTokens = collectShellProjectTokens(directShell, projectById, metadataMap.get(directKey));
+            const directTokens = collectShellProjectTokens(directShell, projectById, metadataMap.get(directKey) ?? extractShellMetadataCached(directShell));
             const rolledUp = findLiveLineageAncestor(directShell)
               ?? findLiveProjectTarget(
                 entry.project,

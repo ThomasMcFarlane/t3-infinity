@@ -49,7 +49,7 @@
      flexGrow: 0,
    }));
    // The usage panel stacks with the composer and any approval card, so it gets
-@@ -2214,40 +2205,35 @@
+@@ -2214,40 +2205,36 @@
                        environmentId={props.environmentId}
                        threadId={props.selectedThread.id}
                      />
@@ -80,6 +80,7 @@
 +                      <InfinityPill
 +                        key={selectedThreadKey}
 +                        threadId={props.selectedThread.id}
++                        threadTitle={props.selectedThread.title}
 +                        environmentId={props.environmentId}
 +                        workspacePath={props.projectWorkspaceRoot}
 +                        running={props.activityRun?.status === "running" || props.runlessWorkActive}

@@ -23,8 +23,9 @@ import {
   summarizeEnvironments,
   createDrawerStateController,
   createEnvironmentsDrawerComponents,
+  createRuntimeVersionsTelemetryAdapter,
 } from "../src/environments-drawer.mjs";
-import { normalizeRuntimeVersionsPayload } from "../src/runtime-versions.mjs";
+import { createRuntimeVersionsStore, normalizeRuntimeVersionsPayload } from "../src/runtime-versions.mjs";
 
 function makeMemoryStorage(initial = {}) {
   const map = new Map(Object.entries(initial));
@@ -244,6 +245,10 @@ describe("runtime-versions nodes telemetry wiring", () => {
     assert.deepEqual(lookupEnvironmentTelemetry(map, "env-2", "Remote Box", "https://t3.beta.example.com"), {
       cpuPercent: 90,
       memoryPercent: 82,
+      cpuUsedMillicores: 4500,
+      cpuLimitMillicores: 5000,
+      memoryUsedBytes: 82,
+      memoryLimitBytes: 100,
     });
     assert.equal(lookupEnvironmentTelemetry(map, "env-3", "Unknown", "https://gamma.example.com"), null);
   });
@@ -1123,6 +1128,7 @@ describe("createEnvironmentsDrawerComponents UI & overload relieve action", () =
       [STORAGE_KEY_OPEN]: "true",
     }));
     const cleanups = [];
+    const mkEl = (type, props, key) => ({ type, props: props || {}, key });
     const React = {
       useState: (init) => [typeof init === "function" ? init() : init, () => {}],
       useEffect: (fn) => {
@@ -1135,7 +1141,6 @@ describe("createEnvironmentsDrawerComponents UI & overload relieve action", () =
       useRef: () => ({ current: null }),
       useSyncExternalStore: (_sub, getSnap) => getSnap(),
     };
-    const mkEl = (type, props, key) => ({ type, props: props || {}, key });
 
     try {
       const { PersistentEnvironmentsPanel } = createEnvironmentsDrawerComponents({
@@ -1232,14 +1237,150 @@ describe("createEnvironmentsDrawerComponents UI & overload relieve action", () =
       const details = Details({ threadId: "3c0d9050-c729-42ca-909e-53dafd80dc7a" });
       assert.ok(details);
       const detText = collectText(details);
-      assert.match(detText, /agent-run-362132d52e/);
       assert.match(detText, /18%/);
+      assert.match(detText, /0\.001 \/ 4 vCPU/);
+      assert.doesNotMatch(detText, /\bResources\b/);
+      const detailsExpanded = Details({ threadId: "3c0d9050-c729-42ca-909e-53dafd80dc7a", defaultExpanded: true });
+      assert.match(collectText(detailsExpanded), /agent-run-362132d52e/);
     } finally {
       for (const fn of cleanups) fn();
       rtStore.stop();
       rtStore.setRemoteOrigins([]);
       globalThis.fetch = origFetch;
       globalThis.window = origWindow;
+    }
+  });
+
+  test("mo-kaj2gq: Environments drawer displays x / y CPU and RAM totals alongside percentages and retains last-known-good values with stale badge on error", async () => {
+    const GiB = 1024 * 1024 * 1024;
+    let shouldFail = false;
+    let pollCalls = 0;
+
+    const rtStore = createRuntimeVersionsStore({
+      win: { location: { protocol: "t3code:" } },
+      pollIntervalMs: 0,
+      fetchImpl: async (url) => {
+        pollCalls += 1;
+        if (shouldFail) throw new Error("upstream 502");
+        if (url === "/t3-infinity-runtime-versions.json") {
+          return Response.json({
+            nodes: {
+              hq0: {
+                cpuPercent: 24.5,
+                cpuUsedMillicores: 31_300,
+                cpuLimitMillicores: 128_000,
+                memoryPercent: 37.3,
+                memoryUsedBytes: Math.round(93.8 * GiB),
+                memoryLimitBytes: Math.round(251.5 * GiB),
+                t3Version: "0.1.19",
+                brokerVersion: "2.4.1",
+              },
+              hq1: {
+                cpuPercent: 50,
+                cpuCores: 64,
+                memoryPercent: 25,
+                ramTotalBytes: 128 * GiB,
+              },
+            },
+            threads: {},
+          });
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+    const adapter = createRuntimeVersionsTelemetryAdapter(rtStore);
+    const controller = createDrawerStateController(
+      makeMemoryStorage({ [STORAGE_KEY_OPEN]: "true" }),
+    );
+
+    const cleanups = [];
+    const mkEl = (type, props, key) => ({ type, props: props || {}, key });
+    const React = {
+      useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+      useEffect: (fn) => {
+        const res = fn();
+        if (typeof res === "function") cleanups.push(res);
+      },
+      useMemo: (fn) => fn(),
+      useCallback: (fn) => fn,
+      useId: () => "env-totals-id",
+      useRef: (v) => ({ current: v }),
+    };
+
+    const { PersistentEnvironmentsPanel } = createEnvironmentsDrawerComponents({
+      React,
+      jsx: mkEl,
+      jsxs: mkEl,
+      useEnvironments: () => ({
+        environments: [
+          {
+            environmentId: "env-hq0",
+            label: "hq0",
+            displayUrl: "t3.hq0.dynacom.dev",
+            entry: { enabled: true, target: { _tag: "BearerConnectionTarget", connectionId: "remote:hq0" } },
+            connection: { phase: "connected" },
+          },
+          {
+            environmentId: "env-hq1",
+            label: "hq1",
+            displayUrl: "t3.hq1.dynacom.dev",
+            entry: { enabled: true, target: { _tag: "BearerConnectionTarget", connectionId: "remote:hq1" } },
+            connection: { phase: "connected" },
+          },
+        ],
+      }),
+      usePrimaryEnvironmentId: () => "env-local",
+      controller,
+      telemetryStore: adapter,
+    });
+
+    const collectText = (n) => {
+      if (n === null || n === undefined || typeof n === "boolean") return "";
+      if (typeof n === "string" || typeof n === "number") return String(n);
+      if (Array.isArray(n)) return n.map(collectText).join(" ");
+      if (n.props && n.props.children !== undefined) return collectText(n.props.children);
+      return "";
+    };
+
+    try {
+      await adapter.refresh();
+      assert.equal(pollCalls, 1);
+
+      const tree = PersistentEnvironmentsPanel();
+      assert.equal(tree.props["data-t3i-env-telemetry-stale"], undefined);
+      assert.equal(findAll(tree, (n) => n.props["data-t3i-env-stale-badge"] === "true").length, 0);
+
+      const hq0Row = findAll(tree, (n) => n.props["data-t3i-env-row"] === "env-hq0")[0];
+      const hq0Text = collectText(hq0Row);
+      assert.match(hq0Text, /31\.3 \/ 128 cores/);
+      assert.match(hq0Text, /25%/);
+      assert.match(hq0Text, /93\.8 \/ 251\.5 GiB/);
+      assert.match(hq0Text, /37%/);
+
+      // Derived from cpuCores + cpuPercent and ramTotalBytes + memoryPercent
+      const hq1Row = findAll(tree, (n) => n.props["data-t3i-env-row"] === "env-hq1")[0];
+      const hq1Text = collectText(hq1Row);
+      assert.match(hq1Text, /32 \/ 64 cores/);
+      assert.match(hq1Text, /32 \/ 128 GiB/);
+
+      // Transient poll errors retain last-known-good metrics and show stale badge
+      shouldFail = true;
+      await adapter.refresh();
+      await adapter.refresh();
+      await adapter.refresh();
+
+      const staleTree = PersistentEnvironmentsPanel();
+      assert.equal(staleTree.props["data-t3i-env-telemetry-stale"], "true");
+      const staleBadges = findAll(staleTree, (n) => n.props["data-t3i-env-stale-badge"] === "true");
+      assert.equal(staleBadges.length, 1);
+      assert.match(staleBadges[0].props.title, /Showing last-known-good metrics/);
+
+      const staleHq0 = findAll(staleTree, (n) => n.props["data-t3i-env-row"] === "env-hq0")[0];
+      assert.match(collectText(staleHq0), /31\.3 \/ 128 cores/);
+      assert.match(collectText(staleHq0), /93\.8 \/ 251\.5 GiB/);
+    } finally {
+      for (const fn of cleanups) fn();
+      rtStore.stop();
     }
   });
 });
