@@ -174,6 +174,10 @@ export function InfinityPill(props: Props) {
     getPendingNotificationTarget,
     getPendingNotificationTarget,
   );
+  const [pinnedDeepLinkTarget, setPinnedDeepLinkTarget] = useState<{
+    readonly questionId: string;
+    readonly approvalId: string | null;
+  } | null>(null);
   const [seen, setSeen] = useState<Seen>(() => JSON.parse(Storage.getItemSync(seenKey) ?? "{}"));
   const { height, width } = useWindowDimensions();
   const insets = useSafeAreaInsets();
@@ -196,6 +200,7 @@ export function InfinityPill(props: Props) {
   useEffect(() => {
     setShowProjectPicker(false);
     setProjectSearchQuery("");
+    setPinnedDeepLinkTarget(null);
   }, [threadKey, props.scope]);
   useEffect(() => {
     setLatchedWorking((prev) => {
@@ -332,10 +337,30 @@ export function InfinityPill(props: Props) {
   const filteredCatalog = isInboxPill
     ? filterInboxProjectsByQuery(projectCatalog, projectSearchQuery)
     : [];
+  const matchesDeepLinkRow = (
+    row: Item,
+    target: { readonly questionId: string; readonly approvalId?: string | null } | null,
+  ): boolean => {
+    if (!target) return false;
+    if (row.id === `question:${target.questionId}`) return true;
+    if (target.approvalId) {
+      return (
+        row.id === `approval:${target.approvalId}` ||
+        row.id === `host:${target.approvalId}` ||
+        row.id === `question:${target.approvalId}`
+      );
+    }
+    return false;
+  };
   const displayRows = hasActiveProjectFilter
     ? rows.filter((row) => {
         if (row.tab !== "input" && row.tab !== "approval") return true;
-        if (pendingTarget && row.id === `question:${pendingTarget.questionId}`) return true;
+        if (
+          matchesDeepLinkRow(row, pendingTarget) ||
+          (drawer?.selected ? matchesDeepLinkRow(row, pinnedDeepLinkTarget) : false)
+        ) {
+          return true;
+        }
         return matchesSelectedProjects(row.project || null, activeSelectedProjects);
       })
     : rows;
@@ -469,8 +494,13 @@ export function InfinityPill(props: Props) {
         setShowProjectPicker(false);
         setProjectSearchQuery("");
         if (matched) {
+          setPinnedDeepLinkTarget({
+            questionId: consumed.questionId,
+            approvalId: consumed.approvalId ?? null,
+          });
           setDrawer({ tab: matched.tab, selected: matched.id });
         } else {
+          setPinnedDeepLinkTarget(null);
           setDrawer({ tab: "approval", selected: undefined });
         }
       };
@@ -529,6 +559,7 @@ export function InfinityPill(props: Props) {
     setShowReason(false);
     setShowProjectPicker(false);
     setProjectSearchQuery("");
+    setPinnedDeepLinkTarget(null);
     Keyboard.dismiss();
     if (!activeDrawer) {
       clearClosing();
@@ -565,6 +596,7 @@ export function InfinityPill(props: Props) {
     }
     if (!activeDrawer.selected) return close();
     Keyboard.dismiss();
+    setPinnedDeepLinkTarget(null);
     setDrawer({ tab: activeDrawer.tab });
   };
   function withAnchor(openOverlay: () => void) {
@@ -586,6 +618,7 @@ export function InfinityPill(props: Props) {
     setShowReason(false);
     if (!next) return close();
     clearClosing();
+    setPinnedDeepLinkTarget(null);
     if (activeDrawer) Keyboard.dismiss();
     withAnchor(() => setDrawer(next));
   }
@@ -597,6 +630,7 @@ export function InfinityPill(props: Props) {
     const latest = { ...JSON.parse(Storage.getItemSync(seenKey) ?? "{}"), [row.id]: row.revision };
     Storage.setItemSync(seenKey, JSON.stringify(latest));
     setSeen(latest);
+    setPinnedDeepLinkTarget(null);
     setDrawer({ tab: row.tab, selected: row.id });
   };
   const task = selected?.task;
@@ -820,6 +854,7 @@ export function InfinityPill(props: Props) {
                         question={selected.question}
                         onResolved={() => {
                           resolve(selected.question!.id);
+                          setPinnedDeepLinkTarget(null);
                           setDrawer((prev) =>
                             prev?.selected === selected.id ? { tab: prev.tab } : prev,
                           );
@@ -830,6 +865,7 @@ export function InfinityPill(props: Props) {
                       <Choice
                         label={pillCopy.openThread}
                         onPress={() => {
+                          setPinnedDeepLinkTarget(null);
                           setDrawer(null);
                           props.onOpenThread({ environmentId: ref.env!, threadId: ref.bare });
                         }}

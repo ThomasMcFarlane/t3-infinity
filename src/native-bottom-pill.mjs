@@ -11728,6 +11728,7 @@ export function NativeBottomPill({
           pendingOpenTargetRef.current = {
             kind: "approval",
             id: targetId,
+            approvalId: altApprovalId,
             entryKey: resolvedKey,
             chatKey: payload.chatKey ?? chatKey ?? null,
           };
@@ -11759,6 +11760,7 @@ export function NativeBottomPill({
           pendingOpenTargetRef.current = {
             kind: "question",
             id: targetId,
+            approvalId: altApprovalId,
             entryKey: null,
             chatKey: payload.chatKey ?? chatKey ?? null,
           };
@@ -11778,21 +11780,22 @@ export function NativeBottomPill({
       setExpanded(true);
     }
     return true;
-  }, [chatKey, enrichedHostApprovals, momentoApprovals, regularQuestions, questionsLoaded, disableLiveUpdates]);
+  }, [isInboxPill, chatKey, enrichedHostApprovals, momentoApprovals, regularQuestions, questionsLoaded, disableLiveUpdates]);
 
   // Reconcile a deferred direct-open target once pill data finishes loading.
   useEffect(() => {
     const pending = pendingOpenTargetRef.current;
     if (!pending) return;
-    if (pending.chatKey && chatKey && pending.chatKey !== chatKey) {
+    if (!isInboxPill && pending.chatKey && chatKey && pending.chatKey !== chatKey) {
       pendingOpenTargetRef.current = null;
       return;
     }
+    const altApprovalId = pending.approvalId ?? null;
     const matchedHost = pending.id
-      ? enrichedHostApprovals.find((item) => item?.requestId === pending.id)
+      ? enrichedHostApprovals.find((item) => item?.requestId === pending.id || (altApprovalId && item?.requestId === altApprovalId))
       : (pending.entryKey ? enrichedHostApprovals.find((item) => `host:${item?.requestId}` === pending.entryKey) : null);
     const matchedMomento = pending.id
-      ? momentoApprovals.find((q) => q?.id === pending.id)
+      ? momentoApprovals.find((q) => q?.id === pending.id || (altApprovalId && (q?.id === altApprovalId || q?.approval?.approval_id === altApprovalId || q?.approval?.id === altApprovalId)))
       : (pending.entryKey ? momentoApprovals.find((q) => `momento:${q?.id}` === pending.entryKey) : null);
     const matchedQuestion = pending.id
       ? regularQuestions.find((q) => q?.id === pending.id)

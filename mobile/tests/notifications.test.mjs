@@ -1360,9 +1360,21 @@ test("mo-064j5y: useNotifications waits for prefs and threads on cold launch and
   );
   assert.match(useNotifSrc, /flushQueuedNotificationTap/);
   assert.match(useNotifSrc, /areThreadsReadyForTapResolution/);
+  assert.match(useNotifSrc, /areAllEnabledEnvironmentsLive/);
   assert.match(useNotifSrc, /upsertMomentoQuestion/);
   assert.match(useNotifSrc, /refreshMomento/);
   assert.match(useNotifSrc, /consumeInitialBgNotificationTap/);
+  assert.match(useNotifSrc, /drainInitialBgNotificationTap/);
+  assert.match(useNotifSrc, /shouldSkipDuplicateBgTap/);
   assert.match(useNotifSrc, /subscribeBgNotificationTap/);
   assert.match(useNotifSrc, /setInfinityNotificationNavigator/);
+
+  const moduleSrc = readFileSync(
+    new URL(
+      "../overlay/apps/mobile/modules/t3-bg-notifications/android/src/main/java/expo/modules/t3bgnotifications/T3BgNotificationsModule.kt",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  assert.match(moduleSrc, /OnActivityEntersForeground[\s\S]*emitEvent = true[\s\S]*storeIfUnconsumed = true/);
 });

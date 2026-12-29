@@ -45,18 +45,23 @@ class T3BgNotificationsModule : Module() {
     return "${intent.action}|$canonical|$extra"
   }
 
-  private fun captureIntent(intent: Intent?, emitEvent: Boolean) {
+  private fun captureIntent(
+    intent: Intent?,
+    emitEvent: Boolean,
+    storeIfUnconsumed: Boolean = !emitEvent,
+  ) {
     val payload = extractTapPayload(intent) ?: return
     val dedupKey = intent?.let { intentDedupKey(it, payload) }
     if (dedupKey != null && dedupKey == lastHandledIntentIdentity && !emitEvent) {
       return
     }
     lastHandledIntentIdentity = dedupKey
-    if (emitEvent) {
-      sendEvent("onNotificationTap", payload)
-    } else {
+    if (storeIfUnconsumed) {
       initialTapPayload = payload
       initialTapConsumed = false
+    }
+    if (emitEvent) {
+      sendEvent("onNotificationTap", payload)
     }
     // Clear the flag on the consumed intent so configuration changes do not replay it.
     intent?.removeExtra(T3BgNotificationHelper.EXTRA_FROM_BG_NOTIFICATION)
@@ -75,7 +80,13 @@ class T3BgNotificationsModule : Module() {
     }
 
     OnActivityEntersForeground {
-      captureIntent(appContext.currentActivity?.intent, emitEvent = false)
+      // Activity recreation while the process stays alive does not re-run OnCreate;
+      // both store (for late-attaching JS) and emit (for already-mounted JS).
+      captureIntent(
+        appContext.currentActivity?.intent,
+        emitEvent = true,
+        storeIfUnconsumed = true,
+      )
     }
 
     OnNewIntent { intent ->

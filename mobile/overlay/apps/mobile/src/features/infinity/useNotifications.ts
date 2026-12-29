@@ -126,14 +126,85 @@ export function findInboxThread(
 }
 
 const TAP_RESOLUTION_WAIT_TIMEOUT_MS = 5_000;
+const BG_TAP_DEDUP_WINDOW_MS = 2_000;
 
 let latestNavigationHandler: ((href: string) => void) | null = null;
+let lastBgTapDedup: { readonly key: string; readonly at: number } | null = null;
 let queuedTap: {
   readonly payload: NonNullable<ReturnType<typeof parseNotificationTapPayload>>;
   readonly handledResponseIds?: Set<string>;
   readonly now?: number;
   readonly timer: ReturnType<typeof setTimeout> | null;
 } | null = null;
+
+function buildBgTapDedupKey(raw: unknown): string | null {
+  const parsed = parseNotificationTapPayload(raw);
+  if (!parsed) return null;
+  const rawRecord = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+  const canonicalId =
+    rawRecord && typeof rawRecord.canonicalId === "string" ? rawRecord.canonicalId.trim() : "";
+  return [
+    parsed.responseId ?? "",
+    canonicalId,
+    parsed.questionId ?? "",
+    parsed.approvalId ?? "",
+    parsed.tab,
+    parsed.itemKind,
+    parsed.sourceThreadId ?? "",
+    parsed.environmentId ?? "",
+    parsed.deepLink ?? "",
+  ].join("|");
+}
+
+function shouldSkipDuplicateBgTap(raw: unknown, now = Date.now()): boolean {
+  const key = buildBgTapDedupKey(raw);
+  if (!key) return false;
+  if (
+    lastBgTapDedup &&
+    lastBgTapDedup.key === key &&
+    now - lastBgTapDedup.at >= 0 &&
+    now - lastBgTapDedup.at < BG_TAP_DEDUP_WINDOW_MS
+  ) {
+    return true;
+  }
+  lastBgTapDedup = { key, at: now };
+  return false;
+}
+
+function dispatchBgNotificationTap(payload: Record<string, string>): void {
+  if (shouldSkipDuplicateBgTap(payload)) return;
+  if (latestNavigationHandler) {
+    handleInfinityNotificationResponse(payload, latestNavigationHandler);
+    return;
+  }
+  const parsed = parseNotificationTapPayload(payload);
+  const targetKey = parsed?.questionId ?? parsed?.approvalId;
+  if (parsed && targetKey) {
+    const now = Date.now();
+    pendingDeepLinkStore.set({
+      questionId: targetKey,
+      approvalId: parsed.approvalId ?? null,
+      tab: parsed.tab,
+      itemKind: parsed.itemKind,
+      sourceThreadId: parsed.sourceThreadId ?? null,
+      environmentId: parsed.environmentId ?? null,
+      targetDeepLink: parsed.deepLink ?? null,
+      createdAt: now,
+      expiresAt: now + 30_000,
+    });
+    queuedTap = { payload: parsed, timer: null };
+    if (parsed.questionId) {
+      hydrateMissingQuestion(parsed.questionId);
+    }
+  }
+}
+
+function drainInitialBgNotificationTap(): void {
+  const initialBgTap = consumeInitialBgNotificationTap();
+  if (initialBgTap) {
+    dispatchBgNotificationTap(initialBgTap);
+  }
+}
 
 function clearQueuedTap(): void {
   if (queuedTap?.timer) {
@@ -203,13 +274,28 @@ function finalizeNotificationTap(
   return true;
 }
 
+function areAllEnabledEnvironmentsLive(
+  threads: ReadonlyArray<{ readonly environmentId?: string | null }>,
+): boolean {
+  const catalog = appAtomRegistry.get(environmentCatalog.catalogValueAtom);
+  if (!catalog.isReady) return false;
+  const activeIds = enabledEnvironmentIds(catalog);
+  if (activeIds.length === 0) return true;
+  const statuses = collectEnvironmentStatuses(threads);
+  return activeIds.every((envId) => statuses.get(envId) === "live");
+}
+
 function areThreadsReadyForTapResolution(destination: "inbox" | "thread"): boolean {
   const threads = appAtomRegistry.get(searchThreadShellsAtom);
   if (!Array.isArray(threads)) return false;
   if (destination === "inbox") {
-    return threads.length > 0 && findInboxThread(threads) !== null;
+    if (findInboxThread(threads) !== null) return true;
+    // Threads have finished loading across all enabled environments and no Inbox thread exists:
+    // fall back immediately instead of waiting for the cold-launch timeout.
+    return areAllEnabledEnvironmentsLive(threads);
   }
-  return threads.length > 0;
+  if (threads.length > 0) return true;
+  return areAllEnabledEnvironmentsLive(threads);
 }
 
 export function flushQueuedNotificationTap(force = false): boolean {
@@ -305,10 +391,7 @@ export function handleInfinityNotificationResponse(
 export function setInfinityNotificationNavigator(navigate: ((href: string) => void) | null): void {
   latestNavigationHandler = navigate;
   if (navigate) {
-    const initialBgTap = consumeInitialBgNotificationTap();
-    if (initialBgTap) {
-      handleInfinityNotificationResponse(initialBgTap, navigate);
-    }
+    drainInitialBgNotificationTap();
     flushQueuedNotificationTap(false);
   }
 }
@@ -731,7 +814,10 @@ export function startInfinityNotifications(): () => void {
       if (!envStatusUnsubs.has(envId)) {
         const unsub = appAtomRegistry.subscribe(
           environmentShell.statusAtom(envId as EnvironmentId),
-          handleThreadShellsSnapshot,
+          () => {
+            flushQueuedNotificationTap(false);
+            handleThreadShellsSnapshot();
+          },
         );
         envStatusUnsubs.set(envId, unsub);
       }
@@ -785,33 +871,12 @@ export function startInfinityNotifications(): () => void {
     },
   );
   const unsubscribeBgTap = subscribeBgNotificationTap((payload) => {
-    if (latestNavigationHandler) {
-      handleInfinityNotificationResponse(payload, latestNavigationHandler);
-    } else {
-      const parsed = parseNotificationTapPayload(payload);
-      const targetKey = parsed?.questionId ?? parsed?.approvalId;
-      if (parsed && targetKey) {
-        const now = Date.now();
-        pendingDeepLinkStore.set({
-          questionId: targetKey,
-          approvalId: parsed.approvalId ?? null,
-          tab: parsed.tab,
-          itemKind: parsed.itemKind,
-          sourceThreadId: parsed.sourceThreadId ?? null,
-          environmentId: parsed.environmentId ?? null,
-          targetDeepLink: parsed.deepLink ?? null,
-          createdAt: now,
-          expiresAt: now + 30_000,
-        });
-        queuedTap = { payload: parsed, timer: null };
-        if (parsed.questionId) {
-          hydrateMissingQuestion(parsed.questionId);
-        }
-      }
-    }
+    dispatchBgNotificationTap(payload);
   });
+  drainInitialBgNotificationTap();
   const appStateSub = AppState.addEventListener("change", (state) => {
     if (state === "active") {
+      drainInitialBgNotificationTap();
       stopBgNotifications();
       clearBgNotificationsAuthPaused();
       syncSeenIdsFromNative(engine);
