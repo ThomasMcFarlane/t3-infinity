@@ -93,6 +93,7 @@ export interface WatchedIssue {
 }
 export const WATCHED_ISSUES_DEFAULT_LIMIT: number;
 export const MAX_WATCHED_ISSUES_CACHE_ENTRIES: number;
+export function isWatchedIssueIgnoredEvent(evt: unknown, eventName?: string | null): boolean;
 export function isWatchedIssueRefreshEvent(evt: unknown, eventName?: string | null): boolean;
 export function isWatchedIssueCompleted(item: WatchedIssue | { status?: string } | null | undefined): boolean;
 export function partitionWatchedIssues(items: WatchedIssue[]): { active: WatchedIssue[]; completed: WatchedIssue[] };
