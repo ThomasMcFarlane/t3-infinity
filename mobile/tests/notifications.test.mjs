@@ -1345,8 +1345,10 @@ test("mo-064j5y: native background notification helper and module route taps via
     ),
     "utf8",
   );
-  assert.match(moduleSrc, /OnActivityCreate/);
+  assert.match(moduleSrc, /OnCreate/);
+  assert.match(moduleSrc, /OnActivityEntersForeground/);
   assert.match(moduleSrc, /OnNewIntent/);
+  assert.doesNotMatch(moduleSrc, /OnActivityCreate/);
   assert.match(moduleSrc, /consumeInitialNotificationTap/);
   assert.match(moduleSrc, /onNotificationTap/);
 });

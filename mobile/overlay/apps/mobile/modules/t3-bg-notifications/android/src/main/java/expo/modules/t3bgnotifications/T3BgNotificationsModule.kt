@@ -70,8 +70,12 @@ class T3BgNotificationsModule : Module() {
 
     Events("onNotificationTap")
 
-    OnActivityCreate { activity, _ ->
-      captureIntent(activity.intent, emitEvent = false)
+    OnCreate {
+      captureIntent(appContext.currentActivity?.intent, emitEvent = false)
+    }
+
+    OnActivityEntersForeground {
+      captureIntent(appContext.currentActivity?.intent, emitEvent = false)
     }
 
     OnNewIntent { intent ->
