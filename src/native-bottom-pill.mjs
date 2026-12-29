@@ -9591,7 +9591,7 @@ export function NativeBottomPill({
         }
       }
     };
-  }, [client, projectKey, feedState.project, scopedQuestionsAll, activeTasks, waitingTasks, resolveRawProjectIconUrl, isMomentoApiIconUrl]);
+  }, [client, projectKey, feedState.project, scopedQuestionsAll, activeTasks, waitingTasks, enrichedHostApprovals, resolveRawProjectIconUrl, isMomentoApiIconUrl]);
 
   // Clear expandedInputId when the selected question resolves (never during initial load
   // while a pending direct-open target is waiting for pill data).

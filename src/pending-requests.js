@@ -436,6 +436,7 @@ function pruneThreadMetadataForConnected(shellByKey, connected) {
 }
 
 let threadMetadataEventScheduled = false;
+let threadMetadataVersion = 0;
 
 function scheduleMicrotask(fn) {
   if (typeof globalThis.queueMicrotask === "function") {
@@ -446,6 +447,7 @@ function scheduleMicrotask(fn) {
 }
 
 function notifyThreadMetadataChanged() {
+  threadMetadataVersion += 1;
   if (threadMetadataEventScheduled) return;
   threadMetadataEventScheduled = true;
   scheduleMicrotask(() => {
@@ -763,6 +765,7 @@ export function createTrialPendingAtom(
   let cachedProjectsRaw = null;
   let cachedProjectById = null;
   let cachedProjectIndexState = null;
+  let cachedMetadataVersion = -1;
   let worktreeSlugIndexDirty = true;
   const projectionExtractionCache = new WeakMap();
 
@@ -1073,9 +1076,10 @@ export function createTrialPendingAtom(
     scheduleGlobalApprovalsPublish(globalApprovalEntries);
     const metadataMap = getThreadMetadataMap();
     const rawProjects = projectsAtom ? get(projectsAtom) : null;
-    if (rawProjects !== cachedProjectsRaw || !cachedProjectById) {
+    if (rawProjects !== cachedProjectsRaw || !cachedProjectById || threadMetadataVersion !== cachedMetadataVersion) {
       cachedProjectsRaw = rawProjects;
       cachedProjectById = buildProjectMap(rawProjects);
+      cachedMetadataVersion = threadMetadataVersion;
       cachedProjectIndexState = null;
     }
     const projectById = cachedProjectById;

@@ -456,28 +456,96 @@ function getFaviconSubscriptionCoordinator(atomRegistry) {
   const queuedKeys = new Set();
   const refCounts = new Map();
   const panes = new Set();
+  const retryItems = new Map();
+  let retryTimer = null;
+  let retryTimerDueAt = Infinity;
 
-  const markSettled = (key, expiresAtMs) => {
+  const markSettled = (key, expiresAtMs, attempts = 0) => {
     if (settledKeys.has(key)) settledKeys.delete(key);
-    settledKeys.set(key, expiresAtMs);
+    settledKeys.set(key, { expiresAt: expiresAtMs, attempts });
     while (settledKeys.size > MAX_SETTLED_FAVICON_KEYS) {
       const oldestKey = settledKeys.keys().next().value;
       if (oldestKey === undefined || oldestKey === key) break;
       settledKeys.delete(oldestKey);
+      retryItems.delete(oldestKey);
     }
   };
 
   const isSettled = (key, nowMs) => {
-    const expiresAt = settledKeys.get(key);
-    if (expiresAt === undefined) return false;
-    if (expiresAt === Infinity || expiresAt > nowMs) return true;
+    const record = settledKeys.get(key);
+    if (!record) return false;
+    if (record.expiresAt === Infinity || record.expiresAt > nowMs) return true;
     settledKeys.delete(key);
     return false;
   };
 
+  const clearRetryTimer = () => {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    retryTimerDueAt = Infinity;
+  };
+
+  const scheduleRetryTimer = () => {
+    let earliest = Infinity;
+    for (const [key] of retryItems) {
+      if ((refCounts.get(key) ?? 0) <= 0) {
+        retryItems.delete(key);
+        continue;
+      }
+      const record = settledKeys.get(key);
+      if (!record || record.expiresAt === Infinity) {
+        retryItems.delete(key);
+        continue;
+      }
+      if (record.expiresAt < earliest) {
+        earliest = record.expiresAt;
+      }
+    }
+    if (!Number.isFinite(earliest)) {
+      clearRetryTimer();
+      return;
+    }
+    if (retryTimer !== null && retryTimerDueAt <= earliest) {
+      return;
+    }
+    clearRetryTimer();
+    retryTimerDueAt = earliest;
+    const delayMs = Math.max(10, earliest - Date.now());
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      retryTimerDueAt = Infinity;
+      const nowMs = Date.now();
+      for (const [key, item] of [...retryItems.entries()]) {
+        if ((refCounts.get(key) ?? 0) <= 0) {
+          retryItems.delete(key);
+          continue;
+        }
+        const record = settledKeys.get(key);
+        if (!record || record.expiresAt === Infinity) {
+          retryItems.delete(key);
+          continue;
+        }
+        if (record.expiresAt <= nowMs) {
+          retryItems.delete(key);
+          settledKeys.delete(key);
+          if (!activeSubs.has(key) && !queuedKeys.has(key)) {
+            queuedKeys.add(key);
+            pendingQueue.push(item);
+          }
+        }
+      }
+      pumpQueue();
+      scheduleRetryTimer();
+    }, delayMs);
+    if (typeof retryTimer?.unref === "function") retryTimer.unref();
+  };
+
   const notifyUrl = (key, safeUrl) => {
+    retryItems.delete(key);
     setBoundedFaviconEntry(resolvedUrls, key, safeUrl);
-    markSettled(key, Infinity);
+    markSettled(key, Infinity, 0);
     for (const pane of panes) {
       if (pane.activeKeys.has(key)) {
         pane.onUrl(key, safeUrl);
@@ -508,8 +576,9 @@ function getFaviconSubscriptionCoordinator(atomRegistry) {
       const nowMs = Date.now();
       if (isSettled(item.key, nowMs) || activeSubs.has(item.key)) continue;
       // Re-check persistent faviconCache in case hydrate() completed while queued.
-      if (peekCachedFaviconUrl(item.proj, item.faviconCache, item.hostOrigin)) {
-        markSettled(item.key, Infinity);
+      const cachedUrl = peekCachedFaviconUrl(item.proj, item.faviconCache, item.hostOrigin);
+      if (cachedUrl) {
+        notifyUrl(item.key, cachedUrl);
         continue;
       }
       try {
@@ -519,6 +588,13 @@ function getFaviconSubscriptionCoordinator(atomRegistry) {
           faviconPath: item.proj.faviconPath ?? null,
         });
         if (!atom) continue;
+        if (typeof atomRegistry.get === "function") {
+          const syncUrl = extractSafeFaviconUrl(atomRegistry.get(atom), item.hostOrigin);
+          if (syncUrl) {
+            notifyUrl(item.key, syncUrl);
+            continue;
+          }
+        }
         let settledSync = false;
         let entry = null;
         const handleValue = (nextValue) => {
@@ -550,7 +626,18 @@ function getFaviconSubscriptionCoordinator(atomRegistry) {
         entry = { unsub, timer: null };
         const timer = setTimeout(() => {
           if (activeSubs.get(item.key) !== entry) return;
-          markSettled(item.key, Date.now() + FAVICON_NEGATIVE_TTL_MS);
+          const nextAttempts = (item.attempts ?? 0) + 1;
+          const baseBackoffMs = settleMs >= FAVICON_SUBSCRIPTION_SETTLE_TIMEOUT_MS
+            ? 30_000
+            : settleMs * 10;
+          const backoffFactor = Math.min(1 << Math.min(nextAttempts - 1, 5), 32);
+          const backoffMs = Math.min(FAVICON_NEGATIVE_TTL_MS, baseBackoffMs * backoffFactor);
+          const retryItem = { ...item, attempts: nextAttempts };
+          markSettled(item.key, Date.now() + backoffMs, nextAttempts);
+          if ((refCounts.get(item.key) ?? 0) > 0) {
+            retryItems.set(item.key, retryItem);
+            scheduleRetryTimer();
+          }
           teardownSub(item.key);
           pumpQueue();
         }, settleMs);
@@ -574,8 +661,9 @@ function getFaviconSubscriptionCoordinator(atomRegistry) {
       for (const proj of targets) {
         const key = projectFaviconCacheKey(proj);
         if (!key) continue;
-        if (peekCachedFaviconUrl(proj, faviconCache, hostOrigin)) {
-          markSettled(key, Infinity);
+        const cachedUrl = peekCachedFaviconUrl(proj, faviconCache, hostOrigin);
+        if (cachedUrl) {
+          notifyUrl(key, cachedUrl);
           continue;
         }
         const existingResolved = resolvedUrls.get(key);
@@ -583,35 +671,57 @@ function getFaviconSubscriptionCoordinator(atomRegistry) {
           onUrl(key, existingResolved);
           continue;
         }
-        if (isSettled(key, nowMs) || activeSubs.has(key) || queuedKeys.has(key)) {
+        if (activeSubs.has(key) || queuedKeys.has(key)) {
           continue;
         }
-        try {
-          const atom = faviconAtomFamily({
-            environmentId: proj.environmentId,
-            cwd: proj.workspaceRoot,
-            faviconPath: proj.faviconPath ?? null,
-          });
-          if (!atom) continue;
-          if (typeof atomRegistry.get === "function") {
-            const syncUrl = extractSafeFaviconUrl(atomRegistry.get(atom), hostOrigin);
-            if (syncUrl) {
-              notifyUrl(key, syncUrl);
-              continue;
+        const settledRecord = settledKeys.get(key);
+        if (settledRecord) {
+          if (settledRecord.expiresAt === Infinity) {
+            // Previously resolved URL was evicted from resolvedUrls due to byte/entry cap.
+            // Check atomRegistry.get synchronously so a newly mounted pane still gets the
+            // icon without re-subscribing or thrashing the bounded LRU cache.
+            if (typeof atomRegistry.get === "function") {
+              try {
+                const atom = faviconAtomFamily({
+                  environmentId: proj.environmentId,
+                  cwd: proj.workspaceRoot,
+                  faviconPath: proj.faviconPath ?? null,
+                });
+                const syncUrl = atom ? extractSafeFaviconUrl(atomRegistry.get(atom), hostOrigin) : null;
+                if (syncUrl) {
+                  onUrl(key, syncUrl);
+                }
+              } catch {
+                // Ignore individual favicon atom errors.
+              }
             }
+            continue;
+          } else if (settledRecord.expiresAt > nowMs) {
+            retryItems.set(key, {
+              key,
+              proj,
+              faviconCache,
+              faviconAtomFamily,
+              hostOrigin,
+              settleTimeoutMs,
+              attempts: settledRecord.attempts ?? 1,
+            });
+            scheduleRetryTimer();
+            continue;
+          } else {
+            settledKeys.delete(key);
           }
-          queuedKeys.add(key);
-          pendingQueue.push({
-            key,
-            proj,
-            faviconCache,
-            faviconAtomFamily,
-            hostOrigin,
-            settleTimeoutMs,
-          });
-        } catch {
-          // Ignore individual favicon atom errors.
         }
+        queuedKeys.add(key);
+        pendingQueue.push({
+          key,
+          proj,
+          faviconCache,
+          faviconAtomFamily,
+          hostOrigin,
+          settleTimeoutMs,
+          attempts: 0,
+        });
       }
       pumpQueue();
 
@@ -624,6 +734,7 @@ function getFaviconSubscriptionCoordinator(atomRegistry) {
           const nextCount = (refCounts.get(key) ?? 0) - 1;
           if (nextCount <= 0) {
             refCounts.delete(key);
+            retryItems.delete(key);
             if (activeSubs.has(key)) {
               teardownSub(key);
             }
@@ -631,6 +742,7 @@ function getFaviconSubscriptionCoordinator(atomRegistry) {
             refCounts.set(key, nextCount);
           }
         }
+        scheduleRetryTimer();
         pumpQueue();
       };
     },
@@ -656,6 +768,7 @@ function estimateIconStringBytes(value) {
 function setBoundedFaviconEntry(map, key, value, {
   maxEntries = MAX_RESOLVED_FAVICONS,
   maxTotalBytes = MAX_RESOLVED_FAVICON_BYTES,
+  onEvict = null,
 } = {}) {
   if (!value) {
     return map.delete(key);
@@ -682,6 +795,7 @@ function setBoundedFaviconEntry(map, key, value, {
     if (oldestKey === undefined || oldestKey === key) break;
     totalBytes -= estimateIconStringBytes(map.get(oldestKey));
     map.delete(oldestKey);
+    if (typeof onEvict === "function") onEvict(oldestKey);
   }
   return true;
 }

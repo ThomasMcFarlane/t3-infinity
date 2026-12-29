@@ -1227,3 +1227,176 @@ test("mo-1oa5z2: NativeBottomPill, ComposerWidgetSlot, and T3TranscriptRail do n
     stdio: "pipe",
   });
 });
+
+test("mo-1oa5z2 R2: favicon coordinator recovers on reconnect, drains queued sync/cache hits, and serves evicted icons to new panes without thrashing", async () => {
+  const jsx = (type, props) => ({ type, props });
+
+  // 1. Cold mount only wakes <= MAX_CONCURRENT_FAVICON_SUBS atoms AND resolves items that become ready while queued.
+  {
+    const projects = Array.from({ length: 40 }, (_, i) => ({
+      id: `p-${i}`,
+      title: `Proj ${i}`,
+      environmentId: "hq0",
+      workspaceRoot: `/repo/p-${i}`,
+      faviconPath: `/repo/p-${i}/favicon.png`,
+    }));
+    const atomValues = new Map();
+    const activeListeners = new Map();
+    let atomFamilyCalls = 0;
+    let peakSubs = 0;
+    const faviconAtomFamily = ({ environmentId, cwd }) => {
+      atomFamilyCalls += 1;
+      return { key: `${environmentId}:${cwd}` };
+    };
+    const atomRegistry = {
+      get(atom) {
+        return atomValues.get(atom.key) ?? null;
+      },
+      subscribe(atom, cb) {
+        activeListeners.set(atom.key, cb);
+        if (activeListeners.size > peakSubs) peakSubs = activeListeners.size;
+        return () => activeListeners.delete(atom.key);
+      },
+    };
+    const pane = createFakeReactHarness();
+    const projectsAtom = { value: projects };
+    const threadShellsAtom = { value: [{ id: "t-1", environmentId: "hq0", projectId: "p-0", title: "Main" }] };
+    const runtimeConfigStore = { subscribe: () => () => {}, getSnapshot: () => [] };
+    const themeStore = createThemeStore({ documentObj: null });
+    const pinnedStore = createPinnedWidgetStore({ storage: null });
+    const embedStateCache = createEmbedWidgetStateCache();
+    const warmEmbedRegistry = createWarmEmbedHostRegistry();
+    let lastTree = null;
+    const renderPane = () => {
+      lastTree = pane.render(() => ComposerWidgetSlot({
+        React: pane.React,
+        jsx,
+        chatKey: "hq0:t-1",
+        environmentId: "hq0",
+        threadId: "t-1",
+        threadTitle: "Main",
+        projectsAtom,
+        threadShellsAtom,
+        useAtomValue: (a) => a.value,
+        faviconCache: { peek: () => null },
+        faviconAtomFamily,
+        atomRegistry,
+        themeStore,
+        pinnedStore,
+        runtimeConfigStore,
+        embedStateCache,
+        warmEmbedRegistry,
+        faviconSettleTimeoutMs: 40,
+      }));
+    };
+    renderPane();
+    assert.equal(atomFamilyCalls, 16, `Cold mount must lazily call faviconAtomFamily only for active window (16), got ${atomFamilyCalls}`);
+    assert.equal(peakSubs, 16, `Peak concurrent subscriptions must stay <= 16, got ${peakSubs}`);
+
+    // While items 16..39 are still queued, their atoms resolve synchronously in atomRegistry.
+    for (let i = 16; i < 40; i += 1) {
+      atomValues.set(`hq0:/repo/p-${i}`, `data:image/png;base64,Q_${i}`);
+    }
+    // Resolve the first 16 active subscriptions; pumpQueue() must drain 16..39 via atomRegistry.get() without missing any.
+    for (const [key, cb] of [...activeListeners.entries()]) {
+      atomValues.set(key, `data:image/png;base64,A_${key}`);
+      cb(`data:image/png;base64,A_${key}`);
+    }
+    assert.equal(activeListeners.size, 0, "All 40 items must settle with 0 active subscriptions");
+    assert.equal(atomFamilyCalls, 40, "All 40 items must be visited as queue drains");
+    renderPane();
+    pane.unmount();
+  }
+
+  // 2. Environment connects after initial settle timeout: single retryTimer recovers all 5 icons.
+  {
+    const projects = Array.from({ length: 5 }, (_, i) => ({
+      id: `r-${i}`,
+      title: `Reconn ${i}`,
+      environmentId: "hq0",
+      workspaceRoot: `/reconn/r-${i}`,
+      faviconPath: `/reconn/r-${i}/favicon.png`,
+    }));
+    let envOnline = false;
+    const activeListeners = new Map();
+    const resolvedByPane = new Map();
+    const faviconAtomFamily = ({ environmentId, cwd }) => ({ key: `${environmentId}:${cwd}` });
+    const atomRegistry = {
+      get(atom) {
+        return envOnline ? `data:image/png;base64,ONLINE_${atom.key}` : null;
+      },
+      subscribe(atom, cb) {
+        activeListeners.set(atom.key, cb);
+        if (envOnline) cb(`data:image/png;base64,ONLINE_${atom.key}`);
+        return () => activeListeners.delete(atom.key);
+      },
+    };
+    const pane = createFakeReactHarness();
+    const projectsAtom = { value: projects };
+    const threadShellsAtom = { value: [{ id: "t-r", environmentId: "hq0", projectId: "r-0", title: "Main" }] };
+    const runtimeConfigStore = { subscribe: () => () => {}, getSnapshot: () => [] };
+    const themeStore = createThemeStore({ documentObj: null });
+    const pinnedStore = createPinnedWidgetStore({ storage: null });
+    const embedStateCache = createEmbedWidgetStateCache();
+    const warmEmbedRegistry = createWarmEmbedHostRegistry();
+    const renderPane = () => pane.render(() => ComposerWidgetSlot({
+      React: pane.React,
+      jsx,
+      chatKey: "hq0:t-r",
+      environmentId: "hq0",
+      threadId: "t-r",
+      threadTitle: "Main",
+      projectsAtom,
+      threadShellsAtom,
+      useAtomValue: (a) => a.value,
+      faviconCache: { peek: () => null },
+      faviconAtomFamily,
+      atomRegistry,
+      themeStore,
+      pinnedStore,
+      runtimeConfigStore,
+      embedStateCache,
+      warmEmbedRegistry,
+      faviconSettleTimeoutMs: 15,
+    }));
+    renderPane();
+    // Wait for initial 15ms settle timeout while env is offline.
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(activeListeners.size, 0, "Timed-out offline subscriptions must be torn down");
+    // Now env reconnects; wait for retryTimer (15 * 10 = 150ms).
+    envOnline = true;
+    await new Promise((r) => setTimeout(r, 200));
+    // Mount a second pane to verify coordinator has all 5 recovered URLs cached without re-subscribing.
+    let secondPaneSubs = 0;
+    const origSubscribe = atomRegistry.subscribe;
+    atomRegistry.subscribe = (...args) => {
+      secondPaneSubs += 1;
+      return origSubscribe(...args);
+    };
+    const pane2 = createFakeReactHarness();
+    pane2.render(() => ComposerWidgetSlot({
+      React: pane2.React,
+      jsx,
+      chatKey: "hq0:t-r2",
+      environmentId: "hq0",
+      threadId: "t-r2",
+      threadTitle: "Main",
+      projectsAtom,
+      threadShellsAtom,
+      useAtomValue: (a) => a.value,
+      faviconCache: { peek: () => null },
+      faviconAtomFamily,
+      atomRegistry,
+      themeStore,
+      pinnedStore,
+      runtimeConfigStore,
+      embedStateCache,
+      warmEmbedRegistry,
+      faviconSettleTimeoutMs: 15,
+    }));
+    assert.equal(secondPaneSubs, 0, "Second pane must get recovered icons with 0 new subscriptions");
+    pane.unmount();
+    pane2.unmount();
+    resolvedByPane.clear();
+  }
+});
