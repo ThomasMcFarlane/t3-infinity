@@ -235,7 +235,7 @@ def main(argv=None):
             't[9]!==y||t[10]!==a.thread?(b=y===null?a.thread:a.thread.runtime===null?y:Vv(y),t[9]=y,t[10]=a.thread,t[11]=b):b=t[11];let x=b,S;',
             't[9]!==y||t[10]!==a.thread?(b=y===null?a.thread:a.thread.runtime===null?y:Vv(y),t[9]=y,t[10]=a.thread,t[11]=b):b=t[11];'
             'let x=reconcileSidebarAttention(b,a);'
-            'if(a.trialHideOrchestratorSuffix&&isOrchestratorThread(x))x={...x,title:formatOrchestratorDisplayTitle(x.title)};let S;',
+            'x=applyOrchestratorDisplayTitleToThread(x,Boolean(a.trialHideOrchestratorSuffix));let S;',
         )
         # In xY, allow a dedicated row icon override (used by the top Inbox row, or null to omit
         # the project icon on nested child rows in both card and slim modes) while keeping the
@@ -770,7 +770,7 @@ def main(argv=None):
             't[9]!==y||t[10]!==a.thread?(b=y===null?a.thread:a.thread.runtime===null?y:to(y),t[9]=y,t[10]=a.thread,t[11]=b):b=t[11];let x=b,S;',
             't[9]!==y||t[10]!==a.thread?(b=y===null?a.thread:a.thread.runtime===null?y:to(y),t[9]=y,t[10]=a.thread,t[11]=b):b=t[11];'
             'let x=reconcileSidebarAttention(b,a);'
-            'if(a.trialHideOrchestratorSuffix&&isOrchestratorThread(x))x={...x,title:formatOrchestratorDisplayTitle(x.title)};let S;',
+            'x=applyOrchestratorDisplayTitleToThread(x,Boolean(a.trialHideOrchestratorSuffix));let S;',
         )
         replace_once(
             'f=o||!wr(`projectIcon`)?null:(0,Q.jsx)(`span`,{className:Y(`flex shrink-0 items-center transition-opacity`,(!e.isActive||T===`unsettle`)&&AG),children:e.project?(0,Q.jsx)(rp,{project:e.project,fallbackProjects:Ve,className:`size-4`}):null})',

@@ -11,8 +11,8 @@ export const RUNTIME_VERSIONS_SAME_ORIGIN_PATH = "/t3-infinity-runtime-versions.
 const RUNTIME_CONFIG_PATH = "/t3-infinity-config.json";
 export const RUNTIME_VERSIONS_POLL_INTERVAL_MS = 60_000;
 export const RUNTIME_VERSIONS_FAILURE_BACKOFF_MS = 15_000;
-export const RUNTIME_VERSIONS_FETCH_TIMEOUT_MS = 12_000;
-export const RUNTIME_VERSIONS_MAX_CONSECUTIVE_FAILURES = 3;
+export const RUNTIME_VERSIONS_FETCH_TIMEOUT_MS = 20_000;
+export const RUNTIME_VERSIONS_MAX_CONSECUTIVE_FAILURES = 0;
 export const SHORT_DIGEST_HEX_LEN = 12;
 export const GRANT_TICK_INTERVAL_MS = 15_000;
 
@@ -34,6 +34,8 @@ const GRANT_KIND_LABELS = Object.freeze({
 });
 
 const COMPONENT_LABELS = Object.freeze({
+  t3Version: "T3 server",
+  brokerVersion: "Broker",
   agentRuntimeDigest: "Pod image",
   agentGuard: "agent-guard",
   ais: ".ais",
@@ -465,6 +467,12 @@ export function formatCliVersion(cli) {
 
 function hasComparableComponent(entry, latest) {
   if (!isPlainObject(entry) || !isPlainObject(latest)) return false;
+  if (nonEmptyString(entry.t3Version) && nonEmptyString(latest.t3Version)) {
+    return true;
+  }
+  if (nonEmptyString(entry.brokerVersion) && nonEmptyString(latest.brokerVersion)) {
+    return true;
+  }
   if (nonEmptyString(entry.agentRuntimeDigest) && nonEmptyString(latest.agentRuntimeDigest)) {
     return true;
   }
@@ -556,6 +564,8 @@ function normalizeLatest(raw) {
     }
   }
   return {
+    t3Version: resolveNodeT3Version(raw),
+    brokerVersion: resolveNodeBrokerVersion(raw),
     agentRuntimeDigest: nonEmptyString(raw.agentRuntimeDigest),
     agentGuard: nonEmptyString(raw.agentGuard),
     ais: nonEmptyString(raw.ais),
@@ -744,6 +754,10 @@ function normalizeThreadEntry(raw) {
     environmentId: nonEmptyString(raw.environmentId),
     provider: nonEmptyString(raw.provider),
     podStartedAt: nonEmptyString(raw.podStartedAt),
+    t3Version: resolveNodeT3Version(raw),
+    t3Image: resolveNodeT3Image(raw),
+    brokerVersion: resolveNodeBrokerVersion(raw),
+    brokerImage: resolveNodeBrokerImage(raw),
     agentRuntimeDigest: nonEmptyString(raw.agentRuntimeDigest),
     agentGuard: nonEmptyString(raw.agentGuard),
     ais: nonEmptyString(raw.ais),
@@ -942,6 +956,7 @@ export function resolveNodeT3Version(raw) {
   return (
     nonEmptyString(raw.t3Version)
     ?? nonEmptyString(raw.serverVersion)
+    ?? nonEmptyString(raw.t3ServerVersion)
     ?? nonEmptyString(raw.version)
   );
 }
@@ -952,6 +967,32 @@ export function resolveNodeT3Version(raw) {
 export function resolveNodeT3Image(raw) {
   if (!isPlainObject(raw)) return null;
   return nonEmptyString(raw.t3Image) ?? nonEmptyString(raw.serverImage);
+}
+
+/**
+ * Extract an optional T3 Broker version string from a node/thread telemetry object.
+ */
+export function resolveNodeBrokerVersion(raw) {
+  if (!isPlainObject(raw)) return null;
+  return (
+    nonEmptyString(raw.brokerVersion)
+    ?? nonEmptyString(raw.t3BrokerVersion)
+    ?? nonEmptyString(raw.agentBrokerVersion)
+    ?? (isPlainObject(raw.broker) ? nonEmptyString(raw.broker.version) : nonEmptyString(raw.broker))
+  );
+}
+
+/**
+ * Extract an optional T3 Broker image string from a node/thread telemetry object.
+ */
+export function resolveNodeBrokerImage(raw) {
+  if (!isPlainObject(raw)) return null;
+  return (
+    nonEmptyString(raw.brokerImage)
+    ?? nonEmptyString(raw.t3BrokerImage)
+    ?? nonEmptyString(raw.agentBrokerImage)
+    ?? (isPlainObject(raw.broker) ? nonEmptyString(raw.broker.image) : null)
+  );
 }
 
 function findAgentDisk(disks) {
@@ -971,8 +1012,16 @@ function normalizeNodes(raw) {
     if (!trimmedKey) continue;
     const entry = raw[key];
     if (!isPlainObject(entry)) continue;
-    const cpuUsedMillicores = toNonNegativeNumber(entry.cpuUsedMillicores);
-    const cpuLimitMillicores = toNonNegativeNumber(entry.cpuLimitMillicores);
+    const rawCpuUsedCores = toNonNegativeNumber(entry.cpuUsedCores);
+    const rawCpuTotalCores = toNonNegativeNumber(entry.cpuTotalCores) ?? toNonNegativeNumber(entry.cpuCores);
+    const cpuUsedMillicores =
+      toNonNegativeNumber(entry.cpuUsedMillicores)
+      ?? toNonNegativeNumber(entry.cpu?.usedMillicores)
+      ?? (rawCpuUsedCores !== null ? Math.round(rawCpuUsedCores * 1000) : null);
+    const cpuLimitMillicores =
+      toNonNegativeNumber(entry.cpuLimitMillicores)
+      ?? toNonNegativeNumber(entry.cpu?.limitMillicores)
+      ?? (rawCpuTotalCores !== null ? Math.round(rawCpuTotalCores * 1000) : null);
     const hasCpuLimits = cpuLimitMillicores !== null && cpuLimitMillicores > 0;
     const cpuPercent =
       toNonNegativeNumber(entry.cpuPercent) !== null
@@ -981,21 +1030,42 @@ function normalizeNodes(raw) {
           ? clampPercent((cpuUsedMillicores / cpuLimitMillicores) * 100)
           : null;
 
-    const memoryUsedBytes = toNonNegativeNumber(entry.memoryUsedBytes);
-    const memoryLimitBytes = toNonNegativeNumber(entry.memoryLimitBytes);
+    const memoryUsedBytes =
+      toNonNegativeNumber(entry.memoryUsedBytes)
+      ?? toNonNegativeNumber(entry.ramUsedBytes)
+      ?? toNonNegativeNumber(entry.memory?.usedBytes)
+      ?? toNonNegativeNumber(entry.ram?.usedBytes);
+    const memoryLimitBytes =
+      toNonNegativeNumber(entry.memoryLimitBytes)
+      ?? toNonNegativeNumber(entry.memoryTotalBytes)
+      ?? toNonNegativeNumber(entry.ramTotalBytes)
+      ?? toNonNegativeNumber(entry.memory?.totalBytes)
+      ?? toNonNegativeNumber(entry.ram?.totalBytes);
     const hasMemLimits = memoryLimitBytes !== null && memoryLimitBytes > 0;
     const memoryPercent =
       toNonNegativeNumber(entry.memoryPercent) !== null
         ? clampPercent(toNonNegativeNumber(entry.memoryPercent))
-        : hasMemLimits && memoryUsedBytes !== null
-          ? clampPercent((memoryUsedBytes / memoryLimitBytes) * 100)
-          : null;
+        : toNonNegativeNumber(entry.ramPercent) !== null
+          ? clampPercent(toNonNegativeNumber(entry.ramPercent))
+          : hasMemLimits && memoryUsedBytes !== null
+            ? clampPercent((memoryUsedBytes / memoryLimitBytes) * 100)
+            : null;
 
     const disks = normalizeNodeDisks(entry);
     const t3Version = resolveNodeT3Version(entry);
     const t3Image = resolveNodeT3Image(entry);
+    const brokerVersion = resolveNodeBrokerVersion(entry);
+    const brokerImage = resolveNodeBrokerImage(entry);
 
-    if (cpuPercent === null && memoryPercent === null && disks.length === 0 && !t3Version && !t3Image) continue;
+    if (
+      cpuPercent === null
+      && memoryPercent === null
+      && disks.length === 0
+      && !t3Version
+      && !t3Image
+      && !brokerVersion
+      && !brokerImage
+    ) continue;
     const agentDisk = findAgentDisk(disks);
     const disk = disks.find((d) => d !== agentDisk) ?? disks[0] ?? null;
     nodes[trimmedKey] = {
@@ -1010,6 +1080,8 @@ function normalizeNodes(raw) {
       agentDisk,
       t3Version,
       t3Image,
+      brokerVersion,
+      brokerImage,
       updatedAt: nonEmptyString(entry.updatedAt),
     };
     count += 1;
@@ -1113,7 +1185,7 @@ function catalogueNodes(environments) {
   return owners;
 }
 
-function combineSources(sources, remotes, knownEnvironments = []) {
+function combineSources(sources, remotes, knownEnvironments = [], statusMeta = null) {
   if (!sources.length) return null;
   const threads = Object.create(null);
   const nodes = Object.create(null);
@@ -1126,6 +1198,12 @@ function combineSources(sources, remotes, knownEnvironments = []) {
     }
   }
   const allEnvironments = mergeKnownEnvironments(remotes, knownEnvironments);
+  const environmentNodes = new Map();
+  for (const env of allEnvironments) {
+    if (env?.id && Array.isArray(env.nodes) && env.nodes.length > 0) {
+      environmentNodes.set(env.id, env.nodes);
+    }
+  }
   return {
     latest: sources[0].payload.latest,
     receivedAtMs: sources[0].receivedAtMs,
@@ -1134,7 +1212,105 @@ function combineSources(sources, remotes, knownEnvironments = []) {
     sources,
     nodeOwners: catalogueNodes(allEnvironments),
     environmentIds: allEnvironments.map(env => env.id),
+    environmentNodes,
+    stale: Boolean(statusMeta?.stale),
+    consecutiveFailures: statusMeta?.consecutiveFailures ?? 0,
+    lastError: statusMeta?.lastError ?? null,
+    lastSuccessAt: statusMeta?.lastSuccessAt ?? sources[0].receivedAtMs ?? 0,
   };
+}
+
+function safeDecodeURIComponent(value) {
+  if (typeof value !== "string" || !value.includes("%")) return value;
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function expandThreadLookupKeys(bare, prefix) {
+  const seen = new Set();
+  const keys = [];
+  const push = (candidate) => {
+    if (!candidate || seen.has(candidate)) return;
+    seen.add(candidate);
+    keys.push(candidate);
+  };
+  const bareVariants = [bare];
+  const decoded = safeDecodeURIComponent(bare);
+  if (decoded !== bare) bareVariants.push(decoded);
+  const delegatedPrefix = "thread:delegated-task:";
+  if (bare.startsWith(delegatedPrefix)) {
+    const rest = bare.slice(delegatedPrefix.length);
+    const decodedRest = safeDecodeURIComponent(rest);
+    if (decodedRest !== rest) bareVariants.push(delegatedPrefix + decodedRest);
+    const encodedRest = encodeURIComponent(decodedRest);
+    if (encodedRest !== rest) bareVariants.push(delegatedPrefix + encodedRest);
+  }
+  for (const variant of bareVariants) {
+    if (prefix) push(prefix + variant);
+    push(variant);
+  }
+  return { keys, bareDecoded: decoded };
+}
+
+function findThreadKeyInPayload(threadsMap, keys, bareDecoded, prefix) {
+  for (const key of keys) {
+    if (Object.hasOwn(threadsMap, key)) {
+      return { key, thread: threadsMap[key] };
+    }
+  }
+  // Fallback: match URL-encoded/decoded thread IDs (e.g. thread:delegated-task:command%3Amcp%3A...)
+  for (const rawKey of Object.keys(threadsMap)) {
+    const stripped = prefix && rawKey.startsWith(prefix) ? rawKey.slice(prefix.length) : rawKey;
+    if (safeDecodeURIComponent(stripped) === bareDecoded) {
+      return { key: rawKey, thread: threadsMap[rawKey] };
+    }
+  }
+  return null;
+}
+
+function resolveNodeCandidate(nodeMaps, candidates) {
+  const expanded = [];
+  const seen = new Set();
+  const add = (val) => {
+    const trimmed = nonEmptyString(val);
+    if (!trimmed) return;
+    const lower = trimmed.toLowerCase();
+    if (seen.has(lower)) return;
+    seen.add(lower);
+    expanded.push(trimmed);
+    if (lower.startsWith("t3-") && lower.length > 3) {
+      const stripped = trimmed.slice(3);
+      if (!seen.has(stripped.toLowerCase())) {
+        seen.add(stripped.toLowerCase());
+        expanded.push(stripped);
+      }
+    } else if (!lower.includes(".") && !lower.includes(":")) {
+      const prefixed = `t3-${lower}`;
+      if (!seen.has(prefixed)) {
+        seen.add(prefixed);
+        expanded.push(prefixed);
+      }
+    }
+  };
+  for (const candidate of candidates) add(candidate);
+
+  for (const map of nodeMaps) {
+    for (const candidate of expanded) {
+      if (Object.hasOwn(map, candidate)) {
+        return map[candidate];
+      }
+      const lower = candidate.toLowerCase();
+      for (const k of Object.keys(map)) {
+        if (k.toLowerCase() === lower) {
+          return map[k];
+        }
+      }
+    }
+  }
+  return null;
 }
 
 // Both React and imperative readers use the same immutable poll result. Keep
@@ -1147,24 +1323,32 @@ function resolveThreadEntry(snapshot, threadId, environmentId) {
   const bare = prefix && id.startsWith(prefix) ? id.slice(prefix.length) : id;
   // Only strip the selected environment. Intrinsic prefixes such as
   // mcp:launch: form part of the thread ID.
-  const keys = target ? [prefix + bare, bare] : [id];
   if (target && snapshot.environmentIds?.some(other => other !== target && id.startsWith(other + ":"))) {
     return null;
   }
+  const { keys, bareDecoded } = expandThreadLookupKeys(bare, prefix);
   const sources = snapshot.sources ?? [{ payload: snapshot, environments: [] }];
   let match = null;
   for (const source of sources) {
-    const { payload, environments } = source;
+    const { payload, environments, primary = false } = source;
     const own = target && environments.some(env => env.id === target);
-    for (const key of keys) {
-      if (!Object.hasOwn(payload.threads, key)) continue;
-      const thread = payload.threads[key];
-      if (target) {
+    const found = findThreadKeyInPayload(payload.threads, keys, bareDecoded, prefix);
+    if (!found) continue;
+    const { key, thread } = found;
+    if (target) {
+      if (thread.environmentId && thread.environmentId !== target) continue;
+      // Primary cluster-wide proxy (/t3-infinity-runtime-versions.json or
+      // discovered cluster proxy) aggregates pods across every K8s worker node
+      // with `environmentId: null`. An agent pod for a thread owned by `hq0`
+      // can be scheduled on `hq1` or `eu2`, so do not reject by `thread.node`
+      // when the payload comes from the authoritative primary cluster endpoint.
+      if (!primary) {
         const nodeLower = thread.node?.toLowerCase();
         const hasNodeOwner = Boolean(nodeLower && snapshot.nodeOwners?.has(nodeLower));
         const owner = thread.environmentId ?? (hasNodeOwner ? snapshot.nodeOwners.get(nodeLower) : undefined);
         if (owner && owner !== target) continue;
-        if (!owner && key === bare && snapshot.environmentIds?.length) {
+        const isPrefixedMatch = Boolean(prefix && key.startsWith(prefix));
+        if (!owner && !isPrefixedMatch && snapshot.environmentIds?.length) {
           const ambiguousNodeOwner = hasNodeOwner && owner === null;
           if (ambiguousNodeOwner) continue;
           // For threads without a node field, keep strict origin scoping.
@@ -1173,12 +1357,12 @@ function resolveThreadEntry(snapshot, threadId, environmentId) {
           if (!thread.node && (!own || environments.length > 1)) continue;
         }
       }
-      // Prefer usable readings to version-only entries, and the target's
-      // own endpoint to a replica with equivalent data.
-      if (!match || (hasTelemetry(thread) && !hasTelemetry(match.thread))
-          || (own && !match.own && hasTelemetry(thread) === hasTelemetry(match.thread))) {
-        match = { thread, source, own };
-      }
+    }
+    // Prefer usable readings to version-only entries, and the target's
+    // own endpoint to a replica with equivalent data.
+    if (!match || (hasTelemetry(thread) && !hasTelemetry(match.thread))
+        || (own && !match.own && hasTelemetry(thread) === hasTelemetry(match.thread))) {
+      match = { thread, source, own };
     }
   }
   if (!match) return null;
@@ -1186,32 +1370,21 @@ function resolveThreadEntry(snapshot, threadId, environmentId) {
   const { latest } = source.payload;
   const nodeKey = nonEmptyString(thread.node);
   const envKey = nonEmptyString(thread.environmentId) ?? target;
+  const envNodeAliases = target && snapshot.environmentNodes instanceof Map
+    ? (snapshot.environmentNodes.get(target) ?? [])
+    : [];
   const nodeMaps = [source.payload.nodes, snapshot.nodes].filter(isPlainObject);
-  let node = null;
-  for (const map of nodeMaps) {
-    for (const candidate of [nodeKey, envKey]) {
-      if (!candidate) continue;
-      if (Object.hasOwn(map, candidate)) {
-        node = map[candidate];
-        break;
-      }
-      const lower = candidate.toLowerCase();
-      for (const k of Object.keys(map)) {
-        if (k.toLowerCase() === lower) {
-          node = map[k];
-          break;
-        }
-      }
-      if (node) break;
-    }
-    if (node) break;
-  }
+  const node = resolveNodeCandidate(nodeMaps, [nodeKey, envKey, ...envNodeAliases]);
   return {
     thread,
     latest,
     node,
     status: getRuntimeStatus(thread, latest),
     receivedAtMs: source.receivedAtMs ?? snapshot.receivedAtMs ?? null,
+    stale: Boolean(snapshot.stale),
+    lastError: snapshot.lastError ?? null,
+    consecutiveFailures: snapshot.consecutiveFailures ?? 0,
+    lastSuccessAt: snapshot.lastSuccessAt ?? 0,
   };
 }
 
@@ -1238,6 +1411,7 @@ export function createRuntimeVersionsStore({
   let lastSuccessAt = 0;
   let lastAttemptAt = 0;
   let consecutiveFailures = 0;
+  let lastError = null;
   let origins = [];
   let knownEnvironments = [];
   let discoveredPrimaryUrl = parseRuntimeVersionsFallbackUrl(win?.__T3_INFINITY_RUNTIME_VERSIONS_URL__) ?? null;
@@ -1288,8 +1462,27 @@ export function createRuntimeVersionsStore({
     return false;
   }
 
-  function recordFailure() {
+  function getStatus() {
+    return {
+      stale: Boolean(snapshot && consecutiveFailures > 0),
+      consecutiveFailures,
+      lastError,
+      lastSuccessAt,
+    };
+  }
+
+  function recordSuccess(sources) {
+    consecutiveFailures = 0;
+    lastError = null;
+    lastSuccessAt = nowImpl();
+    snapshot = combineSources(sources, origins, knownEnvironments, getStatus());
+    notify();
+    return snapshot;
+  }
+
+  function recordFailure(reason = "Failed to refresh runtime telemetry") {
     consecutiveFailures += 1;
+    lastError = nonEmptyString(reason) ?? "Failed to refresh runtime telemetry";
     if (
       snapshot !== null
       && maxConsecutiveFailures > 0
@@ -1297,6 +1490,19 @@ export function createRuntimeVersionsStore({
     ) {
       snapshot = null;
       lastSuccessAt = 0;
+      notify();
+      return;
+    }
+    if (snapshot !== null) {
+      // Retain last-known-good metrics and mark snapshot stale so both Thread Info
+      // and bottom-left Environments show the connection-issue badge instead of blanking.
+      snapshot = {
+        ...snapshot,
+        stale: true,
+        consecutiveFailures,
+        lastError,
+        lastSuccessAt,
+      };
       notify();
     }
   }
@@ -1427,11 +1633,7 @@ export function createRuntimeVersionsStore({
             payload: sameOriginPayload,
             receivedAtMs: nowImpl(),
           });
-          consecutiveFailures = 0;
-          lastSuccessAt = nowImpl();
-          snapshot = combineSources(sources, origins, knownEnvironments);
-          notify();
-          return snapshot;
+          return recordSuccess(sources);
         }
         if (!configLookupDone) {
           await discoverRuntimeConfig(request);
@@ -1448,11 +1650,7 @@ export function createRuntimeVersionsStore({
               payload,
               receivedAtMs: nowImpl(),
             });
-            consecutiveFailures = 0;
-            lastSuccessAt = nowImpl();
-            snapshot = combineSources(sources, origins, knownEnvironments);
-            notify();
-            return snapshot;
+            return recordSuccess(sources);
           }
         }
       }
@@ -1462,6 +1660,10 @@ export function createRuntimeVersionsStore({
         : runtimeCandidates(win, origins);
       if (!candidates.length && !discoveredPrimaryUrl) {
         if (snapshot) {
+          if (snapshot.sources?.some(source => source.primary)) {
+            recordFailure("Runtime telemetry refresh failed");
+            return snapshot;
+          }
           snapshot = null;
           notify();
         }
@@ -1495,14 +1697,10 @@ export function createRuntimeVersionsStore({
       }
 
       if (sources.length) {
-        consecutiveFailures = 0;
-        lastSuccessAt = nowImpl();
-        snapshot = combineSources(sources, origins, knownEnvironments);
-        notify();
-        return snapshot;
+        return recordSuccess(sources);
       }
       // Back off once per failed poll, even when several origins failed.
-      recordFailure();
+      recordFailure("Runtime telemetry refresh failed");
       return snapshot;
     })().finally(() => {
       if (request === inFlight) inFlight = null;
@@ -1515,7 +1713,7 @@ export function createRuntimeVersionsStore({
     if (JSON.stringify(nextKnown) === JSON.stringify(knownEnvironments)) return;
     knownEnvironments = nextKnown;
     if (snapshot) {
-      snapshot = combineSources(snapshot.sources, origins, knownEnvironments);
+      snapshot = combineSources(snapshot.sources, origins, knownEnvironments, getStatus());
       notify();
     }
   }
@@ -1531,7 +1729,7 @@ export function createRuntimeVersionsStore({
     knownEnvironments = nextKnown;
     if (!originsChanged) {
       if (snapshot) {
-        snapshot = combineSources(snapshot.sources, origins, knownEnvironments);
+        snapshot = combineSources(snapshot.sources, origins, knownEnvironments, getStatus());
         notify();
       }
       return;
@@ -1544,7 +1742,7 @@ export function createRuntimeVersionsStore({
       const retained = snapshot.sources.filter(source => source.primary || next.some(candidate =>
         candidate.url === source.url
         && JSON.stringify(candidate.environments) === JSON.stringify(source.environments)));
-      snapshot = combineSources(retained, origins, knownEnvironments);
+      snapshot = combineSources(retained, origins, knownEnvironments, getStatus());
       notify();
     }
     lastSuccessAt = 0;
@@ -1615,6 +1813,7 @@ export function createRuntimeVersionsStore({
   return {
     subscribe,
     getSnapshot,
+    getStatus,
     getThreadEntry,
     setRemoteOrigins,
     setKnownEnvironments,
@@ -1763,7 +1962,57 @@ function renderRaisedBadge(jsx, compact = false, key = undefined) {
   }, key);
 }
 
-function renderResourceBar(jsx, item, { compact = false } = {}) {
+function formatStaleTooltip(info) {
+  const failures = info?.consecutiveFailures ?? 0;
+  const err = nonEmptyString(info?.lastError);
+  const countText = failures > 1 ? ` (${failures} consecutive poll failures)` : "";
+  return err
+    ? `Telemetry connection issue: ${err}${countText}. Showing last known values.`
+    : `Telemetry connection issue${countText}. Showing last known values.`;
+}
+
+function renderStaleWarningBadge(jsx, info, { compact = false } = {}, key = "stale") {
+  if (!info?.stale) return null;
+  const tooltip = formatStaleTooltip(info);
+  return jsx("span", {
+    className: compact ? "t3-rt-stale-badge t3-rt-stale-badge--compact" : "t3-rt-stale-badge",
+    "data-t3-runtime-stale-badge": "true",
+    title: tooltip,
+    role: "status",
+    "aria-label": tooltip,
+    children: [
+      jsx("svg", {
+        viewBox: "0 0 24 24",
+        fill: "currentColor",
+        width: compact ? 10 : 12,
+        height: compact ? 10 : 12,
+        className: "t3-rt-stale-icon",
+        "aria-hidden": true,
+        children: [
+          jsx("path", {
+            d: "M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z",
+          }, "tri"),
+          jsx("path", {
+            d: "M12 9v4.5",
+            stroke: "var(--card, #0b0d12)",
+            strokeWidth: 2.2,
+            strokeLinecap: "round",
+            fill: "none",
+          }, "bar"),
+          jsx("circle", {
+            cx: 12,
+            cy: 17,
+            r: 1.2,
+            fill: "var(--card, #0b0d12)",
+          }, "dot"),
+        ],
+      }, "svg"),
+      !compact ? jsx("span", { className: "t3-rt-stale-label", children: "Stale" }, "lbl") : null,
+    ],
+  }, key);
+}
+
+function renderResourceBar(jsx, item, { compact = false, inline = false, raised = false } = {}) {
   const widthPct = item.percent !== null && item.percent > 0 ? `max(${item.percent}%, 6px)` : "0%";
   const a11yProps = {
     role: "progressbar",
@@ -1772,6 +2021,42 @@ function renderResourceBar(jsx, item, { compact = false } = {}) {
     "aria-valuemax": 100,
     ...(item.percent !== null ? { "aria-valuenow": Math.round(item.percent) } : {}),
   };
+  if (inline && !compact) {
+    const metaUsage = item.usageText ?? item.detailText ?? null;
+    return jsx("div", {
+      className: "t3-rt-res t3-rt-res--inline",
+      "data-t3-resource-kind": item.id,
+      title: item.title,
+      children: [
+        jsx("span", {
+          className: "t3-rt-res-label-wrap",
+          children: [
+            jsx("span", { className: "t3-rt-res-label", children: item.label }, "lbl"),
+            raised ? renderRaisedBadge(jsx, true, "raised") : null,
+          ],
+        }, "lblw"),
+        jsx("div", {
+          className: "t3-rt-res-track",
+          ...a11yProps,
+          children: jsx("div", {
+            className: `t3-rt-res-fill t3-rt-res-fill--${item.state}`,
+            style: { width: widthPct },
+          }, "fill"),
+        }, "track"),
+        jsx("span", {
+          className: "t3-rt-res-meta",
+          children: [
+            metaUsage
+              ? jsx("span", { className: "t3-rt-res-usage", children: metaUsage }, "usage")
+              : null,
+            item.percentText
+              ? jsx("span", { className: `t3-rt-res-pct t3-rt-res-pct--${item.state}`, children: item.percentText }, "pct")
+              : null,
+          ],
+        }, "meta"),
+      ],
+    }, item.id);
+  }
   return jsx("div", {
     className: compact ? "t3-rt-res t3-rt-res--compact" : "t3-rt-res",
     "data-t3-resource-kind": item.id,
@@ -1818,21 +2103,36 @@ function renderTooltipSummary(React, jsx, threadId, environmentId = null) {
   const cliText = formatCliVersion(thread.cli);
   const providerText = !cliText ? nonEmptyString(thread.provider) : null;
   const shortAis = formatShortVersion(thread.ais);
-  const nodeT3Version = formatShortVersion(node?.t3Version);
+  const rawT3Version = nonEmptyString(thread.t3Version) ?? nonEmptyString(node?.t3Version);
+  const rawT3Image = nonEmptyString(thread.t3Image) ?? nonEmptyString(node?.t3Image);
+  const nodeT3Version = formatShortVersion(rawT3Version);
+  const rawBrokerVersion = nonEmptyString(thread.brokerVersion) ?? nonEmptyString(node?.brokerVersion);
+  const rawBrokerImage = nonEmptyString(thread.brokerImage) ?? nonEmptyString(node?.brokerImage);
+  const nodeBrokerVersion = formatShortVersion(rawBrokerVersion);
   const resourceItems = buildResourceItems(thread.resources);
   const nodeDiskItems = buildNodeDiskItems(node, { compact: true });
   const allResourceItems = [...resourceItems, ...nodeDiskItems];
-  const hasVersions = Boolean(shortDigest || shortGuard || cliText || providerText || shortAis || nodeT3Version);
+  const hasVersions = Boolean(
+    shortDigest || shortGuard || cliText || providerText || shortAis || nodeT3Version || nodeBrokerVersion,
+  );
   if (!hasVersions && allResourceItems.length === 0) return null;
 
   const chips = [];
   if (nodeT3Version) {
-    const t3Title = node?.t3Image ? `T3 server: ${node.t3Version} (${node.t3Image})` : `T3 server: ${node.t3Version}`;
+    const t3Title = rawT3Image ? `T3 server: ${rawT3Version} (${rawT3Image})` : `T3 server: ${rawT3Version}`;
     chips.push(jsx("span", {
       className: "t3-rt-tip-chip",
       title: t3Title,
       children: `T3 ${nodeT3Version}`,
     }, "t3"));
+  }
+  if (nodeBrokerVersion) {
+    const brokerTitle = rawBrokerImage ? `Broker: ${rawBrokerVersion} (${rawBrokerImage})` : `Broker: ${rawBrokerVersion}`;
+    chips.push(jsx("span", {
+      className: "t3-rt-tip-chip",
+      title: brokerTitle,
+      children: `Broker ${nodeBrokerVersion}`,
+    }, "broker"));
   }
   if (shortDigest) {
     chips.push(jsx("span", {
@@ -1874,9 +2174,15 @@ function renderTooltipSummary(React, jsx, threadId, environmentId = null) {
       className: "t3-rt-tooltip-header",
       children: [
         jsx("span", { className: "t3-rt-tooltip-title", children: hasVersions ? "Runtime" : "Resources" }, "title"),
-        hasVersions
-          ? renderStatusBadge(jsx, status, true, "badge")
-          : (thread.resources?.raised ? renderRaisedBadge(jsx, true, "raised") : null),
+        jsx("span", {
+          className: "t3-rt-tooltip-badges",
+          children: [
+            renderStaleWarningBadge(jsx, info, { compact: true }, "stale"),
+            hasVersions
+              ? renderStatusBadge(jsx, status, true, "badge")
+              : (thread.resources?.raised ? renderRaisedBadge(jsx, true, "raised") : null),
+          ],
+        }, "badges"),
       ],
     }, "hdr"),
   ];
@@ -1908,6 +2214,7 @@ function renderTooltipSummary(React, jsx, threadId, environmentId = null) {
   return jsx("div", {
     className: "t3-rt-tooltip",
     "data-t3-runtime-tooltip": threadId,
+    "data-t3-runtime-stale": info.stale ? "true" : undefined,
     children,
   });
 }
@@ -2090,7 +2397,28 @@ function renderGrantDetailCard(jsx, jsxs, item) {
   }, `detail-${item.key}`);
 }
 
-function renderDetailsSection(React, jsx, jsxs, SectionComp, threadId, environmentId = null, nowOverride = null) {
+function buildRuntimeSummaryText({ nodeT3Version, nodeBrokerVersion, cliText, providerText, shortDigest, shortGuard, shortAis }) {
+  const parts = [];
+  if (nodeT3Version) parts.push(`T3 ${nodeT3Version}`);
+  if (nodeBrokerVersion) parts.push(`Broker ${nodeBrokerVersion}`);
+  if (cliText) parts.push(cliText);
+  else if (providerText) parts.push(providerText);
+  if (parts.length === 0 && shortDigest) parts.push(`img ${shortDigest}`);
+  if (parts.length === 0 && shortGuard) parts.push(`guard ${shortGuard}`);
+  if (parts.length === 0 && shortAis) parts.push(`.ais ${shortAis}`);
+  return parts.join(" · ");
+}
+
+function renderDetailsSection(
+  React,
+  jsx,
+  jsxs,
+  SectionComp,
+  threadId,
+  environmentId = null,
+  nowOverride = null,
+  defaultExpanded = false,
+) {
   const info = useThreadRuntimeVersion(React, threadId, environmentId);
   const rawGrants = info?.thread?.activeGrants ?? [];
   const hasExpiringGrant = rawGrants.some(
@@ -2098,6 +2426,9 @@ function renderDetailsSection(React, jsx, jsxs, SectionComp, threadId, environme
   );
   const clockNow = useGrantClock(React, hasExpiringGrant);
   const hasStateHook = Boolean(React && typeof React.useState === "function");
+  const [runtimeExpanded, setRuntimeExpanded] = hasStateHook
+    ? React.useState(Boolean(defaultExpanded))
+    : [Boolean(defaultExpanded), () => {}];
   const [hoveredKey, setHoveredKey] = hasStateHook ? React.useState(null) : [null, () => {}];
   const [focusedKey, setFocusedKey] = hasStateHook ? React.useState(null) : [null, () => {}];
   const [pinnedKey, setPinnedKey] = hasStateHook ? React.useState(null) : [null, () => {}];
@@ -2118,7 +2449,14 @@ function renderDetailsSection(React, jsx, jsxs, SectionComp, threadId, environme
     : null;
   const shortAis = formatShortVersion(thread.ais);
   const latestAis = latest ? formatShortVersion(latest.ais) : null;
-  const nodeT3Version = formatShortVersion(node?.t3Version);
+  const rawT3Version = nonEmptyString(thread.t3Version) ?? nonEmptyString(node?.t3Version);
+  const rawT3Image = nonEmptyString(thread.t3Image) ?? nonEmptyString(node?.t3Image);
+  const nodeT3Version = formatShortVersion(rawT3Version);
+  const latestT3 = latest ? formatShortVersion(latest.t3Version) : null;
+  const rawBrokerVersion = nonEmptyString(thread.brokerVersion) ?? nonEmptyString(node?.brokerVersion);
+  const rawBrokerImage = nonEmptyString(thread.brokerImage) ?? nonEmptyString(node?.brokerImage);
+  const nodeBrokerVersion = formatShortVersion(rawBrokerVersion);
+  const latestBroker = latest ? formatShortVersion(latest.brokerVersion) : null;
   const startedLabel = formatStartedAt(thread.podStartedAt);
 
   const outdatedLabels = status ? deduplicateOutdatedLabels(status.outdatedComponents) : [];
@@ -2126,9 +2464,18 @@ function renderDetailsSection(React, jsx, jsxs, SectionComp, threadId, environme
     ? `Outdated: ${outdatedLabels.join(", ")}`
     : null;
 
+  // Duplicate `Node` row intentionally omitted: the host node is already displayed
+  // at the top of Thread Info.
   const rows = [
     renderVersionRow(jsx, jsxs, "t3", "T3 server", nodeT3Version, {
-      title: node?.t3Image ? `${node.t3Version} (${node.t3Image})` : node?.t3Version,
+      title: rawT3Image ? `${rawT3Version} (${rawT3Image})` : rawT3Version,
+      outdated: outdatedSet.has("t3Version"),
+      latestHint: latestT3,
+    }),
+    renderVersionRow(jsx, jsxs, "broker", "Broker", nodeBrokerVersion, {
+      title: rawBrokerImage ? `${rawBrokerVersion} (${rawBrokerImage})` : rawBrokerVersion,
+      outdated: outdatedSet.has("brokerVersion"),
+      latestHint: latestBroker,
     }),
     renderVersionRow(jsx, jsxs, "image", "Pod image", shortDigest, {
       title: thread.agentRuntimeDigest,
@@ -2154,7 +2501,6 @@ function renderDetailsSection(React, jsx, jsxs, SectionComp, threadId, environme
       latestHint: latestAis,
     }),
     renderVersionRow(jsx, jsxs, "pod", "Pod", thread.podName, { title: thread.podName }),
-    renderVersionRow(jsx, jsxs, "node", "Node", thread.node, { title: thread.node }),
     renderVersionRow(jsx, jsxs, "started", "Started", startedLabel, { title: thread.podStartedAt }),
   ].filter(Boolean);
 
@@ -2169,36 +2515,118 @@ function renderDetailsSection(React, jsx, jsxs, SectionComp, threadId, environme
 
   if (rows.length === 0 && allResourceItems.length === 0 && grantItems.length === 0) return null;
 
+  const summaryText = buildRuntimeSummaryText({
+    nodeT3Version,
+    nodeBrokerVersion,
+    cliText,
+    providerText,
+    shortDigest,
+    shortGuard,
+    shortAis,
+  });
+  const statusState = status?.state ?? "unknown";
+  const statusLabel = status?.label ?? "Unknown";
+
   const detailsChildren = [];
   if (rows.length > 0) {
     detailsChildren.push(
       jsxs("div", {
-        className: "t3-rt-details-status",
+        className: "t3-rt-collapsible",
+        "data-t3-runtime-expanded": runtimeExpanded ? "true" : "false",
         children: [
-          renderStatusBadge(jsx, status, false, "badge"),
-          outdatedSummary
-            ? jsx("span", { className: "t3-rt-outdated-summary", title: outdatedSummary, children: outdatedSummary }, "summary")
+          jsxs("button", {
+            type: "button",
+            className: "t3-rt-toggle",
+            "data-t3-runtime-toggle": "true",
+            "aria-expanded": runtimeExpanded ? "true" : "false",
+            onClick: () => setRuntimeExpanded((open) => !open),
+            children: [
+              jsxs("span", {
+                className: "t3-rt-toggle-left",
+                children: [
+                  jsx("span", {
+                    className: `t3-rt-dot t3-rt-dot--${statusState}`,
+                    "data-t3-runtime-status": statusState,
+                    title: statusLabel,
+                    "aria-hidden": true,
+                  }, "dot"),
+                  jsx("span", { className: "t3-rt-toggle-title", children: "Runtime" }, "lbl"),
+                  renderStaleWarningBadge(jsx, info, { compact: true }, "stale"),
+                ],
+              }, "left"),
+              jsxs("span", {
+                className: "t3-rt-toggle-right",
+                children: [
+                  summaryText
+                    ? jsx("span", {
+                      className: "t3-rt-toggle-summary",
+                      title: summaryText,
+                      children: summaryText,
+                    }, "summary")
+                    : null,
+                  jsx("svg", {
+                    viewBox: "0 0 16 16",
+                    width: 12,
+                    height: 12,
+                    fill: "none",
+                    stroke: "currentColor",
+                    strokeWidth: 1.75,
+                    strokeLinecap: "round",
+                    strokeLinejoin: "round",
+                    className: `t3-rt-chevron${runtimeExpanded ? " t3-rt-chevron--open" : ""}`,
+                    "aria-hidden": true,
+                    children: jsx("path", { d: "M6 4l4 4-4 4" }, "p"),
+                  }, "chev"),
+                ],
+              }, "right"),
+            ],
+          }, "toggle"),
+          runtimeExpanded
+            ? jsxs("div", {
+              className: "t3-rt-expanded-body",
+              "data-t3-runtime-expanded-body": "true",
+              children: [
+                jsxs("div", {
+                  className: "t3-rt-details-status",
+                  children: [
+                    renderStatusBadge(jsx, status, false, "badge"),
+                    renderStaleWarningBadge(jsx, info, { compact: false }, "stale"),
+                    outdatedSummary
+                      ? jsx("span", {
+                        className: "t3-rt-outdated-summary",
+                        title: outdatedSummary,
+                        children: outdatedSummary,
+                      }, "summary")
+                      : null,
+                  ],
+                }, "status"),
+                jsx("div", { className: "t3-rt-rows", children: rows }, "rows"),
+              ],
+            }, "expanded")
             : null,
         ],
-      }, "status"),
+      }, "runtime"),
     );
-    detailsChildren.push(jsx("div", { className: "t3-rt-rows", children: rows }, "rows"));
+  } else if (info.stale) {
+    detailsChildren.push(
+      jsx("div", {
+        className: "t3-rt-stale-bar",
+        children: renderStaleWarningBadge(jsx, info, { compact: false }, "stale"),
+      }, "stale-bar"),
+    );
   }
   if (allResourceItems.length > 0) {
     detailsChildren.push(
       jsx("div", {
-        className: "t3-rt-details-resources",
+        className: `t3-rt-details-resources${rows.length > 0 ? " t3-rt-details-resources--separated" : ""}`,
         "data-t3-runtime-resources": threadId,
-        children: [
-          jsx("div", {
-            className: "t3-rt-res-section-header",
-            children: [
-              jsx("span", { className: "t3-rt-res-section-title", children: "Resources" }, "rtitle"),
-              thread.resources?.raised ? renderRaisedBadge(jsx, false, "raised") : null,
-            ],
-          }, "rhdr"),
-          ...allResourceItems.map((item) => renderResourceBar(jsx, item, { compact: false })),
-        ],
+        children: allResourceItems.map((item, idx) =>
+          renderResourceBar(jsx, item, {
+            compact: false,
+            inline: true,
+            raised: idx === 0 && Boolean(thread.resources?.raised),
+          }),
+        ),
       }, "resources"),
     );
   }
@@ -2237,6 +2665,7 @@ function renderDetailsSection(React, jsx, jsxs, SectionComp, threadId, environme
   const body = jsxs("div", {
     className: "t3-rt-details",
     "data-t3-runtime-details": threadId,
+    "data-t3-runtime-stale": info.stale ? "true" : undefined,
     children: detailsChildren,
   });
 
@@ -2244,12 +2673,17 @@ function renderDetailsSection(React, jsx, jsxs, SectionComp, threadId, environme
     return jsx(SectionComp, {
       headingId: "thread-details-runtime-heading",
       title: "Runtime",
-      showHeading: true,
+      showHeading: false,
       "data-thread-details-compact-rows": true,
       children: body,
     });
   }
-  return body;
+  return jsx("div", {
+    className: "t3-rt-card dropdown-glass isolate contain-paint overflow-hidden rounded-2xl",
+    "data-t3-runtime-card": threadId,
+    "data-t3-runtime-stale": info.stale ? "true" : undefined,
+    children: body,
+  });
 }
 
 /**
@@ -2264,7 +2698,7 @@ export function createRuntimeTooltipComponent(React, jsx) {
 /**
  * Factory for the Thread Details Runtime section component.
  */
-export function createRuntimeDetailsComponent(React, jsx, jsxs, SectionComp) {
+export function createRuntimeDetailsComponent(React, jsx, jsxs, SectionComp = null) {
   return function RuntimeDetailsSection(props) {
     return renderDetailsSection(
       React,
@@ -2274,6 +2708,7 @@ export function createRuntimeDetailsComponent(React, jsx, jsxs, SectionComp) {
       props?.threadId ?? null,
       props?.environmentId ?? null,
       props?.now ?? null,
+      props?.defaultExpanded ?? false,
     );
   };
 }

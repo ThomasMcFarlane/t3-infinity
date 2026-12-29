@@ -8,7 +8,9 @@ export const DEFAULT_RUNTIME_VERSIONS_UPSTREAMS = Object.freeze([
   "https://t3.hq1.dynacom.dev/api/runtime-versions",
 ]);
 export const RUNTIME_VERSIONS_CACHE_TTL_MS = 5_000;
-export const RUNTIME_VERSIONS_UPSTREAM_TIMEOUT_MS = 5_000;
+export const RUNTIME_VERSIONS_STALE_WHILE_REVALIDATE_MS = 180_000;
+export const RUNTIME_VERSIONS_UPSTREAM_TIMEOUT_MS = 15_000;
+export const RUNTIME_VERSIONS_BACKGROUND_REFRESH_INTERVAL_MS = 10_000;
 export const RUNTIME_VERSIONS_ERROR_LOG_INTERVAL_MS = 30_000;
 
 const DYNACOM_DEV_ORIGIN_RE = /^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.dynacom\.dev(?::\d{1,5})?$/i;
@@ -90,20 +92,33 @@ function constantTimeBearerMatch(authHeader, expectedToken) {
 export function createRuntimeVersionsUpstreamFetcher({
   upstreams = DEFAULT_RUNTIME_VERSIONS_UPSTREAMS,
   cacheTtlMs = RUNTIME_VERSIONS_CACHE_TTL_MS,
-  upstreamTimeoutMs = RUNTIME_VERSIONS_UPSTREAM_TIMEOUT_MS,
+  staleWhileRevalidateMs = RUNTIME_VERSIONS_STALE_WHILE_REVALIDATE_MS,
+  upstreamTimeoutMs = undefined,
+  fetchTimeoutMs = undefined,
+  backgroundRefreshIntervalMs = RUNTIME_VERSIONS_BACKGROUND_REFRESH_INTERVAL_MS,
   errorLogIntervalMs = RUNTIME_VERSIONS_ERROR_LOG_INTERVAL_MS,
   upstreamToken = "",
   fetchImpl = globalThis.fetch,
   now = () => Date.now(),
   onUpstreamError = (entry) => console.error(JSON.stringify(entry)),
+  isDraining = () => false,
+  setIntervalImpl = globalThis.setInterval,
+  clearIntervalImpl = globalThis.clearInterval,
 } = {}) {
   const upstreamList = Array.isArray(upstreams) && upstreams.length > 0
     ? [...upstreams]
     : [...DEFAULT_RUNTIME_VERSIONS_UPSTREAMS];
   const resolvedUpstreamToken = typeof upstreamToken === "string" ? upstreamToken.trim() : "";
+  const effectiveTimeoutMs = upstreamTimeoutMs ?? fetchTimeoutMs ?? RUNTIME_VERSIONS_UPSTREAM_TIMEOUT_MS;
+  const effectiveCacheTtlMs = Math.max(0, Number.isFinite(cacheTtlMs) ? cacheTtlMs : RUNTIME_VERSIONS_CACHE_TTL_MS);
+  const effectiveStaleMs = Math.max(
+    effectiveCacheTtlMs,
+    Number.isFinite(staleWhileRevalidateMs) ? Math.max(0, staleWhileRevalidateMs) : RUNTIME_VERSIONS_STALE_WHILE_REVALIDATE_MS,
+  );
 
   let cache = null;
   let inFlight = null;
+  let refreshTimer = null;
   const lastErrorLogByUrl = new Map();
 
   function safeUpstreamLogUrl(rawUrl) {
@@ -133,13 +148,16 @@ export function createRuntimeVersionsUpstreamFetcher({
     }
   }
 
-  async function fetchOneUpstream(url) {
+  async function fetchOneUpstream(url, cancelState = null) {
     if (typeof fetchImpl !== "function") return null;
     const controller = typeof AbortController === "function" ? new AbortController() : null;
+    if (controller && cancelState) {
+      cancelState.controllers.add(controller);
+    }
     let timeoutId = null;
     try {
-      if (controller && upstreamTimeoutMs > 0) {
-        timeoutId = setTimeout(() => controller.abort(), upstreamTimeoutMs);
+      if (controller && effectiveTimeoutMs > 0) {
+        timeoutId = setTimeout(() => controller.abort(), effectiveTimeoutMs);
         timeoutId?.unref?.();
       }
       const headers = { Accept: "application/json" };
@@ -151,6 +169,7 @@ export function createRuntimeVersionsUpstreamFetcher({
         signal: controller?.signal,
         headers,
       });
+      if (cancelState?.settled) return null;
       if (!res) {
         reportUpstreamError(url, null, "empty_response");
         return null;
@@ -160,12 +179,14 @@ export function createRuntimeVersionsUpstreamFetcher({
         return null;
       }
       const parsed = await res.json();
+      if (cancelState?.settled) return null;
       if (!isValidRuntimeVersionsJson(parsed)) {
         reportUpstreamError(url, res.status, "invalid_payload");
         return null;
       }
       return Buffer.from(JSON.stringify(parsed), "utf8");
     } catch (err) {
+      if (cancelState?.settled) return null;
       const errorCode = err?.name === "AbortError"
         ? "timeout"
         : err instanceof SyntaxError
@@ -174,22 +195,68 @@ export function createRuntimeVersionsUpstreamFetcher({
       reportUpstreamError(url, null, errorCode);
       return null;
     } finally {
+      if (controller && cancelState) {
+        cancelState.controllers.delete(controller);
+      }
       if (timeoutId !== null) clearTimeout(timeoutId);
     }
+  }
+
+  function storeCache(body) {
+    const ts = now();
+    cache = {
+      body,
+      updatedAt: ts,
+      expiresAt: ts + effectiveCacheTtlMs,
+      staleUntil: ts + effectiveStaleMs,
+    };
+    return body;
+  }
+
+  function raceUpstreamsConcurrently() {
+    if (upstreamList.length === 1) {
+      return fetchOneUpstream(upstreamList[0]);
+    }
+    return new Promise((resolve) => {
+      const cancelState = { settled: false, controllers: new Set() };
+      let remaining = upstreamList.length;
+
+      function abortLosers() {
+        for (const controller of cancelState.controllers) {
+          try {
+            controller.abort();
+          } catch {
+            // Ignore abort errors on loser controllers.
+          }
+        }
+        cancelState.controllers.clear();
+      }
+
+      for (const url of upstreamList) {
+        void fetchOneUpstream(url, cancelState).then((body) => {
+          if (cancelState.settled) return;
+          if (body) {
+            cancelState.settled = true;
+            abortLosers();
+            resolve(body);
+            return;
+          }
+          remaining -= 1;
+          if (remaining <= 0) {
+            cancelState.settled = true;
+            resolve(null);
+          }
+        });
+      }
+    });
   }
 
   async function refreshFromUpstreams() {
     if (inFlight) return inFlight;
     inFlight = (async () => {
-      for (const url of upstreamList) {
-        const body = await fetchOneUpstream(url);
-        if (body) {
-          cache = {
-            body,
-            expiresAt: now() + Math.max(0, cacheTtlMs),
-          };
-          return body;
-        }
+      const body = await raceUpstreamsConcurrently();
+      if (body) {
+        return storeCache(body);
       }
       return null;
     })().finally(() => {
@@ -199,18 +266,63 @@ export function createRuntimeVersionsUpstreamFetcher({
   }
 
   async function fetchSnapshot() {
-    const cached = cache && now() < cache.expiresAt ? cache.body : null;
-    if (cached) return cached;
-    return refreshFromUpstreams();
+    const ts = now();
+    if (cache && ts < cache.expiresAt) {
+      return cache.body;
+    }
+    if (cache && ts < cache.staleUntil) {
+      // Stale-while-revalidate: serve last-known-good snapshot immediately
+      // while kicking off a single deduplicated background refresh.
+      void refreshFromUpstreams().catch(() => {});
+      return cache.body;
+    }
+    const fresh = await refreshFromUpstreams();
+    if (fresh) return fresh;
+    if (cache && now() < cache.staleUntil) {
+      return cache.body;
+    }
+    return null;
   }
 
-  return { fetchSnapshot };
+  function startBackgroundRefresh(intervalMs = backgroundRefreshIntervalMs) {
+    const resolvedIntervalMs = Number.isFinite(intervalMs) && intervalMs > 0
+      ? intervalMs
+      : RUNTIME_VERSIONS_BACKGROUND_REFRESH_INTERVAL_MS;
+    if (!cache && !isDraining()) {
+      void refreshFromUpstreams().catch(() => {});
+    }
+    if (refreshTimer === null && typeof setIntervalImpl === "function") {
+      refreshTimer = setIntervalImpl(() => {
+        if (isDraining() || inFlight) return;
+        void refreshFromUpstreams().catch(() => {});
+      }, resolvedIntervalMs);
+      refreshTimer?.unref?.();
+    }
+    return stopBackgroundRefresh;
+  }
+
+  function stopBackgroundRefresh() {
+    if (refreshTimer !== null && typeof clearIntervalImpl === "function") {
+      clearIntervalImpl(refreshTimer);
+      refreshTimer = null;
+    }
+  }
+
+  return {
+    fetchSnapshot,
+    refreshFromUpstreams,
+    startBackgroundRefresh,
+    stopBackgroundRefresh,
+  };
 }
 
 export function createRuntimeVersionsProxyHandler({
   upstreams = DEFAULT_RUNTIME_VERSIONS_UPSTREAMS,
   cacheTtlMs = RUNTIME_VERSIONS_CACHE_TTL_MS,
-  upstreamTimeoutMs = RUNTIME_VERSIONS_UPSTREAM_TIMEOUT_MS,
+  staleWhileRevalidateMs = RUNTIME_VERSIONS_STALE_WHILE_REVALIDATE_MS,
+  upstreamTimeoutMs = undefined,
+  fetchTimeoutMs = undefined,
+  backgroundRefreshIntervalMs = RUNTIME_VERSIONS_BACKGROUND_REFRESH_INTERVAL_MS,
   errorLogIntervalMs = RUNTIME_VERSIONS_ERROR_LOG_INTERVAL_MS,
   authToken = "",
   upstreamToken = "",
@@ -221,6 +333,8 @@ export function createRuntimeVersionsProxyHandler({
   countStatus = () => {},
   isDraining = () => false,
   allowedOrigins = [],
+  setIntervalImpl = globalThis.setInterval,
+  clearIntervalImpl = globalThis.clearInterval,
 } = {}) {
   const expectedAuthToken = typeof authToken === "string" ? authToken.trim() : "";
 
@@ -236,11 +350,17 @@ export function createRuntimeVersionsProxyHandler({
   const fetcher = upstreamFetcher ?? createRuntimeVersionsUpstreamFetcher({
     upstreams,
     cacheTtlMs,
+    staleWhileRevalidateMs,
     upstreamTimeoutMs,
+    fetchTimeoutMs,
+    backgroundRefreshIntervalMs,
     errorLogIntervalMs,
     upstreamToken,
     fetchImpl,
     now,
+    isDraining,
+    setIntervalImpl,
+    clearIntervalImpl,
     ...(onUpstreamError ? { onUpstreamError } : {}),
   });
 
@@ -324,5 +444,8 @@ export function createRuntimeVersionsProxyHandler({
   }
 
   handleRuntimeVersionsProxyRequest.fetchSnapshot = fetcher.fetchSnapshot;
+  handleRuntimeVersionsProxyRequest.refreshFromUpstreams = fetcher.refreshFromUpstreams;
+  handleRuntimeVersionsProxyRequest.startBackgroundRefresh = fetcher.startBackgroundRefresh;
+  handleRuntimeVersionsProxyRequest.stopBackgroundRefresh = fetcher.stopBackgroundRefresh;
   return handleRuntimeVersionsProxyRequest;
 }

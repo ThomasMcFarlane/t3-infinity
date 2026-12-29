@@ -268,4 +268,127 @@ describe("runtime-versions-proxy", () => {
     assert.strictEqual(res.headers["access-control-allow-origin"], undefined);
     assert.strictEqual(res.headers["access-control-allow-private-network"], undefined);
   });
+
+  test("stale-while-revalidate serves cached payload immediately, deduplicates refresh, and never returns 502 on transient upstream failure", async () => {
+    let currentNow = 10_000;
+    let calls = 0;
+    let resolveSecond = null;
+    const v1 = { nodes: { hq0: { cpuPercent: 21 } }, threads: { "mcp:launch:a": { node: "hq0" } } };
+    const v2 = { nodes: { hq0: { cpuPercent: 34 } }, threads: { "mcp:launch:a": { node: "hq0" } } };
+    let mode = "v1";
+
+    const fetcher = createRuntimeVersionsUpstreamFetcher({
+      upstreams: ["http://t3-eu2:9479/api/runtime-versions"],
+      cacheTtlMs: 5_000,
+      staleWhileRevalidateMs: 180_000,
+      now: () => currentNow,
+      fetchImpl: async () => {
+        calls += 1;
+        if (mode === "v1") {
+          return { ok: true, status: 200, json: async () => v1 };
+        }
+        if (mode === "slow-v2") {
+          return new Promise((resolve) => {
+            resolveSecond = () => resolve({ ok: true, status: 200, json: async () => v2 });
+          });
+        }
+        throw new Error("upstream timeout");
+      },
+    });
+    const handler = createRuntimeVersionsProxyHandler({
+      authToken: "tok-swr",
+      upstreamFetcher: fetcher,
+    });
+
+    // Warm cache with v1
+    const first = await fetcher.fetchSnapshot();
+    assert.deepStrictEqual(JSON.parse(first.toString("utf8")), v1);
+    assert.strictEqual(calls, 1);
+
+    // Advance past cacheTtlMs (5s) but inside staleWhileRevalidateMs (180s)
+    currentNow += 10_000;
+    mode = "slow-v2";
+
+    // Two concurrent requests return cached v1 immediately and share ONE background refresh
+    const [r1, r2] = await Promise.all([fetcher.fetchSnapshot(), fetcher.fetchSnapshot()]);
+    assert.deepStrictEqual(JSON.parse(r1.toString("utf8")), v1);
+    assert.deepStrictEqual(JSON.parse(r2.toString("utf8")), v1);
+    assert.strictEqual(calls, 2);
+
+    // Complete background refresh -> subsequent request serves v2
+    resolveSecond();
+    await new Promise((r) => setTimeout(r, 10));
+    const afterRefresh = await fetcher.fetchSnapshot();
+    assert.deepStrictEqual(JSON.parse(afterRefresh.toString("utf8")), v2);
+
+    // Advance past cacheTtlMs again, upstream now fails -> still serves v2 with HTTP 200 (never 502)
+    currentNow += 10_000;
+    mode = "fail";
+    const res = makeRes();
+    await handler(makeReq("GET", RUNTIME_VERSIONS_PROXY_ENDPOINT, {
+      authorization: "Bearer tok-swr",
+    }), res);
+    assert.strictEqual(res.status, 200);
+    assert.deepStrictEqual(JSON.parse(res.body), v2);
+  });
+
+  test("concurrent upstream failover returns fast second upstream and aborts slow first without bogus error logs", async () => {
+    const errorLogs = [];
+    const abortedUrls = [];
+    const payload = { nodes: { hq0: { cpuPercent: 18 } }, threads: {} };
+
+    const fetcher = createRuntimeVersionsUpstreamFetcher({
+      upstreams: [
+        "http://t3-eu2:9479/api/runtime-versions",
+        "http://t3-eu3:9479/api/runtime-versions",
+      ],
+      fetchTimeoutMs: 15_000,
+      onUpstreamError: (entry) => errorLogs.push(entry),
+      fetchImpl: async (url, init) => {
+        if (url.includes("t3-eu2")) {
+          return new Promise((_resolve, reject) => {
+            init.signal?.addEventListener("abort", () => {
+              abortedUrls.push(url);
+              const err = new Error("Aborted");
+              err.name = "AbortError";
+              reject(err);
+            });
+          });
+        }
+        return { ok: true, status: 200, json: async () => payload };
+      },
+    });
+
+    const buf = await fetcher.fetchSnapshot();
+    assert.ok(Buffer.isBuffer(buf));
+    assert.deepStrictEqual(JSON.parse(buf.toString("utf8")), payload);
+    assert.deepStrictEqual(abortedUrls, ["http://t3-eu2:9479/api/runtime-versions"]);
+    assert.strictEqual(errorLogs.length, 0);
+  });
+
+  test("warm background refresh loop populates cache and stops cleanly", async () => {
+    let calls = 0;
+    const payload = { nodes: { hq0: { cpuPercent: 12 } }, threads: {} };
+    const fetcher = createRuntimeVersionsUpstreamFetcher({
+      upstreams: ["http://t3-eu2:9479/api/runtime-versions"],
+      cacheTtlMs: 5,
+      fetchImpl: async () => {
+        calls += 1;
+        return { ok: true, status: 200, json: async () => payload };
+      },
+    });
+
+    fetcher.startBackgroundRefresh(20);
+    try {
+      await new Promise((r) => setTimeout(r, 35));
+      assert.ok(calls >= 1);
+      const cached = await fetcher.fetchSnapshot();
+      assert.deepStrictEqual(JSON.parse(cached.toString("utf8")), payload);
+    } finally {
+      fetcher.stopBackgroundRefresh();
+    }
+    const callsAfterStop = calls;
+    await new Promise((r) => setTimeout(r, 40));
+    assert.strictEqual(calls, callsAfterStop);
+  });
 });
