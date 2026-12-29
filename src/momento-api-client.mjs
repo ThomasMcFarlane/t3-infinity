@@ -5084,11 +5084,15 @@ function validateMarkdownReviewPayloadSize(answersMap) {
   }
 
   async function getQuestion(id, signal) {
-    if (typeof id !== "string" || !id.trim()) {
+    if (typeof id !== "string") {
+      throw new Error("Question ID is required.");
+    }
+    const cleanId = id.trim();
+    if (!cleanId || cleanId === "." || cleanId === ".." || cleanId.includes("/") || cleanId.includes("\\") || cleanId.includes("\0")) {
       throw new Error("Question ID is required.");
     }
     const data = await readJsonResponse(
-      await authedFetch(`/api/v1/questions/${encodeURIComponent(id.trim())}`, { method: "GET", signal }),
+      await authedFetch(`/api/v1/questions/${encodeURIComponent(cleanId)}`, { method: "GET", signal }),
       200,
     );
     if (!isRecord(data) || isFailedQuestionEnvelope(data)

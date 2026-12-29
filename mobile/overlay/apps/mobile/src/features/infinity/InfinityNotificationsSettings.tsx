@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { View } from "react-native";
+import { Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppText as Text } from "../../components/ui/AppText";
@@ -18,6 +18,7 @@ import {
   resolveNotificationLocale,
   type NotificationLocale,
   type NotificationSettingsStrings,
+  type NotificationTapDestination,
 } from "./notifications";
 import {
   openNotificationSystemSettings,
@@ -182,6 +183,58 @@ export function InfinityNotificationsSettings() {
             value={strings.languageValue}
             onPress={handleToggleLocale}
           />
+        </SettingsSection>
+
+        <SettingsSection title={strings.sectionTapDestination}>
+          {(
+            [
+              {
+                value: "inbox" as NotificationTapDestination,
+                label: strings.tapDestinationInbox,
+                subtitle: strings.tapDestinationInboxSubtitle,
+              },
+              {
+                value: "thread" as NotificationTapDestination,
+                label: strings.tapDestinationThread,
+                subtitle: strings.tapDestinationThreadSubtitle,
+              },
+            ] as const
+          ).map((option) => {
+            const selected = preferences.tapDestination === option.value;
+            return (
+              <Pressable
+                key={option.value}
+                accessibilityRole="radio"
+                accessibilityState={{ checked: selected, disabled: !ready }}
+                disabled={!ready}
+                onPress={() => void updatePreferences({ tapDestination: option.value })}
+                className={`min-w-0 flex-row items-center gap-3 rounded-xl border px-3.5 py-3 active:opacity-80 ${
+                  selected ? "border-accent bg-card" : "border-input-border bg-card"
+                }`}
+                style={{ opacity: !ready ? 0.5 : 1 }}
+              >
+                <View
+                  className={`h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
+                    selected ? "border-accent" : "border-foreground-muted"
+                  }`}
+                >
+                  {selected ? <View className="h-2 w-2 rounded-full bg-accent" /> : null}
+                </View>
+                <View className="min-w-0" style={{ flexShrink: 1 }}>
+                  <Text
+                    className={`text-sm ${
+                      selected ? "font-t3-semibold text-foreground" : "font-t3-medium text-foreground"
+                    }`}
+                  >
+                    {option.label}
+                  </Text>
+                  <Text className="text-xs leading-4 text-foreground-muted">
+                    {option.subtitle}
+                  </Text>
+                </View>
+              </Pressable>
+            );
+          })}
         </SettingsSection>
 
         <SettingsSection title={strings.sectionCategories}>

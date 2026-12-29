@@ -288,6 +288,7 @@ test("mo-kzsau5: background service gating respects platform, permission, origin
       approvals: true,
       alerts: true,
       prompts: true,
+      tapDestination: "inbox",
     },
     locale: "th",
     hydrated: true,
@@ -487,10 +488,13 @@ test("mo-kzsau5 R2: FGS startPending/pendingStop lifecycle (R2-B1), persisted in
   assert.match(client, /Momento ไม่สามารถยืนยันสิทธิ์การแจ้งเตือนพื้นหลังได้/);
   assert.match(store, /removeSeenIdsWithPrefixLocked\(sp, editor, AUTH_ALERT_ID_PREFIX\)/);
 
-  // R3 should-fix #1: ACTION_VIEW deep-link tap intent and v2 t3-thread:// regex.
+  // R3 should-fix #1 / mo-064j5y B2: route background notification taps through JS handler
+  // with full metadata (no competing plain ACTION_VIEW /threads/... URL) and v2 t3-thread:// regex.
   const helper = readFileSync(join(SRC_DIR, "T3BgNotificationHelper.kt"), "utf8");
-  assert.match(helper, /Intent\(Intent\.ACTION_VIEW, Uri\.parse\("\$APP_SCHEME:\/\$cleanDeepLink"\)\)/);
-  assert.match(helper, /setPackage\(context\.packageName\)/);
+  assert.match(helper, /ACTION_INFINITY_NOTIFICATION_TAP/);
+  assert.match(helper, /EXTRA_FROM_BG_NOTIFICATION/);
+  assert.match(helper, /intent\.data = null/);
+  assert.match(helper, /isSafeThreadDeepLink/);
   assert.ok(
     client.includes('Regex("^t3-thread://v2/([^/?#]+)/([^/?#]+)$")'),
     "T3_THREAD_HREF_REGEX must parse t3-thread://v2/<env>/<thread>",
