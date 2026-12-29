@@ -1,9 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate as flushed } from "node:timers/promises";
-import { filterQuestionsByScope, isTransientMomentoSyncError } from "../../src/momento-api-client.mjs";
+import {
+  RUNNING_TASK_STATUSES,
+  filterQuestionsByScope,
+  isTransientMomentoSyncError,
+  scopeItemsToThreadTree,
+  selectFeedTasks,
+} from "../../src/momento-api-client.mjs";
 import { syncDelay } from "../overlay/apps/mobile/src/features/infinity/attention.ts";
-import { createInbox, makeFeedScopeKey } from "../overlay/apps/mobile/src/features/infinity/inbox.ts";
+import {
+  createInbox,
+  deriveThreadFeedFromSource,
+  makeFeedScopeKey,
+  selectScopedQuestions,
+} from "../overlay/apps/mobile/src/features/infinity/inbox.ts";
 import { questionParts } from "../overlay/apps/mobile/src/features/infinity/questionLinks.ts";
 import { parseT3ThreadHref } from "../../src/t3-composer-bridge.mjs";
 
@@ -745,4 +756,104 @@ test("createInbox clears cached feeds on 401/403 from question read, stream, and
     stop();
     unsubFeed();
   }
+});
+
+test("cold thread synchronously derives tasks and scoped questions from cached inbox/project feeds (mo-fnly1k)", () => {
+  const f = fixture(() => questions, () => null);
+  const warmKey = makeFeedScopeKey({ scope: "thread", environmentId: "hq0", threadId: "warm-a" });
+  const coldRunning = {
+    id: "mo-cold-run",
+    title: "Cold active task",
+    project: "acme/a",
+    status: "in_progress",
+    leaseThreadLink: "t3-thread://v2/hq0/cold-b",
+    updatedAt: "2026-12-29T10:00:00Z",
+  };
+  const coldWaiting = {
+    id: "mo-cold-wait",
+    title: "Cold waiting task",
+    project: "acme/a",
+    status: "ready_for_test",
+    hasActiveLease: true,
+    leaseThreadLink: "t3-thread://v2/hq0/cold-b",
+    updatedAt: "2026-12-29T10:01:00Z",
+  };
+  const warmTask = {
+    id: "mo-warm-run",
+    title: "Warm active task",
+    project: "acme/a",
+    status: "in_progress",
+    leaseThreadLink: "t3-thread://v2/hq0/warm-a",
+    updatedAt: "2026-12-29T10:02:00Z",
+  };
+  const otherEnvTask = {
+    id: "mo-wrong-env",
+    title: "Wrong env task",
+    project: "acme/a",
+    status: "in_progress",
+    leaseThreadLink: "t3-thread://v2/hq1/cold-b",
+    updatedAt: "2026-12-29T10:03:00Z",
+  };
+  f.store.setFeed(
+    warmKey,
+    {
+      project: "acme/a",
+      allItems: [coldRunning, coldWaiting, warmTask, otherEnvTask],
+      scopedItems: [warmTask],
+      activeTasks: [warmTask],
+      waitingTasks: [],
+      treeThreadKeys: ["hq0:warm-a"],
+      activeTreeIssueIds: [],
+    },
+    1_000,
+  );
+
+  // Cold thread has no direct feed entry yet.
+  const coldKey = makeFeedScopeKey({ scope: "thread", environmentId: "hq0", threadId: "cold-b" });
+  assert.equal(f.store.getFeed(coldKey), undefined);
+
+  // Cross-project lookup must NOT return acme/a for acme/other.
+  assert.equal(f.store.findProjectFeed("acme/other"), undefined);
+
+  // Same-project lookup finds the cached allItems synchronously.
+  const source = f.store.findProjectFeed("acme/a");
+  assert.ok(source);
+
+  const derived = deriveThreadFeedFromSource(
+    source,
+    {
+      scopeItemsToThreadTree,
+      selectFeedTasks,
+      runningStatuses: RUNNING_TASK_STATUSES,
+    },
+    {
+      threadId: "cold-b",
+      chatKey: "hq0:cold-b",
+      environmentId: "hq0",
+      projectKey: "acme/a",
+    },
+  );
+  assert.ok(derived);
+  assert.deepEqual(derived.activeTasks.map((t) => t.id), ["mo-cold-run"]);
+  assert.deepEqual(derived.waitingTasks.map((t) => t.id), ["mo-cold-wait"]);
+  assert.deepEqual(derived.activeTreeIssueIds, ["mo-cold-run", "mo-cold-wait"]);
+
+  // Question linked to the cold thread's derived issue ID resolves synchronously too.
+  const scoped = selectScopedQuestions(
+    [
+      { id: "q-by-issue", project: "acme/a", issue_id: "mo-cold-run", status: "open" },
+      { id: "q-other", project: "acme/b", thread_key: "hq1:other", status: "open" },
+    ],
+    filterQuestionsByScope,
+    {
+      scope: "thread",
+      threadId: "cold-b",
+      environmentId: "hq0",
+      chatKey: "hq0:cold-b",
+      projectKey: "acme/a",
+      subtaskThreadKeys: derived.treeThreadKeys,
+      issueIds: derived.activeTreeIssueIds,
+    },
+  );
+  assert.deepEqual(scoped.map((q) => q.id), ["q-by-issue"]);
 });

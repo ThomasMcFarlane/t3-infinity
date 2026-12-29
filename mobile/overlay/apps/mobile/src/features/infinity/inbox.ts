@@ -192,6 +192,89 @@ export type FeedEntry<TFeed = unknown> = {
   readonly counts: FeedCounts;
 };
 
+export type FeedItemsSource<TTask = unknown> = {
+  readonly project?: string | null;
+  readonly allItems?: ReadonlyArray<TTask>;
+  readonly projectIconUrls?: Record<string, string>;
+};
+
+export function deriveThreadFeedFromSource<TTask = unknown>(
+  sourceFeed: FeedItemsSource<TTask> | null | undefined,
+  deps: {
+    scopeItemsToThreadTree: (
+      items: ReadonlyArray<TTask>,
+      options: {
+        threadId?: string | null;
+        chatKey?: string | null;
+        environmentId?: string | null;
+        subtaskThreadKeys?: ReadonlyArray<string>;
+      },
+    ) => {
+      items: TTask[];
+      treeIssueIds: string[];
+      activeTreeIssueIds: string[];
+      treeThreadKeys: string[];
+    };
+    selectFeedTasks: (items: ReadonlyArray<TTask>) => TTask[];
+    runningStatuses: ReadonlySet<string>;
+  },
+  target: {
+    threadId?: string | null;
+    chatKey?: string | null;
+    environmentId?: string | null;
+    projectKey?: string | null;
+    subtaskThreadKeys?: ReadonlyArray<string>;
+  },
+): {
+  project: string | null;
+  allItems: TTask[];
+  scopedItems: TTask[];
+  waitingTasks: TTask[];
+  activeTasks: TTask[];
+  treeIssueIds: string[];
+  activeTreeIssueIds: string[];
+  treeThreadKeys: string[];
+  projectIconUrls?: Record<string, string>;
+} | undefined {
+  const allItems = sourceFeed?.allItems;
+  if (!Array.isArray(allItems) || allItems.length === 0) return undefined;
+  if (!target.threadId && !target.chatKey) return undefined;
+  const tree = deps.scopeItemsToThreadTree(allItems, {
+    threadId: target.threadId ?? null,
+    chatKey: target.chatKey ?? null,
+    environmentId: target.environmentId ?? null,
+    subtaskThreadKeys: target.subtaskThreadKeys ?? [],
+  });
+  const scopedItems = Array.isArray(tree.items) ? tree.items : [];
+  const runningTasks = deps.selectFeedTasks(scopedItems);
+  const activeTasks: TTask[] = [];
+  const waitingTasks: TTask[] = [];
+  for (const task of runningTasks) {
+    const status = task && typeof task === "object" && "status" in task ? String((task as { status?: unknown }).status ?? "") : "";
+    if (deps.runningStatuses.has(status.toLowerCase())) activeTasks.push(task);
+    else waitingTasks.push(task);
+  }
+  if (
+    scopedItems.length === 0 &&
+    activeTasks.length === 0 &&
+    waitingTasks.length === 0 &&
+    (!Array.isArray(tree.activeTreeIssueIds) || tree.activeTreeIssueIds.length === 0)
+  ) {
+    return undefined;
+  }
+  return {
+    project: sourceFeed?.project ?? target.projectKey ?? null,
+    allItems: [...allItems],
+    scopedItems,
+    waitingTasks,
+    activeTasks,
+    treeIssueIds: Array.isArray(tree.treeIssueIds) ? tree.treeIssueIds : [],
+    activeTreeIssueIds: Array.isArray(tree.activeTreeIssueIds) ? tree.activeTreeIssueIds : [],
+    treeThreadKeys: Array.isArray(tree.treeThreadKeys) ? tree.treeThreadKeys : [],
+    ...(sourceFeed?.projectIconUrls ? { projectIconUrls: sourceFeed.projectIconUrls } : {}),
+  };
+}
+
 export function makeFeedScopeKey(target: {
   scope?: string;
   environmentId?: string | null;
@@ -394,6 +477,32 @@ export function createInbox(
       const entry = feedByKey.get(key);
       if (!entry) return undefined;
       return entry.data as TFeed;
+    },
+    findProjectFeed<TFeed = unknown>(projectKey?: string | null): TFeed | undefined {
+      const targetProj = nonEmptyTrimmed(projectKey)?.toLowerCase() ?? null;
+      if (targetProj) {
+        let best: FeedEntry | undefined;
+        for (const [key, entry] of feedByKey.entries()) {
+          if (key === "inbox") continue;
+          const record = entry?.data && typeof entry.data === "object" ? (entry.data as Record<string, unknown>) : null;
+          const allItems = record?.allItems;
+          if (!Array.isArray(allItems) || allItems.length === 0) continue;
+          const entryProj = nonEmptyTrimmed(record?.project)?.toLowerCase() ?? null;
+          if (entryProj !== targetProj) continue;
+          if (!best || (entry.updatedAt || 0) >= (best.updatedAt || 0)) {
+            best = entry;
+          }
+        }
+        if (best) return best.data as TFeed;
+      }
+      const inboxEntry = feedByKey.get("inbox");
+      const inboxRecord = inboxEntry?.data && typeof inboxEntry.data === "object"
+        ? (inboxEntry.data as Record<string, unknown>)
+        : null;
+      if (Array.isArray(inboxRecord?.allItems) && inboxRecord.allItems.length > 0) {
+        return inboxEntry!.data as TFeed;
+      }
+      return undefined;
     },
     getFeedEntry<TFeed = unknown>(key: string): FeedEntry<TFeed> | undefined {
       const entry = feedByKey.get(key);
