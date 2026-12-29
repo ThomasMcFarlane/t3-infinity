@@ -6,13 +6,18 @@ import {
   DEFAULT_NOTIFICATION_PREFERENCES,
   NOTIFICATION_CHANNELS,
   channelIdForCategory,
+  createBackgroundSyncCoordinator,
   createNotificationEngine,
   createSeenIdCache,
   getCanonicalNotificationId,
+  momentoPausedToCandidate,
   momentoQuestionToCandidate,
   normalizeNotificationPreferences,
+  shouldAutoPromptNotificationPermission,
   shouldDeliverNotification,
+  threadShellsToCandidates,
 } from "../overlay/apps/mobile/src/features/infinity/notifications.ts";
+import { createInbox } from "../overlay/apps/mobile/src/features/infinity/inbox.ts";
 
 const adapterDeps = {
   isApprovalQuestion: (q) => Boolean(q?.approval || q?.kind === "secret_request" || q?.kind === "pod_raise"),
@@ -298,4 +303,291 @@ test("mo-952msw: patch 07 declares POST_NOTIFICATIONS, wires root hook, and unlo
   assert.match(patch, /InfinityNotificationsSettings/);
   assert.match(patch, /function LocalSettingsRouteScreen/);
   assert.match(patch, /SettingsNotifications/);
+});
+
+test("mo-952msw: fresh Android 13+ auto-prompt runs once only when enabled and undetermined", () => {
+  assert.equal(
+    shouldAutoPromptNotificationPermission({
+      platform: "android",
+      preferencesEnabled: true,
+      permissionState: "undetermined",
+      canAskAgain: true,
+      alreadyAttempted: false,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldAutoPromptNotificationPermission({
+      platform: "android",
+      preferencesEnabled: false,
+      permissionState: "undetermined",
+      canAskAgain: true,
+      alreadyAttempted: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldAutoPromptNotificationPermission({
+      platform: "android",
+      preferencesEnabled: true,
+      permissionState: "undetermined",
+      canAskAgain: true,
+      alreadyAttempted: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldAutoPromptNotificationPermission({
+      platform: "android",
+      preferencesEnabled: true,
+      permissionState: "denied",
+      canAskAgain: false,
+      alreadyAttempted: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldAutoPromptNotificationPermission({
+      platform: "android",
+      preferencesEnabled: true,
+      permissionState: "granted",
+      canAskAgain: true,
+      alreadyAttempted: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldAutoPromptNotificationPermission({
+      platform: "ios",
+      preferencesEnabled: true,
+      permissionState: "undetermined",
+      canAskAgain: true,
+      alreadyAttempted: false,
+    }),
+    false,
+  );
+});
+
+test("mo-952msw: startup 401/403 or exhausted retries keep hydrated=false until first successful read", async () => {
+  const engine = createNotificationEngine();
+  const existingOpen = {
+    category: "questions",
+    questionId: "q-open-before-auth",
+    status: "open",
+    title: "Existing open question",
+    body: "Must not spam after auth recovery.",
+  };
+
+  // Failed/unsynced empty snapshots MUST NOT hydrate the engine.
+  assert.deepEqual(
+    engine.ingestSnapshot([], DEFAULT_NOTIFICATION_PREFERENCES, { synced: false }),
+    [],
+  );
+  assert.equal(engine.isHydrated, false);
+
+  // First real successful read seeds dedup cache silently.
+  assert.deepEqual(
+    engine.ingestSnapshot([existingOpen], DEFAULT_NOTIFICATION_PREFERENCES, { synced: true }),
+    [],
+  );
+  assert.equal(engine.isHydrated, true);
+
+  // Subsequent arrival notifies only the new question.
+  const newArrival = {
+    category: "questions",
+    questionId: "q-new-after-auth",
+    status: "open",
+    title: "New question",
+    body: "Notify me.",
+  };
+  const dispatches = engine.ingestSnapshot(
+    [existingOpen, newArrival],
+    DEFAULT_NOTIFICATION_PREFERENCES,
+    { synced: true },
+  );
+  assert.equal(dispatches.length, 1);
+  assert.equal(dispatches[0].id, "question:q-new-after-auth");
+
+  // Verify createInbox().hasSynced() stays false on 401/403 and flips true only on complete success.
+  let shouldFail = true;
+  const inbox = createInbox(
+    {
+      listQuestions: async () => {
+        if (shouldFail) {
+          const err = new Error("Unauthorized");
+          err.status = 401;
+          throw err;
+        }
+        return [{ id: "q-open-1", status: "open", title: "Open" }];
+      },
+      startLiveUpdates: () => () => {},
+      resetAuthBackoff: () => {},
+    },
+    (items) => items,
+    () => null,
+  );
+  assert.equal(inbox.hasSynced(), false);
+  const stop = inbox.start();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(inbox.hasSynced(), false);
+  assert.ok(inbox.getSnapshot().paused);
+
+  shouldFail = false;
+  inbox.retry();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(inbox.hasSynced(), true);
+  assert.equal(inbox.getSnapshot().questions.length, 1);
+  stop();
+});
+
+test("mo-952msw: background sync coordinator polls when backgrounded, stops and catches up on resume", async () => {
+  const calls = [];
+  let intervalCallback = null;
+  let clearedCount = 0;
+  let enabled = true;
+  let resolveSlow = null;
+
+  const coordinator = createBackgroundSyncCoordinator({
+    isEnabled: () => enabled,
+    intervalMs: 1000,
+    setIntervalFn: (fn) => {
+      intervalCallback = fn;
+      return 42;
+    },
+    clearIntervalFn: (id) => {
+      assert.equal(id, 42);
+      clearedCount += 1;
+      intervalCallback = null;
+    },
+    sync: (signal, reason) => {
+      calls.push({ reason, aborted: signal.aborted });
+      if (reason === "background-poll" && calls.length === 1) {
+        return new Promise((resolve) => {
+          signal.addEventListener("abort", () => {
+            calls[0].aborted = true;
+            resolve();
+          });
+          resolveSlow = resolve;
+        });
+      }
+      return Promise.resolve();
+    },
+  });
+
+  // Transition to background starts bounded polling.
+  coordinator.onAppStateChange("background");
+  assert.equal(coordinator.isBackgrounded, true);
+  assert.ok(intervalCallback);
+
+  // Trigger a background poll and verify duplicate tick is ignored while in flight.
+  intervalCallback();
+  intervalCallback();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].reason, "background-poll");
+
+  // Returning to active stops timer, aborts in-flight poll, and runs resume catch-up.
+  coordinator.onAppStateChange("active");
+  assert.equal(coordinator.isBackgrounded, false);
+  assert.equal(clearedCount, 1);
+  assert.equal(calls[0].aborted, true);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].reason, "resume");
+  if (resolveSlow) resolveSlow();
+
+  // Disabled preferences prevent background polling.
+  enabled = false;
+  coordinator.onAppStateChange("background");
+  assert.equal(intervalCallback, null);
+
+  coordinator.dispose();
+});
+
+test("mo-952msw: alerts and prompts event sources respect category toggles with canonical dedup", () => {
+  assert.equal(momentoPausedToCandidate(null), null);
+  const pauseAlert = momentoPausedToCandidate("Momento could not authorise this device.");
+  assert.equal(pauseAlert?.category, "alerts");
+  assert.match(pauseAlert?.alertId ?? "", /^momento-paused:/);
+
+  const threadCandidates = threadShellsToCandidates([
+    {
+      environmentId: "env-hq0",
+      id: "thr-1",
+      title: "Fix notifications",
+      updatedAt: "2026-12-29T06:00:00Z",
+      hasPendingApprovals: true,
+      hasPendingUserInput: true,
+      pendingUserInputAt: "2026-12-29T06:01:00Z",
+      hasActionableProposedPlan: true,
+      latestRun: {
+        runId: "run-99",
+        status: "completed",
+        completedAt: "2026-12-29T06:02:00Z",
+      },
+      runtime: {
+        status: "idle",
+        lastError: "Provider timeout",
+        lastErrorSource: "src-1",
+        updatedAt: "2026-12-29T06:02:30Z",
+      },
+    },
+    {
+      environmentId: "env-hq0",
+      id: "thr-archived",
+      title: "Archived thread",
+      archivedAt: "2026-12-28T00:00:00Z",
+      hasPendingApprovals: true,
+      hasPendingUserInput: true,
+    },
+  ]);
+
+  const categories = threadCandidates.map((c) => c.category);
+  assert.deepEqual(categories, ["approvals", "alerts", "prompts", "prompts", "prompts"]);
+
+  const engine = createNotificationEngine();
+  engine.hydrate([]);
+
+  // Turning off alerts & prompts leaves only approvals.
+  const onlyApprovals = engine.ingestSnapshot(
+    [pauseAlert, ...threadCandidates],
+    {
+      ...DEFAULT_NOTIFICATION_PREFERENCES,
+      alerts: false,
+      prompts: false,
+    },
+    { synced: true },
+  );
+  assert.equal(onlyApprovals.length, 1);
+  assert.equal(onlyApprovals[0].category, "approvals");
+  assert.equal(onlyApprovals[0].channelId, "infinity-approvals");
+
+  // Re-enabling alerts & prompts does NOT replay previously seen items.
+  assert.deepEqual(
+    engine.ingestSnapshot([pauseAlert, ...threadCandidates], DEFAULT_NOTIFICATION_PREFERENCES, {
+      synced: true,
+    }),
+    [],
+  );
+
+  // A new alert and new completed prompt deliver on their dedicated channels.
+  const nextAlert = momentoPausedToCandidate("Momento returned HTTP 503.");
+  const nextPrompt = threadShellsToCandidates([
+    {
+      environmentId: "env-hq0",
+      id: "thr-2",
+      title: "Deploy check",
+      latestRun: {
+        runId: "run-100",
+        status: "completed",
+        completedAt: "2026-12-29T06:10:00Z",
+      },
+    },
+  ]);
+  const delivered = engine.ingestSnapshot(
+    [nextAlert, ...nextPrompt],
+    DEFAULT_NOTIFICATION_PREFERENCES,
+    { synced: true },
+  );
+  assert.equal(delivered.length, 2);
+  assert.equal(delivered[0].channelId, "infinity-alerts");
+  assert.equal(delivered[1].channelId, "infinity-prompts");
 });

@@ -94,6 +94,22 @@ export function shouldDeliverNotification(
   return preferences.enabled && preferences[category];
 }
 
+export function shouldAutoPromptNotificationPermission(input: {
+  readonly platform: string;
+  readonly preferencesEnabled: boolean;
+  readonly permissionState: string;
+  readonly canAskAgain: boolean;
+  readonly alreadyAttempted: boolean;
+}): boolean {
+  return (
+    input.platform === "android" &&
+    input.preferencesEnabled &&
+    input.permissionState === "undetermined" &&
+    input.canAskAgain &&
+    !input.alreadyAttempted
+  );
+}
+
 export type NotificationCandidate = {
   readonly category: NotificationCategory;
   readonly canonicalId?: string | null;
@@ -231,7 +247,7 @@ export type NotificationEngine = {
   ingestSnapshot(
     items: ReadonlyArray<NotificationCandidate>,
     preferences: NotificationPreferences,
-    options?: { readonly initialSync?: boolean },
+    options?: { readonly initialSync?: boolean; readonly synced?: boolean },
   ): NotificationDispatch[];
   ingestEvent(
     item: NotificationCandidate,
@@ -302,6 +318,10 @@ export function createNotificationEngine(options?: {
     },
     hydrate,
     ingestSnapshot(items, preferences, opts) {
+      // Never hydrate on an unsynced/failed snapshot (e.g. startup 401/403 or exhausted retries).
+      if (opts?.synced === false) {
+        return [];
+      }
       if (!hydrated || opts?.initialSync) {
         hydrate(items);
         return [];
@@ -483,5 +503,240 @@ export function momentoQuestionToCandidate(
     title,
     body,
     data,
+  };
+}
+
+function slugForAlert(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64) || "sync-paused";
+}
+
+export function momentoPausedToCandidate(paused: string | null | undefined): NotificationCandidate | null {
+  const message = nonEmpty(paused);
+  if (!message) return null;
+  return {
+    category: "alerts",
+    alertId: `momento-paused:${slugForAlert(message)}`,
+    status: "open",
+    title: "Momento sync paused",
+    body: message,
+    data: { source: "momento-sync", paused: message },
+  };
+}
+
+export type ThreadShellNotificationLike = {
+  readonly environmentId?: string | null;
+  readonly id?: string | null;
+  readonly title?: string | null;
+  readonly updatedAt?: string | null;
+  readonly archivedAt?: string | null;
+  readonly settledAt?: string | null;
+  readonly hasPendingApprovals?: boolean;
+  readonly hasPendingUserInput?: boolean;
+  readonly pendingUserInputAt?: string | null;
+  readonly hasActionableProposedPlan?: boolean;
+  readonly latestRun?: {
+    readonly runId?: string | null;
+    readonly status?: string | null;
+    readonly completedAt?: string | null;
+  } | null;
+  readonly runtime?: {
+    readonly status?: string | null;
+    readonly lastError?: string | null;
+    readonly lastErrorSource?: string | null;
+    readonly updatedAt?: string | null;
+  } | null;
+};
+
+/**
+ * Derive real notification candidates from live T3 thread shells so the
+ * `approvals`, `alerts`, and `prompts` toggles control actual native events.
+ */
+export function threadShellsToCandidates(
+  threads: ReadonlyArray<ThreadShellNotificationLike>,
+): NotificationCandidate[] {
+  const candidates: NotificationCandidate[] = [];
+  for (const thread of threads) {
+    if (nonEmpty(thread.archivedAt)) continue;
+    const envId = nonEmpty(thread.environmentId);
+    const threadId = nonEmpty(thread.id);
+    if (!envId || !threadId) continue;
+    const title = nonEmpty(thread.title) ?? "Thread update";
+    const deepLink = encodeThreadDeepLink(envId, threadId);
+    const baseData: Record<string, unknown> = {
+      environmentId: envId,
+      threadId,
+      source: "t3-thread",
+      ...(deepLink ? { deepLink } : {}),
+    };
+
+    if (thread.hasPendingApprovals) {
+      candidates.push({
+        category: "approvals",
+        approvalId: `thread:${envId}:${threadId}`,
+        status: "open",
+        title: `Approval needed · ${title}`,
+        body: "Tap to review the pending approval request.",
+        data: baseData,
+      });
+    }
+
+    const lastError = nonEmpty(thread.runtime?.lastError);
+    if (lastError && !nonEmpty(thread.settledAt)) {
+      const errorKey = nonEmpty(thread.runtime?.lastErrorSource) ?? nonEmpty(thread.runtime?.updatedAt) ?? "error";
+      candidates.push({
+        category: "alerts",
+        alertId: `thread-error:${envId}:${threadId}:${errorKey}`,
+        status: "open",
+        title: `Run error · ${title}`,
+        body: lastError,
+        data: baseData,
+      });
+    }
+
+    if (thread.hasPendingUserInput) {
+      const inputKey = nonEmpty(thread.pendingUserInputAt) ?? nonEmpty(thread.updatedAt) ?? "pending";
+      candidates.push({
+        category: "prompts",
+        requestId: `input:${threadId}:${inputKey}`,
+        status: "open",
+        title: `Prompt waiting · ${title}`,
+        body: "An agent is waiting for your input.",
+        data: baseData,
+      });
+    }
+
+    if (thread.hasActionableProposedPlan) {
+      const planKey = nonEmpty(thread.updatedAt) ?? "plan";
+      candidates.push({
+        category: "prompts",
+        requestId: `plan:${threadId}:${planKey}`,
+        status: "open",
+        title: `Plan ready · ${title}`,
+        body: "Review the proposed plan to continue.",
+        data: baseData,
+      });
+    }
+
+    const runId = nonEmpty(thread.latestRun?.runId);
+    const runStatus = nonEmpty(thread.latestRun?.status);
+    const completedAt = nonEmpty(thread.latestRun?.completedAt);
+    if (runId && runStatus === "completed" && completedAt && !nonEmpty(thread.settledAt)) {
+      candidates.push({
+        category: "prompts",
+        turnId: `run:${runId}`,
+        status: "open",
+        title: `Turn completed · ${title}`,
+        body: "Tap to view the latest response.",
+        data: baseData,
+      });
+    }
+  }
+  return candidates;
+}
+
+export const DEFAULT_BACKGROUND_SYNC_INTERVAL_MS = 60_000;
+
+export type BackgroundSyncCoordinator = {
+  onAppStateChange(state: string): void;
+  dispose(): void;
+  readonly isBackgrounded: boolean;
+  readonly isRunning: boolean;
+};
+
+/**
+ * Coordinates foreground resume catch-up and bounded background polling without
+ * requiring native packages absent from the upstream lockfile.
+ */
+export function createBackgroundSyncCoordinator(options: {
+  readonly sync: (signal: AbortSignal, reason: "background-poll" | "resume") => Promise<void>;
+  readonly isEnabled: () => boolean;
+  readonly intervalMs?: number;
+  readonly setIntervalFn?: typeof setInterval;
+  readonly clearIntervalFn?: typeof clearInterval;
+}): BackgroundSyncCoordinator {
+  const intervalMs =
+    typeof options.intervalMs === "number" && Number.isFinite(options.intervalMs) && options.intervalMs > 0
+      ? options.intervalMs
+      : DEFAULT_BACKGROUND_SYNC_INTERVAL_MS;
+  const setIntervalFn = options.setIntervalFn ?? setInterval;
+  const clearIntervalFn = options.clearIntervalFn ?? clearInterval;
+
+  let backgrounded = false;
+  let disposed = false;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let inFlight: AbortController | undefined;
+
+  function stopTimer(): void {
+    if (timer !== undefined) {
+      clearIntervalFn(timer);
+      timer = undefined;
+    }
+  }
+
+  function abortInFlight(): void {
+    if (inFlight) {
+      inFlight.abort();
+      inFlight = undefined;
+    }
+  }
+
+  function runSync(reason: "background-poll" | "resume"): void {
+    if (disposed || inFlight || !options.isEnabled()) return;
+    const controller = new AbortController();
+    inFlight = controller;
+    void options
+      .sync(controller.signal, reason)
+      .catch(() => {
+        // Swallow background sync failures so callers never mark hydration complete.
+      })
+      .finally(() => {
+        if (inFlight === controller) {
+          inFlight = undefined;
+        }
+      });
+  }
+
+  function startBackgroundPolling(): void {
+    if (disposed || timer !== undefined || !options.isEnabled()) return;
+    timer = setIntervalFn(() => {
+      if (!backgrounded || disposed || !options.isEnabled()) {
+        stopTimer();
+        return;
+      }
+      runSync("background-poll");
+    }, intervalMs);
+  }
+
+  return {
+    get isBackgrounded() {
+      return backgrounded;
+    },
+    get isRunning() {
+      return inFlight !== undefined;
+    },
+    onAppStateChange(state: string) {
+      if (disposed) return;
+      if (state === "active") {
+        const wasBackgrounded = backgrounded;
+        backgrounded = false;
+        stopTimer();
+        abortInFlight();
+        if (wasBackgrounded) {
+          runSync("resume");
+        }
+      } else {
+        backgrounded = true;
+        startBackgroundPolling();
+      }
+    },
+    dispose() {
+      disposed = true;
+      stopTimer();
+      abortInFlight();
+    },
   };
 }

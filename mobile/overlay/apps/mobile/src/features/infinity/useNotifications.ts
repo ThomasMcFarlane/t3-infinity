@@ -5,21 +5,35 @@ import { AppState, Linking, Platform } from "react-native";
 
 import { appAtomRegistry } from "../../state/atom-registry";
 import { mobilePreferencesAtom, saveMobilePreferences } from "../../state/preferences";
-import { isApprovalQuestion, isQuestionExpired } from "./momento-api-client.mjs";
+import { searchThreadShellsAtom } from "../../state/threads";
+import {
+  filterQuestionsByScope,
+  isApprovalQuestion,
+  isQuestionExpired,
+} from "./momento-api-client.mjs";
 import { parseT3ThreadHref } from "./t3-composer-bridge.mjs";
 import {
   DEFAULT_NOTIFICATION_PREFERENCES,
   NOTIFICATION_CHANNELS,
+  createBackgroundSyncCoordinator,
   createNotificationEngine,
+  momentoPausedToCandidate,
   momentoQuestionToCandidate,
   normalizeNotificationPreferences,
+  shouldAutoPromptNotificationPermission,
+  threadShellsToCandidates,
   type NotificationCandidate,
   type NotificationCategory,
   type NotificationDispatch,
   type NotificationPreferences,
   type NotificationPreferencesPatch,
 } from "./notifications";
-import { getMomentoSnapshot, subscribeMomento } from "./useMomento";
+import {
+  client as momentoClient,
+  getMomentoSnapshot,
+  hasMomentoSynced,
+  subscribeMomento,
+} from "./useMomento";
 
 export type NotificationPermissionState =
   | "checking"
@@ -34,6 +48,7 @@ export type NotificationPermissionSnapshot = {
 };
 
 const engine = createNotificationEngine();
+const threadEngine = createNotificationEngine();
 
 let permissionSnapshot: NotificationPermissionSnapshot = {
   state: Platform.OS === "android" || Platform.OS === "ios" ? "checking" : "unsupported",
@@ -269,50 +284,147 @@ const adapterDeps = {
 };
 
 let autoPromptAttempted = false;
+let activePauseAlertKey: string | null = null;
+
+function dispatchAll(dispatches: ReadonlyArray<NotificationDispatch>): void {
+  for (const dispatch of dispatches) {
+    void deliverNotification(dispatch);
+  }
+}
+
+function handlePausedAlert(paused: string | undefined, preferences: NotificationPreferences): void {
+  if (!paused) {
+    activePauseAlertKey = null;
+    return;
+  }
+  const candidate = momentoPausedToCandidate(paused);
+  if (!candidate || !candidate.alertId) return;
+  // Deduplicate repeated publishes of the same pause reason while paused.
+  if (activePauseAlertKey === candidate.alertId) return;
+  // Only alert after initial hydration so cold-start auth backoff does not spam.
+  if (!engine.isHydrated) return;
+  activePauseAlertKey = candidate.alertId;
+  const dispatch = engine.ingestEvent(candidate, preferences);
+  if (dispatch) {
+    void deliverNotification(dispatch);
+  }
+}
+
+async function pollMomentoForBackground(signal: AbortSignal): Promise<void> {
+  const items = await momentoClient.listQuestions({ status: "open" }, signal);
+  if (signal.aborted) return;
+  const meta = items?.__fetchMeta;
+  if (!Array.isArray(items) || meta?.truncated || meta?.complete === false || meta?.failedCount) {
+    return;
+  }
+  const open = filterQuestionsByScope(items, { scope: "inbox", requireValidRows: true }).filter(
+    (q) => q.status === undefined || q.status === "open",
+  );
+  const candidates = open.map((question) => momentoQuestionToCandidate(question, adapterDeps));
+  dispatchAll(engine.ingestSnapshot(candidates, readNotificationPreferences(), { synced: true }));
+}
 
 export function startInfinityNotifications(): () => void {
-  void ensureAndroidNotificationChannels().then(async () => {
-    const status = await refreshNotificationPermission();
-    // On Android 13+, request POST_NOTIFICATIONS cleanly once if undetermined and allowed.
-    if (
-      Platform.OS === "android" &&
-      status.state === "undetermined" &&
-      status.canAskAgain &&
-      !autoPromptAttempted
-    ) {
+  let disposed = false;
+  let autoPromptChecking = false;
+
+  const maybeAutoPrompt = async () => {
+    if (disposed || autoPromptAttempted || autoPromptChecking) return;
+    const prefsResult = appAtomRegistry.get(mobilePreferencesAtom);
+    if (!AsyncResult.isSuccess(prefsResult)) return;
+    const prefs = normalizeNotificationPreferences(prefsResult.value.infinityNotifications);
+    autoPromptChecking = true;
+    try {
+      await ensureAndroidNotificationChannels();
+      const status = await refreshNotificationPermission();
+      if (
+        disposed ||
+        !shouldAutoPromptNotificationPermission({
+          platform: Platform.OS,
+          preferencesEnabled: prefs.enabled,
+          permissionState: status.state,
+          canAskAgain: status.canAskAgain,
+          alreadyAttempted: autoPromptAttempted,
+        })
+      ) {
+        return;
+      }
       autoPromptAttempted = true;
       await requestInfinityNotificationPermission();
+    } finally {
+      autoPromptChecking = false;
+    }
+  };
+
+  void maybeAutoPrompt();
+  const unsubscribePrefs = appAtomRegistry.subscribe(mobilePreferencesAtom, () => {
+    if (!autoPromptAttempted) {
+      void maybeAutoPrompt();
     }
   });
 
   const handleMomentoSnapshot = () => {
     const snapshot = getMomentoSnapshot();
-    const candidates = snapshot.questions.map((question) =>
-      momentoQuestionToCandidate(question, adapterDeps),
-    );
-    const dispatches = engine.ingestSnapshot(candidates, readNotificationPreferences());
-    for (const dispatch of dispatches) {
-      void deliverNotification(dispatch);
+    const synced = hasMomentoSynced();
+    const prefs = readNotificationPreferences();
+    if (synced) {
+      const candidates = snapshot.questions.map((question) =>
+        momentoQuestionToCandidate(question, adapterDeps),
+      );
+      dispatchAll(engine.ingestSnapshot(candidates, prefs, { synced: true }));
     }
+    handlePausedAlert(snapshot.paused, prefs);
   };
 
-  // Suppress items already open on initial startup snapshot.
+  const handleThreadShellsSnapshot = () => {
+    const threads = appAtomRegistry.get(searchThreadShellsAtom);
+    if (!Array.isArray(threads)) return;
+    if (threads.length === 0 && !threadEngine.isHydrated) return;
+    const candidates = threadShellsToCandidates(threads);
+    dispatchAll(
+      threadEngine.ingestSnapshot(candidates, readNotificationPreferences(), { synced: true }),
+    );
+  };
+
+  // Only hydrate on startup if Momento has already completed a valid read.
   const initial = getMomentoSnapshot();
-  if (initial.questions.length > 0 && !engine.isHydrated) {
+  if (hasMomentoSynced() && !engine.isHydrated) {
     engine.hydrate(
       initial.questions.map((question) => momentoQuestionToCandidate(question, adapterDeps)),
     );
   }
+  handleThreadShellsSnapshot();
+
+  const backgroundSync = createBackgroundSyncCoordinator({
+    isEnabled: () => readNotificationPreferences().enabled,
+    sync: async (signal, reason) => {
+      if (reason === "background-poll") {
+        await pollMomentoForBackground(signal);
+      } else {
+        handleMomentoSnapshot();
+        handleThreadShellsSnapshot();
+      }
+    },
+  });
 
   const unsubscribeMomento = subscribeMomento(handleMomentoSnapshot);
+  const unsubscribeThreads = appAtomRegistry.subscribe(
+    searchThreadShellsAtom,
+    handleThreadShellsSnapshot,
+  );
   const appStateSub = AppState.addEventListener("change", (state) => {
     if (state === "active") {
       void refreshNotificationPermission();
     }
+    backgroundSync.onAppStateChange(state);
   });
 
   return () => {
+    disposed = true;
+    backgroundSync.dispose();
+    unsubscribePrefs();
     unsubscribeMomento();
+    unsubscribeThreads();
     appStateSub.remove();
   };
 }

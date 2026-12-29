@@ -39,6 +39,7 @@ const inbox = createInbox(client, filterQuestionsByScope, (error, attempt) =>
 
 export const subscribeMomento = inbox.subscribe;
 export const getMomentoSnapshot = inbox.getSnapshot;
+export const hasMomentoSynced = inbox.hasSynced;
 
 const rowAttentionDeps = {
   extractThreadIdFromLink,
