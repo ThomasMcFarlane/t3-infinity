@@ -173,7 +173,7 @@ const APPROVAL_SOURCES = new Set([
 ]);
 
 const APPROVAL_TITLE_SIGNAL_RE =
-  /\b((?:keywarden|cloudwarden|agent[-_]resource|ssh|host[_\s-]?ssh|command|host|access|pod[_\s-]?raise|host[_\s-]?raise)[_\s-]+(?:approval|lease|request|grant)|secret[_\s-]?request|allow[_\s-]+access|permission[_\s-]+(?:request|prompt|approval))\b/i;
+  /^\s*(?!.*\?\s*$)(?:(?:keywarden(?:\s+t3)?[_\s-]+ssh|keywarden|cloudwarden|agent[-_]resource|host[_\s-]?ssh|ssh|command|host|access|pod[_\s-]?raise|host[_\s-]?raise)[_\s-]+(?:approval|lease|request|grant)|cloudwarden[_\s-]+secret[_\s-]?request|secret[_\s-]?request|allow[_\s-]+access|permission[_\s-]+(?:request|prompt|approval)|approval[_\s-]+request)(?:\s+v\d+)?(?:\s*[:—–-].*|\s+(?:for|to|on)\b.*)?\s*$/i;
 
 const APPROVAL_PROMPT_ID_RE =
   /^(?:ssh[_\s-]?(?:approval|lease|request)|host[_\s-]?ssh(?:[_\s-]?(?:approval|lease|request))?|keywarden[_\s-]?(?:approval|lease|request)|cloudwarden[_\s-]?(?:approval|request)|agent[-_]resource(?:[_\s-]?(?:approval|raise|request))?|command[_\s-]?approval|host[_\s-]?approval|access[_\s-]?(?:approval|request|grant)|secret[_\s-]?request|pod[_\s-]?raise|host[_\s-]?raise|permission[_\s-]?(?:request|approval)|approval[_\s-]?request)$/i;

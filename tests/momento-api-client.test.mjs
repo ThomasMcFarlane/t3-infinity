@@ -1713,9 +1713,17 @@ test("mo-z8x8s9: SSH, Keywarden, pod_raise, and access_approval cards classify a
     { id: "q-ctx-flag-pod", host_context: { pod_raise: true }, prompts: binaryOpts },
     { id: "q-signal-title", title: "Keywarden T3 SSH approval v1", prompts: binaryOpts },
     { id: "q-signal-legacy-ssh", title: "SSH approval", prompts: binaryOpts },
+    { id: "q-signal-host-ssh-approval", title: "Host SSH approval", prompts: binaryOpts },
     { id: "q-signal-keywarden-approval", title: "Keywarden approval", prompts: binaryOpts },
     { id: "q-signal-pod-raise-approval", title: "Pod raise approval", prompts: binaryOpts },
     { id: "q-signal-access-approval", title: "Access approval", prompts: binaryOpts },
+    { id: "q-signal-secret-request-colon", title: "Secret request: read APP_SECRET", prompts: binaryOpts },
+    { id: "q-signal-permission-request-colon", title: "Permission request: mcp tools", prompts: binaryOpts },
+    { id: "q-signal-access-request-colon", title: "Access request: production DB", prompts: binaryOpts },
+    { id: "q-signal-ssh-for-hq0", title: "SSH approval for hq0", prompts: binaryOpts },
+    { id: "q-signal-ssh-to-hq0", title: "SSH approval to hq0", prompts: binaryOpts },
+    { id: "q-signal-ssh-on-hq0", title: "SSH approval on hq0", prompts: binaryOpts },
+    { id: "q-signal-ssh-dash-hq0", title: "SSH approval — hq0", prompts: binaryOpts },
     { id: "q-ctx-source-broker", host_context: { source: "agent-resource-broker" }, prompts: binaryOpts },
     {
       id: "q-signal-prompt-id",
@@ -1838,6 +1846,71 @@ test("mo-z8x8s9: SSH, Keywarden, pod_raise, and access_approval cards classify a
         options: [
           { id: "yes", label: "Yes" },
           { id: "no", label: "No" },
+        ],
+      }],
+    },
+    {
+      id: "q-r2-redesign-access-request",
+      title: "Redesign the access request card?",
+      prompts: [{
+        id: "decision",
+        prompt: "Redesign the access request card?",
+        allow_free_text: false,
+        options: [
+          { id: "approve", label: "Approve" },
+          { id: "reject", label: "Reject" },
+        ],
+      }],
+    },
+    {
+      id: "q-r2-approve-new-ssh-card",
+      title: "Approve the new SSH approval card design?",
+      prompts: [{
+        id: "decision",
+        prompt: "Approve the new SSH approval card design?",
+        allow_free_text: false,
+        options: [
+          { id: "approve", label: "Approve" },
+          { id: "reject", label: "Reject" },
+        ],
+      }],
+    },
+    {
+      id: "q-r2-ship-secret-request",
+      title: "Ship the secret request redesign?",
+      prompts: [{
+        id: "decision",
+        prompt: "Ship the secret request redesign?",
+        allow_free_text: false,
+        options: [
+          { id: "approve", label: "Approve" },
+          { id: "reject", label: "Reject" },
+        ],
+      }],
+    },
+    {
+      id: "q-r2-should-allow-access-beta",
+      title: "Should we allow access to the beta for all users?",
+      prompts: [{
+        id: "decision",
+        prompt: "Should we allow access to the beta for all users?",
+        allow_free_text: false,
+        options: [
+          { id: "approve", label: "Approve" },
+          { id: "reject", label: "Reject" },
+        ],
+      }],
+    },
+    {
+      id: "q-r2-should-site-host-request-logs",
+      title: "Should the site host request logs?",
+      prompts: [{
+        id: "decision",
+        prompt: "Should the site host request logs?",
+        allow_free_text: false,
+        options: [
+          { id: "approve", label: "Approve" },
+          { id: "reject", label: "Reject" },
         ],
       }],
     },

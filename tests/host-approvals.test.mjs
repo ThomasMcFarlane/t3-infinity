@@ -2100,3 +2100,60 @@ test("mo-z8x8s9 R1: ordinary questions mentioning Keywarden, pod raise, or SSH s
     assert.equal(isApprovalUserInput(prompt), false, `Expected ${prompt.requestId} to stay in Questions`);
   }
 });
+
+test("mo-z8x8s9 R2: Keywarden v1 and Cloudwarden secret_request markers route to Approvals regardless of header", () => {
+  const kwQuestionText = "Keywarden T3 SSH approval v1\nTarget: hq0\nCommand: uptime";
+  const headers = ["Keywarden", "SSH access", "SSH to hq0", "Question 1", undefined];
+  for (const header of headers) {
+    const question = {
+      id: "decision",
+      ...(header !== undefined ? { header } : {}),
+      question: kwQuestionText,
+      options: [
+        { label: "Approve this exact SSH request" },
+        { label: "Deny" },
+      ],
+    };
+    const prompt = {
+      requestId: `req-kw-v1-${header ?? "missing"}`,
+      responseCapability: "live",
+      questions: [question],
+    };
+    assert.equal(
+      isApprovalUserInput(prompt),
+      true,
+      `Expected Keywarden v1 prompt with header ${JSON.stringify(header)} to route to Approvals`,
+    );
+  }
+
+  const cloudwardenSecretPrompt = {
+    requestId: "req-cw-secret-marker",
+    responseCapability: "live",
+    questions: [{
+      id: "decision",
+      header: "Question 1",
+      question: "Cloudwarden secret_request: read APP_SECRET from project demo",
+      options: [
+        { label: "Approve" },
+        { label: "Deny" },
+      ],
+    }],
+  };
+  assert.equal(isApprovalUserInput(cloudwardenSecretPrompt), true);
+
+  // Generic Yes/No on unstructured title signal must stay in Questions.
+  const genericYesNoHeader = {
+    requestId: "req-ssh-header-yesno",
+    responseCapability: "live",
+    questions: [{
+      id: "decision",
+      header: "SSH approval",
+      question: "Change icon?",
+      options: [
+        { label: "Yes" },
+        { label: "No" },
+      ],
+    }],
+  };
+  assert.equal(isApprovalUserInput(genericYesNoHeader), false);
+});
