@@ -498,6 +498,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
     lock.current = true;
     setBusy(true);
     setError("");
+    const attachments = files.length ? { attachments: files } : {};
     try {
       flush();
       await saves.get(q.id);
@@ -507,7 +508,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
         await client.answerQuestion(q.id, {
           answers: buildStructuredAnswers(q, drafts),
           answer_source: null,
-          ...(files.length ? { attachments: files } : {}),
+          ...attachments,
         });
       } else {
         const grantedOverrides: {

@@ -40,6 +40,20 @@ Change the SHA and tag in [upstream.json](upstream.json) together. Review upstre
 
 Test a single item and multiple items on each tab, incoming questions while typing, approval scope and expiry, a reconnect, cold launch and a second install alongside the official app. Keep the [upstream licence](https://github.com/pingdotgg/t3code/blob/8f88ab7b7c497713360bb7b6cd888e9d49809b8a/LICENSE) and third-party notices with distributions.
 
+## Organise Chats on Android and iOS
+
+Select **Order** to choose Groups, Projects or the native list. Choose Custom, Status, Alphabetical, Last updated or Date created. Each section also has its own order. Use the options beside a chat or section to pin it or move it up or down. Tap a heading to expand or collapse it. A selected chat stays visible.
+
+Select **+ Group** to create an empty group. The options beside a chat let you assign it, move it to another group or remove it. The options beside a group let you rename or delete it. Deleting a group keeps the chats. Select **Keep pending in group** to leave chats that need a reply in that group.
+
+**Needs input** shows chats with open questions or pending approvals. The question mark and shield can appear together. In the section options, tap **Needs input: Subthreads** to switch to **Top-level only** and hide delegated chats. The parent still shows that it needs a reply. Select the filter again to return to the full list. The existing search, environment and project filters still apply.
+
+### What synchronises
+
+On connections with thread groups enabled and permission to edit, the app reads the server group on each thread and sends changes through the native group command. A group with no members has no server record. The device stores empty groups, local assignments on unsupported connections, order, pins, collapse state and filters in SQLite.
+
+The Infinity desktop extension stores its separate custom group definitions and assignments in browser local storage under `t3code:sidebar:custom-groups:v1`. The pinned server has no account API for that data. Recreate browser-only groups on the phone. Server-backed thread groups appear automatically.
+
 ## Scan several environments
 
 Open the pairing screen and point the camera at each pairing code. The list stays open as you scan. Expo can report multiple results from one frame on iOS. The pinned Android analyser reports the first result, so move the camera between codes. Check the displayed destinations before you confirm. Remove a destination with × and tap the scanner to resume.

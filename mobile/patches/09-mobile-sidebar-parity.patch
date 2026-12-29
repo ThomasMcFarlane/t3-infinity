@@ -1,0 +1,389 @@
+diff --git a/apps/mobile/src/features/home/HomeRouteScreen.tsx b/apps/mobile/src/features/home/HomeRouteScreen.tsx
+index a7aaaf5..96ae2d8 100644
+--- a/apps/mobile/src/features/home/HomeRouteScreen.tsx
++++ b/apps/mobile/src/features/home/HomeRouteScreen.tsx
+@@ -6,7 +6,8 @@ import { use, useEffect } from "react";
+ import { NativePrimaryColumnContext } from "../../native/v5-workspace-context";
+ import { useNavigation } from "@react-navigation/native";
+ import { useMemo, useState } from "react";
+-import { Platform } from "react-native";
++import { useAndroidFloatingTabs } from "../settings/appearance/AppearancePreferencesProvider";
++import { Platform, View } from "react-native";
+ import { useGT, useMessages } from "gt-react-native";
+ 
+ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+@@ -96,6 +97,7 @@ export function HomeRouteScreen() {
+   const navigation = useNavigation();
+   const selectTab = useSelectWorkspaceTab();
+   const workspace = useWorkspaceTabControls();
++  const floatingTabs = useAndroidFloatingTabs();
+   const [selection, setSelection] = useState<ThreadSelectionState>(IDLE_THREAD_SELECTION);
+   const [hasSelectableThreads, setHasSelectableThreads] = useState(false);
+   const setSearchQuery = (query: string) => {
+@@ -244,6 +246,7 @@ export function HomeRouteScreen() {
+ 
+       <UnofficialNotice dismissible />
+       <SelfUpdateBanner onPressView={() => openSettings(navigation, "SettingsAbout")} />
++      <View className="min-h-0 min-w-0 flex-1 overflow-hidden">
+       <HomeScreen
+         bulkActions={threadListActions}
+         catalogState={catalogState}
+@@ -306,6 +309,7 @@ export function HomeRouteScreen() {
+         threads={threads}
+         visible={visible}
+       />
++      </View>
+     </>
+   );
+ }
+diff --git a/apps/mobile/src/features/home/HomeScreen.tsx b/apps/mobile/src/features/home/HomeScreen.tsx
+index 1ae2bbc..ebbe7b0 100644
+--- a/apps/mobile/src/features/home/HomeScreen.tsx
++++ b/apps/mobile/src/features/home/HomeScreen.tsx
+@@ -1,4 +1,7 @@
+ import { useMomentoThreadAttentionMap } from "../infinity/useMomento";
++import { SidebarBar, SectionHeader, ThreadTools } from "../infinity/SidebarControls";
++import { useSidebarList } from "../infinity/useSidebarList";
++import { attentionStatus, keyOf, type Section } from "../infinity/sidebar";
+ import {
+   createListedThreadGroupsCache,
+   createThreadGroupDestinationsCache,
+@@ -81,7 +84,6 @@ import { requestThreadMessageJump } from "@t3tools/client-runtime/thread-message
+ import { useThreadListSearchMatches } from "../threads/useThreadListSearchMatches";
+ import {
+   useThreadListProjectFolders,
+-  useThreadList,
+   useThreadListSnoozePresets,
+ } from "../threads/useThreadList";
+ import { useSidebarRowThreadKey } from "../threads/useSidebarRowThreadKey";
+@@ -207,7 +209,7 @@ interface HomeScreenProps {
+ 
+ const ESTIMATED_THREAD_LIST_ROW_HEIGHT = 72;
+ 
+-type HomeListItem = ThreadListRowItem | ThreadListShelfSpacerItem;
++type HomeListItem = Section | ThreadListRowItem | ThreadListShelfSpacerItem;
+ // Rows away from the viewport skip their swipe actions (see
+ // swipe-row-activation), so render further ahead: a fast fling then reaches
+ // rows that are already built instead of rows still being rebuilt.
+@@ -280,7 +282,7 @@ export function HomeScreen(props: HomeScreenProps) {
+   const sidebarSurface = usePaneRole() === "sidebar" && primaryColumn !== null;
+   const contentBackground = sidebarSurface ? "bg-drawer" : "bg-screen";
+   const containerClassName = cn(
+-    "flex-1",
++    "min-h-0 min-w-0 flex-1 overflow-hidden",
+     Platform.OS === "android" ? "bg-header" : contentBackground,
+   );
+   const columnMetrics = useNativeColumnLayoutMetrics();
+@@ -555,7 +557,8 @@ export function HomeScreen(props: HomeScreenProps) {
+     contentOnlyThreadKeys,
+     olderSettledShelf,
+     olderSettledFailed,
+-  } = useThreadList({
++    sidebar,
++  } = useSidebarList({
+     threads: props.threads,
+     pendingTasks: props.pendingTasks,
+     environmentId: props.selectedEnvironmentId,
+@@ -581,7 +584,7 @@ export function HomeScreen(props: HomeScreenProps) {
+     settledShelfExpanded,
+     selectedThreadKey,
+     toggledGroupKeys,
+-  });
++  }, projectScopes, props.visible, props.projects);
+   // Called as `props.onSelectThread(...)`, the compiler would cache this handler on the whole
+   // props object, which is new on every render of Home's parent.
+   const { onSelectThread, onNewThreadInProject } = props;
+@@ -628,6 +631,7 @@ export function HomeScreen(props: HomeScreenProps) {
+   });
+   const homeListItems = insertThreadListShelfSpacer(threadListItems);
+   const hasAnyThreads =
++    (sidebar.custom && sidebar.prefs.groups.length > 0 && props.environments.length > 0) ||
+     props.threads.some((thread) => thread.archivedAt === null) ||
+     props.pendingTasks.length > 0 ||
+     threadListLayout.settledCount > 0 ||
+@@ -698,17 +702,22 @@ export function HomeScreen(props: HomeScreenProps) {
+   };
+ 
+   const renderItem = ({ item }: { readonly item: HomeListItem }) => {
++    if (item.type === "infinity-section") return <SectionHeader sidebar={sidebar} section={item} />;
+     // Pending rows place their own hint, below the section divider they may start with.
+     const jumpHint = item.type === "list-pending" ? undefined : jumpHintByKey?.get(item.key);
+     // Always a fragment, so the hint coming and going never remounts the row under it.
+     return (
+       <>
+-        {renderRow(item)}
++        {item.type === "list-thread" && !selectionMode ? (
++          <ThreadTools sidebar={sidebar} thread={item.item.thread}>
++            {renderRow(item)}
++          </ThreadTools>
++        ) : renderRow(item)}
+         {jumpHint ? <ThreadJumpHintBadge label={jumpHint} /> : null}
+       </>
+     );
+   };
+-  const renderRow = (item: HomeListItem) => {
++  const renderRow = (item: Exclude<HomeListItem, Section>) => {
+     if (item.type === "list-shelf-spacer") {
+       return <ThreadListShelfSpacer store={shelfAnchor.store} />;
+     }
+@@ -839,6 +848,7 @@ export function HomeScreen(props: HomeScreenProps) {
+     return (
+       <ThreadListRow
+         attention={threadAttentionMap.get(threadKey) ?? null}
++        attentionStatus={attentionStatus(sidebar.attention.get(keyOf(thread)))}
+         threadSwipes={threadSwipes}
+         rowLayout={rowLayout}
+         pane={sidebarSurface ? "sidebar" : "screen"}
+@@ -922,6 +932,7 @@ export function HomeScreen(props: HomeScreenProps) {
+ 
+   // extraData changes invalidate every visible row; keep reorder support on items and the snooze minute in rows to limit updates.
+   const extraData = {
++    sidebar,
+     jumpHintByKey,
+     listedThreadGroups,
+     snoozeMenuLocale,
+@@ -1002,6 +1013,7 @@ export function HomeScreen(props: HomeScreenProps) {
+   if (!hasAnyThreads) {
+     return (
+       <View className={containerClassName}>
++        <SidebarBar sidebar={sidebar} permissions={rowPermissionsByEnvironmentId} />
+         <ScreenContent surface={sidebarSurface ? "drawer" : "screen"}>
+           <View className="flex-1">
+             <View
+@@ -1086,7 +1098,9 @@ export function HomeScreen(props: HomeScreenProps) {
+     </>
+   );
+ 
+-  const listEmpty =
++  const listEmpty = sidebar.prefs.needsInput && !hasSearchQuery ? (
++    <EmptyState title={sidebar.strings.emptyNeedsInputTitle} detail={sidebar.strings.emptyNeedsInputDetail} />
++  ) :
+     hasSearchQuery && threadSearch.isPending ? (
+       <EmptyState
+         title={gt`Searching thread messages…`}
+@@ -1128,6 +1142,7 @@ export function HomeScreen(props: HomeScreenProps) {
+   if (Platform.OS === "android" && threadListItems.length === 0) {
+     return (
+       <View className={containerClassName}>
++        <SidebarBar sidebar={sidebar} permissions={rowPermissionsByEnvironmentId} />
+         <ScreenContent surface="screen">
+           <View className="flex-1">
+             <View
+@@ -1146,6 +1161,7 @@ export function HomeScreen(props: HomeScreenProps) {
+ 
+   return (
+     <View className={containerClassName}>
++      <SidebarBar sidebar={sidebar} permissions={rowPermissionsByEnvironmentId} />
+       <ScreenContent surface="screen">
+         <View
+           ref={bindContainer}
+@@ -1182,7 +1198,7 @@ export function HomeScreen(props: HomeScreenProps) {
+                 // Lifted above the rows so an iOS filter menu's dismissal morph is not covered.
+                 ListHeaderComponentStyle={{ zIndex: 1 }}
+                 ListFooterComponent={
+-                  settledShelfExpanded && threadListLayout.hiddenSettledCount > 0 ? (
++                  sidebar.settledOpen && threadListLayout.hiddenSettledCount > 0 ? (
+                     <ThreadListShowMoreRow
+                       pane={sidebarSurface ? "sidebar" : "screen"}
+                       hiddenCount={threadListLayout.hiddenSettledCount}
+diff --git a/apps/mobile/src/features/keyboard/threadKeyboardShortcuts.ts b/apps/mobile/src/features/keyboard/threadKeyboardShortcuts.ts
+index 5323d97..4acdb37 100644
+--- a/apps/mobile/src/features/keyboard/threadKeyboardShortcuts.ts
++++ b/apps/mobile/src/features/keyboard/threadKeyboardShortcuts.ts
+@@ -13,7 +13,7 @@ import {
+   type HardwareKeyboardCommand,
+ } from "./hardwareKeyboardCommands";
+ 
+-type ThreadShortcutListItem = ThreadListRowItem | { readonly type: "list-show-more" };
++type ThreadShortcutListItem = import("../infinity/sidebar").Section | ThreadListRowItem | { readonly type: "list-show-more" };
+ type ThreadJumpListItem = Extract<ThreadShortcutListItem, { type: "list-thread" | "list-pending" }>;
+ 
+ export const threadJumpHints = createThreadJumpHints();
+diff --git a/apps/mobile/src/features/threads/ThreadNavigationSidebar.tsx b/apps/mobile/src/features/threads/ThreadNavigationSidebar.tsx
+index 9fd2355..8b1bf01 100644
+--- a/apps/mobile/src/features/threads/ThreadNavigationSidebar.tsx
++++ b/apps/mobile/src/features/threads/ThreadNavigationSidebar.tsx
+@@ -1,3 +1,6 @@
++import { SidebarBar, SectionHeader, ThreadTools } from "../infinity/SidebarControls";
++import { useSidebarList } from "../infinity/useSidebarList";
++import { attentionStatus, keyOf, type Section } from "../infinity/sidebar";
+ import type { ScopedProjectRef } from "@t3tools/contracts/environment";
+ import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
+ import {
+@@ -68,7 +71,6 @@ import { useWorkspaceState } from "../../state/workspace";
+ import { useSavedEnvironmentLabels } from "../../state/use-remote-environment-registry";
+ import {
+   useThreadListProjectFolders,
+-  useThreadList,
+   useThreadListSnoozePresets,
+ } from "./useThreadList";
+ import { useSidebarRowThreadKey } from "./useSidebarRowThreadKey";
+@@ -126,6 +128,7 @@ import { NativeWorkspaceTabActivityContext } from "../../native/v5-workspace-con
+ import { useThreadListSelection } from "./ThreadListSelectionBar";
+ 
+ type SidebarListItem =
++  | Section
+   | ThreadListRowItem
+   | ThreadListShelfSpacerItem
+   | {
+@@ -396,7 +399,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
+     contentOnlyThreadKeys,
+     olderSettledShelf,
+     olderSettledFailed,
+-  } = useThreadList({
++    sidebar,
++  } = useSidebarList({
+     threads: launchingThreads,
+     pendingTasks,
+     environmentId: options.selectedEnvironmentId,
+@@ -422,7 +426,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
+     settledShelfExpanded,
+     selectedThreadKey,
+     toggledGroupKeys,
+-  });
++  }, projectScopes, props.visible, projects);
+   const visibleThreads = threadListItems.flatMap((item) =>
+     item.type === "list-thread" ? [item.item.thread] : [],
+   );
+@@ -441,7 +445,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
+       onBeforeEnterSelection: () => openSwipeableRef.current?.close(),
+     });
+   const baseListItems: readonly Exclude<SidebarListItem, ThreadListShelfSpacerItem>[] =
+-    settledShelfExpanded && threadListLayout.hiddenSettledCount > 0
++    sidebar.settledOpen && threadListLayout.hiddenSettledCount > 0
+       ? [
+           ...threadListItems,
+           {
+@@ -537,6 +541,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
+   );
+   // Recycle equality needs project/search data for titles and favicons; keep reorder support on items and the snooze minute in rows to limit updates.
+   const listExtraData = {
++    sidebar,
+     jumpHintByKey,
+     snoozeMenuLocale,
+     activeNewTask,
+@@ -576,17 +581,22 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
+     return false;
+   };
+   const renderListItem = ({ item }: { readonly item: SidebarListItem }) => {
++    if (item.type === "infinity-section") return <SectionHeader sidebar={sidebar} section={item} />;
+     // Pending rows place their own hint, below the section divider they may start with.
+     const jumpHint = item.type === "list-pending" ? undefined : jumpHintByKey?.get(item.key);
+     // Always a fragment, so the hint coming and going never remounts the row under it.
+     return (
+       <>
+-        {renderListRow(item)}
++        {item.type === "list-thread" && !selectionMode ? (
++          <ThreadTools sidebar={sidebar} thread={item.item.thread}>
++            {renderListRow(item)}
++          </ThreadTools>
++        ) : renderListRow(item)}
+         {jumpHint ? <ThreadJumpHintBadge label={jumpHint} /> : null}
+       </>
+     );
+   };
+-  const renderListRow = (item: SidebarListItem) => {
++  const renderListRow = (item: Exclude<SidebarListItem, Section>) => {
+     switch (item.type) {
+       case "list-shelf-spacer":
+         return <ThreadListShelfSpacer store={shelfAnchor.store} />;
+@@ -644,6 +654,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
+           rowPermissionsByEnvironmentId.get(thread.environmentId) ?? DEFAULT_THREAD_ROW_PERMISSIONS;
+         return (
+           <ThreadListRow
++            attentionStatus={attentionStatus(sidebar.attention.get(keyOf(thread)))}
+             threadSwipes={threadSwipes}
+             rowLayout={rowLayout}
+             selectionMode={selectionMode}
+@@ -851,7 +862,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
+             : "px-2 py-4 text-sm text-drawer-foreground-muted"
+         }
+       >
+-        {catalogState.isLoadingConnections
++        {sidebar.prefs.needsInput ? sidebar.strings.emptyNeedsInputTitle : catalogState.isLoadingConnections
+           ? gt`Loading threads…`
+           : showAddEnvironment
+             ? gt`No environments connected`
+@@ -896,7 +907,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
+     return (
+       <>
+         {header}
+-        <View ref={bindContainer} className="flex-1">
++        <SidebarBar sidebar={sidebar} permissions={rowPermissionsByEnvironmentId} />
++        <View ref={bindContainer} className="min-h-0 min-w-0 flex-1 overflow-hidden">
+           <SwipeableScrollGateProvider enabled={swipeEnabled}>
+             <GestureDetector gesture={sidebarScrollGesture}>
+               <AnimatedLegendList
+@@ -951,7 +963,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
+ 
+   // Android: the bar floats below the list.
+   return (
+-    <View testID="thread-navigation-sidebar" className="flex-1 bg-header">
++    <View testID="thread-navigation-sidebar" className="min-h-0 min-w-0 flex-1 overflow-hidden bg-header">
++      <SidebarBar sidebar={sidebar} permissions={rowPermissionsByEnvironmentId} />
+       <View
+         ref={bindContainer}
+         className="flex-1"
+diff --git a/apps/mobile/src/features/threads/thread-list-items.tsx b/apps/mobile/src/features/threads/thread-list-items.tsx
+index e96cd8a..54ebf6e 100644
+--- a/apps/mobile/src/features/threads/thread-list-items.tsx
++++ b/apps/mobile/src/features/threads/thread-list-items.tsx
+@@ -1483,6 +1483,7 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
+   /** The group holds the selected thread, which brightens its connector. */
+   readonly groupActive?: boolean;
+   readonly thread: EnvironmentThreadShell;
++  readonly attentionStatus?: "approval" | "input" | undefined;
+   readonly variant: ThreadListVariant;
+   readonly hasQueuedMessages?: boolean;
+   readonly snoozed?: boolean;
+@@ -1632,7 +1633,7 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
+       : rowAppearance.swipeContainerStyle;
+ 
+   const rawStatus = resolveThreadListStatus(thread);
+-  const status = resolveThreadListRowStatus(thread);
++  const status = props.attentionStatus ?? resolveThreadListRowStatus(thread);
+   const isUnread = status === "ready" && threadHasUnseenCompletion(thread);
+   const showsWoke = status === "ready" && props.wokeAt !== null;
+   const liveSyncing = useAtomValue(staleThreadRowEnvironmentIdsAtom, (ids) =>
+diff --git a/apps/mobile/src/features/threads/thread-list-scroll-anchor.ts b/apps/mobile/src/features/threads/thread-list-scroll-anchor.ts
+index 9c3141a..9364787 100644
+--- a/apps/mobile/src/features/threads/thread-list-scroll-anchor.ts
++++ b/apps/mobile/src/features/threads/thread-list-scroll-anchor.ts
+@@ -3,6 +3,7 @@ import type { ThreadListRowItem } from "./threadList";
+ import type { ThreadListShelfSpacerItem } from "./thread-list-shelf-anchor";
+ 
+ type ScrollAnchorItem =
++  | import("../infinity/sidebar").Section
+   | ThreadListRowItem
+   | ThreadListShelfSpacerItem
+   | { readonly type: "list-show-more"; readonly key: string };
+diff --git a/apps/mobile/src/features/threads/threadGroupActions.ts b/apps/mobile/src/features/threads/threadGroupActions.ts
+index 5e7238f..9be3350 100644
+--- a/apps/mobile/src/features/threads/threadGroupActions.ts
++++ b/apps/mobile/src/features/threads/threadGroupActions.ts
+@@ -55,7 +55,7 @@ function canChange(threads: ReadonlyArray<Thread>, m: M): boolean {
+  * Moves threads into or out of groups, each on its own machine. A thread that changed group
+  * since it was read keeps its newer group.
+  */
+-async function setThreadGroups(changes: ReadonlyArray<GroupChange>) {
++export async function setThreadGroups(changes: ReadonlyArray<GroupChange>) {
+   const results = await Promise.all(
+     changes.map(({ thread, group }) =>
+       runAtomCommand(
+@@ -70,7 +70,7 @@ async function setThreadGroups(changes: ReadonlyArray<GroupChange>) {
+     ),
+   );
+   const failures = results.flatMap((result) => (result._tag === "Failure" ? [result] : []));
+-  if (failures.length === 0) return;
++  if (failures.length === 0) return true;
+   const m = await getMessages();
+   const count = failures.length;
+   const error = Cause.squash(failures[0]!.cause);
+@@ -89,6 +89,7 @@ async function setThreadGroups(changes: ReadonlyArray<GroupChange>) {
+     (error instanceof Error ? errorDisplayMessage(error, m) : null) ??
+       m(msg("Check the connection and try again.")),
+   );
++  return false;
+ }
+ 
+ export function joinThreadGroup(input: Thread, groupId: string, m: M) {
