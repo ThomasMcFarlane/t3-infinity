@@ -58,6 +58,8 @@ import {
   clearSharedMomentoApiClients,
   collectMarkdownImageUrls,
   computeSilentRetryDelayMs,
+  createInlineAudioPlayerComponent,
+  getPillCopy,
   doesTaskMatchThread,
   extractApprovalDetails,
   extractOptionPreview,
@@ -21817,4 +21819,86 @@ test("mo-tp7pn0 R1: Desktop grant_scope submits one_shot with memoised callbacks
     null,
     "collapsed pill bar must not show generic question icon when only RFT items are queued",
   );
+});
+
+test("mo-7idu9g: desktop pill localises audio controls in en-GB and th and isolates option click propagation", () => {
+  const en = getPillCopy("en-GB");
+  assert.equal(en.playAudio, "Play audio");
+  assert.equal(en.pauseAudio, "Pause audio");
+  assert.equal(en.audioUnavailable, "Audio unavailable");
+  assert.equal(en.retryAudio, "Retry");
+
+  const th = getPillCopy("th");
+  assert.equal(th.playAudio, "เล่นเสียง");
+  assert.equal(th.pauseAudio, "หยุดเสียงชั่วคราว");
+  assert.equal(th.audioUnavailable, "ไม่สามารถเล่นเสียงได้");
+  assert.equal(th.retryAudio, "ลองอีกครั้ง");
+
+  assert.equal(
+    optionHasVisualPreview({ preview: { audio_url: "https://cdn.example.com/a.mp3" } }, "https://momento.dynacom.dev"),
+    true,
+  );
+  assert.equal(
+    optionHasVisualPreview({ preview: { audio_url: "javascript:alert(1)" } }, "https://momento.dynacom.dev"),
+    false,
+  );
+
+  // Render InlineAudioPlayer directly and confirm stopPropagation on click/seek/play
+  const stateValues = [];
+  const refs = [];
+  const ReactMock = {
+    useState(initial) {
+      const idx = stateValues.length;
+      stateValues.push(typeof initial === "function" ? initial() : initial);
+      return [stateValues[idx], (v) => { stateValues[idx] = typeof v === "function" ? v(stateValues[idx]) : v; }];
+    },
+    useRef(initial) {
+      const ref = { current: initial };
+      refs.push(ref);
+      return ref;
+    },
+    useEffect() {},
+  };
+  const jsxMock = (type, props, key) => ({ type, props, key });
+  const Player = createInlineAudioPlayerComponent(ReactMock, jsxMock);
+  const paused = [];
+  const coord = {
+    requestPlay(id, pauseFn) {
+      paused.push({ id, pauseFn });
+    },
+    notifyStopped() {},
+  };
+  const tree = Player({
+    id: "q1:p1:opt:miles",
+    audio: {
+      url: "https://cdn.example.com/miles.mp3",
+      needsAuth: false,
+      sourceKind: "external",
+      label: "Miles — Warm baritone",
+      durationSeconds: 12,
+      caption: "Sample line",
+    },
+    src: "https://cdn.example.com/miles.mp3",
+    mediaState: "ready",
+    copy: th,
+    coordinator: coord,
+  });
+
+  let stoppedCount = 0;
+  const fakeEvent = {
+    stopPropagation() { stoppedCount += 1; },
+    preventDefault() {},
+    currentTarget: { value: "4" },
+  };
+  tree.props.onClick(fakeEvent);
+  const btn = findOne(tree, (n) => n.props?.["data-t3-pill-audio-toggle"] === "q1:p1:opt:miles");
+  assert.ok(btn, "expected audio play/pause button");
+  assert.equal(btn.props["aria-label"], "เล่นเสียง");
+  const seek = findOne(tree, (n) => n.props?.className === "ast-qaudio-seek");
+  assert.ok(seek, "expected scrubbable seek range input");
+  seek.props.onClick(fakeEvent);
+  seek.props.onChange(fakeEvent);
+  assert.equal(stoppedCount, 3, "audio container and seek controls must stop propagation");
+  const timeEl = findOne(tree, (n) => n.props?.["data-t3-pill-audio-time"] === "q1:p1:opt:miles");
+  assert.equal(timeEl.props.children, "0:00 / 0:12");
 });

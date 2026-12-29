@@ -34,6 +34,12 @@ export type PillCopy = {
   questionNumber: (index: number) => string;
   decrease: (label: string) => string;
   increase: (label: string) => string;
+  playAudio: string;
+  pauseAudio: string;
+  loadingAudio: string;
+  audioUnavailable: string;
+  retryAudio: string;
+  audioSeekLabel: string;
 };
 
 const COPY: Record<PillLocale, PillCopy> = {
@@ -71,6 +77,12 @@ const COPY: Record<PillLocale, PillCopy> = {
     questionNumber: (index) => `Question ${index}`,
     decrease: (label) => `Decrease ${label}`,
     increase: (label) => `Increase ${label}`,
+    playAudio: "Play audio",
+    pauseAudio: "Pause audio",
+    loadingAudio: "Loading audio…",
+    audioUnavailable: "Audio unavailable",
+    retryAudio: "Retry",
+    audioSeekLabel: "Seek audio",
   },
   th: {
     customDurationPlaceholder: "เช่น 45m",
@@ -106,6 +118,12 @@ const COPY: Record<PillLocale, PillCopy> = {
     questionNumber: (index) => `คำถามที่ ${index}`,
     decrease: (label) => `ลด${label}`,
     increase: (label) => `เพิ่ม${label}`,
+    playAudio: "เล่นเสียง",
+    pauseAudio: "หยุดเสียงชั่วคราว",
+    loadingAudio: "กำลังโหลดเสียง…",
+    audioUnavailable: "ไม่สามารถเล่นเสียงได้",
+    retryAudio: "ลองอีกครั้ง",
+    audioSeekLabel: "เลื่อนตำแหน่งเสียง",
   },
 };
 

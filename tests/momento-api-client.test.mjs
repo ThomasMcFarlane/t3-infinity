@@ -11,9 +11,16 @@ import {
   SSE_RETRY_MAX_MS,
   buildApprovalAnswerBody,
   buildFeedItems,
+  collectAuthorizedMediaEntries,
+  createAudioPlaybackCoordinator,
   createMomentoApiClient,
+  extractOptionAudioPreview,
+  extractPromptAudioMedia,
+  formatAudioTimestamp,
+  isAllowedAttachmentMimeType,
   isApprovalQuestion,
   isQuestionDetail,
+  sanitizeAudioUrl,
   resolveCpuControlSpec,
   resolveDurationControlSpec,
   resolveGrantScopeControlSpec,
@@ -2033,4 +2040,181 @@ test("mo-z8x8s9: SSH, Keywarden, pod_raise, and access_approval cards classify a
   for (const payload of nonApprovalPayloads) {
     assert.equal(isApprovalQuestion(payload), false, `Expected ${payload.id} to stay in Questions`);
   }
+});
+
+test("mo-7idu9g: audio URL validation accepts Momento attachments and safe public https only", () => {
+  const origin = "https://momento.dynacom.dev";
+  const rel = "/api/v1/projects/DynacomSolutions/momento/attachments/att-audio-1";
+  const sameOrigin = `${origin}${rel}`;
+
+  assert.deepEqual(sanitizeAudioUrl(rel, origin), {
+    url: rel,
+    needsAuth: true,
+    kind: "attachment",
+  });
+  assert.deepEqual(sanitizeAudioUrl(sameOrigin, origin), {
+    url: sameOrigin,
+    needsAuth: true,
+    kind: "attachment",
+  });
+  assert.deepEqual(sanitizeAudioUrl("https://cdn.example.com/voices/miles.mp3", origin), {
+    url: "https://cdn.example.com/voices/miles.mp3",
+    needsAuth: false,
+    kind: "external",
+  });
+
+  const rejected = [
+    "javascript:alert(1)",
+    "vbscript:msgbox(1)",
+    "data:audio/mpeg;base64,AAAA",
+    "blob:https://momento.dynacom.dev/123",
+    "//cdn.example.com/a.mp3",
+    "http://cdn.example.com/a.mp3",
+    "https://user:pass@cdn.example.com/a.mp3",
+    "https://localhost/a.mp3",
+    "https://127.0.0.1/a.mp3",
+    "https://[::1]/a.mp3",
+    "https://10.0.0.1/a.mp3",
+    "https://192.168.1.5/a.mp3",
+    "https://172.16.0.9/a.mp3",
+    "https://169.254.169.254/latest/meta-data",
+    "https://100.64.0.1/a.mp3",
+    "https://service.local/a.mp3",
+    "https://internal.localhost/a.mp3",
+    "/api/v1/projects/DynacomSolutions/momento/attachments/../secret",
+    "/api/v1/projects/DynacomSolutions/momento/attachments/%2e%2e/secret",
+    "/api/v1/projects/DynacomSolutions/momento/attachments/a\\b",
+    "/api/v1/projects/DynacomSolutions/momento/attachments/a\u0000b",
+  ];
+  for (const url of rejected) {
+    assert.equal(sanitizeAudioUrl(url, origin), null, `Expected audio URL to be rejected: ${url}`);
+  }
+});
+
+test("mo-7idu9g: audio preview normalization enforces limits, duration range, and mutual exclusivity", () => {
+  const origin = "https://momento.dynacom.dev";
+  const rel = "/api/v1/projects/DynacomSolutions/momento/attachments/voice-1";
+
+  const longLabel = "A".repeat(250);
+  const longCaption = "C".repeat(600);
+  const promptAudio = extractPromptAudioMedia({
+    kind: "audio",
+    url: rel,
+    label: longLabel,
+    duration_seconds: 12,
+    caption: longCaption,
+  }, origin);
+  assert.equal(promptAudio.url, rel);
+  assert.equal(promptAudio.needsAuth, true);
+  assert.equal(promptAudio.label.length, 200);
+  assert.equal(promptAudio.caption.length, 500);
+  assert.equal(promptAudio.durationSeconds, 12);
+
+  assert.equal(extractPromptAudioMedia({ kind: "audio", url: rel, duration_seconds: 0 }, origin).durationSeconds, null);
+  assert.equal(extractPromptAudioMedia({ kind: "audio", url: rel, duration_seconds: 86401 }, origin).durationSeconds, null);
+  assert.equal(extractPromptAudioMedia({ kind: "audio", url: rel, duration_seconds: 12.5 }, origin).durationSeconds, null);
+  assert.equal(extractPromptAudioMedia({ kind: "image", url: rel }, origin), null);
+
+  const optAudio = extractOptionAudioPreview({
+    id: "miles",
+    label: "Miles",
+    preview: {
+      audio_url: "https://cdn.example.com/miles.mp3",
+      label: "Miles — Warm British baritone",
+      duration_seconds: 42,
+      caption: "Sample line",
+    },
+  }, origin);
+  assert.deepEqual(optAudio, {
+    url: "https://cdn.example.com/miles.mp3",
+    needsAuth: false,
+    sourceKind: "external",
+    label: "Miles — Warm British baritone",
+    durationSeconds: 42,
+    caption: "Sample line",
+  });
+
+  // Mutual exclusivity with image_url, video_url, html
+  assert.equal(extractOptionAudioPreview({ preview: { audio_url: rel, image_url: rel } }, origin), null);
+  assert.equal(extractOptionAudioPreview({ preview: { audio_url: rel, video_url: rel } }, origin), null);
+  assert.equal(extractOptionAudioPreview({ preview: { audio_url: rel, html: "<div>hi</div>" } }, origin), null);
+});
+
+test("mo-7idu9g: collectAuthorizedMediaEntries includes Momento audio attachments only and skips external/exclusive", () => {
+  const origin = "https://momento.dynacom.dev";
+  const promptAudio = "/api/v1/projects/DynacomSolutions/momento/attachments/prompt-aud";
+  const optAudio = "/api/v1/projects/DynacomSolutions/momento/attachments/opt-aud";
+  const conflicted = "/api/v1/projects/DynacomSolutions/momento/attachments/conflicted-aud";
+  const question = {
+    prompts: [{
+      id: "p1",
+      media: [
+        { kind: "audio", url: promptAudio },
+        { kind: "audio", url: "https://cdn.example.com/external.mp3" },
+        { kind: "audio", url: `https://evil.example${promptAudio}` },
+      ],
+      options: [
+        { id: "o1", label: "One", preview: { audio_url: optAudio } },
+        { id: "o2", label: "Two", preview: { audio_url: conflicted, html: "<p>x</p>" } },
+        { id: "o3", label: "Three", preview: { audio_url: "https://cdn.example.com/opt.mp3" } },
+      ],
+    }],
+  };
+
+  assert.deepEqual(collectAuthorizedMediaEntries(question, origin, { promptIndex: 0 }), [
+    { url: promptAudio, kind: "audio" },
+    { url: optAudio, kind: "audio" },
+  ]);
+  assert.equal(isAllowedAttachmentMimeType("audio/mpeg; charset=binary", "audio"), true);
+  assert.equal(isAllowedAttachmentMimeType("audio/mp4", "audio"), true);
+  assert.equal(isAllowedAttachmentMimeType("audio/wav", "audio"), true);
+  assert.equal(isAllowedAttachmentMimeType("audio/ogg", "audio"), true);
+  assert.equal(isAllowedAttachmentMimeType("image/png", "audio"), false);
+});
+
+test("mo-7idu9g: fetchAttachmentBlob accepts Momento audio and never sends auth to external origins", async () => {
+  const origin = "https://momento.dynacom.dev";
+  const rel = "/api/v1/projects/DynacomSolutions/momento/attachments/aud-ok";
+  const calls = [];
+  const client = createMomentoApiClient({
+    origin,
+    tokenExchangeImpl: async () => ({ token: "secret-tok", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+    fetchImpl: async (url, init) => {
+      calls.push({ url: String(url), auth: init?.headers?.Authorization ?? null });
+      return new Response(new Blob(["mp3"], { type: "audio/mpeg" }), {
+        status: 200,
+        headers: { "content-type": "audio/mpeg" },
+      });
+    },
+  });
+
+  const external = await client.fetchAttachmentBlob("https://cdn.example.com/miles.mp3", { kind: "audio" });
+  assert.equal(external, null);
+  assert.equal(calls.length, 0);
+
+  const internal = await client.fetchAttachmentBlob(rel, { kind: "audio" });
+  assert.ok(internal);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, `${origin}${rel}`);
+  assert.equal(calls[0].auth, "Bearer secret-tok");
+});
+
+test("mo-7idu9g: playback coordinator enforces exclusive playback and formatAudioTimestamp formats mm:ss", () => {
+  const coordinator = createAudioPlaybackCoordinator();
+  const pauses = [];
+  coordinator.requestPlay("clip-a", () => pauses.push("a"));
+  assert.equal(coordinator.getActiveId(), "clip-a");
+  coordinator.requestPlay("clip-b", () => pauses.push("b"));
+  assert.equal(coordinator.getActiveId(), "clip-b");
+  assert.deepEqual(pauses, ["a"]);
+  coordinator.notifyStopped("clip-a");
+  assert.equal(coordinator.getActiveId(), "clip-b");
+  coordinator.pauseAll();
+  assert.equal(coordinator.getActiveId(), null);
+  assert.deepEqual(pauses, ["a", "b"]);
+
+  assert.equal(formatAudioTimestamp(0), "0:00");
+  assert.equal(formatAudioTimestamp(4), "0:04");
+  assert.equal(formatAudioTimestamp(72.9), "1:12");
+  assert.equal(formatAudioTimestamp(Number.NaN), "0:00");
 });
