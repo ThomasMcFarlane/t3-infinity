@@ -59,6 +59,23 @@ test("Android QuestionDetail opens a dedicated Modal editor with Done (commit) a
   assert.doesNotMatch(src, /try\s*\{[^}]*setMdrModalOpen/);
 });
 
+test("Android QuestionDetail applies safe-area insets inside the markdown editor Modal", () => {
+  const src = readFileSync(new URL("QuestionDetail.tsx", INFINITY_DIR), "utf8");
+
+  assert.match(src, /import\s*\{[^}]*\bStatusBar\b[^}]*\}\s*from\s*"react-native";/);
+  assert.match(src, /import\s*\{\s*useSafeAreaInsets\s*\}\s*from\s*"react-native-safe-area-context";/);
+  assert.match(src, /const insets = useSafeAreaInsets\(\);/);
+  assert.match(
+    src,
+    /const mdrModalTopInset = Math\.max\(\s*insets\.top,\s*Platform\.OS === "android" \? \(StatusBar\.currentHeight \?\? 0\) : 0,\s*\);/,
+  );
+  assert.match(src, /const mdrModalBottomInset = insets\.bottom;/);
+  assert.match(
+    src,
+    /paddingTop:\s*mdrModalTopInset,\s*paddingBottom:\s*mdrModalBottomInset,\s*paddingLeft:\s*insets\.left,\s*paddingRight:\s*insets\.right,/,
+  );
+});
+
 test("Android pillI18n provides en-GB and th strings for Edit, Done, Cancel, Edited, and empty preview", () => {
   const src = readFileSync(new URL("pillI18n.ts", INFINITY_DIR), "utf8");
 

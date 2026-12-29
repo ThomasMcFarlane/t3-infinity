@@ -9446,96 +9446,270 @@ test("markdown_review (ADR 0041): comment removal clears draft and hides Edit ta
 
 test("mo-d4mbwz: Desktop markdown preview renders read-only by default, Esc cancels modal, and en-GB/th i18n strings exist", () => {
   const host = makeStatefulReact();
-  const fakeClient = {
-    listQuestions: async () => [],
-    saveQuestionDraft: async () => ({ status: "open" }),
-    answerQuestion: async () => ({ status: "answered" }),
-    dismissQuestion: async () => ({ status: "dismissed" }),
-    openStream: () => () => {},
-    getToken: async () => "tok",
-    resetBackoff: () => {},
+  const prevDocument = globalThis.document;
+  const prevWindow = globalThis.window;
+  const fakeBody = { nodeName: "BODY" };
+  const keyListeners = [];
+  const fakeTarget = {
+    addEventListener(type, fn, capture) {
+      if (type === "keydown") keyListeners.push({ fn, capture });
+    },
+    removeEventListener(type, fn, capture) {
+      const idx = keyListeners.findIndex((l) => l.fn === fn && l.capture === capture);
+      if (idx >= 0) keyListeners.splice(idx, 1);
+    },
   };
-  const qEmpty = {
-    id: "moq-mdr-empty",
-    status: "open",
-    title: "Empty markdown draft",
-    project: "ThomasMcFarlane/t3-infinity",
-    thread_id: "t-mdr-empty",
-    prompts: [
-      {
-        id: "doc",
-        prompt: "Add notes.",
-        options: [],
-        allow_free_text: true,
-        markdown_review: {
-          title: "Draft notes",
-          content: "",
-          allow_edit: true,
-          allow_comments: false,
+  let focusLog = [];
+  const triggerBtn = { focus: () => focusLog.push("trigger") };
+  const cancelBtn = { focus: () => focusLog.push("cancel") };
+  const doneBtn = { focus: () => focusLog.push("done") };
+  const editorEl = { focus: () => focusLog.push("editor") };
+  const fakeDocument = {
+    body: fakeBody,
+    documentElement: { lang: "en-GB" },
+    activeElement: triggerBtn,
+    addEventListener: fakeTarget.addEventListener,
+    removeEventListener: fakeTarget.removeEventListener,
+  };
+  globalThis.document = fakeDocument;
+  globalThis.window = fakeTarget;
+
+  const portalCalls = [];
+  const createPortal = (node, container) => {
+    portalCalls.push({ node, container });
+    return { type: "__PORTAL__", props: { node, container } };
+  };
+
+  try {
+    const fakeClient = {
+      listQuestions: async () => [],
+      saveQuestionDraft: async () => ({ status: "open" }),
+      answerQuestion: async () => ({ status: "answered" }),
+      dismissQuestion: async () => ({ status: "dismissed" }),
+      openStream: () => () => {},
+      getToken: async () => "tok",
+      resetBackoff: () => {},
+    };
+    const qEmpty = {
+      id: "moq-mdr-empty",
+      status: "open",
+      title: "Empty markdown draft",
+      project: "ThomasMcFarlane/t3-infinity",
+      thread_id: "t-mdr-empty",
+      prompts: [
+        {
+          id: "doc",
+          prompt: "Add notes.",
+          options: [],
+          allow_free_text: true,
+          markdown_review: {
+            title: "Draft notes",
+            content: "",
+            allow_edit: true,
+            allow_comments: false,
+            max_content_bytes: 16,
+          },
         },
-      },
-    ],
-  };
+      ],
+    };
 
-  const render = () => {
-    host.reset();
-    const out = NativeBottomPill({
-      React: host.React,
-      jsx,
-      momentoOrigin: "https://momento.example.test",
-      apiClient: fakeClient,
-      widgetId: "native-pill-mdr-empty",
-      context: { chatKey: "hq0:t-mdr-empty", threadId: "t-mdr-empty", environmentId: "hq0", scope: "inbox" },
-      initialExpanded: true,
-      initialTab: "question",
-      initialQuestions: [qEmpty],
-      disableLiveUpdates: true,
+    const render = () => {
+      portalCalls.length = 0;
+      host.reset();
+      const out = NativeBottomPill({
+        React: host.React,
+        jsx,
+        createPortal,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-mdr-empty",
+        context: { chatKey: "hq0:t-mdr-empty", threadId: "t-mdr-empty", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "question",
+        initialQuestions: [qEmpty],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return out;
+    };
+
+    let tree = render();
+    findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-empty").props.onClick({
+      stopPropagation() {},
+      preventDefault() {},
     });
-    host.flush();
-    return out;
-  };
+    tree = render();
 
-  let tree = render();
-  findOne(tree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-empty").props.onClick({
-    stopPropagation() {},
-    preventDefault() {},
-  });
-  tree = render();
+    // Default state: no inline textarea, empty preview copy shown.
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-mdr-editor"] === "true"), null);
+    assert.match(collectText(tree), /No content yet\. Click Edit to add text\./);
+    assert.equal(portalCalls.length, 0);
 
-  // Default state: no inline textarea, empty preview copy shown.
-  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-mdr-editor"] === "true"), null);
-  assert.match(collectText(tree), /No content yet\. Click Edit to add text\./);
+    // Open modal -> must portal to document.body, NOT render inside .mo-mdr.
+    fakeDocument.activeElement = triggerBtn;
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-tab"] === "edit").props.onClick({ currentTarget: triggerBtn });
+    tree = render();
+    assert.equal(portalCalls.length, 1, "markdown editor modal must be rendered via createPortal");
+    assert.equal(portalCalls[0].container, fakeBody, "markdown editor modal portal target must be document.body");
+    const modal = portalCalls[0].node;
+    assert.equal(modal.props?.["data-t3-pill-mdr-modal"], "true");
+    assert.equal(
+      findOne(findOne(tree, (n) => n.props?.["data-t3-pill-mdr"] === "true"), (n) => n.props?.["data-t3-pill-mdr-modal"] === "true"),
+      null,
+      "markdown editor modal must not sit inside .mo-mdr DOM subtree",
+    );
 
-  // Open modal, edit, then press Escape to cancel without committing.
-  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-tab"] === "edit").props.onClick();
-  tree = render();
-  const modal = findOne(tree, (n) => n.props?.["data-t3-pill-mdr-modal"] === "true");
-  assert.ok(modal, "Modal dialog opened");
-  findOne(tree, (n) => n.props?.["data-t3-pill-mdr-editor"] === "true").props.onChange({
-    target: { value: "Should be discarded" },
-  });
-  tree = render();
-  modal.props.onKeyDown({ key: "Escape", preventDefault() {}, stopPropagation() {} });
-  tree = render();
-  assert.equal(findOne(tree, (n) => n.props?.["data-t3-pill-mdr-modal"] === "true"), null);
-  assert.match(collectText(tree), /No content yet\. Click Edit to add text\./);
+    // Simulate attached refs & verify Tab / Shift+Tab focus trap + Escape capture-phase handling.
+    const modalEl = {
+      querySelectorAll: () => [cancelBtn, doneBtn, editorEl],
+      focus: () => focusLog.push("modal"),
+    };
+    if (modal.props.ref) modal.props.ref.current = modalEl;
+    const editorNode = findOne(modal, (n) => n.props?.["data-t3-pill-mdr-editor"] === "true");
+    assert.ok(editorNode, "modal textarea exists");
+    assert.equal(editorNode.props.autoFocus, true);
+    if (editorNode.props.ref) editorNode.props.ref.current = editorEl;
 
-  // Verify en-GB and th i18n helper strings.
-  const en = getPillCopy("en-GB");
-  assert.equal(en.mdrEdit, "Edit");
-  assert.equal(en.mdrEdited, "Edited");
-  assert.equal(en.mdrDone, "Done");
-  assert.equal(en.mdrCancel, "Cancel");
-  assert.match(en.mdrEmptyPreview, /No content yet/);
+    // Re-render won't re-fire open effect, so verify capture listener is registered.
+    assert.ok(keyListeners.some((l) => l.capture === true), "capture-phase keydown listener registered");
 
-  const th = getPillCopy("th");
-  assert.equal(th.mdrEdit, "แก้ไข");
-  assert.equal(th.mdrEdited, "แก้ไขแล้ว");
-  assert.equal(th.mdrDone, "เสร็จสิ้น");
-  assert.equal(th.mdrCancel, "ยกเลิก");
-  assert.match(th.mdrEmptyPreview, /ยังไม่มีเนื้อหา/);
+    // Tab forward from last focusable wraps to first focusable.
+    focusLog = [];
+    fakeDocument.activeElement = editorEl;
+    let tabPrevented = false;
+    let tabStopped = false;
+    modal.props.onKeyDown({
+      key: "Tab",
+      shiftKey: false,
+      preventDefault() { tabPrevented = true; },
+      stopPropagation() { tabStopped = true; },
+    });
+    assert.equal(tabPrevented, true);
+    assert.equal(tabStopped, true);
+    assert.deepEqual(focusLog, ["cancel"]);
 
-  host.cleanup();
+    // Shift+Tab backward from first focusable wraps to last focusable.
+    focusLog = [];
+    fakeDocument.activeElement = cancelBtn;
+    tabPrevented = false;
+    modal.props.onKeyDown({
+      key: "Tab",
+      shiftKey: true,
+      preventDefault() { tabPrevented = true; },
+      stopPropagation() {},
+    });
+    assert.equal(tabPrevented, true);
+    assert.deepEqual(focusLog, ["editor"]);
+
+    // Edit text and trigger Escape via capture-phase window listener -> cancels modal ONLY, pill stays expanded, focus restores to trigger.
+    editorNode.props.onChange({ target: { value: "Should be discarded" } });
+    tree = render();
+    focusLog = [];
+    let escPrevented = false;
+    let escStopped = false;
+    const captureListener = keyListeners.find((l) => l.capture === true);
+    captureListener.fn({
+      key: "Escape",
+      preventDefault() { escPrevented = true; },
+      stopPropagation() { escStopped = true; },
+    });
+    tree = render();
+    assert.equal(escPrevented, true);
+    assert.equal(escStopped, true);
+    assert.equal(portalCalls.length, 0, "Escape closed the markdown editor modal");
+    assert.equal(tree.props?.["data-expanded"], "true", "Escape must NOT collapse the bottom pill");
+    assert.deepEqual(focusLog, ["trigger"], "focus restored to Edit trigger on close");
+    assert.match(collectText(tree), /No content yet\. Click Edit to add text\./);
+
+    // Re-open and commit via Done -> focus restores to Edit trigger.
+    fakeDocument.activeElement = triggerBtn;
+    findOne(tree, (n) => n.props?.["data-t3-pill-mdr-tab"] === "edit").props.onClick({ currentTarget: triggerBtn });
+    tree = render();
+    const openModal = portalCalls[0].node;
+    const openEditor = findOne(openModal, (n) => n.props?.["data-t3-pill-mdr-editor"] === "true");
+    if (openEditor.props.ref) openEditor.props.ref.current = editorEl;
+    openEditor.props.onChange({ target: { value: "Saved text" } });
+    tree = render();
+    focusLog = [];
+    findOne(portalCalls[0].node, (n) => n.props?.["data-t3-pill-mdr-edit-done"] === "true").props.onClick();
+    tree = render();
+    assert.equal(portalCalls.length, 0);
+    assert.deepEqual(focusLog, ["trigger"], "focus restored to Edit trigger on Done");
+
+    // Verify Thai mode renders localised modal strings (no hardcoded English in modal).
+    const thHost = makeStatefulReact();
+    fakeDocument.documentElement.lang = "th";
+    const renderTh = () => {
+      portalCalls.length = 0;
+      thHost.reset();
+      const out = NativeBottomPill({
+        React: thHost.React,
+        jsx,
+        createPortal,
+        momentoOrigin: "https://momento.example.test",
+        apiClient: fakeClient,
+        widgetId: "native-pill-mdr-empty-th",
+        context: { chatKey: "hq0:t-mdr-empty", threadId: "t-mdr-empty", environmentId: "hq0", scope: "inbox" },
+        initialExpanded: true,
+        initialTab: "question",
+        initialQuestions: [qEmpty],
+        disableLiveUpdates: true,
+      });
+      thHost.flush();
+      return out;
+    };
+    let thTree = renderTh();
+    findOne(thTree, (n) => n.props?.["data-t3-pill-question-id"] === "moq-mdr-empty").props.onClick({
+      stopPropagation() {},
+      preventDefault() {},
+    });
+    thTree = renderTh();
+    findOne(thTree, (n) => n.props?.["data-t3-pill-mdr-tab"] === "edit").props.onClick({ currentTarget: triggerBtn });
+    thTree = renderTh();
+    const thModal = portalCalls[0].node;
+    const thEditor = findOne(thModal, (n) => n.props?.["data-t3-pill-mdr-editor"] === "true");
+    assert.equal(thEditor.props.placeholder, "พิมพ์ข้อความ Markdown...");
+    thEditor.props.onChange({ target: { value: "ข้อความยาวเกินสิบหกไบต์แน่นอน" } });
+    thTree = renderTh();
+    const thModalText = collectText(portalCalls[0].node);
+    assert.match(thModalText, /ยกเลิก/);
+    assert.match(thModalText, /เสร็จสิ้น/);
+    assert.match(thModalText, /เอกสารถูกแก้ไขจากต้นฉบับแล้ว/);
+    assert.match(thModalText, /รีเซ็ตการแก้ไข/);
+    assert.match(thModalText, /เกินขีดจำกัด/);
+    assert.doesNotMatch(thModalText, /Document edited from original|Reset edits|Edited markdown exceeds/);
+    thHost.cleanup();
+
+    // Verify CSS stacks the portaled modal above split panes and pill without requiring .t3-native-bottom-pill ancestor.
+    const css = fs.readFileSync(path.join(__dirname, "../src/native-bottom-pill.css"), "utf8");
+    assert.match(css, /\.mo-mdr-modal-backdrop,\s*\.t3-native-bottom-pill \.mo-mdr-modal-backdrop/);
+    assert.match(css, /\.mo-mdr-modal-backdrop[\s\S]*?z-index:\s*2147483001;/);
+
+    // Verify en-GB and th i18n helper strings.
+    const en = getPillCopy("en-GB");
+    assert.equal(en.mdrEdit, "Edit");
+    assert.equal(en.mdrEdited, "Edited");
+    assert.equal(en.mdrDone, "Done");
+    assert.equal(en.mdrCancel, "Cancel");
+    assert.equal(en.mdrEditedFromOriginal, "Document edited from original.");
+    assert.equal(en.mdrResetEdits, "Reset edits");
+    assert.match(en.mdrEmptyPreview, /No content yet/);
+    assert.match(en.mdrSizeError(100, 120), /exceeds/);
+
+    const th = getPillCopy("th");
+    assert.equal(th.mdrEdit, "แก้ไข");
+    assert.equal(th.mdrEdited, "แก้ไขแล้ว");
+    assert.equal(th.mdrDone, "เสร็จสิ้น");
+    assert.equal(th.mdrCancel, "ยกเลิก");
+    assert.equal(th.mdrEditedFromOriginal, "เอกสารถูกแก้ไขจากต้นฉบับแล้ว");
+    assert.equal(th.mdrResetEdits, "รีเซ็ตการแก้ไข");
+    assert.match(th.mdrEmptyPreview, /ยังไม่มีเนื้อหา/);
+    assert.match(th.mdrSizeError(100, 120), /เกินขีดจำกัด/);
+  } finally {
+    host.cleanup();
+    globalThis.document = prevDocument;
+    globalThis.window = prevWindow;
+  }
 });
 
 test("mo-plsitt: optional note input renders on single-choice and multi-choice prompts regardless of allow_free_text, enforces validation, and persists/submits free_text alongside selected_option_ids", async () => {

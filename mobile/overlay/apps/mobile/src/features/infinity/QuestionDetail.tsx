@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Alert, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, View } from "react-native";
+import { Alert, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StatusBar, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { AppText as Text, AppTextInput as Input } from "../../components/ui/AppText";
 import { uuidv4 } from "../../lib/uuid";
 import { File } from "expo-file-system";
@@ -114,6 +115,12 @@ function PromptEditor({
   update: (next: Draft) => void;
   pillCopy: ReturnType<typeof getPillCopy>;
 }) {
+  const insets = useSafeAreaInsets();
+  const mdrModalTopInset = Math.max(
+    insets.top,
+    Platform.OS === "android" ? (StatusBar.currentHeight ?? 0) : 0,
+  );
+  const mdrModalBottomInset = insets.bottom;
   const review = prompt.markdown_review;
   const allowEdit = review ? review.allow_edit !== false : false;
   const currentContent = review
@@ -228,7 +235,15 @@ function PromptEditor({
                 behavior={Platform.OS === "ios" ? "padding" : "height"}
                 className="flex-1 bg-card"
               >
-                <View className="flex-1 min-w-0 bg-card">
+                <View
+                  className="flex-1 min-w-0 bg-card"
+                  style={{
+                    paddingTop: mdrModalTopInset,
+                    paddingBottom: mdrModalBottomInset,
+                    paddingLeft: insets.left,
+                    paddingRight: insets.right,
+                  }}
+                >
                   <View className="min-w-0 flex-row items-center justify-between gap-2 border-b border-input-border/60 px-4 py-3">
                     <Pressable
                       accessibilityRole="button"
