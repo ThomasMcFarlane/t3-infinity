@@ -323,15 +323,15 @@ export function useMomento({
   }, [snapshot.questions, feed]);
   const [resolvedIconDataUris, setResolvedIconDataUris] = useState<Record<string, string | null>>({});
   const fetchedIconAttemptedRef = useRef<Set<string>>(new Set());
-  const wasAuthErrorRef = useRef(false);
-  const currentIsAuthError = isAuthError(snapshot.error);
+  const wasPausedRef = useRef(false);
+  const currentIsPaused = Boolean(snapshot.paused);
   useEffect(() => {
-    if (currentIsAuthError && !wasAuthErrorRef.current) {
+    if (currentIsPaused && !wasPausedRef.current) {
       fetchedIconAttemptedRef.current.clear();
       setResolvedIconDataUris((prev) => (Object.keys(prev).length ? {} : prev));
     }
-    wasAuthErrorRef.current = currentIsAuthError;
-  }, [currentIsAuthError]);
+    wasPausedRef.current = currentIsPaused;
+  }, [currentIsPaused]);
   const neededApiIconUrlsSig = useMemo(() => {
     const urls = new Set<string>();
     for (const rawUrl of Object.values(rawProjectIcons)) {
@@ -340,7 +340,7 @@ export function useMomento({
     return [...urls].sort().join("\0");
   }, [rawProjectIcons]);
   useEffect(() => {
-    if (!focused || currentIsAuthError || !neededApiIconUrlsSig) return undefined;
+    if (!focused || currentIsPaused || !neededApiIconUrlsSig) return undefined;
     if (typeof client?.fetchProjectIconDataUri !== "function") return undefined;
     const needed = neededApiIconUrlsSig
       .split("\0")
@@ -415,7 +415,7 @@ export function useMomento({
         }
       }
     };
-  }, [focused, currentIsAuthError, neededApiIconUrlsSig]);
+  }, [focused, currentIsPaused, neededApiIconUrlsSig]);
   const projectIcons = useMemo(() => {
     const map: Record<string, string> = {};
     for (const [key, rawUrl] of Object.entries(rawProjectIcons)) {
