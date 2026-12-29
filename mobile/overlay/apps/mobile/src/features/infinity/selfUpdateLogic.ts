@@ -4,8 +4,11 @@
  */
 
 export const GITHUB_RELEASES_URL =
-  "https://api.github.com/repos/ThomasMcFarlane/t3-infinity/releases?per_page=100";
+  "https://api.github.com/repos/ThomasMcFarlane/t3-infinity/releases?per_page=20";
+export const GITHUB_RELEASES_ATOM_URL =
+  "https://github.com/ThomasMcFarlane/t3-infinity/releases.atom";
 export const PINNED_RELEASE_DOWNLOAD_PREFIX = "/ThomasMcFarlane/t3-infinity/releases/download/";
+export const PINNED_RELEASE_TAG_PREFIX = "/ThomasMcFarlane/t3-infinity/releases/tag/";
 export const APK_ASSET_NAME = "T3-Infinity.apk";
 export const SHA256_ASSET_NAME = "T3-Infinity.apk.sha256";
 export const SIG_ASSET_NAME = "T3-Infinity.apk.sig";
@@ -147,9 +150,50 @@ export interface UnsignedReleaseNotice {
   readonly tagName: string;
 }
 
+export type ReleaseCheckSource = "api" | "api_cache" | "atom";
+
+export type ReleaseCheckErrorSource = "api" | "atom" | "unknown";
+
+export type ReleaseCheckReasonCode =
+  | "rate_limited"
+  | "http_error"
+  | "network_error"
+  | "invalid_payload";
+
+export interface SelfUpdateErrorDetail {
+  readonly source: ReleaseCheckErrorSource;
+  readonly reasonCode: ReleaseCheckReasonCode;
+  readonly httpStatus: number | null;
+  readonly fallbackStatus: number | null;
+  readonly rateLimitResetAt: string | null;
+  readonly message: string;
+}
+
+export class ReleaseCheckError extends Error {
+  readonly detail: SelfUpdateErrorDetail;
+
+  constructor(message: string, detail: SelfUpdateErrorDetail) {
+    super(message);
+    this.name = "ReleaseCheckError";
+    this.detail = detail;
+  }
+}
+
 export interface LatestReleaseInspection {
   readonly candidate: UpdateCandidate | null;
   readonly unsignedRelease: UnsignedReleaseNotice | null;
+}
+
+export interface ReleaseCheckResult extends LatestReleaseInspection {
+  readonly source: ReleaseCheckSource;
+  readonly etag: string | null;
+  readonly notModified: boolean;
+}
+
+export interface PersistedReleasesCache {
+  readonly etag: string;
+  readonly installedVersionCode: number;
+  readonly inspection: LatestReleaseInspection;
 }
 
 export function inspectLatestReleases(
@@ -226,52 +270,123 @@ export function selectLatestUpdate(
   return inspectLatestReleases(releases, installedVersionCode).candidate;
 }
 
+function buildPinnedAssetUrl(tagName: string, assetName: string): string {
+  return `https://github.com${PINNED_RELEASE_DOWNLOAD_PREFIX}${tagName}/${assetName}`;
+}
+
+function hasExactPinnedCandidateUrls(candidate: {
+  readonly tagName: string;
+  readonly apkUrl: string;
+  readonly sha256Url: string;
+  readonly sigUrl: string;
+}): boolean {
+  return (
+    candidate.apkUrl === buildPinnedAssetUrl(candidate.tagName, APK_ASSET_NAME) &&
+    candidate.sha256Url === buildPinnedAssetUrl(candidate.tagName, SHA256_ASSET_NAME) &&
+    candidate.sigUrl === buildPinnedAssetUrl(candidate.tagName, SIG_ASSET_NAME)
+  );
+}
+
+function validateCandidateObject(raw: unknown): UpdateCandidate | null {
+  if (!raw || typeof raw !== "object") return null;
+  const parsed = raw as Record<string, unknown>;
+  const versionCode = parsed.versionCode;
+  if (!isValidVersionCode(versionCode)) return null;
+  const tagName = typeof parsed.tagName === "string" ? parsed.tagName.trim() : "";
+  if (parseBuildVersionCode(tagName) !== versionCode) return null;
+  const apkUrl = typeof parsed.apkUrl === "string" ? parsed.apkUrl : "";
+  const sha256Url = typeof parsed.sha256Url === "string" ? parsed.sha256Url : "";
+  const sigUrl = typeof parsed.sigUrl === "string" ? parsed.sigUrl : "";
+  if (
+    !isPinnedReleaseDownloadUrl(apkUrl) ||
+    !isPinnedReleaseDownloadUrl(sha256Url) ||
+    !isPinnedReleaseDownloadUrl(sigUrl)
+  ) {
+    return null;
+  }
+  if (!hasExactPinnedCandidateUrls({ tagName, apkUrl, sha256Url, sigUrl })) {
+    return null;
+  }
+  const title =
+    typeof parsed.title === "string" && parsed.title.trim() !== "" ? parsed.title.trim() : tagName;
+  const publishedAt =
+    typeof parsed.publishedAt === "string" && parsed.publishedAt.trim() !== ""
+      ? parsed.publishedAt
+      : null;
+  const apkSizeBytes =
+    typeof parsed.apkSizeBytes === "number" &&
+    Number.isFinite(parsed.apkSizeBytes) &&
+    parsed.apkSizeBytes > 0
+      ? parsed.apkSizeBytes
+      : null;
+  const releaseUrl =
+    typeof parsed.releaseUrl === "string" && isTrustedReleaseUrl(parsed.releaseUrl)
+      ? parsed.releaseUrl
+      : null;
+
+  return {
+    versionCode,
+    tagName,
+    title,
+    publishedAt,
+    apkUrl,
+    apkSizeBytes,
+    sha256Url,
+    sigUrl,
+    releaseUrl,
+  };
+}
+
 export function parsePersistedCandidate(raw: string | null | undefined): UpdateCandidate | null {
+  if (typeof raw !== "string" || raw.trim() === "") return null;
+  try {
+    return validateCandidateObject(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+export function parsePersistedReleasesCache(
+  raw: string | null | undefined,
+): PersistedReleasesCache | null {
   if (typeof raw !== "string" || raw.trim() === "") return null;
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (!parsed || typeof parsed !== "object") return null;
-    const versionCode = parsed.versionCode;
-    if (!isValidVersionCode(versionCode)) return null;
-    const tagName = typeof parsed.tagName === "string" ? parsed.tagName.trim() : "";
-    if (parseBuildVersionCode(tagName) !== versionCode) return null;
-    const apkUrl = typeof parsed.apkUrl === "string" ? parsed.apkUrl : "";
-    const sha256Url = typeof parsed.sha256Url === "string" ? parsed.sha256Url : "";
-    const sigUrl = typeof parsed.sigUrl === "string" ? parsed.sigUrl : "";
-    if (
-      !isPinnedReleaseDownloadUrl(apkUrl) ||
-      !isPinnedReleaseDownloadUrl(sha256Url) ||
-      !isPinnedReleaseDownloadUrl(sigUrl)
-    ) {
-      return null;
+    if (typeof parsed.etag !== "string") return null;
+    const etag = parsed.etag.trim();
+    if (etag === "" || etag.length > 256) return null;
+    if (!isValidVersionCode(parsed.installedVersionCode)) return null;
+    const installedVersionCode = parsed.installedVersionCode;
+    if (!parsed.inspection || typeof parsed.inspection !== "object") return null;
+    const rawInspection = parsed.inspection as Record<string, unknown>;
+
+    let candidate: UpdateCandidate | null = null;
+    if (rawInspection.candidate !== null && rawInspection.candidate !== undefined) {
+      candidate = validateCandidateObject(rawInspection.candidate);
+      if (!candidate || candidate.versionCode <= installedVersionCode) return null;
     }
-    const title =
-      typeof parsed.title === "string" && parsed.title.trim() !== "" ? parsed.title.trim() : tagName;
-    const publishedAt =
-      typeof parsed.publishedAt === "string" && parsed.publishedAt.trim() !== ""
-        ? parsed.publishedAt
-        : null;
-    const apkSizeBytes =
-      typeof parsed.apkSizeBytes === "number" &&
-      Number.isFinite(parsed.apkSizeBytes) &&
-      parsed.apkSizeBytes > 0
-        ? parsed.apkSizeBytes
-        : null;
-    const releaseUrl =
-      typeof parsed.releaseUrl === "string" && isTrustedReleaseUrl(parsed.releaseUrl)
-        ? parsed.releaseUrl
-        : null;
+
+    let unsignedRelease: UnsignedReleaseNotice | null = null;
+    if (rawInspection.unsignedRelease !== null && rawInspection.unsignedRelease !== undefined) {
+      if (typeof rawInspection.unsignedRelease !== "object") return null;
+      const rawUnsigned = rawInspection.unsignedRelease as Record<string, unknown>;
+      const versionCode = rawUnsigned.versionCode;
+      const tagName = typeof rawUnsigned.tagName === "string" ? rawUnsigned.tagName.trim() : "";
+      if (
+        !isValidVersionCode(versionCode) ||
+        versionCode <= installedVersionCode ||
+        parseBuildVersionCode(tagName) !== versionCode
+      ) {
+        return null;
+      }
+      unsignedRelease = { versionCode, tagName };
+    }
 
     return {
-      versionCode,
-      tagName,
-      title,
-      publishedAt,
-      apkUrl,
-      apkSizeBytes,
-      sha256Url,
-      sigUrl,
-      releaseUrl,
+      etag,
+      installedVersionCode,
+      inspection: { candidate, unsignedRelease },
     };
   } catch {
     return null;
@@ -663,40 +778,489 @@ export function getSelfUpdateErrorMessage(
   }
 }
 
-export async function fetchLatestReleaseStatus(params: {
-  readonly installedVersionCode: number;
-  readonly fetchImpl?: typeof fetch;
-  readonly timeoutMs?: number;
-  readonly releasesUrl?: string;
-}): Promise<LatestReleaseInspection> {
-  if (!isValidVersionCode(params.installedVersionCode)) {
-    throw new Error("Installed app versionCode is unknown or invalid.");
-  }
-  const fetchFn = params.fetchImpl ?? globalThis.fetch;
-  const timeoutMs = params.timeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS;
-  const url = params.releasesUrl ?? GITHUB_RELEASES_URL;
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+export function parseRateLimitResetHeader(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string" || raw.trim() === "") return null;
+  const seconds = Number(raw.trim());
+  if (!Number.isFinite(seconds) || seconds <= 0) return null;
+  const ms = seconds * 1000;
+  if (!Number.isFinite(ms)) return null;
   try {
-    const response = await fetchFn(url, {
+    return new Date(ms).toISOString();
+  } catch {
+    return null;
+  }
+}
+
+function formatRateLimitResetTime(iso: string, locale: SelfUpdateLocale): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  try {
+    return new Intl.DateTimeFormat(locale, {
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(date);
+  } catch {
+    return iso;
+  }
+}
+
+export function formatSelfUpdateErrorDetail(
+  detail: SelfUpdateErrorDetail | null | undefined,
+  locale: SelfUpdateLocale,
+): string | null {
+  if (!detail) return null;
+  const parts: string[] = [];
+  if (detail.source === "api") {
+    parts.push(locale === "th" ? "แหล่งข้อมูล: GitHub API" : "Source: GitHub API");
+  } else if (detail.source === "atom") {
+    parts.push(locale === "th" ? "แหล่งข้อมูล: Atom feed" : "Source: Atom feed");
+  }
+  if (detail.httpStatus !== null && Number.isFinite(detail.httpStatus)) {
+    parts.push(`HTTP ${detail.httpStatus}`);
+  }
+  if (detail.reasonCode === "rate_limited") {
+    parts.push(
+      locale === "th" ? "เกินขีดจำกัดคำขอของ GitHub API" : "GitHub API rate limit reached",
+    );
+  } else if (detail.reasonCode === "network_error") {
+    parts.push(locale === "th" ? "ข้อผิดพลาดเครือข่าย" : "Network error");
+  } else if (detail.reasonCode === "invalid_payload") {
+    parts.push(
+      locale === "th"
+        ? "ข้อมูลตอบกลับจากเซิร์ฟเวอร์ไม่ถูกต้อง"
+        : "Unexpected response from server",
+    );
+  } else if (detail.reasonCode === "http_error" && detail.httpStatus === null) {
+    parts.push(locale === "th" ? "เซิร์ฟเวอร์ตอบกลับผิดพลาด" : "Request failed");
+  }
+  if (detail.fallbackStatus !== null && Number.isFinite(detail.fallbackStatus)) {
+    parts.push(
+      locale === "th"
+        ? `Atom feed สำรองล้มเหลว (HTTP ${detail.fallbackStatus})`
+        : `Fallback Atom feed failed (HTTP ${detail.fallbackStatus})`,
+    );
+  }
+  if (detail.rateLimitResetAt) {
+    const resetText = formatRateLimitResetTime(detail.rateLimitResetAt, locale);
+    parts.push(locale === "th" ? `รีเซ็ตโควต้า: ${resetText}` : `Reset: ${resetText}`);
+  }
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+function decodeXmlEntities(text: string): string {
+  return text
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&apos;/g, "'");
+}
+
+function extractXmlTagText(block: string, tagName: string): string | null {
+  const openTag = `<${tagName}`;
+  const start = block.indexOf(openTag);
+  if (start === -1) return null;
+  const gt = block.indexOf(">", start + openTag.length);
+  if (gt === -1) return null;
+  const close = block.indexOf(`</${tagName}>`, gt + 1);
+  if (close === -1) return null;
+  return decodeXmlEntities(block.slice(gt + 1, close)).trim();
+}
+
+function extractAtomEntryHref(block: string): string | null {
+  const linkIdx = block.indexOf("<link");
+  if (linkIdx === -1) return null;
+  const endIdx = block.indexOf(">", linkIdx);
+  if (endIdx === -1) return null;
+  const tag = block.slice(linkIdx, endIdx + 1);
+  const hrefMatch = /\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')/.exec(tag);
+  const raw = hrefMatch?.[1] ?? hrefMatch?.[2];
+  return raw ? decodeXmlEntities(raw).trim() : null;
+}
+
+function isPinnedReleaseTagUrl(rawUrl: string | null | undefined): rawUrl is string {
+  if (!isTrustedReleaseUrl(rawUrl)) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.hostname.toLowerCase() !== "github.com") return false;
+    return parsed.pathname.startsWith(PINNED_RELEASE_TAG_PREFIX);
+  } catch {
+    return false;
+  }
+}
+
+export function parseReleasesAtom(xml: string | null | undefined): UpdateCandidate[] {
+  if (typeof xml !== "string" || xml.trim() === "") return [];
+  const byVersion = new Map<number, UpdateCandidate>();
+  let cursor = 0;
+
+  while (cursor < xml.length) {
+    const entryStart = xml.indexOf("<entry", cursor);
+    if (entryStart === -1) break;
+    const entryEnd = xml.indexOf("</entry>", entryStart);
+    if (entryEnd === -1) break;
+    const entry = xml.slice(entryStart, entryEnd + "</entry>".length);
+    cursor = entryEnd + "</entry>".length;
+
+    const href = extractAtomEntryHref(entry);
+    let tagName: string | null = null;
+    let releaseUrl: string | null = null;
+
+    if (href !== null) {
+      if (!isPinnedReleaseTagUrl(href)) continue;
+      const parsed = new URL(href);
+      const rawTag = parsed.pathname.slice(PINNED_RELEASE_TAG_PREFIX.length);
+      if (rawTag.includes("/") || rawTag.includes("..")) continue;
+      tagName = rawTag.trim();
+      releaseUrl = href;
+    } else {
+      const idText = extractXmlTagText(entry, "id");
+      if (!idText) continue;
+      const idMatch = /^tag:github\.com,\d+:Repository\/\d+\/([^/\s]+)$/.exec(idText);
+      if (!idMatch?.[1]) continue;
+      tagName = idMatch[1].trim();
+    }
+
+    const versionCode = parseBuildVersionCode(tagName);
+    if (versionCode === null || !tagName) continue;
+
+    const apkUrl = `https://github.com${PINNED_RELEASE_DOWNLOAD_PREFIX}${tagName}/${APK_ASSET_NAME}`;
+    const sha256Url = `https://github.com${PINNED_RELEASE_DOWNLOAD_PREFIX}${tagName}/${SHA256_ASSET_NAME}`;
+    const sigUrl = `https://github.com${PINNED_RELEASE_DOWNLOAD_PREFIX}${tagName}/${SIG_ASSET_NAME}`;
+
+    if (
+      !isPinnedReleaseDownloadUrl(apkUrl) ||
+      !isPinnedReleaseDownloadUrl(sha256Url) ||
+      !isPinnedReleaseDownloadUrl(sigUrl)
+    ) {
+      continue;
+    }
+
+    if (byVersion.has(versionCode)) continue;
+
+    const rawTitle = extractXmlTagText(entry, "title");
+    const title = rawTitle && rawTitle !== "" ? rawTitle : tagName;
+    const rawUpdated = extractXmlTagText(entry, "updated");
+    const publishedAt = rawUpdated && rawUpdated !== "" ? rawUpdated : null;
+
+    byVersion.set(versionCode, {
+      versionCode,
+      tagName,
+      title,
+      publishedAt,
+      apkUrl,
+      apkSizeBytes: null,
+      sha256Url,
+      sigUrl,
+      releaseUrl,
+    });
+  }
+
+  return Array.from(byVersion.values()).sort((a, b) => b.versionCode - a.versionCode);
+}
+
+async function checkReleaseAssetExists(params: {
+  readonly url: string;
+  readonly fetchImpl: typeof fetch;
+  readonly timeoutMs: number;
+}): Promise<boolean> {
+  if (!isPinnedReleaseDownloadUrl(params.url)) {
+    throw new Error("Asset URL is not a pinned HTTPS GitHub release download URL.");
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), params.timeoutMs);
+  try {
+    const response = await params.fetchImpl(params.url, {
+      method: "HEAD",
+      redirect: "manual",
+      headers: {
+        "User-Agent": "T3-Infinity-Android",
+      },
+      signal: controller.signal,
+    });
+    if (response.status === 404) return false;
+    if (response.status >= 200 && response.status < 300) return true;
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get("location");
+      if (!location || location.trim() === "") {
+        throw new Error(
+          `Missing redirect Location header while checking release asset (HTTP ${response.status}).`,
+        );
+      }
+      if (!isTrustedReleaseUrl(location)) {
+        throw new Error("Untrusted redirect target while checking release asset.");
+      }
+      return true;
+    }
+    throw new Error(`Asset check failed with HTTP ${response.status}.`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function toReleaseCheckDetail(
+  error: unknown,
+  source: ReleaseCheckErrorSource,
+): SelfUpdateErrorDetail {
+  if (error instanceof ReleaseCheckError) return error.detail;
+  const message = error instanceof Error ? error.message : String(error);
+  return {
+    source,
+    reasonCode: "network_error",
+    httpStatus: null,
+    fallbackStatus: null,
+    rateLimitResetAt: null,
+    message,
+  };
+}
+
+async function fetchReleasesFromAtomFallback(params: {
+  readonly installedVersionCode: number;
+  readonly fetchImpl: typeof fetch;
+  readonly timeoutMs: number;
+  readonly atomUrl: string;
+}): Promise<ReleaseCheckResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), params.timeoutMs);
+  let xml: string;
+  try {
+    const response = await params.fetchImpl(params.atomUrl, {
       method: "GET",
       headers: {
-        Accept: "application/vnd.github+json",
+        Accept: "application/atom+xml, application/xml, text/xml",
         "User-Agent": "T3-Infinity-Android",
       },
       signal: controller.signal,
     });
     if (!response.ok) {
-      throw new Error(`Release check failed with HTTP ${response.status}.`);
+      const msg = `Release feed failed with HTTP ${response.status}.`;
+      throw new ReleaseCheckError(msg, {
+        source: "atom",
+        reasonCode: response.status === 429 ? "rate_limited" : "http_error",
+        httpStatus: response.status,
+        fallbackStatus: null,
+        rateLimitResetAt: parseRateLimitResetHeader(response.headers.get("x-ratelimit-reset")),
+        message: msg,
+      });
     }
-    const payload = (await response.json()) as unknown;
-    if (!Array.isArray(payload)) {
-      throw new Error("Unexpected GitHub releases response.");
-    }
-    return inspectLatestReleases(payload as readonly GitHubRelease[], params.installedVersionCode);
+    xml = await response.text();
+  } catch (error) {
+    if (error instanceof ReleaseCheckError) throw error;
+    const message = error instanceof Error ? error.message : String(error);
+    throw new ReleaseCheckError(message, {
+      source: "atom",
+      reasonCode: "network_error",
+      httpStatus: null,
+      fallbackStatus: null,
+      rateLimitResetAt: null,
+      message,
+    });
   } finally {
     clearTimeout(timer);
+  }
+
+  const candidates = parseReleasesAtom(xml).filter(
+    (entry) => entry.versionCode > params.installedVersionCode,
+  );
+  let bestUnsigned: UnsignedReleaseNotice | null = null;
+
+  for (const entry of candidates) {
+    let shaExists: boolean;
+    let sigExists: boolean;
+    try {
+      [shaExists, sigExists] = await Promise.all([
+        checkReleaseAssetExists({
+          url: entry.sha256Url,
+          fetchImpl: params.fetchImpl,
+          timeoutMs: params.timeoutMs,
+        }),
+        checkReleaseAssetExists({
+          url: entry.sigUrl,
+          fetchImpl: params.fetchImpl,
+          timeoutMs: params.timeoutMs,
+        }),
+      ]);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new ReleaseCheckError(message, {
+        source: "atom",
+        reasonCode: "http_error",
+        httpStatus: null,
+        fallbackStatus: null,
+        rateLimitResetAt: null,
+        message,
+      });
+    }
+
+    if (!shaExists) continue;
+    if (!sigExists) {
+      if (bestUnsigned === null || entry.versionCode > bestUnsigned.versionCode) {
+        bestUnsigned = { versionCode: entry.versionCode, tagName: entry.tagName };
+      }
+      continue;
+    }
+
+    return {
+      candidate: entry,
+      unsignedRelease: null,
+      source: "atom",
+      etag: null,
+      notModified: false,
+    };
+  }
+
+  return {
+    candidate: null,
+    unsignedRelease: bestUnsigned,
+    source: "atom",
+    etag: null,
+    notModified: false,
+  };
+}
+
+function isUsableReleasesCache(
+  cache: PersistedReleasesCache | null | undefined,
+  installedVersionCode: number,
+): cache is PersistedReleasesCache {
+  if (!cache || cache.installedVersionCode !== installedVersionCode) return false;
+  if (cache.etag.trim() === "") return false;
+  const { candidate, unsignedRelease } = cache.inspection;
+  if (candidate !== null) {
+    if (candidate.versionCode <= installedVersionCode) return false;
+    if (parseBuildVersionCode(candidate.tagName) !== candidate.versionCode) return false;
+    if (!hasExactPinnedCandidateUrls(candidate)) return false;
+  }
+  if (unsignedRelease !== null) {
+    if (unsignedRelease.versionCode <= installedVersionCode) return false;
+    if (parseBuildVersionCode(unsignedRelease.tagName) !== unsignedRelease.versionCode) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export async function fetchLatestReleaseStatus(params: {
+  readonly installedVersionCode: number;
+  readonly fetchImpl?: typeof fetch;
+  readonly timeoutMs?: number;
+  readonly releasesUrl?: string;
+  readonly atomUrl?: string;
+  readonly cachedReleases?: PersistedReleasesCache | null;
+}): Promise<ReleaseCheckResult> {
+  if (!isValidVersionCode(params.installedVersionCode)) {
+    throw new ReleaseCheckError("Installed app versionCode is unknown or invalid.", {
+      source: "unknown",
+      reasonCode: "invalid_payload",
+      httpStatus: null,
+      fallbackStatus: null,
+      rateLimitResetAt: null,
+      message: "Installed app versionCode is unknown or invalid.",
+    });
+  }
+  const fetchFn = params.fetchImpl ?? globalThis.fetch;
+  const timeoutMs = params.timeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS;
+  const url = params.releasesUrl ?? GITHUB_RELEASES_URL;
+  const atomUrl = params.atomUrl ?? GITHUB_RELEASES_ATOM_URL;
+  const usableCache = isUsableReleasesCache(params.cachedReleases, params.installedVersionCode)
+    ? params.cachedReleases
+    : null;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let apiError: SelfUpdateErrorDetail | null = null;
+  try {
+    const headers: Record<string, string> = {
+      Accept: "application/vnd.github+json",
+      "User-Agent": "T3-Infinity-Android",
+    };
+    // Conditional requests save bandwidth and skip JSON parsing on 304.
+    // Note: unauthenticated GitHub REST API 304 responses still count against the 60/hr IP quota;
+    // the releases.atom fallback below handles 403/429 rate limits.
+    if (usableCache) {
+      headers["If-None-Match"] = usableCache.etag;
+    }
+    const response = await fetchFn(url, {
+      method: "GET",
+      headers,
+      signal: controller.signal,
+    });
+    if (response.status === 304 && usableCache) {
+      return {
+        candidate: usableCache.inspection.candidate,
+        unsignedRelease: usableCache.inspection.unsignedRelease,
+        source: "api_cache",
+        etag: response.headers.get("etag") ?? usableCache.etag,
+        notModified: true,
+      };
+    }
+    if (!response.ok) {
+      const rateLimitResetAt = parseRateLimitResetHeader(
+        response.headers.get("x-ratelimit-reset"),
+      );
+      const isRateLimit =
+        response.status === 429 ||
+        (response.status === 403 &&
+          (response.headers.get("x-ratelimit-remaining") === "0" || rateLimitResetAt !== null));
+      const msg = isRateLimit
+        ? `GitHub API rate limit reached (HTTP ${response.status}).`
+        : `Release check failed with HTTP ${response.status}.`;
+      apiError = {
+        source: "api",
+        reasonCode: isRateLimit ? "rate_limited" : "http_error",
+        httpStatus: response.status,
+        fallbackStatus: null,
+        rateLimitResetAt,
+        message: msg,
+      };
+    } else {
+      const payload = (await response.json()) as unknown;
+      if (!Array.isArray(payload)) {
+        apiError = {
+          source: "api",
+          reasonCode: "invalid_payload",
+          httpStatus: response.status,
+          fallbackStatus: null,
+          rateLimitResetAt: null,
+          message: "Unexpected GitHub releases response.",
+        };
+      } else {
+        const inspection = inspectLatestReleases(
+          payload as readonly GitHubRelease[],
+          params.installedVersionCode,
+        );
+        return {
+          ...inspection,
+          source: "api",
+          etag: response.headers.get("etag") ?? null,
+          notModified: false,
+        };
+      }
+    }
+  } catch (error) {
+    apiError = toReleaseCheckDetail(error, "api");
+  } finally {
+    clearTimeout(timer);
+  }
+
+  try {
+    return await fetchReleasesFromAtomFallback({
+      installedVersionCode: params.installedVersionCode,
+      fetchImpl: fetchFn,
+      timeoutMs,
+      atomUrl,
+    });
+  } catch (fallbackError) {
+    const atomError = toReleaseCheckDetail(fallbackError, "atom");
+    const combinedMessage = `${apiError?.message ?? "API check failed."} Fallback Atom feed failed: ${atomError.message}`;
+    throw new ReleaseCheckError(combinedMessage, {
+      source: "api",
+      reasonCode: apiError?.reasonCode ?? atomError.reasonCode,
+      httpStatus: apiError?.httpStatus ?? atomError.httpStatus,
+      fallbackStatus: atomError.httpStatus,
+      rateLimitResetAt: apiError?.rateLimitResetAt ?? atomError.rateLimitResetAt,
+      message: combinedMessage,
+    });
   }
 }
 
@@ -705,6 +1269,8 @@ export async function fetchLatestUpdate(params: {
   readonly fetchImpl?: typeof fetch;
   readonly timeoutMs?: number;
   readonly releasesUrl?: string;
+  readonly atomUrl?: string;
+  readonly cachedReleases?: PersistedReleasesCache | null;
 }): Promise<UpdateCandidate | null> {
   const result = await fetchLatestReleaseStatus(params);
   return result.candidate;

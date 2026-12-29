@@ -22,15 +22,25 @@ import {
   momentoQuestionToCandidate,
   normalizeNotificationPreferences,
   readAutoPromptAttempted,
+  resolveNotificationLocale,
   shouldAutoPromptNotificationPermission,
   type NotificationCandidate,
   type NotificationCategory,
   type NotificationDispatch,
+  type NotificationLocale,
   type NotificationPreferences,
   type NotificationPreferencesPatch,
   type StoredInfinityNotifications,
 } from "./notifications";
-import { getMomentoSnapshot, hasMomentoSynced, subscribeMomento } from "./useMomento";
+import { getMomentoSnapshot, hasMomentoSynced, MOMENTO_ORIGIN, subscribeMomento } from "./useMomento";
+import {
+  clearBgNotificationsAuthPaused,
+  configureBgNotifications,
+  pushSeenIdsToNative,
+  startBgNotificationsIfAllowed,
+  stopBgNotifications,
+  syncSeenIdsFromNative,
+} from "./bgNotifications";
 
 export type NotificationPermissionState =
   | "checking"
@@ -306,6 +316,30 @@ const adapterDeps = {
 };
 
 let autoPromptAttemptedInSession = false;
+let activeNotificationLocale: NotificationLocale | null = null;
+
+function resolveActiveNotificationLocale(): NotificationLocale {
+  if (activeNotificationLocale) return activeNotificationLocale;
+  try {
+    return resolveNotificationLocale(Intl.DateTimeFormat().resolvedOptions().locale);
+  } catch {
+    return "en-GB";
+  }
+}
+
+export function setNotificationLocale(locale: string | null | undefined): void {
+  const next = resolveNotificationLocale(locale);
+  if (activeNotificationLocale === next) return;
+  activeNotificationLocale = next;
+  if (areNotificationPreferencesReady()) {
+    configureBgNotifications({
+      baseUrl: MOMENTO_ORIGIN,
+      preferences: readNotificationPreferences(),
+      locale: next,
+      ...(engine.isSourceHydrated("momento") ? { hydrated: true } : {}),
+    });
+  }
+}
 
 function dispatchAll(dispatches: ReadonlyArray<NotificationDispatch>): void {
   for (const dispatch of dispatches) {
@@ -347,6 +381,13 @@ export function startInfinityNotifications(): () => void {
     const persistedAttempted = readAutoPromptAttempted(stored);
     if (persistedAttempted) {
       autoPromptAttemptedInSession = true;
+      autoPromptChecking = true;
+      try {
+        await ensureAndroidNotificationChannels();
+        await refreshNotificationPermission();
+      } finally {
+        autoPromptChecking = false;
+      }
       return;
     }
     const prefs = normalizeNotificationPreferences(stored);
@@ -442,6 +483,19 @@ export function startInfinityNotifications(): () => void {
 
   const handlePreferencesChange = () => {
     if (!areNotificationPreferencesReady()) return;
+    const prefs = readNotificationPreferences();
+    configureBgNotifications({
+      baseUrl: MOMENTO_ORIGIN,
+      preferences: prefs,
+      locale: resolveActiveNotificationLocale(),
+      ...(engine.isSourceHydrated("momento") ? { hydrated: true } : {}),
+    });
+    if (
+      !prefs.enabled ||
+      (permissionSnapshot.state !== "granted" && permissionSnapshot.state !== "checking")
+    ) {
+      stopBgNotifications();
+    }
     if (!autoPromptAttemptedInSession) {
       void maybeAutoPrompt();
     }
@@ -450,7 +504,14 @@ export function startInfinityNotifications(): () => void {
   };
 
   syncEnvStatusSubscriptions();
+  // Always refresh permission snapshot on startup so cold-start -> Home has accurate state.
+  void refreshNotificationPermission();
   handlePreferencesChange();
+  if (AppState.currentState === "active") {
+    stopBgNotifications();
+    clearBgNotificationsAuthPaused();
+    syncSeenIdsFromNative(engine);
+  }
 
   const unsubscribePrefs = appAtomRegistry.subscribe(mobilePreferencesAtom, handlePreferencesChange);
   const unsubscribeCatalog = appAtomRegistry.subscribe(environmentCatalog.catalogValueAtom, () => {
@@ -464,9 +525,30 @@ export function startInfinityNotifications(): () => void {
   );
   const appStateSub = AppState.addEventListener("change", (state) => {
     if (state === "active") {
-      void refreshNotificationPermission();
+      stopBgNotifications();
+      clearBgNotificationsAuthPaused();
+      syncSeenIdsFromNative(engine);
+      void refreshNotificationPermission().then((status) => {
+        if (disposed) return;
+        const prefs = readNotificationPreferences();
+        if (!prefs.enabled || status.state !== "granted") {
+          stopBgNotifications();
+        }
+      });
       handleMomentoSnapshot();
       handleThreadShellsSnapshot();
+    } else if (state === "background" || state === "inactive") {
+      if (!areNotificationPreferencesReady()) return;
+      const prefs = readNotificationPreferences();
+      startBgNotificationsIfAllowed({
+        baseUrl: MOMENTO_ORIGIN,
+        preferences: prefs,
+        permissionGranted: permissionSnapshot.state === "granted",
+        allowNativePermissionCheck: permissionSnapshot.state === "checking",
+        locale: resolveActiveNotificationLocale(),
+        engine,
+      });
+      pushSeenIdsToNative(engine);
     }
   });
 
