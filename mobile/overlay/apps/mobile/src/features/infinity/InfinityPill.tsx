@@ -40,7 +40,9 @@ import {
   type ThreadWorkingLatch,
 } from "./attention";
 import { Choice, QuestionDetail, expired } from "./QuestionDetail";
-import { PillBar, ReadyForTestIcon, titles } from "./PillBar";
+import { PillBar, ReadyForTestIcon } from "./PillBar";
+import { useFormattingLocale } from "../../i18n/formattingLocale";
+import { getPillCopy } from "./pillI18n";
 
 type RequestCard = { id: string; title: string; detail: ReactNode };
 type Props = {
@@ -272,12 +274,26 @@ export function InfinityPill(props: Props) {
       );
   const hideReason = () => setShowReason(false);
   const defaultTab = selectDefaultTab(counts, current?.tab);
+  const formattingLocale = useFormattingLocale();
+  const pillCopy = getPillCopy(formattingLocale);
+  const tabTitle = (tab: Tab) =>
+    tab === "own"
+      ? pillCopy.tabRunning
+      : tab === "waiting"
+        ? pillCopy.tabWaiting
+        : tab === "input"
+          ? pillCopy.tabQuestions
+          : pillCopy.tabApprovals;
+  const rftCount = rows.filter(
+    (row) => row.tab === "input" && row.question && isReadyForTestQuestion(row.question),
+  ).length;
   const bar = (
     <PillBar
       {...props}
       provider={activeProvider}
       startedAt={activeStartedAt}
       counts={counts}
+      rftCount={rftCount}
       expanded={Boolean(current)}
       toggle={
         defaultTab
@@ -338,7 +354,7 @@ export function InfinityPill(props: Props) {
               <View className="min-w-0 flex-row items-center justify-between gap-1.5 border-b border-input-border/60 pb-2">
                 {selected ? (
                   <>
-                    <CompactChip label={`‹ All (${visible.length})`} onPress={back} />
+                    <CompactChip label={`‹ ${pillCopy.all(visible.length)}`} onPress={back} />
                     {visible.length > 1 ? (
                       <View className="min-w-0 flex-row items-center gap-1">
                         <CompactChip
@@ -363,7 +379,7 @@ export function InfinityPill(props: Props) {
                       </View>
                     ) : (
                       <Text numberOfLines={1} className="min-w-0 flex-1 text-center text-xs font-t3-bold text-foreground-muted">
-                        {titles[selected.tab]}
+                        {tabTitle(selected.tab)}
                       </Text>
                     )}
                   </>
@@ -371,7 +387,7 @@ export function InfinityPill(props: Props) {
                   <View className="min-w-0 flex-1 flex-row items-center gap-1.5 px-1">
                     <RowStatusDot color={accentColor(current.tab)} />
                     <Text numberOfLines={1} className="min-w-0 shrink text-xs font-t3-bold text-foreground">
-                      {titles[current.tab]}
+                      {tabTitle(current.tab)}
                     </Text>
                     <Text numberOfLines={1} className="text-xs text-foreground-muted">
                       ({visible.length})
@@ -425,7 +441,7 @@ export function InfinityPill(props: Props) {
                     )}
                     {ref?.env && (
                       <Choice
-                        label="Open thread"
+                        label={pillCopy.openThread}
                         onPress={() => {
                           setDrawer(null);
                           props.onOpenThread({ environmentId: ref.env!, threadId: ref.bare });
@@ -441,8 +457,8 @@ export function InfinityPill(props: Props) {
                     const isUnread = !isOwnLive && seen[row.id] !== row.revision;
                     const showDivider = idx < visible.length - 1;
                     const metaParts = isCurrentTurn
-                      ? [row.project, "Current turn"]
-                      : [row.project, ...(isRftRow ? ["Ready for test"] : []), ...(row.severity && row.severity !== "Normal" ? [row.severity] : [])];
+                      ? [row.project, pillCopy.currentTurn]
+                      : [row.project, ...(isRftRow ? [pillCopy.readyForTestLabel] : []), ...(row.severity && row.severity !== "Normal" ? [row.severity] : [])];
                     return (
                       <Pressable
                         key={row.id}

@@ -4,7 +4,9 @@ import { Circle, Path, Rect, Svg } from "react-native-svg";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useControlTheme } from "../../components/ui/useControlTheme";
 import { ProviderIcon } from "../../components/ProviderIcon";
+import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { elapsed, type Tab } from "./attention";
+import { getPillCopy } from "./pillI18n";
 
 export const titles = {
   own: "Running",
@@ -166,6 +168,7 @@ function activeSegmentStyle(tab: Tab, dark: boolean, neutralHighlight: string) {
 
 export function PillBar({
   counts,
+  rftCount = 0,
   current,
   select,
   running,
@@ -179,6 +182,7 @@ export function PillBar({
   pauseVisible,
 }: ActivityProps & {
   counts: Record<Tab, number>;
+  rftCount?: number;
   current?: Tab;
   select: (tab: Tab) => void;
   expanded: boolean;
@@ -188,18 +192,28 @@ export function PillBar({
   onPause?: () => void;
 }) {
   const { colors, colorScheme } = useControlTheme();
+  const formattingLocale = useFormattingLocale();
+  const pillCopy = getPillCopy(formattingLocale);
   const dark = colorScheme === "dark";
   const highlight = colors["--color-thread-selected"];
   const compact = Boolean(voiceDock);
   const button = compact ? "min-h-9 min-w-8" : "min-h-9 min-w-10";
   const yellow = dark ? "#facc15" : "#855600";
   const ownSelected = expanded && current === "own";
+  const tabTitle = (tab: Tab) =>
+    tab === "own"
+      ? pillCopy.tabRunning
+      : tab === "waiting"
+        ? pillCopy.tabWaiting
+        : tab === "input"
+          ? pillCopy.tabQuestions
+          : pillCopy.tabApprovals;
   return (
     <View className="max-w-full min-w-0 shrink-0 self-center flex-row items-center justify-center gap-0.5 overflow-hidden rounded-full border border-input-border bg-grouped-card px-1.5 py-1">
       {counts.own > 0 && (
         <Pressable
           accessibilityRole="tab"
-          accessibilityLabel={running ? activity || "Running" : "Fleet"}
+          accessibilityLabel={running ? activity || pillCopy.tabRunning : "Fleet"}
           accessibilityState={{ selected: ownSelected }}
           onPress={() => select("own")}
           className={compact
@@ -219,18 +233,43 @@ export function PillBar({
       {segments.map((tab) => {
         if (counts[tab] <= 0) return null;
         const selected = expanded && current === tab;
+        const boundedRftCount = tab === "input" ? Math.max(0, Math.min(rftCount, counts.input)) : 0;
+        const regularOnlyCount = tab === "input" ? Math.max(0, counts.input - boundedRftCount) : 0;
+        const hasOnlyRft = tab === "input" && boundedRftCount > 0 && regularOnlyCount === 0;
+        const hasMixedRft = tab === "input" && boundedRftCount > 0 && regularOnlyCount > 0;
+        const label = hasOnlyRft
+          ? `${boundedRftCount} ${pillCopy.readyForTestLabel}`
+          : hasMixedRft
+            ? `${boundedRftCount} ${pillCopy.readyForTestLabel}, ${regularOnlyCount} ${pillCopy.tabQuestions}`
+            : `${counts[tab]} ${tabTitle(tab)}`;
         return (
           <Pressable
             key={tab}
             accessibilityRole="tab"
-            accessibilityLabel={counts[tab] + " " + titles[tab]}
+            accessibilityLabel={label}
             accessibilityState={{ selected }}
             onPress={() => select(tab)}
             className={`${button} flex-row items-center justify-center rounded-full ${compact ? "gap-0.5 px-1.5" : "gap-1 px-2.5"}`}
             style={selected ? activeSegmentStyle(tab, dark, highlight) : undefined}
           >
-            <SymbolIcon tab={tab} />
-            <Text className="font-t3-bold text-sm" style={selected && tab === "approval" ? { color: dark ? "#fbbf24" : "#a16207" } : selected && tab === "input" ? { color: dark ? "#7ba7ff" : "#2563eb" } : undefined}>{counts[tab]}</Text>
+            {hasOnlyRft ? (
+              <>
+                <ReadyForTestIcon size={13} />
+                <Text className="font-t3-bold text-sm">{boundedRftCount}</Text>
+              </>
+            ) : hasMixedRft ? (
+              <>
+                <ReadyForTestIcon size={13} />
+                <Text className="font-t3-bold text-sm">{boundedRftCount}</Text>
+                <SymbolIcon tab="input" />
+                <Text className="font-t3-bold text-sm" style={selected ? { color: dark ? "#7ba7ff" : "#2563eb" } : undefined}>{regularOnlyCount}</Text>
+              </>
+            ) : (
+              <>
+                <SymbolIcon tab={tab} />
+                <Text className="font-t3-bold text-sm" style={selected && tab === "approval" ? { color: dark ? "#fbbf24" : "#a16207" } : selected && tab === "input" ? { color: dark ? "#7ba7ff" : "#2563eb" } : undefined}>{counts[tab]}</Text>
+              </>
+            )}
           </Pressable>
         );
       })}

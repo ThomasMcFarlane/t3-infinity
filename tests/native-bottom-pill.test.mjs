@@ -87,6 +87,9 @@ import {
   safeQuestionImageUrl,
   sanitizeApprovalLinkUrl,
   scanHiddenChars,
+  STORAGE_KEY_UI_LOCALE,
+  UI_LOCALE_CHANGE_EVENT,
+  readPersistedUiLocale,
   selectDefaultPillTab,
   validateDurationValue,
   collectHostWork,
@@ -2722,6 +2725,231 @@ test("mo-f3t2jh: interactive memory_slider and cpu_slider controls render, stop 
   assert.equal(submitted[0].body.approval_decision.granted.cpu_millis, 4000);
 
   host.cleanup();
+});
+
+test("mo-tp7pn0, mo-2hpb78: interactive grant_scope_select segmented bar renders, switches scope, uses persisted locale, handles roving keys, avoids stale badge, validates stale choice, and clears on submit", async () => {
+  const host = makeStatefulReact();
+  const submitted = [];
+  let triggerRefresh = null;
+  let currentQuestions = [];
+  const fakeClient = {
+    async listQuestions() { return currentQuestions; },
+    async answerQuestion(id, body) {
+      submitted.push({ id, body });
+      return { ok: true };
+    },
+    startLiveUpdates({ onRefresh }) {
+      triggerRefresh = onRefresh;
+      return () => {};
+    },
+    async dismissQuestion() { return { ok: true }; },
+    async saveQuestionDraft() { return { ok: true }; },
+  };
+
+  const listeners = new Map();
+  const storageMap = new Map();
+  const fakeStorage = {
+    getItem(k) { return storageMap.has(k) ? storageMap.get(k) : null; },
+    setItem(k, v) { storageMap.set(k, String(v)); },
+    removeItem(k) { storageMap.delete(k); },
+  };
+  const fakeWindow = {
+    localStorage: fakeStorage,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(event) {
+      for (const fn of listeners.get(event.type) ?? []) fn(event);
+    },
+  };
+
+  const renderWith = (questions) => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      momentoOrigin: "https://momento.dynacom.dev",
+      apiClient: fakeClient,
+      hostApprovalsStore: null,
+      context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread" },
+      initialExpanded: true,
+      initialTab: "approval",
+      disableLiveUpdates: false,
+      initialQuestions: questions,
+    });
+    host.flush();
+    return tree;
+  };
+
+  const baseQ = {
+    id: "q-gws-ui-1",
+    status: "open",
+    thread_key: "hq0:t-1",
+    title: "Allow Google Workspace Gmail read access?",
+    approval: {
+      action: "gws_token",
+      grant_scope: "one_shot",
+      title: "Allow Google Workspace Gmail read access?",
+      summary: "Agent pod requested read-only Gmail access.",
+      controls: [
+        {
+          type: "grant_scope_select",
+          id: "grant_scope",
+          label: "Grant scope",
+          options: ["one_shot", "same_thread", "thread_tree"],
+          default_scope: "same_thread",
+        },
+      ],
+    },
+  };
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  try {
+    // Keep document.documentElement.lang as upstream "en" throughout
+    globalThis.document = { documentElement: { lang: "en" } };
+    globalThis.window = fakeWindow;
+    currentQuestions = [baseQ];
+    let tree = openApprovalRow(renderWith([baseQ]), () => renderWith([baseQ]), "momento:q-gws-ui-1");
+
+    let ctrl = findOne(tree, (n) => n.props?.["data-t3-grant-scope-control"] === "q-gws-ui-1");
+    assert.ok(ctrl, "grant_scope_select control must render");
+    let oneShot = findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "one_shot");
+    let sameThread = findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "same_thread");
+    let threadTree = findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "thread_tree");
+    assert.equal(oneShot.props["aria-checked"], "false");
+    assert.equal(oneShot.props.tabIndex, -1);
+    assert.equal(sameThread.props["aria-checked"], "true");
+    assert.equal(sameThread.props.tabIndex, 0);
+    assert.equal(threadTree.props["aria-checked"], "false");
+    assert.equal(threadTree.props.tabIndex, -1);
+    assert.equal(oneShot.props.children, "One-shot");
+    assert.equal(sameThread.props.children, "This thread");
+    assert.equal(threadTree.props.children, "Thread & children");
+
+    // Static scope badge reflects live selected scope (not stale q.approval.grant_scope)
+    let scopeBadge = findOne(tree, (n) => n.props?.["data-ap-scope"] === "1");
+    assert.equal(scopeBadge.props.children, "This thread");
+
+    let helper = findOne(tree, (n) => n.props?.["data-t3-grant-scope-helper"] != null);
+    assert.equal(helper.props["data-t3-grant-scope-helper"], "same_thread");
+
+    // Event propagation stopped on wrapper and option click
+    let stopped = 0;
+    const fakeEvent = { stopPropagation() { stopped += 1; }, preventDefault() {} };
+    ctrl.props.onClick(fakeEvent);
+    ctrl.props.onKeyDown(fakeEvent);
+    threadTree.props.onClick(fakeEvent);
+    assert.equal(stopped, 3);
+
+    tree = renderWith([baseQ]);
+    oneShot = findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "one_shot");
+    sameThread = findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "same_thread");
+    threadTree = findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "thread_tree");
+    assert.equal(oneShot.props["aria-checked"], "false");
+    assert.equal(sameThread.props["aria-checked"], "false");
+    assert.equal(threadTree.props["aria-checked"], "true");
+    helper = findOne(tree, (n) => n.props?.["data-t3-grant-scope-helper"] != null);
+    assert.equal(helper.props["data-t3-grant-scope-helper"], "thread_tree");
+    scopeBadge = findOne(tree, (n) => n.props?.["data-ap-scope"] === "1");
+    assert.equal(scopeBadge.props.children, "Thread & children");
+
+    // ArrowRight wraps from thread_tree -> one_shot and focuses target button
+    let focusedSelector = null;
+    const fakeParent = {
+      querySelector(sel) {
+        focusedSelector = sel;
+        return { focus() {} };
+      },
+    };
+    let arrowPrevented = false;
+    threadTree.props.onKeyDown({
+      key: "ArrowRight",
+      preventDefault() { arrowPrevented = true; },
+      stopPropagation() {},
+      currentTarget: { parentElement: fakeParent },
+    });
+    assert.equal(arrowPrevented, true);
+    assert.equal(focusedSelector, '[data-t3-grant-scope-option="one_shot"]');
+    tree = renderWith([baseQ]);
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "one_shot").props["aria-checked"], "true");
+
+    // ArrowLeft wraps back one_shot -> thread_tree
+    oneShot = findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "one_shot");
+    oneShot.props.onKeyDown({
+      key: "ArrowLeft",
+      preventDefault() {},
+      stopPropagation() {},
+      currentTarget: { parentElement: fakeParent },
+    });
+    assert.equal(focusedSelector, '[data-t3-grant-scope-option="thread_tree"]');
+    tree = renderWith([baseQ]);
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "thread_tree").props["aria-checked"], "true");
+
+    // Switch to Thai via persisted localStorage key + storage event (document.documentElement.lang stays "en")
+    assert.equal(readPersistedUiLocale({ storage: fakeStorage, windowObj: fakeWindow, documentObj: globalThis.document }), "en-GB");
+    fakeStorage.setItem(STORAGE_KEY_UI_LOCALE, "th");
+    fakeWindow.dispatchEvent({ type: "storage", key: STORAGE_KEY_UI_LOCALE });
+    tree = renderWith([baseQ]);
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "one_shot").props.children, "ครั้งเดียว");
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "same_thread").props.children, "เธรดนี้");
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "thread_tree").props.children, "เธรดนี้และเธรดลูก");
+    assert.equal(findOne(tree, (n) => n.props?.["data-ap-scope"] === "1").props.children, "เธรดนี้และเธรดลูก");
+
+    // Switch back to en-GB via custom locale-change event
+    fakeStorage.setItem(STORAGE_KEY_UI_LOCALE, "en-GB");
+    fakeWindow.dispatchEvent({ type: UI_LOCALE_CHANGE_EVENT, detail: { locale: "en-GB" } });
+    tree = renderWith([baseQ]);
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "one_shot").props.children, "One-shot");
+
+    // Stale stored selection: remove thread_tree from options -> falls back to default_scope ("same_thread")
+    const narrowedQ = {
+      ...baseQ,
+      approval: {
+        ...baseQ.approval,
+        controls: [
+          {
+            type: "grant_scope_select",
+            id: "grant_scope",
+            label: "Grant scope",
+            options: ["one_shot", "same_thread"],
+            default_scope: "same_thread",
+          },
+        ],
+      },
+    };
+    currentQuestions = [narrowedQ];
+    assert.equal(typeof triggerRefresh, "function", "startLiveUpdates should register onRefresh");
+    triggerRefresh();
+    await new Promise((r) => setTimeout(r, 10));
+    tree = renderWith([narrowedQ]);
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "thread_tree"), null, "removed option must not render after refresh");
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "same_thread").props["aria-checked"], "true");
+    assert.equal(findOne(tree, (n) => n.props?.["data-t3-grant-scope-helper"] != null).props["data-t3-grant-scope-helper"], "same_thread");
+    assert.equal(findOne(tree, (n) => n.props?.["data-ap-scope"] === "1").props.children, "This thread");
+
+    // Submit Approve on narrowed question -> sends fallback "same_thread", never stale "thread_tree"
+    const approveBtn = findOne(tree, (n) => n.props?.["data-t3-momento-decision"] === "approved");
+    await approveBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    assert.equal(submitted.length, 1);
+    assert.equal(submitted[0].id, "q-gws-ui-1");
+    assert.equal(submitted[0].body.approval_decision.decision, "approved");
+    assert.equal(submitted[0].body.approval_decision.granted.grant_scope, "same_thread");
+
+    // Post-submit cleanup: confirm grantScopeById[q.id] is deleted in the submit handler
+    const pillSrc = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "../src/native-bottom-pill.mjs"), "utf8");
+    const submitIdx = pillSrc.indexOf("setCpuMillisById((prev) => {");
+    const cleanupSlice = pillSrc.slice(submitIdx, submitIdx + 450);
+    assert.match(cleanupSlice, /setGrantScopeById\(\(prev\) => \{\s*if \(!\(question\.id in prev\)\) return prev;\s*const next = \{ \.\.\.prev \};\s*delete next\[question\.id\];\s*return next;\s*\}\);/);
+    host.cleanup();
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
 });
 
 test("mo-2qrref R1: real Momento duration_select contract (allow_custom false/true), label, bounds, and safe integer checks", () => {
@@ -19877,9 +20105,16 @@ test("Android tabs always open lists and a feed refresh never selects a new deta
 test("Android counter tabs render only the icon and number, with labels for screen readers", () => {
   const bar = fs.readFileSync(new URL("../mobile/overlay/apps/mobile/src/features/infinity/PillBar.tsx", import.meta.url), "utf8");
   const counters = bar.slice(bar.indexOf("{segments.map"));
-  assert.match(counters, /accessibilityLabel=.*titles\[tab\]/);
+  assert.match(counters, /accessibilityLabel=\{label\}/);
+  assert.match(counters, /tabTitle\(tab\)/);
+  assert.match(counters, /<ReadyForTestIcon/);
   assert.match(counters, /<SymbolIcon tab=\{tab\}/);
-  assert.deepEqual([...counters.matchAll(/<Text\b[^>]*>(.*?)<\/Text>/gs)].map(m => m[1]), ["{counts[tab]}"]);
+  assert.deepEqual([...counters.matchAll(/<Text\b[^>]*>(.*?)<\/Text>/gs)].map(m => m[1]), [
+    "{boundedRftCount}",
+    "{boundedRftCount}",
+    "{regularOnlyCount}",
+    "{counts[tab]}",
+  ]);
   assert.match(bar, /activity \|\| "Working"/);
 });
 
@@ -21409,4 +21644,169 @@ test("mo-iljuv3: NativeBottomPill portals lightbox dialog to document.body and v
   onKeyDown({ key: "Escape", preventDefault() {}, stopPropagation() {} });
   tree = render();
   assert.equal(findOne(tree, (n) => n.type === "__PORTAL__"), null, "Escape must close portaled lightbox");
+});
+
+test("mo-tp7pn0 R1: Desktop grant_scope submits one_shot with memoised callbacks, renders all duration stops, Thai copy, and RFT pill icon", async (t) => {
+  const answerCalls = [];
+  const fakeClient = {
+    listQuestions: async () => [],
+    loadPinnedFeedData: async () => ({
+      activeTasks: [], waitingTasks: [], scopedIssues: [], unavailable: false, hasCompleteCounts: true,
+    }),
+    startLiveUpdates: () => () => {},
+    answerQuestion: async (id, body) => {
+      answerCalls.push({ id, body });
+      return { ok: true };
+    },
+  };
+
+  // 1. Grant scope selection submits "one_shot" when default is "thread_tree" (memoised callbacks)
+  const host = makeStatefulReact();
+  t.after(() => host.cleanup());
+  const approvalQ = {
+    id: "moq-scope-memo",
+    status: "open",
+    thread_id: "thr-scope",
+    project: "ThomasMcFarlane/t3-infinity",
+    title: "Allow Gmail access",
+    approval: {
+      action: "gws_token",
+      title: "Allow Gmail access",
+      controls: [
+        {
+          type: "grant_scope_select",
+          id: "grant_scope",
+          label: "Grant scope",
+          options: ["one_shot", "same_thread", "thread_tree"],
+          default_scope: "thread_tree",
+        },
+        {
+          type: "duration_select",
+          id: "duration",
+          label: "Duration",
+          options_secs: [60, 300, 900, 1800, 3600, 14400, 28800, 86400],
+          requested_secs: 900,
+          min_secs: 60,
+          max_secs: 86400,
+          allow_custom: true,
+        },
+      ],
+    },
+  };
+  const renderApproval = () => {
+    host.reset();
+    const out = NativeBottomPill({
+      React: host.React,
+      jsx,
+      apiClient: fakeClient,
+      momentoOrigin: "https://example.test",
+      disableLiveUpdates: true,
+      context: { environmentId: "hq0", threadId: "thr-scope", chatKey: "hq0:thr-scope", scope: "inbox" },
+      initialQuestions: [approvalQ],
+      initialExpanded: true,
+      initialTab: "approval",
+    });
+    host.flush();
+    return out;
+  };
+  let tree = renderApproval();
+  const apRow = findOne(tree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-scope-memo");
+  assert.ok(apRow, "expected approval row in list-first view");
+  apRow.props.onClick({ stopPropagation() {}, preventDefault() {} });
+  tree = renderApproval();
+
+  // All 8 duration stops must be rendered (no .slice(0, 6) cap)
+  const durPills = new Set(
+    findNodes(tree, (n) => n.type === "button" && n.props?.["data-t3-duration-pill"] !== undefined)
+      .map((n) => n.props["data-t3-duration-pill"]),
+  );
+  for (const expectedSec of ["60", "300", "900", "1800", "3600", "14400", "28800", "86400"]) {
+    assert.ok(durPills.has(expectedSec), `expected duration shortcut ${expectedSec}s to be rendered, got: ${[...durPills].join(",")}`);
+  }
+  assert.ok(durPills.size >= 8, `expected at least 8 duration shortcuts (no 6-item cap), got ${durPills.size}`);
+
+  const oneShotBtn = findOne(tree, (n) => n.props?.["data-t3-grant-scope-option"] === "one_shot");
+  assert.ok(oneShotBtn, "expected one_shot scope button");
+  oneShotBtn.props.onClick({ stopPropagation() {}, preventDefault() {} });
+  tree = renderApproval();
+
+  const approveBtn = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-momento-decision"] === "approved");
+  assert.ok(approveBtn, "expected Approve button");
+  await approveBtn.props.onClick({ stopPropagation() {}, preventDefault() {} });
+  assert.equal(answerCalls.length, 1);
+  assert.equal(answerCalls[0].body.approval_decision.granted.grant_scope, "one_shot");
+
+  // 2. Switching persisted locale to "th" renders Thai text on Desktop
+  const origLocalStorage = globalThis.localStorage;
+  const origDocument = globalThis.document;
+  t.after(() => {
+    globalThis.localStorage = origLocalStorage;
+    globalThis.document = origDocument;
+  });
+  globalThis.localStorage = {
+    getItem: (key) => (key === "t3-infinity:locale" ? "th" : null),
+  };
+  globalThis.document = { documentElement: { lang: "th" } };
+  const thHost = makeStatefulReact();
+  t.after(() => thHost.cleanup());
+  const renderTh = () => {
+    thHost.reset();
+    const out = NativeBottomPill({
+      React: thHost.React,
+      jsx,
+      apiClient: fakeClient,
+      momentoOrigin: "https://example.test",
+      disableLiveUpdates: true,
+      context: { environmentId: "hq0", threadId: "thr-th", chatKey: "hq0:thr-th", scope: "inbox" },
+      initialQuestions: [approvalQ],
+      initialExpanded: true,
+      initialTab: "approval",
+    });
+    thHost.flush();
+    return out;
+  };
+  let thTree = renderTh();
+  const thRow = findOne(thTree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-scope-memo");
+  thRow.props.onClick({ stopPropagation() {}, preventDefault() {} });
+  thTree = renderTh();
+  const thText = collectText(thTree);
+  assert.match(thText, /ขอบเขตสิทธิ์/, `expected Thai grant scope heading, got: ${thText}`);
+  assert.match(thText, /ครั้งเดียว/, `expected Thai one_shot label, got: ${thText}`);
+  assert.match(thText, /เธรดนี้และเธรดลูก \(ถาวร\)/, `expected Thai permanent helper copy, got: ${thText}`);
+
+  // 3. Collapsed pill bar shows dedicated Ready-for-Test clipboard-check icon when RFT items are queued
+  const rftHost = makeStatefulReact();
+  t.after(() => rftHost.cleanup());
+  const rftQ = {
+    id: "moq-rft-bar",
+    status: "open",
+    kind: "sign_off",
+    thread_id: "thr-rft",
+    title: "Sign off PR #242",
+    prompts: [{ id: "p1", prompt: "Verify UI", options: [{ id: "ok", label: "Approve" }] }],
+  };
+  rftHost.reset();
+  const rftTree = NativeBottomPill({
+    React: rftHost.React,
+    jsx,
+    apiClient: fakeClient,
+    momentoOrigin: "https://example.test",
+    disableLiveUpdates: true,
+    context: { environmentId: "hq0", threadId: "thr-rft", chatKey: "hq0:thr-rft", scope: "inbox" },
+    initialQuestions: [rftQ],
+    initialExpanded: false,
+  });
+  rftHost.flush();
+  const inputTab = findOne(rftTree, (n) => n.props?.["data-t3-pill-tab"] === "input");
+  assert.ok(inputTab, "expected input tab in collapsed pill bar");
+  assert.equal(inputTab.props["data-t3-pill-rft-count"], "1");
+  assert.ok(
+    findOne(inputTab, (n) => n.props?.["data-t3-rft-icon"] === "true"),
+    "collapsed pill bar must render dedicated clipboard-check Ready-for-Test icon when RFT items are queued",
+  );
+  assert.equal(
+    findOne(inputTab, (n) => n.props?.["data-ico"] === "question"),
+    null,
+    "collapsed pill bar must not show generic question icon when only RFT items are queued",
+  );
 });

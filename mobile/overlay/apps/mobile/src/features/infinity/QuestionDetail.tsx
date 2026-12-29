@@ -15,12 +15,17 @@ import {
 } from "./approvalCard";
 import { ReadyForTestIcon } from "./PillBar";
 import { getPromptPaginationState, stepNext, stepPrev } from "./pagination";
+import { useFormattingLocale } from "../../i18n/formattingLocale";
+import { getPillCopy } from "./pillI18n";
 import {
   DEFAULT_DRAFT_SAVE_DEBOUNCE_MS,
   buildApprovalAnswerBody,
   buildPromptDraftPayload,
   buildStructuredAnswers,
   groupReadyForTestPrompts,
+  getGrantScopeHeading,
+  getGrantScopeHelper,
+  getGrantScopeOptionLabel,
   hydrateDraftsFromQuestion,
   isApprovalQuestion,
   isFailedQuestionEnvelope,
@@ -31,8 +36,10 @@ import {
   resolveCpuControlSpec,
   resolveDurationControlSpec,
   resolveGrantScopeControlSpec,
+  resolveGrantScopeLocale,
   resolveMemoryControlSpec,
   validateQuestionDrafts,
+  type ApprovalGrantScope,
   type Draft,
   type Uploaded,
   type Drafts,
@@ -393,6 +400,9 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
   }, [approval, effectiveExpiresAt]);
   const isExpired =
     expired(q, now) || Boolean(formatExpiryCountdown(effectiveExpiresAt, now)?.expired);
+  const formattingLocale = useFormattingLocale();
+  const uiLocale = resolveGrantScopeLocale(formattingLocale);
+  const pillCopy = getPillCopy(uiLocale);
   const spec = resolveDurationControlSpec(
     controls?.find((c) => c?.type === "duration_select"),
   );
@@ -402,7 +412,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
   const cpuSpec = resolveCpuControlSpec(
     controls?.find((c) => c?.type === "cpu_slider"),
   );
-  const scopeSpec = resolveGrantScopeControlSpec(
+  const grantScopeSpec = resolveGrantScopeControlSpec(
     controls?.find((c) => c?.type === "grant_scope_select"),
   );
   const [durationText, setDurationText] = useState(
@@ -411,13 +421,29 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
   const [durationSecs, setDurationSecs] = useState<number>(spec?.requestedSecs ?? 0);
   const [memory, setMemory] = useState(String(memSpec?.requestedBytes ?? ""));
   const [cpu, setCpu] = useState(String(cpuSpec?.requestedMilli ?? ""));
-  const [grantScope, setGrantScope] = useState(scopeSpec?.requestedScope ?? "");
+  const [grantScope, setGrantScope] = useState<ApprovalGrantScope | "">(
+    grantScopeSpec?.defaultScope ?? "",
+  );
+  const selectedGrantScope: ApprovalGrantScope | null = grantScopeSpec
+    ? (grantScope && grantScopeSpec.options.includes(grantScope)
+      ? grantScope
+      : grantScopeSpec.defaultScope)
+    : null;
+  const grantScopeLabel = grantScopeSpec
+    ? (uiLocale === "th" && grantScopeSpec.label === "Grant scope"
+      ? getGrantScopeHeading(uiLocale)
+      : grantScopeSpec.label)
+    : "";
+  const grantScopeHelper = grantScopeSpec && selectedGrantScope
+    ? getGrantScopeHelper(selectedGrantScope, uiLocale)
+    : null;
   const durationParsed = spec
     ? parseDurationString(durationText, {
         minSecs: spec.minSecs,
         maxSecs: spec.maxSecs,
         allowCustom: spec.allowCustom,
         allowedSecs: spec.stops,
+        locale: uiLocale,
       })
     : null;
   const seconds = durationParsed?.ok ? durationParsed.secs : durationSecs;
@@ -487,13 +513,15 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
           duration_seconds?: number;
           memory_bytes?: number;
           cpu_millis?: number;
-          grant_scope?: string;
+          grant_scope?: ApprovalGrantScope;
         } = {};
         if (action === "approved") {
           if (spec) grantedOverrides.duration_seconds = seconds;
           if (memSpec) grantedOverrides.memory_bytes = memoryBytes;
           if (cpuSpec) grantedOverrides.cpu_millis = cpuMillis;
-          if (scopeSpec && grantScope) grantedOverrides.grant_scope = grantScope;
+          if (grantScopeSpec && selectedGrantScope) {
+            grantedOverrides.grant_scope = selectedGrantScope;
+          }
         }
         await client.answerQuestion(
           q.id,
@@ -528,10 +556,14 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
                 {parsedApproval.actionBadge}
               </Text>
             </View>
-            {parsedApproval.scopeBadge && (
+            {(grantScopeSpec && selectedGrantScope
+              ? getGrantScopeOptionLabel(selectedGrantScope, uiLocale)
+              : parsedApproval.scopeBadge) && (
               <View className="rounded-full bg-subtle px-2 py-0.5">
                 <Text className="text-[11px] font-t3-medium text-foreground-muted">
-                  {parsedApproval.scopeBadge}
+                  {grantScopeSpec && selectedGrantScope
+                    ? getGrantScopeOptionLabel(selectedGrantScope, uiLocale)
+                    : parsedApproval.scopeBadge}
                 </Text>
               </View>
             )}
@@ -575,7 +607,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
           {parsedApproval.readOnlyControlRows.length > 0 && (
             <View className="min-w-0 gap-1 rounded-xl border border-input-border/60 bg-subtle/40 px-3 py-2">
               <Text className="text-[11px] font-t3-medium text-foreground-muted">
-                Requested limits (read-only)
+                {pillCopy.requestedLimits}
               </Text>
               {parsedApproval.readOnlyControlRows.map((row, idx) => (
                 <View key={`${row.label}-${idx}`} className="min-w-0 flex-row items-start gap-2">
@@ -590,41 +622,6 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
             </View>
           )}
 
-          {scopeSpec && (
-            <View className="min-w-0 gap-1.5 border-b border-input-border/60 pb-2.5">
-              <Text className="text-xs font-t3-medium text-foreground-muted">
-                {scopeSpec.label}
-              </Text>
-              <View className="min-w-0 flex-row flex-wrap gap-3 border-b border-input-border/40 pb-1.5">
-                {scopeSpec.options.map((opt) => {
-                  const active = opt.value === grantScope;
-                  return (
-                    <Pressable
-                      key={opt.value}
-                      accessibilityRole="radio"
-                      accessibilityState={{ checked: active }}
-                      onPress={() => setGrantScope(opt.value)}
-                      className={`min-w-0 pb-1 ${active ? "border-b-2 border-primary" : "border-b-2 border-transparent"}`}
-                    >
-                      <Text
-                        className={`text-xs font-t3-bold ${active ? "text-foreground" : "text-foreground-muted"}`}
-                      >
-                        {opt.label}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-              {(() => {
-                const activeOpt = scopeSpec.options.find((opt) => opt.value === grantScope);
-                return activeOpt?.description ? (
-                  <Text className="min-w-0 text-xs text-foreground-muted">
-                    {activeOpt.description}
-                  </Text>
-                ) : null;
-              })()}
-            </View>
-          )}
           {spec && (
             <View className="min-w-0 gap-1.5 border-b border-input-border/60 pb-2.5">
               <View className="min-w-0 flex-row items-center justify-between gap-2">
@@ -636,7 +633,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
                 </Text>
               </View>
               <View className="min-w-0 flex-row flex-wrap items-center gap-1.5">
-                {spec.stops.slice(0, 6).map((stop) => {
+                {spec.stops.map((stop) => {
                   const active = stop === seconds;
                   return (
                     <Pressable
@@ -665,8 +662,8 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
                 })}
                 {spec.allowCustom && (
                   <Input
-                    accessibilityLabel="Custom duration"
-                    placeholder="e.g. 45m"
+                    accessibilityLabel={pillCopy.customDurationLabel}
+                    placeholder={pillCopy.customDurationPlaceholder}
                     value={durationText}
                     onChangeText={(text) => {
                       setDurationText(text);
@@ -675,6 +672,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
                         maxSecs: spec.maxSecs,
                         allowCustom: spec.allowCustom,
                         allowedSecs: spec.stops,
+                        locale: uiLocale,
                       });
                       if (parsed.ok) setDurationSecs(parsed.secs);
                     }}
@@ -691,68 +689,162 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
               )}
             </View>
           )}
-          {memSpec && (
-            <View className="min-w-0 gap-1.5 border-b border-input-border/60 pb-2.5">
-              <View className="min-w-0 flex-row items-center justify-between gap-2">
-                <Text className="min-w-0 shrink text-xs font-t3-medium text-foreground-muted">
-                  {memSpec.label} · memory
-                </Text>
-                <Text className="font-mono text-xs font-t3-bold text-foreground">
-                  {memoryBytes >= 1024 ** 3
-                    ? `${(memoryBytes / 1024 ** 3).toFixed(memoryBytes % 1024 ** 3 === 0 ? 0 : 1)} GiB`
-                    : `${Math.round(memoryBytes / 1024 ** 2)} MiB`}
-                </Text>
+          {memSpec && (() => {
+            const formatMem = (bytes: number) =>
+              bytes >= 1024 ** 3
+                ? `${(bytes / 1024 ** 3).toFixed(bytes % 1024 ** 3 === 0 ? 0 : 1)} GiB`
+                : `${Math.round(bytes / 1024 ** 2)} MiB`;
+            const memIdx = Math.max(
+              0,
+              memSpec.stops.reduce(
+                (best, val, idx) =>
+                  Math.abs(val - memoryBytes) < Math.abs((memSpec.stops[best] ?? val) - memoryBytes)
+                    ? idx
+                    : best,
+                0,
+              ),
+            );
+            const memPct = memSpec.stops.length > 1 ? (memIdx / (memSpec.stops.length - 1)) * 100 : 100;
+            const stepMem = (delta: number) => {
+              const next = memSpec.stops[Math.max(0, Math.min(memSpec.stops.length - 1, memIdx + delta))];
+              if (next !== undefined) setMemory(String(next));
+            };
+            return (
+              <View className="min-w-0 gap-1.5 border-b border-input-border/60 pb-2.5">
+                <View className="min-w-0 flex-row items-center justify-between gap-2">
+                  <Text className="min-w-0 shrink text-xs font-t3-medium text-foreground-muted">
+                    {memSpec.label} · {pillCopy.memoryLabel}
+                  </Text>
+                  <Text className="font-mono text-xs font-t3-bold text-foreground">
+                    {formatMem(memoryBytes)}
+                  </Text>
+                </View>
+                <View
+                  accessibilityRole="adjustable"
+                  accessibilityLabel={`${memSpec.label} ${pillCopy.memoryLabel}`}
+                  accessibilityValue={{ text: formatMem(memoryBytes) }}
+                  accessibilityActions={[{ name: "increment" }, { name: "decrement" }]}
+                  onAccessibilityAction={(e) => {
+                    if (e.nativeEvent.actionName === "increment") stepMem(1);
+                    if (e.nativeEvent.actionName === "decrement") stepMem(-1);
+                  }}
+                  className="min-w-0 flex-row items-center gap-2"
+                >
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={pillCopy.decrease(pillCopy.memoryLabel)}
+                    disabled={memIdx <= 0}
+                    onPress={() => stepMem(-1)}
+                    className={`size-7 items-center justify-center rounded-full border border-input-border/60 ${memIdx <= 0 ? "opacity-40" : "active:opacity-70"}`}
+                  >
+                    <Text className="font-mono text-sm font-t3-bold text-foreground">−</Text>
+                  </Pressable>
+                  <View className="h-1.5 flex-1 overflow-hidden rounded-full bg-subtle">
+                    <View
+                      className="h-full rounded-full bg-red-500/80"
+                      style={{ width: `${Math.max(4, Math.min(100, memPct))}%` }}
+                    />
+                  </View>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={pillCopy.increase(pillCopy.memoryLabel)}
+                    disabled={memIdx >= memSpec.stops.length - 1}
+                    onPress={() => stepMem(1)}
+                    className={`size-7 items-center justify-center rounded-full border border-input-border/60 ${memIdx >= memSpec.stops.length - 1 ? "opacity-40" : "active:opacity-70"}`}
+                  >
+                    <Text className="font-mono text-sm font-t3-bold text-foreground">+</Text>
+                  </Pressable>
+                </View>
+                <View className="flex-row flex-wrap gap-1.5">
+                  {memSpec.stops.map((stop) => (
+                    <Choice
+                      key={stop}
+                      label={formatMem(stop)}
+                      selected={stop === memoryBytes}
+                      onPress={() => setMemory(String(stop))}
+                    />
+                  ))}
+                </View>
               </View>
-              <View className="flex-row flex-wrap gap-1.5">
-                {memSpec.stops.slice(0, 6).map((stop) => (
-                  <Choice
-                    key={stop}
-                    label={
-                      stop >= 1024 ** 3
-                        ? `${(stop / 1024 ** 3).toFixed(stop % 1024 ** 3 === 0 ? 0 : 1)} GiB`
-                        : `${Math.round(stop / (1024 ** 2))} MiB`
-                    }
-                    selected={stop === memoryBytes}
-                    onPress={() => setMemory(String(stop))}
-                  />
-                ))}
+            );
+          })()}
+          {cpuSpec && (() => {
+            const formatCpu = (milli: number) =>
+              `${(milli / 1000).toFixed(2).replace(/\.?0+$/, "")} CPU`;
+            const cpuIdx = Math.max(
+              0,
+              cpuSpec.stops.reduce(
+                (best, val, idx) =>
+                  Math.abs(val - cpuMillis) < Math.abs((cpuSpec.stops[best] ?? val) - cpuMillis)
+                    ? idx
+                    : best,
+                0,
+              ),
+            );
+            const cpuPct = cpuSpec.stops.length > 1 ? (cpuIdx / (cpuSpec.stops.length - 1)) * 100 : 100;
+            const stepCpu = (delta: number) => {
+              const next = cpuSpec.stops[Math.max(0, Math.min(cpuSpec.stops.length - 1, cpuIdx + delta))];
+              if (next !== undefined) setCpu(String(next));
+            };
+            return (
+              <View className="min-w-0 gap-1.5 border-b border-input-border/60 pb-2.5">
+                <View className="min-w-0 flex-row items-center justify-between gap-2">
+                  <Text className="min-w-0 shrink text-xs font-t3-medium text-foreground-muted">
+                    {cpuSpec.label} · {pillCopy.cpuLabel}
+                  </Text>
+                  <Text className="font-mono text-xs font-t3-bold text-foreground">
+                    {formatCpu(cpuMillis)}
+                  </Text>
+                </View>
+                <View
+                  accessibilityRole="adjustable"
+                  accessibilityLabel={`${cpuSpec.label} ${pillCopy.cpuLabel}`}
+                  accessibilityValue={{ text: formatCpu(cpuMillis) }}
+                  accessibilityActions={[{ name: "increment" }, { name: "decrement" }]}
+                  onAccessibilityAction={(e) => {
+                    if (e.nativeEvent.actionName === "increment") stepCpu(1);
+                    if (e.nativeEvent.actionName === "decrement") stepCpu(-1);
+                  }}
+                  className="min-w-0 flex-row items-center gap-2"
+                >
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={pillCopy.decrease(pillCopy.cpuLabel)}
+                    disabled={cpuIdx <= 0}
+                    onPress={() => stepCpu(-1)}
+                    className={`size-7 items-center justify-center rounded-full border border-input-border/60 ${cpuIdx <= 0 ? "opacity-40" : "active:opacity-70"}`}
+                  >
+                    <Text className="font-mono text-sm font-t3-bold text-foreground">−</Text>
+                  </Pressable>
+                  <View className="h-1.5 flex-1 overflow-hidden rounded-full bg-subtle">
+                    <View
+                      className="h-full rounded-full bg-red-500/80"
+                      style={{ width: `${Math.max(4, Math.min(100, cpuPct))}%` }}
+                    />
+                  </View>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={pillCopy.increase(pillCopy.cpuLabel)}
+                    disabled={cpuIdx >= cpuSpec.stops.length - 1}
+                    onPress={() => stepCpu(1)}
+                    className={`size-7 items-center justify-center rounded-full border border-input-border/60 ${cpuIdx >= cpuSpec.stops.length - 1 ? "opacity-40" : "active:opacity-70"}`}
+                  >
+                    <Text className="font-mono text-sm font-t3-bold text-foreground">+</Text>
+                  </Pressable>
+                </View>
+                <View className="flex-row flex-wrap gap-1.5">
+                  {cpuSpec.stops.map((stop) => (
+                    <Choice
+                      key={stop}
+                      label={`${(stop / 1000).toFixed(2).replace(/\.?0+$/, "")} ${pillCopy.coresLabel}`}
+                      selected={stop === cpuMillis}
+                      onPress={() => setCpu(String(stop))}
+                    />
+                  ))}
+                </View>
               </View>
-              <Input
-                accessibilityLabel="Memory in bytes"
-                keyboardType="number-pad"
-                value={memory}
-                onChangeText={setMemory}
-              />
-            </View>
-          )}
-          {cpuSpec && (
-            <View className="min-w-0 gap-1.5 border-b border-input-border/60 pb-2.5">
-              <View className="min-w-0 flex-row items-center justify-between gap-2">
-                <Text className="min-w-0 shrink text-xs font-t3-medium text-foreground-muted">
-                  {cpuSpec.label} · CPU
-                </Text>
-                <Text className="font-mono text-xs font-t3-bold text-foreground">
-                  {`${(cpuMillis / 1000).toFixed(2).replace(/\.?0+$/, "")} CPU`}
-                </Text>
-              </View>
-              <View className="flex-row flex-wrap gap-1.5">
-                {cpuSpec.stops.slice(0, 6).map((stop) => (
-                  <Choice
-                    key={stop}
-                    label={`${(stop / 1000).toFixed(2).replace(/\.?0+$/, "")} cores`}
-                    selected={stop === cpuMillis}
-                    onPress={() => setCpu(String(stop))}
-                  />
-                ))}
-              </View>
-              <Input
-                accessibilityLabel="CPU in millicores"
-                keyboardType="number-pad"
-                value={cpu}
-                onChangeText={setCpu}
-              />
-            </View>
-          )}
+            );
+          })()}
 
           {(parsedApproval.technicalRows.length > 0 || parsedApproval.rawJson) && (
             <View className="min-w-0 gap-1.5">
@@ -763,7 +855,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
                 className="self-start rounded-lg px-1 py-0.5 active:opacity-70"
               >
                 <Text className="text-xs font-t3-medium text-foreground-muted">
-                  {showTechDetails ? "▾ Hide details" : "▸ Details"}
+                  {showTechDetails ? pillCopy.hideDetails : pillCopy.showDetails}
                 </Text>
               </Pressable>
               {showTechDetails && (
@@ -818,6 +910,59 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
             value={reason}
             onChangeText={setReason}
           />
+          {grantScopeSpec && selectedGrantScope && (
+            <View className="min-w-0 gap-1.5 overflow-hidden">
+              <View className="min-w-0 flex-row flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+                <Text className="shrink text-[11px] font-t3-semibold text-foreground-muted">
+                  {grantScopeLabel}
+                </Text>
+                <Text className="shrink font-mono text-[10.5px] text-foreground-muted">
+                  grant_scope_select
+                </Text>
+              </View>
+              <View
+                accessibilityRole="radiogroup"
+                accessibilityLabel={grantScopeLabel}
+                className="min-w-0 flex-row gap-1 overflow-hidden rounded-[9px] border border-input-border bg-subtle p-1"
+              >
+                {grantScopeSpec.options.map((scopeValue) => {
+                  const active = scopeValue === selectedGrantScope;
+                  return (
+                    <Pressable
+                      key={scopeValue}
+                      accessibilityRole="radio"
+                      accessibilityState={{ checked: active, disabled: busy }}
+                      disabled={busy}
+                      onPress={() => setGrantScope(scopeValue)}
+                      className={`min-w-0 flex-1 shrink items-center justify-center rounded-md border px-2 py-1.5 active:opacity-80 ${
+                        active
+                          ? "border-input-border bg-surface-raised"
+                          : "border-transparent bg-transparent"
+                      }`}
+                    >
+                      <Text
+                        className={`text-center text-[11.5px] leading-4 ${
+                          active
+                            ? "font-t3-semibold text-foreground"
+                            : "font-t3-medium text-foreground-muted"
+                        }`}
+                      >
+                        {getGrantScopeOptionLabel(scopeValue, uiLocale)}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              {grantScopeHelper && (
+                <Text className="min-w-0 text-[11px] leading-4 text-foreground-muted">
+                  <Text className="font-t3-medium text-foreground">{grantScopeHelper.title}</Text>
+                  {" · "}
+                  <Text className="font-mono text-[10.5px] text-foreground">{selectedGrantScope}</Text>
+                  {` — ${grantScopeHelper.description}`}
+                </Text>
+              )}
+            </View>
+          )}
           <View className="flex-row gap-2">
             <View className="min-w-0 flex-1">
               <Choice

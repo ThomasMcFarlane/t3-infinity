@@ -1,20 +1,38 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { formatDurationShort, parseDurationString } from "../overlay/apps/mobile/src/features/infinity/approvalCard.ts";
+import { getPillCopy, resolvePillLocale } from "../overlay/apps/mobile/src/features/infinity/pillI18n.ts";
 
 const INFINITY_DIR = new URL("../overlay/apps/mobile/src/features/infinity/", import.meta.url);
 
-test("Android approvalCard exports single-field duration string parser", () => {
-  const src = readFileSync(new URL("approvalCard.ts", INFINITY_DIR), "utf8");
-  assert.match(src, /export function formatDurationShort\(/);
-  assert.match(src, /export function parseDurationString\(/);
-  assert.match(src, /DURATION_COMPOUND_RE/);
-  assert.match(src, /30s, 15m, 2h, 1h30m/);
+test("Android approvalCard exports single-field duration string parser with en-GB and th errors", () => {
+  assert.equal(formatDurationShort(900), "15m");
+  assert.equal(formatDurationShort(3600), "1h");
+  assert.equal(formatDurationShort(86400), "1d");
+  assert.deepEqual(parseDurationString("1h30m", { minSecs: 60, maxSecs: 86400 }), { ok: true, secs: 5400 });
+
+  const enEmpty = parseDurationString("", { locale: "en-GB" });
+  const thEmpty = parseDurationString("", { locale: "th" });
+  assert.equal(enEmpty.ok, false);
+  assert.equal(thEmpty.ok, false);
+  assert.match(enEmpty.error, /30s, 15m, 2h, 1h30m/);
+  assert.match(thEmpty.error, /กรุณาระบุระยะเวลา/);
+
+  const thMin = parseDurationString("10s", { minSecs: 60, locale: "th" });
+  assert.equal(thMin.ok, false);
+  assert.match(thMin.error, /ระยะเวลาขั้นต่ำคือ 1m/);
+
+  const thMax = parseDurationString("5h", { maxSecs: 3600, locale: "th" });
+  assert.equal(thMax.ok, false);
+  assert.match(thMax.error, /ระยะเวลาสูงสุดคือ 1h/);
 });
 
-test("Android PillBar defines dedicated ReadyForTestIcon without green fill", () => {
+test("Android PillBar defines dedicated ReadyForTestIcon without green fill and uses pillI18n", () => {
   const src = readFileSync(new URL("PillBar.tsx", INFINITY_DIR), "utf8");
   assert.match(src, /export function ReadyForTestIcon\(/);
+  assert.match(src, /getPillCopy\(/);
+  assert.match(src, /rftCount/);
   const start = src.indexOf("export function ReadyForTestIcon(");
   const nextFn = src.indexOf("\nfunction ", start + 1);
   const fnBody = nextFn === -1 ? src.slice(start) : src.slice(start, nextFn);
@@ -23,14 +41,17 @@ test("Android PillBar defines dedicated ReadyForTestIcon without green fill", ()
   assert.doesNotMatch(fnBody, /#39c678/);
 });
 
-test("Android QuestionDetail implements Option C keyline controls, inline duration input, grant scope, and grouped RFT pager", () => {
+test("Android QuestionDetail implements Option C keyline controls, inline duration input, grant scope, CPU/RAM steppers, and pillI18n", () => {
   const src = readFileSync(new URL("QuestionDetail.tsx", INFINITY_DIR), "utf8");
   assert.match(src, /parseDurationString/);
   assert.match(src, /formatDurationShort/);
-  assert.match(src, /accessibilityLabel="Custom duration"/);
-  assert.match(src, /placeholder="e\.g\. 45m"/);
+  assert.match(src, /getPillCopy\(/);
+  assert.match(src, /accessibilityLabel=\{pillCopy\.customDurationLabel\}/);
+  assert.match(src, /placeholder=\{pillCopy\.customDurationPlaceholder\}/);
   assert.match(src, /resolveGrantScopeControlSpec/);
-  assert.match(src, /grantedOverrides\.grant_scope = grantScope/);
+  assert.match(src, /grantedOverrides\.grant_scope = selectedGrantScope/);
+  assert.match(src, /accessibilityRole="adjustable"/);
+  assert.doesNotMatch(src, /spec\.stops\.slice\(0,\s*6\)/);
   assert.match(src, /groupReadyForTestPrompts\(q\)/);
   assert.match(src, /isReadyForTestQuestion\(q\)/);
   assert.match(src, /ReadyForTestIcon/);
@@ -39,18 +60,23 @@ test("Android QuestionDetail implements Option C keyline controls, inline durati
   assert.doesNotMatch(src, /accessibilityLabel="Duration in seconds"/);
 });
 
-test("Android InfinityPill renders dedicated ReadyForTestIcon on RFT list rows", () => {
+test("Android InfinityPill renders dedicated ReadyForTestIcon on RFT list rows and passes rftCount to PillBar", () => {
   const src = readFileSync(new URL("InfinityPill.tsx", INFINITY_DIR), "utf8");
   assert.match(src, /isReadyForTestQuestion/);
   assert.match(src, /ReadyForTestIcon/);
-  assert.match(src, /"Ready for test"/);
+  assert.match(src, /getPillCopy\(/);
+  assert.match(src, /pillCopy\.readyForTestLabel/);
+  assert.match(src, /rftCount=\{rftCount\}/);
 });
 
 test("Android pillI18n provides en-GB and th locales", () => {
-  const src = readFileSync(new URL("pillI18n.ts", INFINITY_DIR), "utf8");
-  assert.match(src, /"en-GB":/);
-  assert.match(src, /th:/);
-  assert.match(src, /พร้อมทดสอบ/);
-  assert.match(src, /กำหนดระยะเวลาเอง/);
-  assert.match(src, /ขอบเขตสิทธิ์/);
+  assert.equal(resolvePillLocale("th-TH"), "th");
+  assert.equal(resolvePillLocale("en-US"), "en-GB");
+  const en = getPillCopy("en-GB");
+  const th = getPillCopy("th");
+  assert.equal(en.readyForTestLabel, "Ready for test");
+  assert.equal(th.readyForTestLabel, "พร้อมทดสอบ");
+  assert.equal(th.customDurationLabel, "กำหนดระยะเวลาเอง");
+  assert.equal(th.grantScopeLabel, "ขอบเขตสิทธิ์");
+  assert.equal(th.all(3), "ทั้งหมด (3)");
 });

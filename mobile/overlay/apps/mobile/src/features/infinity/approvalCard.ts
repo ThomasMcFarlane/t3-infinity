@@ -1,4 +1,5 @@
 import type { Question } from "./momento-api-client.mjs";
+import { getPillCopy } from "./pillI18n.ts";
 
 export type ApprovalDetailRow = { label: string; value: string };
 
@@ -380,6 +381,16 @@ function formatReadOnlyControlRow(control: unknown): ApprovalDetailRow | null {
     if (req) parts.push(req);
     if (min && max) parts.push(`range ${min}-${max}`);
     return parts.length ? { label: label ?? "CPU", value: parts.join(" · ") } : null;
+  }
+  if (type === "grant_scope_select") {
+    const options = Array.isArray(control.options)
+      ? control.options.map((v) => formatGrantScope(v)).filter((v): v is string => Boolean(v))
+      : [];
+    const defaultScope = formatGrantScope(control.default_scope);
+    const parts: string[] = [];
+    if (defaultScope) parts.push(`default ${defaultScope}`);
+    if (options.length > 0) parts.push(options.join(" / "));
+    return parts.length ? { label: label ?? "Grant scope", value: parts.join(" · ") } : null;
   }
   return null;
 }
@@ -827,17 +838,19 @@ export function parseDurationString(
     maxSecs?: number | null;
     allowCustom?: boolean;
     allowedSecs?: number[] | null;
+    locale?: string | null;
   } = {},
 ): { ok: true; secs: number } | { ok: false; error: string } {
+  const copy = getPillCopy(options.locale);
   const str = typeof raw === "string" ? raw.trim() : "";
-  if (!str) return { ok: false, error: "Enter a duration (e.g. 30s, 15m, 2h, 1h30m)." };
+  if (!str) return { ok: false, error: copy.durationEmpty };
 
   let totalRawSecs = 0;
   const bareMatch = str.match(DURATION_BARE_NUM_RE);
   if (bareMatch && bareMatch[1] !== undefined) {
     const value = Number.parseFloat(bareMatch[1]);
     if (!Number.isFinite(value) || value <= 0) {
-      return { ok: false, error: "Duration must be greater than 0." };
+      return { ok: false, error: copy.durationPositive };
     }
     totalRawSecs = value * 60;
   } else if (DURATION_COMPOUND_RE.test(str)) {
@@ -852,32 +865,32 @@ export function parseDurationString(
       sawToken = true;
       const value = Number.parseFloat(rawVal);
       if (!Number.isFinite(value) || value < 0) {
-        return { ok: false, error: "Duration must be greater than 0." };
+        return { ok: false, error: copy.durationPositive };
       }
       if (value > 0) sawPositive = true;
       totalRawSecs += value * durationUnitSeconds(rawUnit.toLowerCase());
-      if (!Number.isFinite(totalRawSecs)) return { ok: false, error: "Duration is out of range." };
+      if (!Number.isFinite(totalRawSecs)) return { ok: false, error: copy.durationOutOfRange };
     }
     if (!sawToken || !sawPositive) {
-      return { ok: false, error: "Duration must be greater than 0." };
+      return { ok: false, error: copy.durationPositive };
     }
   } else {
-    return { ok: false, error: "Invalid duration. Use e.g. 30s, 15m, 2h, or 1h30m." };
+    return { ok: false, error: copy.durationInvalid };
   }
 
   const secs = Math.round(totalRawSecs);
   if (!Number.isSafeInteger(secs) || secs <= 0) {
-    return { ok: false, error: "Duration is out of range." };
+    return { ok: false, error: copy.durationOutOfRange };
   }
   const { minSecs = null, maxSecs = null, allowCustom = true, allowedSecs = null } = options;
   if (typeof minSecs === "number" && Number.isFinite(minSecs) && minSecs > 0 && secs < minSecs) {
-    return { ok: false, error: `Minimum duration is ${formatDurationShort(minSecs)}.` };
+    return { ok: false, error: copy.durationMinError(formatDurationShort(minSecs)) };
   }
   if (typeof maxSecs === "number" && Number.isFinite(maxSecs) && maxSecs > 0 && secs > maxSecs) {
-    return { ok: false, error: `Maximum duration is ${formatDurationShort(maxSecs)}.` };
+    return { ok: false, error: copy.durationMaxError(formatDurationShort(maxSecs)) };
   }
   if (allowCustom === false && Array.isArray(allowedSecs) && allowedSecs.length > 0 && !allowedSecs.includes(secs)) {
-    return { ok: false, error: "Select one of the allowed duration options." };
+    return { ok: false, error: copy.durationAllowedError };
   }
   return { ok: true, secs };
 }

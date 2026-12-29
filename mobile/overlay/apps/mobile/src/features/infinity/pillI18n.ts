@@ -4,14 +4,33 @@ export type PillCopy = {
   customDurationPlaceholder: string;
   customDurationLabel: string;
   durationInvalid: string;
+  durationEmpty: string;
+  durationPositive: string;
+  durationOutOfRange: string;
+  durationMinError: (formatted: string) => string;
+  durationMaxError: (formatted: string) => string;
+  durationAllowedError: string;
   grantScopeLabel: string;
   readyForTestLabel: string;
   approve: string;
   requestChanges: string;
   requestedLimits: string;
+  memoryLabel: string;
+  cpuLabel: string;
+  coresLabel: string;
+  currentTurn: string;
+  openThread: string;
+  showDetails: string;
+  hideDetails: string;
+  tabRunning: string;
+  tabWaiting: string;
+  tabQuestions: string;
+  tabApprovals: string;
   all: (n: number) => string;
   step: (index: number, total: number) => string;
   testStep: (index: number, total: number) => string;
+  decrease: (label: string) => string;
+  increase: (label: string) => string;
 };
 
 const COPY: Record<PillLocale, PillCopy> = {
@@ -19,27 +38,65 @@ const COPY: Record<PillLocale, PillCopy> = {
     customDurationPlaceholder: "e.g. 45m",
     customDurationLabel: "Custom duration",
     durationInvalid: "Enter a valid duration before approval (e.g. 30s, 15m, 2h, 1h30m).",
+    durationEmpty: "Enter a duration (e.g. 30s, 15m, 2h, 1h30m).",
+    durationPositive: "Duration must be greater than 0.",
+    durationOutOfRange: "Duration is out of range.",
+    durationMinError: (formatted) => `Minimum duration is ${formatted}.`,
+    durationMaxError: (formatted) => `Maximum duration is ${formatted}.`,
+    durationAllowedError: "Select one of the allowed duration options.",
     grantScopeLabel: "Grant scope",
     readyForTestLabel: "Ready for test",
     approve: "Approve",
     requestChanges: "Request changes",
     requestedLimits: "Requested limits (read-only)",
+    memoryLabel: "memory",
+    cpuLabel: "CPU",
+    coresLabel: "cores",
+    currentTurn: "Current turn",
+    openThread: "Open thread",
+    showDetails: "▸ Details",
+    hideDetails: "▾ Hide details",
+    tabRunning: "Running",
+    tabWaiting: "Waiting",
+    tabQuestions: "Questions",
+    tabApprovals: "Approvals",
     all: (n) => `All (${n})`,
     step: (index, total) => `${index} / ${total}`,
     testStep: (index, total) => `Test ${index} / ${total}`,
+    decrease: (label) => `Decrease ${label}`,
+    increase: (label) => `Increase ${label}`,
   },
   th: {
     customDurationPlaceholder: "เช่น 45m",
     customDurationLabel: "กำหนดระยะเวลาเอง",
     durationInvalid: "กรุณาระบุระยะเวลาให้ถูกต้องก่อนอนุมัติ (เช่น 30s, 15m, 2h, 1h30m)",
+    durationEmpty: "กรุณาระบุระยะเวลา (เช่น 30s, 15m, 2h, 1h30m)",
+    durationPositive: "ระยะเวลาต้องมากกว่า 0",
+    durationOutOfRange: "ระยะเวลาอยู่นอกช่วงที่กำหนด",
+    durationMinError: (formatted) => `ระยะเวลาขั้นต่ำคือ ${formatted}`,
+    durationMaxError: (formatted) => `ระยะเวลาสูงสุดคือ ${formatted}`,
+    durationAllowedError: "กรุณาเลือกตัวเลือกระยะเวลาที่อนุญาต",
     grantScopeLabel: "ขอบเขตสิทธิ์",
     readyForTestLabel: "พร้อมทดสอบ",
     approve: "อนุมัติ",
     requestChanges: "ขอแก้ไข",
     requestedLimits: "ขีดจำกัดที่ขอ (อ่านอย่างเดียว)",
+    memoryLabel: "หน่วยความจำ",
+    cpuLabel: "ซีพียู",
+    coresLabel: "คอร์",
+    currentTurn: "รอบปัจจุบัน",
+    openThread: "เปิดเธรด",
+    showDetails: "▸ รายละเอียด",
+    hideDetails: "▾ ซ่อนรายละเอียด",
+    tabRunning: "กำลังทำงาน",
+    tabWaiting: "กำลังรอ",
+    tabQuestions: "คำถาม",
+    tabApprovals: "รออนุมัติ",
     all: (n) => `ทั้งหมด (${n})`,
     step: (index, total) => `${index} / ${total}`,
     testStep: (index, total) => `ทดสอบ ${index} / ${total}`,
+    decrease: (label) => `ลด${label}`,
+    increase: (label) => `เพิ่ม${label}`,
   },
 };
 

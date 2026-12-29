@@ -33,17 +33,50 @@ test("duration string parsing accepts compact single and compound strings and va
   assert.equal(parseCustomDurationInput("5h", { minSecs: 60, maxSecs: 3600 }).ok, false);
 });
 
-test("grant_scope_select resolves defaults, custom options, and approval answer payload", () => {
+test("grant_scope_select enforces strict PR #241 contract and submits selected scope", () => {
+  assert.equal(
+    resolveGrantScopeControlSpec({
+      type: "grant_scope_select",
+      id: "scope",
+      label: "Access scope",
+    }),
+    null,
+    "missing options must be rejected",
+  );
+  assert.equal(
+    resolveGrantScopeControlSpec({
+      type: "grant_scope_select",
+      id: "scope",
+      label: "Access scope",
+      options: ["one_shot", "global_admin"],
+      default_scope: "one_shot",
+    }),
+    null,
+    "unknown scope values must be rejected",
+  );
+  assert.equal(
+    resolveGrantScopeControlSpec({
+      type: "grant_scope_select",
+      id: "scope",
+      label: "Access scope",
+      options: ["one_shot", "same_thread"],
+      default_scope: "thread_tree",
+    }),
+    null,
+    "default_scope outside options must be rejected",
+  );
+
   const spec = resolveGrantScopeControlSpec({
     type: "grant_scope_select",
     id: "scope",
     label: "Access scope",
-    requested_scope: "same_thread",
+    options: ["one_shot", "same_thread", "thread_tree"],
+    default_scope: "thread_tree",
   });
   assert.ok(spec);
   assert.equal(spec.label, "Access scope");
-  assert.equal(spec.requestedScope, "same_thread");
-  assert.deepEqual(spec.options.map((o) => o.value), ["one_shot", "same_thread", "thread_tree"]);
+  assert.equal(spec.defaultScope, "thread_tree");
+  assert.deepEqual(spec.options, ["one_shot", "same_thread", "thread_tree"]);
 
   const body = buildApprovalAnswerBody(
     {
@@ -51,7 +84,13 @@ test("grant_scope_select resolves defaults, custom options, and approval answer 
       approval: {
         action: "gws_token",
         title: "Allow Google Sheets read access",
-        controls: [{ type: "grant_scope_select", requested_scope: "same_thread" }],
+        controls: [{
+          type: "grant_scope_select",
+          id: "scope",
+          label: "Grant scope",
+          options: ["one_shot", "same_thread", "thread_tree"],
+          default_scope: "thread_tree",
+        }],
       },
     },
     { decision: "approved", grantedOverrides: { grant_scope: "one_shot" } },
@@ -60,25 +99,32 @@ test("grant_scope_select resolves defaults, custom options, and approval answer 
   assert.equal(body.approval_decision.granted.grant_scope, "one_shot");
 });
 
-test("Ready-for-Test detection and multi-page prompt grouping", () => {
+test("Ready-for-Test detection only groups real question.prompts (no dead items/test_items)", () => {
   assert.equal(isReadyForTestQuestion({ id: "q1", kind: "ready_for_test" }), true);
   assert.equal(isReadyForTestQuestion({ id: "q2", kind: "sign_off" }), true);
   assert.equal(isReadyForTestQuestion({ id: "q3", host_context: { kind: "ready_for_test" } }), true);
   assert.equal(isReadyForTestQuestion({ id: "q4", kind: "question" }), false);
 
-  const grouped = groupReadyForTestPrompts({
-    id: "q-rft-group",
+  const noSynthetic = groupReadyForTestPrompts({
+    id: "q-rft-dead",
     kind: "ready_for_test",
     items: [
-      { id: "rft-1", title: "Verify Choice Pyramid keyline dividers" },
-      { id: "rft-2", title: "Verify inline duration input accepts 45m" },
+      { id: "rft-1", title: "Should be ignored" },
     ],
   });
-  assert.equal(grouped.length, 2);
-  assert.equal(grouped[0].id, "rft-1");
-  assert.equal(grouped[0].rft_page, true);
-  assert.deepEqual(grouped[0].options.map((o) => o.id), ["approve", "request_changes"]);
-  assert.equal(grouped[1].id, "rft-2");
+  assert.equal(noSynthetic.length, 0);
+
+  const realPrompts = groupReadyForTestPrompts({
+    id: "q-rft-real",
+    kind: "sign_off",
+    prompts: [
+      { id: "p-1", prompt: "Verify Choice Pyramid keyline dividers" },
+      { id: "p-2", prompt: "Verify inline duration input accepts 45m" },
+    ],
+  });
+  assert.equal(realPrompts.length, 2);
+  assert.equal(realPrompts[0].id, "p-1");
+  assert.equal(realPrompts[1].id, "p-2");
 });
 
 test("dedicated Ready-for-Test icon uses clipboard-check SVG without green segment fill", () => {
@@ -102,8 +148,13 @@ test("i18n supports en-GB and th with non-empty copy", () => {
   const th = getPillCopy("th");
   assert.equal(en.readyForTestLabel, "Ready for test");
   assert.equal(th.readyForTestLabel, "พร้อมทดสอบ");
-  assert.equal(en.testPageStep(1, 3), "Test 1 of 3");
-  assert.equal(th.testPageStep(1, 3), "ทดสอบ 1 จาก 3");
+  assert.equal(en.testPageStep(1, 3), "1 / 3");
+  assert.equal(th.testPageStep(1, 3), "1 / 3");
+  assert.equal(en.all(2), "All (2)");
+  assert.equal(th.all(2), "ทั้งหมด (2)");
+  assert.equal(th.tabWaiting, "กำลังรอ");
+  assert.equal(th.tabApprovals, "รออนุมัติ");
+  assert.equal(th.technicalDetails, "รายละเอียดเทคนิค");
 });
 
 test("CSS implements Option C keyline classes using unmodified --ast-* palette tokens", () => {

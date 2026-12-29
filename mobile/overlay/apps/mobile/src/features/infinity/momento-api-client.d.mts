@@ -168,15 +168,20 @@ export function resolveCpuControlSpec(control: unknown): {
   sliderMinMilli: number;
   sliderMaxMilli: number;
 } | null;
+export type ApprovalGrantScope = "one_shot" | "same_thread" | "thread_tree";
+export const APPROVAL_GRANT_SCOPES: readonly ApprovalGrantScope[];
+export function resolveGrantScopeLocale(locale?: string | null): "en-GB" | "th";
+export function getGrantScopeHeading(locale?: string | null): string;
+export function getGrantScopeOptionLabel(scope: string, locale?: string | null): string;
+export function getGrantScopeHelper(
+  scope: string,
+  locale?: string | null,
+): { title: string; description: string };
 export function resolveGrantScopeControlSpec(control: unknown): {
   id: string;
   label: string;
-  requestedScope: string;
-  options: Array<{
-    value: string;
-    label: string;
-    description: string;
-  }>;
+  options: ApprovalGrantScope[];
+  defaultScope: ApprovalGrantScope;
 } | null;
 export function buildApprovalAnswerBody(
   question: Question,
@@ -187,7 +192,7 @@ export function buildApprovalAnswerBody(
       duration_seconds?: number;
       memory_bytes?: number;
       cpu_millis?: number;
-      grant_scope?: string;
+      grant_scope?: ApprovalGrantScope;
     };
   },
 ): unknown;

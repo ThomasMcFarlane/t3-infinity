@@ -1157,49 +1157,11 @@ export function isReadyForTestQuestion(question) {
 }
 
 /**
- * Normalize a Ready-for-Test question into separate question pages (`1 / N`, `2 / N`, ...)
- * using the standard prompt shape so the existing multi-page pager handles Prev / Next / counter
- * and per-page Approve / Request changes cleanly.
+ * Return the real prompts array for a Ready-for-Test or regular Momento question.
+ * Momento's schema uses `question.prompts` directly (no synthetic `items`/`test_items` fallback).
  */
 export function groupReadyForTestPrompts(question) {
-  const existingPrompts = Array.isArray(question?.prompts) ? question.prompts.filter(Boolean) : [];
-  if (existingPrompts.length > 1) return existingPrompts;
-  if (!isReadyForTestQuestion(question)) return existingPrompts;
-
-  const rawItems = Array.isArray(question?.items) && question.items.length > 0
-    ? question.items
-    : (Array.isArray(question?.test_items) && question.test_items.length > 0 ? question.test_items : null);
-  if (!rawItems) return existingPrompts;
-
-  return rawItems.map((item, idx) => {
-    if (item && typeof item === "object" && typeof item.prompt === "string" && Array.isArray(item.options)) {
-      return item;
-    }
-    const id = (item && typeof item === "object" && typeof item.id === "string" && item.id.trim())
-      ? item.id.trim()
-      : `rft-page-${idx + 1}`;
-    const title = (item && typeof item === "object" && (item.title || item.label || item.prompt || item.summary))
-      ? String(item.title || item.label || item.prompt || item.summary).trim()
-      : `Test item ${idx + 1}`;
-    const existingOptions = item && typeof item === "object" && Array.isArray(item.options) && item.options.length > 0
-      ? item.options
-      : [
-        { id: "approve", label: "Approve", recommended: false },
-        { id: "request_changes", label: "Request changes" },
-      ];
-    return {
-      id,
-      prompt: title,
-      ...(item && typeof item === "object" && item.context ? { context: String(item.context) } : {}),
-      ...(item && typeof item === "object" && Array.isArray(item.media) ? { media: item.media } : {}),
-      allow_free_text: item && typeof item === "object" && typeof item.allow_free_text === "boolean"
-        ? item.allow_free_text
-        : true,
-      multi_select: false,
-      options: existingOptions,
-      rft_page: true,
-    };
-  });
+  return Array.isArray(question?.prompts) ? question.prompts.filter(Boolean) : [];
 }
 
 function validApprovalControl(control) {
@@ -3612,61 +3574,126 @@ export function resolveCpuControlSpec(control) {
   };
 }
 
-const GRANT_SCOPE_DEFAULT_OPTIONS = [
-  { value: "one_shot", label: "One-shot", description: "Valid for this single action only." },
-  { value: "same_thread", label: "This thread", description: "Active for this thread only until settled. Delegated child workers do not inherit it." },
-  { value: "thread_tree", label: "This thread & children", description: "Active for this thread and delegated child workers until settled." },
-];
+export const APPROVAL_GRANT_SCOPES = Object.freeze([
+  "one_shot",
+  "same_thread",
+  "thread_tree",
+]);
 
+const APPROVAL_GRANT_SCOPE_SET = new Set(APPROVAL_GRANT_SCOPES);
+
+const GRANT_SCOPE_COPY = Object.freeze({
+  "en-GB": Object.freeze({
+    heading: "Grant scope",
+    options: Object.freeze({
+      one_shot: Object.freeze({
+        label: "One-shot",
+        helperTitle: "One-shot",
+        helperDesc: "allows this single request only.",
+      }),
+      same_thread: Object.freeze({
+        label: "This thread",
+        helperTitle: "This thread (permanent)",
+        helperDesc: "allows access in this thread until revoked.",
+      }),
+      thread_tree: Object.freeze({
+        label: "Thread & children",
+        helperTitle: "Thread & children (permanent)",
+        helperDesc: "allows access in this thread and child threads until revoked.",
+      }),
+    }),
+  }),
+  th: Object.freeze({
+    heading: "ขอบเขตสิทธิ์",
+    options: Object.freeze({
+      one_shot: Object.freeze({
+        label: "ครั้งเดียว",
+        helperTitle: "ครั้งเดียว",
+        helperDesc: "อนุญาตเฉพาะคำขอนี้ครั้งเดียว",
+      }),
+      same_thread: Object.freeze({
+        label: "เธรดนี้",
+        helperTitle: "เธรดนี้ (ถาวร)",
+        helperDesc: "อนุญาตในเธรดนี้จนกว่าจะเพิกถอน",
+      }),
+      thread_tree: Object.freeze({
+        label: "เธรดนี้และเธรดลูก",
+        helperTitle: "เธรดนี้และเธรดลูก (ถาวร)",
+        helperDesc: "อนุญาตในเธรดนี้และเธรดลูกจนกว่าจะเพิกถอน",
+      }),
+    }),
+  }),
+});
+
+export function resolveGrantScopeLocale(locale) {
+  if (typeof locale !== "string") return "en-GB";
+  const normalized = locale.trim().toLowerCase().replaceAll("_", "-");
+  if (normalized === "th" || normalized.startsWith("th-")) return "th";
+  return "en-GB";
+}
+
+export function getGrantScopeHeading(locale) {
+  return GRANT_SCOPE_COPY[resolveGrantScopeLocale(locale)].heading;
+}
+
+export function getGrantScopeOptionLabel(scope, locale) {
+  const copy = GRANT_SCOPE_COPY[resolveGrantScopeLocale(locale)].options;
+  if (Object.hasOwn(copy, scope)) return copy[scope].label;
+  return String(scope ?? "");
+}
+
+export function getGrantScopeHelper(scope, locale) {
+  const copy = GRANT_SCOPE_COPY[resolveGrantScopeLocale(locale)].options;
+  if (Object.hasOwn(copy, scope)) {
+    return {
+      title: copy[scope].helperTitle,
+      description: copy[scope].helperDesc,
+    };
+  }
+  return {
+    title: String(scope ?? ""),
+    description: "",
+  };
+}
+
+/**
+ * Resolve a Momento `grant_scope_select` approval control against the real ADR 0031 contract:
+ * `{ id, type: "grant_scope_select", label, options[], default_scope }`.
+ */
 export function resolveGrantScopeControlSpec(control) {
   if (control?.type !== "grant_scope_select" || !isRecord(control)) return null;
   if (!optionalText(control.id) || !optionalText(control.label)) return null;
+  if (!Array.isArray(control.options) || control.options.length === 0) return null;
 
-  const rawOptions = Array.isArray(control.options) && control.options.length > 0
-    ? control.options
-    : GRANT_SCOPE_DEFAULT_OPTIONS;
   const options = [];
   const seen = new Set();
-  for (const item of rawOptions) {
-    if (typeof item === "string" && item.trim()) {
-      const value = item.trim();
-      if (seen.has(value)) continue;
-      seen.add(value);
-      const fallback = GRANT_SCOPE_DEFAULT_OPTIONS.find((opt) => opt.value === value);
-      options.push({
-        value,
-        label: fallback?.label ?? value.replace(/[_-]+/g, " "),
-        description: fallback?.description ?? "",
-      });
-    } else if (isRecord(item)) {
-      const rawVal = item.value ?? item.id ?? item.scope;
-      if (typeof rawVal !== "string" || !rawVal.trim()) continue;
-      const value = rawVal.trim();
-      if (seen.has(value)) continue;
-      seen.add(value);
-      const fallback = GRANT_SCOPE_DEFAULT_OPTIONS.find((opt) => opt.value === value);
-      options.push({
-        value,
-        label: typeof item.label === "string" && item.label.trim() ? item.label.trim() : (fallback?.label ?? value),
-        description: typeof item.description === "string" ? item.description.trim() : (fallback?.description ?? ""),
-      });
+  for (const item of control.options) {
+    if (typeof item !== "string" || !APPROVAL_GRANT_SCOPE_SET.has(item)) return null;
+    if (!seen.has(item)) {
+      seen.add(item);
+      options.push(item);
     }
   }
   if (options.length === 0) return null;
 
-  const requestedRaw = control.requested_scope ?? control.default_scope ?? control.requested ?? control.value;
-  const requestedScope = typeof requestedRaw === "string" && options.some((opt) => opt.value === requestedRaw.trim())
-    ? requestedRaw.trim()
-    : options[0].value;
+  const defaultRaw = control.default_scope;
+  if (defaultRaw !== undefined && (typeof defaultRaw !== "string" || !seen.has(defaultRaw))) {
+    return null;
+  }
+
+  const id = typeof control.id === "string" && control.id.trim()
+    ? control.id.trim()
+    : "grant_scope";
   const label = typeof control.label === "string" && control.label.trim()
     ? control.label.trim()
-    : "Grant scope";
+    : GRANT_SCOPE_COPY["en-GB"].heading;
+  const defaultScope = defaultRaw ?? options[0];
 
   return {
-    id: typeof control.id === "string" && control.id.trim() ? control.id.trim() : "grant_scope",
+    id,
     label,
     options,
-    requestedScope,
+    defaultScope,
   };
 }
 
@@ -3725,11 +3752,10 @@ export function buildApprovalAnswerBody(question, { decision = "approved", reaso
           const spec = resolveGrantScopeControlSpec(control);
           if (spec) {
             const overrideScope = typeof grantedOverrides?.grant_scope === "string"
-              ? grantedOverrides.grant_scope.trim()
-              : "";
-            granted.grant_scope = overrideScope && spec.options.some((opt) => opt.value === overrideScope)
-              ? overrideScope
-              : spec.requestedScope;
+              && spec.options.includes(grantedOverrides.grant_scope)
+              ? grantedOverrides.grant_scope
+              : null;
+            granted.grant_scope = overrideScope ?? spec.defaultScope;
           }
         }
       }

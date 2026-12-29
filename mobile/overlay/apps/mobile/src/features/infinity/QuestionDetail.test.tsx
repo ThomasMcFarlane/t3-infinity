@@ -5,7 +5,8 @@ import { afterEach, expect, it, vi } from "vite-plus/test";
 import { QuestionDetail } from "./QuestionDetail";
 
 const getQuestion = vi.hoisted(() => vi.fn());
-vi.mock("./useMomento", () => ({ client: { getQuestion } }));
+const answerQuestion = vi.hoisted(() => vi.fn());
+vi.mock("./useMomento", () => ({ client: { getQuestion, answerQuestion } }));
 vi.mock("react-native", () => ({
   View: "div",
   Pressable: ({
@@ -30,6 +31,8 @@ vi.mock("../../lib/composerImages", () => ({}));
 vi.mock("../../lib/uuid", () => ({}));
 vi.mock("expo-document-picker", () => ({}));
 vi.mock("expo-file-system", () => ({}));
+const mockLocale = vi.hoisted(() => ({ value: "en-GB" }));
+vi.mock("../../i18n/formattingLocale", () => ({ useFormattingLocale: () => mockLocale.value }));
 vi.mock("./QuestionMedia", () => ({ QuestionMedia: () => null }));
 vi.mock("./QuestionText", () => ({ QuestionText: "span" }));
 
@@ -55,6 +58,8 @@ function expectRetryOnly(container: HTMLElement) {
 afterEach(() => {
   act(() => root.unmount());
   getQuestion.mockReset();
+  answerQuestion.mockReset();
+  mockLocale.value = "en-GB";
   vi.unstubAllGlobals();
 });
 
@@ -111,6 +116,61 @@ for (const source of ["inline", "fetched"]) {
   });
 }
 
+it("renders grant_scope_select inline segmented bar, switches scope, and submits selected scope on Approve", async () => {
+  answerQuestion.mockResolvedValue({});
+
+  const gwsQuestion = {
+    id: "gws-1",
+    title: "Allow Google Workspace Gmail read access?",
+    approval: {
+      action: "gws_token",
+      title: "Allow Google Workspace Gmail read access?",
+      controls: [
+        {
+          type: "grant_scope_select",
+          id: "grant_scope",
+          label: "Grant scope",
+          options: ["one_shot", "same_thread", "thread_tree"],
+          default_scope: "same_thread",
+        },
+      ],
+    },
+  };
+
+  const container = await renderDetail(
+    { question: gwsQuestion },
+    { id: "gws-1", title: "Allow Google Workspace Gmail read access?" },
+  );
+
+  expect(container.textContent).toContain("Grant scope");
+  expect(container.textContent).toContain("One-shot");
+  expect(container.textContent).toContain("This thread");
+  expect(container.textContent).toContain("Thread & children");
+
+  const oneShotBtn = Array.from(container.querySelectorAll("button")).find(
+    (b) => b.textContent === "One-shot",
+  );
+  expect(oneShotBtn).toBeDefined();
+  await act(async () => oneShotBtn?.click());
+  expect(container.textContent).toContain("one_shot");
+
+  const approveBtn = Array.from(container.querySelectorAll("button")).find(
+    (b) => b.textContent === "Approve",
+  );
+  expect(approveBtn).toBeDefined();
+  await act(async () => approveBtn?.click());
+  expect(answerQuestion).toHaveBeenCalledTimes(1);
+  expect(answerQuestion).toHaveBeenCalledWith(
+    "gws-1",
+    expect.objectContaining({
+      approval_decision: expect.objectContaining({
+        decision: "approved",
+        granted: { grant_scope: "one_shot" },
+      }),
+    }),
+  );
+});
+
 it.each(["HTTP 206", "error envelope"])("retries %s before enabling Approve", async (failure) => {
   const question = { ...summary, approval: { title: "Lease" } };
   if (failure === "HTTP 206") getQuestion.mockRejectedValueOnce(new Error("HTTP 206"));
@@ -144,3 +204,96 @@ it.each([
     expect(approve?.disabled).toBe(disabled);
   },
 );
+
+it("renders all duration shortcuts (>6 stops) and Thai copy when locale is th", async () => {
+  mockLocale.value = "th";
+  const q = {
+    id: "dur-th-1",
+    title: "Temporary SSH lease",
+    approval: {
+      action: "ssh_lease",
+      title: "Temporary SSH lease",
+      controls: [
+        {
+          type: "duration_select",
+          id: "duration",
+          label: "Duration",
+          options_secs: [60, 300, 900, 1800, 3600, 14400, 28800, 86400],
+          requested_secs: 900,
+          min_secs: 60,
+          max_secs: 86400,
+          allow_custom: true,
+        },
+        {
+          type: "grant_scope_select",
+          id: "grant_scope",
+          label: "Grant scope",
+          options: ["one_shot", "same_thread", "thread_tree"],
+          default_scope: "thread_tree",
+        },
+      ],
+    },
+  };
+  const container = await renderDetail({ question: q }, q);
+  for (const label of ["1m", "5m", "15m", "30m", "1h", "4h", "8h", "1d"]) {
+    expect(container.textContent).toContain(label);
+  }
+  expect(container.textContent).toContain("ขอบเขตสิทธิ์");
+  expect(container.textContent).toContain("ครั้งเดียว");
+  expect(container.textContent).toContain("เธรดนี้และเธรดลูก (ถาวร)");
+});
+
+it("renders CPU and memory stepper controls and submits stepped values on Approve", async () => {
+  answerQuestion.mockResolvedValue({});
+  const q = {
+    id: "res-1",
+    title: "Raise pod resources",
+    approval: {
+      action: "pod_raise",
+      title: "Raise pod resources",
+      controls: [
+        {
+          type: "memory_slider",
+          id: "mem",
+          label: "Memory",
+          requested_bytes: 2 * 1024 ** 3,
+          min_bytes: 1 * 1024 ** 3,
+          max_bytes: 4 * 1024 ** 3,
+          options_bytes: [1 * 1024 ** 3, 2 * 1024 ** 3, 4 * 1024 ** 3],
+        },
+        {
+          type: "cpu_slider",
+          id: "cpu",
+          label: "CPU",
+          requested_milli: 1000,
+          min_milli: 500,
+          max_milli: 2000,
+          options_milli: [500, 1000, 2000],
+        },
+      ],
+    },
+  };
+  const container = await renderDetail({ question: q }, q);
+  const buttons = Array.from(container.querySelectorAll("button"));
+  const plusButtons = buttons.filter((b) => b.textContent === "+");
+  expect(plusButtons.length).toBe(2);
+  await act(async () => plusButtons[0]?.click());
+  await act(async () => plusButtons[1]?.click());
+
+  const approveBtn = Array.from(container.querySelectorAll("button")).find(
+    (b) => b.textContent === "Approve",
+  );
+  await act(async () => approveBtn?.click());
+  expect(answerQuestion).toHaveBeenCalledWith(
+    "res-1",
+    expect.objectContaining({
+      approval_decision: expect.objectContaining({
+        decision: "approved",
+        granted: {
+          memory_bytes: 4 * 1024 ** 3,
+          cpu_millis: 2000,
+        },
+      }),
+    }),
+  );
+});
