@@ -875,3 +875,161 @@ test("mo-952msw: threadShellsToCandidates skips archived threads", () => {
   ]);
   assert.deepEqual(candidates, []);
 });
+
+test("mo-0alc22: bottom notification category is renamed to Turns in en-GB, th, and Android channel spec", () => {
+  assert.equal(NOTIFICATION_CHANNELS.prompts.id, "infinity-prompts");
+  assert.equal(NOTIFICATION_CHANNELS.prompts.name, "Turns");
+  assert.equal(NOTIFICATION_CHANNELS.prompts.description, "Finished agent turns and thread updates.");
+  assert.doesNotMatch(NOTIFICATION_CHANNELS.prompts.name, /prompt/i);
+  assert.doesNotMatch(NOTIFICATION_CHANNELS.prompts.description, /prompt/i);
+
+  assert.equal(NOTIFICATION_SETTINGS_STRINGS["en-GB"].promptsLabel, "Turns");
+  assert.equal(
+    NOTIFICATION_SETTINGS_STRINGS["en-GB"].promptsSubtitle,
+    "Finished agent turns and thread updates.",
+  );
+  assert.doesNotMatch(NOTIFICATION_SETTINGS_STRINGS["en-GB"].promptsLabel, /prompt|question/i);
+  assert.doesNotMatch(NOTIFICATION_SETTINGS_STRINGS["en-GB"].dedupFootnote, /\bprompt\b/i);
+  assert.match(NOTIFICATION_SETTINGS_STRINGS["en-GB"].dedupFootnote, /\bturn\b/i);
+
+  assert.equal(NOTIFICATION_SETTINGS_STRINGS.th.promptsLabel, "เทิร์น");
+  assert.equal(
+    NOTIFICATION_SETTINGS_STRINGS.th.promptsSubtitle,
+    "รอบการทำงานของเอเจนต์ที่เสร็จสิ้นและการอัปเดตเธรด",
+  );
+  assert.doesNotMatch(NOTIFICATION_SETTINGS_STRINGS.th.promptsLabel, /พรอมต์/);
+  assert.doesNotMatch(NOTIFICATION_SETTINGS_STRINGS.th.dedupFootnote, /พรอมต์/);
+  assert.match(NOTIFICATION_SETTINGS_STRINGS.th.dedupFootnote, /เทิร์น/);
+});
+
+test("mo-0alc22: useNotifications executes saveMobilePreferences via runAtomCommand with atomic transform", () => {
+  const source = readFileSync(
+    "mobile/overlay/apps/mobile/src/features/infinity/useNotifications.ts",
+    "utf8",
+  );
+  assert.doesNotMatch(
+    source,
+    /saveMobilePreferences\.run\(/,
+    "saveMobilePreferences.run() returns a lazy Effect and never persists unless executed via runAtomCommand",
+  );
+  const runCalls = source.match(/runAtomCommand\(\s*appAtomRegistry,\s*saveMobilePreferences,/g) ?? [];
+  assert.equal(runCalls.length, 2, "both preference writes must execute via runAtomCommand");
+  assert.match(source, /transform:\s*\(current\)\s*=>\s*\(\{/);
+  assert.match(source, /if\s*\(result\._tag === "Failure"\)/);
+});
+
+test("mo-0alc22: disabling Turns persists across re-hydration and strictly suppresses turn notifications while other categories deliver", () => {
+  // Simulate persist -> JSON round-trip -> sanitize/re-hydrate cycle.
+  const persisted = JSON.parse(
+    JSON.stringify({
+      ...DEFAULT_NOTIFICATION_PREFERENCES,
+      prompts: false,
+      autoPromptAttempted: true,
+    }),
+  );
+  const rehydrated = normalizeNotificationPreferences(persisted);
+  assert.equal(rehydrated.enabled, true);
+  assert.equal(rehydrated.questions, true);
+  assert.equal(rehydrated.approvals, true);
+  assert.equal(rehydrated.alerts, true);
+  assert.equal(rehydrated.prompts, false);
+  assert.equal(readAutoPromptAttempted(persisted), true);
+
+  // Also ensure merging autoPromptAttempted on top of stored preferences preserves prompts: false.
+  const afterAutoPrompt = normalizeNotificationPreferences({
+    ...rehydrated,
+    autoPromptAttempted: true,
+  });
+  assert.equal(afterAutoPrompt.prompts, false);
+
+  const engine = createNotificationEngine();
+  const envStatuses = new Map([["env-hq0", "live"]]);
+  engine.hydrate([], "momento");
+  ingestLiveEnvironmentThreadShells(engine, [], envStatuses, rehydrated);
+
+  // With Turns (prompts) disabled, all turn/prompt-category events MUST be suppressed.
+  const suppressedThreadDispatches = ingestLiveEnvironmentThreadShells(
+    engine,
+    [
+      {
+        environmentId: "env-hq0",
+        id: "thr-turn-1",
+        title: "Turn thread",
+        hasPendingUserInput: true,
+        pendingUserInputAt: "2026-12-29T15:00:00Z",
+        hasActionableProposedPlan: true,
+        latestRun: {
+          runId: "run-muted-1",
+          status: "completed",
+          completedAt: "2026-12-29T15:00:00Z",
+        },
+      },
+      {
+        environmentId: "env-hq0",
+        id: "thr-sub-1",
+        title: "Subagent thread",
+        pendingSubagentRequest: "user_input",
+      },
+    ],
+    envStatuses,
+    rehydrated,
+  );
+  assert.deepEqual(suppressedThreadDispatches, []);
+
+  // Re-enabling Turns later must not replay previously seen suppressed turns.
+  const reenabled = normalizeNotificationPreferences({ ...persisted, prompts: true });
+  const replayCheck = ingestLiveEnvironmentThreadShells(
+    engine,
+    [
+      {
+        environmentId: "env-hq0",
+        id: "thr-turn-1",
+        title: "Turn thread",
+        hasPendingUserInput: true,
+        pendingUserInputAt: "2026-12-29T15:00:00Z",
+        hasActionableProposedPlan: true,
+        latestRun: {
+          runId: "run-muted-1",
+          status: "completed",
+          completedAt: "2026-12-29T15:00:00Z",
+        },
+      },
+    ],
+    envStatuses,
+    reenabled,
+  );
+  assert.deepEqual(replayCheck, []);
+
+  // Other categories (questions, approvals, alerts) continue to deliver normally when Turns is OFF.
+  const otherCategoryDispatches = engine.ingestSnapshot(
+    [
+      {
+        category: "questions",
+        questionId: "q-allowed-1",
+        status: "open",
+        title: "Question",
+        body: "Needs reply",
+      },
+      {
+        category: "approvals",
+        approvalId: "apr-allowed-1",
+        status: "open",
+        title: "Approval",
+        body: "Approve action",
+      },
+      {
+        category: "alerts",
+        alertId: "alert-allowed-1",
+        status: "open",
+        title: "Alert",
+        body: "Sync warning",
+      },
+    ],
+    rehydrated,
+    { sourceId: "momento", synced: true, preferencesReady: true },
+  );
+  assert.deepEqual(
+    otherCategoryDispatches.map((d) => d.category).sort(),
+    ["alerts", "approvals", "questions"],
+  );
+});
