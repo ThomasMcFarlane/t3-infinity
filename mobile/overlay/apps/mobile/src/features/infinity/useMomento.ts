@@ -1,6 +1,6 @@
 import { useIsFocused } from "@react-navigation/native";
 import { fetch as nativeFetch } from "expo/fetch";
-import { useEffect, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 import { AppState } from "react-native";
 import { DEFAULT_MOMENTO_BASE_URL } from "./momento-bridge.mjs";
 import {
@@ -41,8 +41,34 @@ export const subscribeMomento = inbox.subscribe;
 export const getMomentoSnapshot = inbox.getSnapshot;
 export const subscribeMomentoFeed = inbox.subscribeFeed;
 export const getMomentoFeed = inbox.getFeed;
+export const setMomentoFeed = inbox.setFeed;
 export const isMomentoFeedStale = inbox.isFeedStale;
 export { makeFeedScopeKey };
+
+export async function prefetchMomentoFeed(context: Partial<Context>, signal?: AbortSignal) {
+  const fullContext: Context = context.threadId
+    ? {
+        scope: "thread",
+        threadId: context.threadId,
+        environmentId: context.environmentId,
+        workspacePath: context.workspacePath,
+        chatKey: context.chatKey ?? (context.environmentId ? `${context.environmentId}:${context.threadId}` : context.threadId),
+      }
+    : { scope: "inbox" };
+  if (fullContext.scope === "thread") {
+    fullContext.projectKey = context.projectKey ?? resolveProjectKey(fullContext);
+    if (!fullContext.projectKey) return undefined;
+  }
+  const feedKey = makeFeedScopeKey({
+    scope: fullContext.scope,
+    environmentId: fullContext.environmentId,
+    threadId: fullContext.threadId,
+  });
+  const data = await client.loadPinnedFeedData(fullContext, signal);
+  if (signal?.aborted) return undefined;
+  inbox.setFeed(feedKey, data);
+  return data;
+}
 
 const rowAttentionDeps = {
   extractThreadIdFromLink,
@@ -53,8 +79,10 @@ const rowAttentionDeps = {
   parseT3ThreadHref,
 };
 
+const getQuestionsSnapshot = () => inbox.getSnapshot().questions;
+
 export function useMomentoQuestions() {
-  return useSyncExternalStore(inbox.subscribe, () => inbox.getSnapshot().questions);
+  return useSyncExternalStore(inbox.subscribe, getQuestionsSnapshot);
 }
 
 export function useMomentoThreadAttentionMap(threads: ReadonlyArray<ThreadAttentionCandidate>) {
@@ -88,9 +116,13 @@ export function useMomento({ threadId, environmentId, workspacePath }: Partial<C
     environmentId,
     threadId,
   });
+  const getFeedSnapshot = useCallback(
+    () => inbox.getFeed<Feed>(feedKey),
+    [feedKey],
+  );
   const feed = useSyncExternalStore(
     inbox.subscribeFeed,
-    () => inbox.getFeed<Feed>(feedKey),
+    getFeedSnapshot,
   );
   useEffect(() => {
     if (!focused) return;

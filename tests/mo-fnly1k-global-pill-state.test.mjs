@@ -174,3 +174,395 @@ test("getGlobalPillStateStore returns singleton per origin and resetGlobalPillSt
   assert.equal(getGlobalPillStateStore("https://momento.example").getInbox(), null);
   resetGlobalPillStateStore();
 });
+
+import { NativeBottomPill, GLOBAL_PILL_STORE_MAX_ENTRIES } from "../src/native-bottom-pill.mjs";
+import { createWidgetAttentionStore } from "../src/widget-attention.mjs";
+import { requestOpenPillItem } from "../src/transcript-cards.mjs";
+
+const jsx = (type, props, key) => ({ type, props: props ?? {}, key });
+
+function makeStatefulReact() {
+  const slots = [];
+  const effects = [];
+  let idx = 0;
+
+  function depsChanged(prev, next) {
+    if (!Array.isArray(prev) || !Array.isArray(next)) return true;
+    if (prev.length !== next.length) return true;
+    for (let i = 0; i < prev.length; i += 1) {
+      if (!Object.is(prev[i], next[i])) return true;
+    }
+    return false;
+  }
+
+  const React = {
+    Fragment: Symbol.for("react.fragment"),
+    createElement(type, props, ...children) {
+      return jsx(type, { ...(props ?? {}), children: children.length <= 1 ? children[0] : children });
+    },
+    useState(init) {
+      const i = idx++;
+      if (!(i in slots)) {
+        slots[i] = { value: typeof init === "function" ? init() : init };
+      }
+      const slot = slots[i];
+      const setState = (next) => {
+        slot.value = typeof next === "function" ? next(slot.value) : next;
+      };
+      return [slot.value, setState];
+    },
+    useRef(init) {
+      const i = idx++;
+      if (!(i in slots)) slots[i] = { current: init };
+      return slots[i];
+    },
+    useMemo(factory, deps) {
+      const i = idx++;
+      const slot = slots[i];
+      if (!slot || depsChanged(slot.deps, deps)) {
+        slots[i] = { value: factory(), deps };
+      }
+      return slots[i].value;
+    },
+    useCallback(fn, deps) {
+      return React.useMemo(() => fn, deps);
+    },
+    useSyncExternalStore(subscribe, getSnapshot) {
+      const i = idx++;
+      const snap = getSnapshot();
+      const prev = slots[i];
+      if (!prev || prev.subscribe !== subscribe) {
+        prev?.unsub?.();
+        const unsub = subscribe(() => {});
+        slots[i] = { subscribe, unsub, value: snap };
+      } else {
+        prev.value = snap;
+      }
+      return snap;
+    },
+    useEffect(fn, deps) {
+      const i = idx++;
+      const slot = slots[i];
+      if (!slot || depsChanged(slot.deps, deps)) {
+        effects.push({ i, fn, deps, prevCleanup: slot?.cleanup ?? null });
+      }
+    },
+    useLayoutEffect(fn, deps) {
+      React.useEffect(fn, deps);
+    },
+    render(component, props) {
+      idx = 0;
+      effects.length = 0;
+      return component(props);
+    },
+    flushEffects() {
+      const pending = effects.splice(0, effects.length);
+      for (const eff of pending) {
+        if (typeof eff.prevCleanup === "function") {
+          try { eff.prevCleanup(); } catch { /* ignore */ }
+        }
+        const cleanup = eff.fn();
+        slots[eff.i] = { deps: eff.deps, cleanup: typeof cleanup === "function" ? cleanup : null };
+      }
+    },
+    unmount() {
+      for (const slot of slots) {
+        if (slot && typeof slot.cleanup === "function") {
+          try { slot.cleanup(); } catch { /* ignore */ }
+        }
+        if (slot && typeof slot.unsub === "function") {
+          try { slot.unsub(); } catch { /* ignore */ }
+        }
+      }
+    },
+  };
+  return React;
+}
+
+function collectText(node, out = []) {
+  if (node == null || typeof node === "boolean") return out;
+  if (typeof node === "string" || typeof node === "number") {
+    out.push(String(node));
+    return out;
+  }
+  if (Array.isArray(node)) {
+    for (const child of node) collectText(child, out);
+    return out;
+  }
+  if (typeof node === "object" && node.props) {
+    if ("children" in node.props) collectText(node.props.children, out);
+  }
+  return out;
+}
+
+function renderText(node) {
+  return collectText(node).join(" ").replace(/\s+/g, " ").trim();
+}
+
+const withFetchMeta = (arr, meta = {}) => Object.defineProperty([...arr], "__fetchMeta", {
+  value: {
+    complete: true,
+    globalComplete: true,
+    directComplete: true,
+    truncated: false,
+    completedProjects: new Set(),
+    completedThreadKeys: new Set(),
+    failedCount: 0,
+    ...meta,
+  },
+});
+
+const mkQuestion = (id, threadId, extra = {}) => ({
+  id,
+  status: "open",
+  title: `T-${id}`,
+  project: "Acme/Repo",
+  thread_key: threadId ? `hq0:${threadId}` : null,
+  prompts: [{ id: "p", prompt: `P-${id}` }],
+  ...extra,
+});
+
+const mkFeed = (proj, tasks = []) => ({
+  project: proj,
+  activeTasks: tasks,
+  waitingTasks: [],
+  treeThreadKeys: [],
+  activeTreeIssueIds: tasks.map((t) => t.id),
+  projectIconUrls: {},
+});
+
+const mkCtx = (threadId, extra = {}) => ({
+  scope: "thread",
+  chatKey: `hq0:${threadId}`,
+  threadId,
+  environmentId: "hq0",
+  projectKey: "acme/repo",
+  ...extra,
+});
+
+function makeHarness(state) {
+  const React = makeStatefulReact();
+  const attentionStore = createWidgetAttentionStore({ storage: null });
+  let lastTree = null;
+  const renderOnce = (context, extra = {}) => {
+    lastTree = React.render(NativeBottomPill, {
+      React,
+      jsx,
+      widgetId: extra.widgetId ?? "w0",
+      apiClient: state.client,
+      attentionStore,
+      pillStateStore: state.store,
+      context,
+      resolveThreadId: null,
+      ...extra,
+    });
+    return renderText(lastTree);
+  };
+  const show = async (context, extra = {}) => {
+    const firstCommit = renderOnce(context, extra);
+    React.flushEffects();
+    await new Promise((r) => setTimeout(r, 15));
+    const settled = renderOnce(context, extra);
+    React.flushEffects();
+    await new Promise((r) => setTimeout(r, 15));
+    return { firstCommit, settled, text: () => renderText(lastTree) };
+  };
+  return {
+    React,
+    attentionStore,
+    renderOnce,
+    show,
+    text: () => renderText(lastTree),
+    done: () => React.unmount(),
+  };
+}
+
+function makeClientState() {
+  const state = {
+    questions: [],
+    qmeta: {},
+    feeds: {},
+    hang: false,
+    subs: new Set(),
+    store: createGlobalPillStateStore(),
+  };
+  state.client = {
+    listQuestionsForThread: async () => (state.hang ? new Promise(() => {}) : withFetchMeta(state.questions, state.qmeta)),
+    listQuestions: async () => (state.hang ? new Promise(() => {}) : withFetchMeta(state.questions, state.qmeta)),
+    loadPinnedFeedData: async (c) => (state.hang ? new Promise(() => {}) : (state.feeds[c.threadId] ?? mkFeed(c.projectKey))),
+    startLiveUpdates: (listeners) => {
+      state.subs.add(listeners);
+      return () => state.subs.delete(listeners);
+    },
+  };
+  return state;
+}
+
+test("createGlobalPillStateStore enforces bounded LRU eviction and keeps inbox", () => {
+  assert.equal(GLOBAL_PILL_STORE_MAX_ENTRIES, 200);
+  const store = createGlobalPillStateStore({ maxEntries: 3 });
+  store.setInboxQuestions([{ id: "q-inbox", status: "open" }], { nowMs: 1 });
+  store.setQuestions("thread:hq0:1", [{ id: "q1", status: "open" }], { nowMs: 2 });
+  store.setQuestions("thread:hq0:2", [{ id: "q2", status: "open" }], { nowMs: 3 });
+  assert.equal(store.size(), 3);
+  // Touch thread 1 so thread 2 becomes oldest.
+  assert.ok(store.get("thread:hq0:1"));
+  store.setQuestions("thread:hq0:3", [{ id: "q3", status: "open" }], { nowMs: 4 });
+  assert.equal(store.size(), 3);
+  assert.ok(store.getInbox(), "inbox must not be evicted by thread churn");
+  assert.ok(store.get("thread:hq0:1"), "recently accessed thread must survive");
+  assert.equal(store.get("thread:hq0:2"), null, "oldest unused thread must be evicted");
+  assert.ok(store.get("thread:hq0:3"));
+});
+
+test("createGlobalPillStateStore preserves hydrated prompts and isolates project changes", () => {
+  const store = createGlobalPillStateStore();
+  const key = makeGlobalPillStoreKey({ scope: "thread", chatKey: "hq0:A" });
+  store.setQuestions(
+    key,
+    [mkQuestion("a1", "A", { prompts: [{ id: "p", prompt: "HYDRATED-BODY" }] })],
+    { nowMs: 100, meta: { scope: "thread", chatKey: "hq0:A", projectKey: "acme/repo" } },
+  );
+  store.setFeed(
+    key,
+    { loaded: true, project: "acme/repo", activeTasks: [{ id: "t1", title: "OLD-PROJ", status: "in_progress" }], waitingTasks: [] },
+    { nowMs: 100, meta: { scope: "thread", chatKey: "hq0:A", projectKey: "acme/repo" } },
+  );
+  // Shallow summary overwrite must preserve hydrated prompts.
+  store.setQuestions(key, [mkQuestion("a1", "A", { prompts: [] })], { nowMs: 200 });
+  assert.equal(store.get(key).rawQuestions[0].prompts[0].prompt, "HYDRATED-BODY");
+
+  // Changing projectKey on the same thread clears stale feed/issues from old project.
+  store.setQuestions(
+    key,
+    [mkQuestion("a1", "A", { prompts: [] })],
+    { nowMs: 300, meta: { scope: "thread", chatKey: "hq0:A", projectKey: "other/proj" } },
+  );
+  assert.equal(store.get(key).feedState.activeTasks.length, 0);
+  assert.equal(store.get(key).rawQuestions[0].prompts[0].prompt, "HYDRATED-BODY");
+});
+
+test("R1 P1/P13: revisit first committed render shows cached question with zero blank flash", async () => {
+  const state = makeClientState();
+  state.questions = [mkQuestion("a1", "A"), mkQuestion("b1", "B")];
+  const h = makeHarness(state);
+  await h.show(mkCtx("A"));
+  await h.show(mkCtx("B"));
+  state.hang = true;
+  const firstCommit = h.renderOnce(mkCtx("A"));
+  assert.match(firstCommit, /1/, "first committed frame on revisit must already show cached count");
+  assert.notEqual(firstCommit, "", "first committed frame must not be blank");
+  h.done();
+});
+
+test("R1 P2: question.opened for thread A while viewing thread B updates global store immediately", async () => {
+  const state = makeClientState();
+  state.questions = [mkQuestion("b1", "B")];
+  const h = makeHarness(state);
+  await h.show(mkCtx("A"));
+  await h.show(mkCtx("B"));
+  state.questions = [mkQuestion("b1", "B"), mkQuestion("a-new", "A")];
+  for (const listener of [...state.subs]) {
+    listener.onEvent({ kind: "question.opened", question: mkQuestion("a-new", "A") }, "1", "question.opened");
+  }
+  await new Promise((r) => setTimeout(r, 25));
+  state.hang = true;
+  const res = await h.show(mkCtx("A"));
+  assert.match(res.firstCommit, /1/, "revisited thread A must immediately show newly opened question");
+  h.done();
+});
+
+test("R1 P3: sidebar jump to new question on revisited thread waits for in-flight refresh and opens detail", async () => {
+  const state = makeClientState();
+  state.questions = [mkQuestion("b1", "B")];
+  const h = makeHarness(state);
+  await h.show(mkCtx("A"));
+  await h.show(mkCtx("B"));
+  state.questions = [mkQuestion("b1", "B"), mkQuestion("a-new", "A")];
+  const orig = state.client.listQuestionsForThread;
+  state.client.listQuestionsForThread = async () => {
+    await new Promise((r) => setTimeout(r, 50));
+    return orig();
+  };
+  // Switch to A (starts 50ms refresh while cache says questionsLoaded: true with 0 questions).
+  h.renderOnce(mkCtx("A"));
+  h.React.flushEffects();
+  requestOpenPillItem({ kind: "question", id: "a-new", chatKey: "hq0:A" });
+  h.renderOnce(mkCtx("A"));
+  h.React.flushEffects();
+  await new Promise((r) => setTimeout(r, 80));
+  h.renderOnce(mkCtx("A"));
+  h.React.flushEffects();
+  const expanded = h.renderOnce(mkCtx("A"));
+  assert.match(expanded, /P-a-new/, "sidebar jump must keep pending intent until background refresh delivers a-new");
+  h.done();
+});
+
+test("R1 P4: first visit to thread with routed-project question renders immediately from inbox store", async () => {
+  const state = makeClientState();
+  state.questions = [
+    mkQuestion("r1", null, { project: "Acme/Other" }),
+    mkQuestion("b1", "B"),
+  ];
+  const h = makeHarness(state);
+  h.attentionStore.setRoutedProjects(new Map([["hq0:A", ["Acme/Other"]]]));
+  await h.show(mkCtx("B"));
+  state.hang = true;
+  const firstCommit = h.renderOnce(mkCtx("A"));
+  assert.match(firstCommit, /1/, "first visit to thread A must immediately show routed-project question");
+  h.done();
+});
+
+test("R1 P5: same thread with changed projectKey never leaks stale tasks from old project", async () => {
+  const state = makeClientState();
+  state.feeds.A = mkFeed("acme/repo", [{ id: "t1", title: "SECRET-OLD-PROJECT-TASK", status: "in_progress" }]);
+  const h = makeHarness(state);
+  await h.show(mkCtx("A"));
+  state.hang = true;
+  const res = await h.show(mkCtx("A", { projectKey: "other/proj" }));
+  assert.doesNotMatch(res.firstCommit, /SECRET-OLD-PROJECT-TASK/);
+  assert.doesNotMatch(res.settled, /SECRET-OLD-PROJECT-TASK/);
+  h.done();
+});
+
+test("R1 P10/P14: split-view other-pane write never reverts hydrated question body", async () => {
+  const state = makeClientState();
+  state.questions = [mkQuestion("a1", "A", { prompts: [] }), mkQuestion("b1", "B")];
+  state.client.getQuestion = async () => mkQuestion("a1", "A", { prompts: [{ id: "p", prompt: "HYDRATED-BODY" }] });
+  const hA = makeHarness(state);
+  const hB = makeHarness(state);
+  await hA.show(mkCtx("A"), { widgetId: "wA" });
+  await hB.show(mkCtx("B"), { widgetId: "wB" });
+  requestOpenPillItem({ kind: "question", id: "a1", chatKey: "hq0:A" });
+  await new Promise((r) => setTimeout(r, 30));
+  hA.renderOnce(mkCtx("A"), { widgetId: "wA" });
+  hA.React.flushEffects();
+  await new Promise((r) => setTimeout(r, 30));
+  const before = hA.renderOnce(mkCtx("A"), { widgetId: "wA" });
+  assert.match(before, /HYDRATED-BODY/);
+  // Pane B refreshes / receives shallow summary event.
+  for (const listener of [...state.subs]) {
+    listener.onEvent({ kind: "question.opened", question: mkQuestion("b2", "B") }, "1", "question.opened");
+  }
+  await new Promise((r) => setTimeout(r, 40));
+  const after = hA.renderOnce(mkCtx("A"), { widgetId: "wA" });
+  assert.match(after, /HYDRATED-BODY/, "hydrated body in pane A must survive pane B store write");
+  hA.done();
+  hB.done();
+});
+
+test("R1 P12: 401 auth revocation clears cached pill store entries", async () => {
+  const state = makeClientState();
+  state.questions = [mkQuestion("a1", "A"), mkQuestion("b1", "B")];
+  const h = makeHarness(state);
+  await h.show(mkCtx("A"));
+  await h.show(mkCtx("B"));
+  assert.ok(state.store.size() > 0);
+  const fail401 = () => { throw Object.assign(new Error("Unauthorised"), { status: 401 }); };
+  state.client.listQuestionsForThread = async () => fail401();
+  state.client.loadPinnedFeedData = async () => fail401();
+  const res = await h.show(mkCtx("A"));
+  assert.equal(state.store.size(), 0, "401 auth failure must clear cached global pill store");
+  assert.match(res.settled, /Unauthorised/);
+  h.done();
+});

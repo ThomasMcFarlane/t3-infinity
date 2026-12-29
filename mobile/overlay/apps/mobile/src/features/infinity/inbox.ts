@@ -16,6 +16,7 @@ function reason(error: unknown) {
 }
 
 export const DEFAULT_FEED_STALE_MS = 15_000;
+export const DEFAULT_MAX_FEEDS = 200;
 
 export type FeedCounts = {
   readonly running: number;
@@ -63,9 +64,10 @@ export function createInbox(
   client: Client,
   filter: typeof filterQuestionsByScope,
   delay: (error: unknown, attempt: number) => number | null,
-  options: { staleMs?: number } = {},
+  options: { staleMs?: number; maxFeeds?: number } = {},
 ) {
   const staleMs = options.staleMs ?? DEFAULT_FEED_STALE_MS;
+  const maxFeeds = options.maxFeeds && options.maxFeeds > 0 ? Math.floor(options.maxFeeds) : DEFAULT_MAX_FEEDS;
   const listeners = new Set<Listener>();
   const feedListeners = new Set<Listener>();
   const feedByKey = new Map<string, FeedEntry>();
@@ -74,6 +76,24 @@ export function createInbox(
   let session: AbortController | undefined;
   let refresh: (retry?: boolean) => void = () => {};
   const settled = new Set<string>();
+
+  function touchFeedLru(key: string, entry: FeedEntry) {
+    feedByKey.delete(key);
+    feedByKey.set(key, entry);
+  }
+
+  function evictFeedOverflow() {
+    while (feedByKey.size > maxFeeds) {
+      let evicted = false;
+      for (const candidate of feedByKey.keys()) {
+        if (candidate === "inbox" && feedByKey.size > 1) continue;
+        feedByKey.delete(candidate);
+        evicted = true;
+        break;
+      }
+      if (!evicted) break;
+    }
+  }
 
   function publish(next: Snapshot) {
     snapshot = next;
@@ -198,19 +218,33 @@ export function createInbox(
       };
     },
     getFeed<TFeed = unknown>(key: string): TFeed | undefined {
-      return feedByKey.get(key)?.data as TFeed | undefined;
+      const entry = feedByKey.get(key);
+      if (!entry) return undefined;
+      return entry.data as TFeed;
     },
     getFeedEntry<TFeed = unknown>(key: string): FeedEntry<TFeed> | undefined {
-      return feedByKey.get(key) as FeedEntry<TFeed> | undefined;
+      const entry = feedByKey.get(key);
+      if (!entry) return undefined;
+      return entry as FeedEntry<TFeed>;
     },
     setFeed<TFeed = unknown>(key: string, data: TFeed, nowMs = Date.now()) {
       if (!key) return;
-      feedByKey.set(key, {
+      const entry: FeedEntry = {
         data,
         updatedAt: nowMs,
         counts: computeFeedCounts(data),
-      });
+      };
+      touchFeedLru(key, entry);
+      evictFeedOverflow();
       notifyFeeds();
+    },
+    clearFeeds() {
+      if (feedByKey.size === 0) return;
+      feedByKey.clear();
+      notifyFeeds();
+    },
+    feedSize(): number {
+      return feedByKey.size;
     },
     isFeedStale(key: string, nowMs = Date.now(), maxAgeMs = staleMs): boolean {
       const entry = feedByKey.get(key);
