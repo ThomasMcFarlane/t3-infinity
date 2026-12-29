@@ -933,3 +933,710 @@ test("mo-2dh7pq: right-panel surface is treated as non-chat and clearNativeVoice
   assert.equal(saved, false);
   assert.equal(loadVoiceTranscript("hq0:right-panel-thread", { storageImpl: storage }), null);
 });
+
+function createDraftPersistenceHarness({
+  chatKey = "hq0:mo-i9f54m",
+  pathname = "/threads/mo-i9f54m",
+  debounceMs = 60,
+  audioStore = undefined,
+} = {}) {
+  const storage = createMemoryStorage();
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const appended = [];
+  let currentChatKey = chatKey;
+  let currentPathname = pathname;
+  let currentComposerConnected = true;
+
+  const pane = {
+    get dataset() {
+      return currentChatKey ? { t3SplitChat: currentChatKey } : {};
+    },
+    getAttribute(k) {
+      return k === "data-t3-split-chat" ? currentChatKey : null;
+    },
+  };
+  const composer = {
+    tagName: "TEXTAREA",
+    value: "",
+    isContentEditable: false,
+    get isConnected() {
+      return currentComposerConnected;
+    },
+    closest(sel) {
+      if (sel.includes("data-t3-split-chat")) return currentChatKey ? pane : null;
+      if (sel.includes("data-chat-composer-form")) return pane;
+      return null;
+    },
+    matches() { return false; },
+    dispatchEvent() {},
+  };
+  const makeButton = ({ type = "button", ariaLabel = "", disabled = false, ariaDisabled = null } = {}) => {
+    const btn = {
+      tagName: "BUTTON",
+      type,
+      disabled,
+      getAttribute(k) {
+        if (k === "type") return type;
+        if (k === "aria-label") return ariaLabel || null;
+        if (k === "aria-disabled") return ariaDisabled;
+        return null;
+      },
+      closest(sel) {
+        if (sel.includes("button")) return btn;
+        if (sel.includes("data-t3-split-chat")) return currentChatKey ? pane : null;
+        if (sel.includes("data-chat-composer-form")) return pane;
+        return null;
+      },
+    };
+    return btn;
+  };
+  const doc = {
+    body: {
+      appendChild(child) { appended.push(child); },
+    },
+    createElement: (tag) => ({
+      tagName: tag.toUpperCase(),
+      id: "",
+      textContent: "",
+      style: { cssText: "" },
+      attrs: new Map(),
+      setAttribute(k, v) { this.attrs.set(k, v); },
+      getAttribute(k) { return this.attrs.get(k) ?? null; },
+      addEventListener() {},
+      appendChild(child) { appended.push(child); },
+      remove() {
+        const i = appended.indexOf(this);
+        if (i >= 0) appended.splice(i, 1);
+      },
+    }),
+    getElementById(id) { return appended.find((el) => el.id === id) ?? null; },
+    addEventListener(k, fn) { docListeners.set(k, fn); },
+    removeEventListener(k) { docListeners.delete(k); },
+    querySelectorAll() { return [composer]; },
+  };
+  const win = {
+    location: {
+      get pathname() { return currentPathname; },
+    },
+    addEventListener(k, fn) { winListeners.set(k, fn); },
+    removeEventListener(k) { winListeners.delete(k); },
+  };
+
+  const cleanup = installComposerDraftPersistence({
+    windowImpl: win,
+    documentImpl: doc,
+    storageImpl: storage,
+    debounceMs,
+    ...(audioStore ? { audioStore } : {}),
+  });
+
+  return {
+    storage,
+    composer,
+    docListeners,
+    winListeners,
+    makeButton,
+    setChatKey(next) { currentChatKey = next; },
+    setPathname(next) { currentPathname = next; },
+    setConnected(next) { currentComposerConnected = Boolean(next); },
+    cleanup,
+  };
+}
+
+test("mo-i9f54m: clicking enabled Send button cancels pending debounced draft save and ignores non-send/disabled buttons", async () => {
+  const h = createDraftPersistenceHarness({ chatKey: "hq0:send-click", debounceMs: 80 });
+  try {
+    h.composer.value = "Do not come back";
+    h.docListeners.get("input")({ target: h.composer });
+
+    // Clicking disabled send or non-send buttons must NOT clear the unsent draft.
+    h.docListeners.get("click")({ target: h.makeButton({ type: "submit", disabled: true }) });
+    h.docListeners.get("click")({ target: h.makeButton({ type: "button", ariaLabel: "Attach file" }) });
+    h.docListeners.get("click")({ target: h.makeButton({ type: "button", ariaLabel: "Stop voice recording" }) });
+    h.docListeners.get("click")({ target: h.makeButton({ type: "button", ariaLabel: "Cancel" }) });
+
+    // Clicking enabled Send cancels the pending 80 ms debounce and clears immediately.
+    persistComposerDraft("hq0:send-click", "Do not come back", { storageImpl: h.storage });
+    h.docListeners.get("click")({ target: h.makeButton({ type: "submit", ariaLabel: "Send message" }) });
+    assert.equal(loadComposerDraft("hq0:send-click", { storageImpl: h.storage }), null);
+
+    // Wait past the original debounce window: sent draft must NOT reappear.
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(loadComposerDraft("hq0:send-click", { storageImpl: h.storage }), null);
+
+    // Genuine unsent draft after send still persists normally.
+    h.composer.value = "New unsent draft";
+    h.docListeners.get("input")({ target: h.composer });
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(loadComposerDraft("hq0:send-click", { storageImpl: h.storage })?.text, "New unsent draft");
+
+    // Non-send button click leaves the genuine unsent draft intact.
+    h.docListeners.get("click")({ target: h.makeButton({ type: "button", ariaLabel: "Voice input" }) });
+    assert.equal(loadComposerDraft("hq0:send-click", { storageImpl: h.storage })?.text, "New unsent draft");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("mo-i9f54m: Ctrl/Cmd+Enter captures ownerKey synchronously across draft promotion", async () => {
+  const h = createDraftPersistenceHarness({
+    chatKey: null,
+    pathname: "/draft/abc123",
+    debounceMs: 140,
+  });
+  try {
+    h.composer.value = "Promote this draft";
+    h.docListeners.get("input")({ target: h.composer });
+    persistComposerDraft("route:/draft/abc123", "Promote this draft", { storageImpl: h.storage });
+
+    // Press Meta+Enter and simulate route promotion + unmount before the 100 ms check fires.
+    h.docListeners.get("keydown")({
+      key: "Enter",
+      metaKey: true,
+      ctrlKey: false,
+      shiftKey: false,
+      altKey: false,
+      isComposing: false,
+      target: h.composer,
+    });
+    h.setPathname("/thread/promoted-999");
+    h.setConnected(false);
+
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(loadComposerDraft("route:/draft/abc123", { storageImpl: h.storage }), null);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("mo-i9f54m: empty input clears storage immediately and external clearComposerDraft cancels pending debounce", async () => {
+  const h = createDraftPersistenceHarness({ chatKey: "hq0:clear-race", debounceMs: 90 });
+  try {
+    persistComposerDraft("hq0:clear-race", "Old draft", { storageImpl: h.storage });
+    h.composer.value = "Old draft updated";
+    h.docListeners.get("input")({ target: h.composer });
+
+    // Empty input cancels pending debounce and removes storage synchronously (no 90 ms wait).
+    h.composer.value = "   ";
+    h.docListeners.get("input")({ target: h.composer });
+    assert.equal(loadComposerDraft("hq0:clear-race", { storageImpl: h.storage }), null);
+
+    // External clear cancels an in-flight debounced save so it cannot re-write after clear.
+    h.composer.value = "Will be cleared externally";
+    h.docListeners.get("input")({ target: h.composer });
+    clearComposerDraft("hq0:clear-race", { storageImpl: h.storage });
+    await new Promise((r) => setTimeout(r, 130));
+    assert.equal(loadComposerDraft("hq0:clear-race", { storageImpl: h.storage }), null);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("mo-i9f54m: cross-tab storage clear event cancels pending debounced draft save before pagehide", async () => {
+  const h = createDraftPersistenceHarness({ chatKey: "hq0:storage-sync", debounceMs: 120 });
+  try {
+    h.composer.value = "Sent in other tab";
+    h.docListeners.get("input")({ target: h.composer });
+
+    h.winListeners.get("storage")({
+      key: `${COMPOSER_DRAFT_KEY_PREFIX}hq0:storage-sync`,
+      newValue: null,
+    });
+    h.winListeners.get("pagehide")();
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(loadComposerDraft("hq0:storage-sync", { storageImpl: h.storage }), null);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("mo-i9f54m: async tryRestoreForElement aborts if owner is cleared while awaiting IndexedDB", async () => {
+  let resolveRecording;
+  const storage = createMemoryStorage();
+  persistComposerDraft("hq0:async-restore", "Stale draft from storage", { storageImpl: storage });
+  const audioStore = {
+    getRecording: () => new Promise((resolve) => { resolveRecording = resolve; }),
+    clearRecording: () => Promise.resolve(true),
+  };
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const pane = {
+    dataset: { t3SplitChat: "hq0:async-restore" },
+    getAttribute(k) { return k === "data-t3-split-chat" ? "hq0:async-restore" : null; },
+  };
+  const composer = {
+    tagName: "TEXTAREA",
+    value: "",
+    isContentEditable: false,
+    isConnected: true,
+    closest(sel) {
+      if (sel.includes("data-t3-split-chat")) return pane;
+      if (sel.includes("data-chat-composer-form")) return pane;
+      return null;
+    },
+    matches() { return false; },
+    dispatchEvent() {},
+  };
+  const doc = {
+    body: { appendChild() {} },
+    createElement: () => ({ style: {}, setAttribute() {}, addEventListener() {}, appendChild() {}, remove() {} }),
+    getElementById: () => null,
+    addEventListener(k, fn) { docListeners.set(k, fn); },
+    removeEventListener(k) { docListeners.delete(k); },
+    querySelectorAll: () => [composer],
+  };
+  const win = {
+    location: { pathname: "/threads/async-restore" },
+    addEventListener(k, fn) { winListeners.set(k, fn); },
+    removeEventListener(k) { winListeners.delete(k); },
+  };
+  const cleanup = installComposerDraftPersistence({
+    windowImpl: win,
+    documentImpl: doc,
+    storageImpl: storage,
+    audioStore,
+    debounceMs: 60,
+  });
+  try {
+    // Simulate user sending before IndexedDB finishes resolving.
+    docListeners.get("submit")({ target: composer });
+    resolveRecording(null);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(composer.value, "", "Stale snapshot must not be written after send");
+    assert.equal(loadComposerDraft("hq0:async-restore", { storageImpl: storage }), null);
+  } finally {
+    resolveRecording?.(null);
+    cleanup();
+  }
+});
+
+function createRealDomNode({
+  tagName = "DIV",
+  classes = [],
+  attrs = {},
+  parent = null,
+  value = "",
+  disabled = false,
+} = {}) {
+  const classSet = new Set(classes);
+  const attrMap = new Map(Object.entries(attrs));
+  const node = {
+    tagName: tagName.toUpperCase(),
+    value,
+    disabled,
+    isContentEditable: false,
+    isConnected: true,
+    parentElement: parent,
+    children: [],
+    dataset: {},
+    getAttribute(k) { return attrMap.has(k) ? attrMap.get(k) : null; },
+    setAttribute(k, v) { attrMap.set(k, String(v)); },
+    matches(selector) {
+      const parts = String(selector).split(",").map((s) => s.trim()).filter(Boolean);
+      return parts.some((part) => {
+        if (part.startsWith(".")) return classSet.has(part.slice(1));
+        const attrMatch = part.match(/^\[([^\]=]+)(?:="([^"]*)")?\]$/);
+        if (attrMatch) {
+          const [, name, expected] = attrMatch;
+          if (!attrMap.has(name)) return false;
+          return expected === undefined ? true : attrMap.get(name) === expected;
+        }
+        return this.tagName === part.toUpperCase();
+      });
+    },
+    closest(selector) {
+      let cur = this;
+      while (cur) {
+        if (cur.matches(selector)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    },
+    dispatchEvent() {},
+    appendChild(child) {
+      child.parentElement = this;
+      this.children.push(child);
+      return child;
+    },
+    remove() {
+      this.isConnected = false;
+      if (this.parentElement) {
+        const i = this.parentElement.children.indexOf(this);
+        if (i >= 0) this.parentElement.children.splice(i, 1);
+      }
+    },
+  };
+  for (const [k, v] of attrMap) {
+    if (k === "data-t3-split-chat") node.dataset.t3SplitChat = v;
+  }
+  if (parent) parent.children.push(node);
+  return node;
+}
+
+test("mo-i9f54m R1 Blocker #1: widget slot and warm embed inputs/submit buttons never touch main composer draft", async () => {
+  const storage = createMemoryStorage();
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const pane = createRealDomNode({ tagName: "DIV", attrs: { "data-t3-split-chat": "hq0:widget-iso" } });
+  const stack = createRealDomNode({ tagName: "DIV", attrs: { "data-chat-composer-stack": "true" }, parent: pane });
+
+  const widgetSlot = createRealDomNode({ tagName: "DIV", classes: ["t3-composer-widget-slot"], parent: stack });
+  const pillTextarea = createRealDomNode({ tagName: "TEXTAREA", parent: widgetSlot, value: "pill answer" });
+  const pillSubmit = createRealDomNode({ tagName: "BUTTON", attrs: { type: "submit", "aria-label": "Submit" }, parent: widgetSlot });
+
+  const warmEmbed = createRealDomNode({ tagName: "DIV", classes: ["t3-warm-embed-item"], parent: stack });
+  const embedTextarea = createRealDomNode({ tagName: "TEXTAREA", parent: warmEmbed, value: "embed note" });
+  const embedSubmit = createRealDomNode({ tagName: "BUTTON", attrs: { type: "submit", "aria-label": "Send" }, parent: warmEmbed });
+
+  const composerForm = createRealDomNode({ tagName: "FORM", attrs: { "data-chat-composer-form": "true" }, parent: stack });
+  const mainComposer = createRealDomNode({ tagName: "TEXTAREA", parent: composerForm, value: "Real draft" });
+  const mainSendBtn = createRealDomNode({ tagName: "BUTTON", attrs: { type: "submit", "aria-label": "Send message" }, parent: composerForm });
+
+  // Button directly inside stack (outside composer form) must also be ignored.
+  const stackOnlySubmit = createRealDomNode({ tagName: "BUTTON", attrs: { type: "submit", "aria-label": "Submit" }, parent: stack });
+
+  const doc = {
+    body: createRealDomNode({ tagName: "BODY" }),
+    createElement: (tag) => createRealDomNode({ tagName: tag }),
+    getElementById: () => null,
+    addEventListener(k, fn) { docListeners.set(k, fn); },
+    removeEventListener(k) { docListeners.delete(k); },
+    querySelectorAll: () => [mainComposer],
+  };
+  const win = {
+    location: { pathname: "/threads/widget-iso" },
+    addEventListener(k, fn) { winListeners.set(k, fn); },
+    removeEventListener(k) { winListeners.delete(k); },
+  };
+
+  const cleanup = installComposerDraftPersistence({
+    windowImpl: win,
+    documentImpl: doc,
+    storageImpl: storage,
+    debounceMs: 30,
+  });
+  try {
+    persistComposerDraft("hq0:widget-iso", "Real draft", { storageImpl: storage });
+
+    // Typing / clearing in pill or warm embed textarea must not overwrite or clear main draft.
+    pillTextarea.value = "   ";
+    docListeners.get("input")({ target: pillTextarea });
+    embedTextarea.value = "embed overwrite attempt";
+    docListeners.get("input")({ target: embedTextarea });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(loadComposerDraft("hq0:widget-iso", { storageImpl: storage })?.text, "Real draft");
+
+    // Clicking pill Submit, warm embed Send, or stack-only Submit must NOT clear main draft.
+    docListeners.get("click")({ target: pillSubmit });
+    docListeners.get("click")({ target: embedSubmit });
+    docListeners.get("click")({ target: stackOnlySubmit });
+    assert.equal(loadComposerDraft("hq0:widget-iso", { storageImpl: storage })?.text, "Real draft");
+
+    // Enter + clearing in pill textarea must NOT clear main draft.
+    docListeners.get("keydown")({ key: "Enter", shiftKey: false, altKey: false, isComposing: false, target: pillTextarea });
+    await new Promise((r) => setTimeout(r, 130));
+    assert.equal(loadComposerDraft("hq0:widget-iso", { storageImpl: storage })?.text, "Real draft");
+
+    // Clicking real composer form Send button DOES clear main draft.
+    docListeners.get("click")({ target: mainSendBtn });
+    assert.equal(loadComposerDraft("hq0:widget-iso", { storageImpl: storage }), null);
+  } finally {
+    cleanup();
+  }
+});
+
+test("mo-i9f54m R1 #2: split-pane draft:<id> key clears on promotion after Enter", async () => {
+  const h = createDraftPersistenceHarness({
+    chatKey: "draft:split-abc",
+    pathname: "/",
+    debounceMs: 140,
+  });
+  try {
+    h.composer.value = "Split draft text";
+    h.docListeners.get("input")({ target: h.composer });
+    persistComposerDraft("draft:split-abc", "Split draft text", { storageImpl: h.storage });
+
+    h.docListeners.get("keydown")({
+      key: "Enter",
+      metaKey: false,
+      ctrlKey: true,
+      shiftKey: false,
+      altKey: false,
+      isComposing: false,
+      target: h.composer,
+    });
+    h.setChatKey("hq0:promoted-split");
+    h.setConnected(false);
+
+    await new Promise((r) => setTimeout(r, 160));
+    assert.equal(loadComposerDraft("draft:split-abc", { storageImpl: h.storage }), null);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("mo-i9f54m R1 #3: delayed composer clear after Enter is caught by bounded re-check and cancelled on input", async () => {
+  const h = createDraftPersistenceHarness({ chatKey: "hq0:delayed-enter", debounceMs: 80 });
+  try {
+    h.composer.value = "Delayed send text";
+    h.docListeners.get("input")({ target: h.composer });
+    persistComposerDraft("hq0:delayed-enter", "Delayed send text", { storageImpl: h.storage });
+
+    h.docListeners.get("keydown")({
+      key: "Enter",
+      shiftKey: false,
+      altKey: false,
+      isComposing: false,
+      target: h.composer,
+    });
+    // Still populated at 100 ms; empties at 180 ms.
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(loadComposerDraft("hq0:delayed-enter", { storageImpl: h.storage })?.text, "Delayed send text");
+    h.composer.value = "";
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(loadComposerDraft("hq0:delayed-enter", { storageImpl: h.storage }), null);
+
+    // New user input cancels pending Enter re-check so subsequent empty state is handled normally.
+    persistComposerDraft("hq0:delayed-enter", "Keep me", { storageImpl: h.storage });
+    h.composer.value = "Keep me";
+    h.docListeners.get("keydown")({
+      key: "Enter",
+      shiftKey: false,
+      altKey: false,
+      isComposing: false,
+      target: h.composer,
+    });
+    h.composer.value = "Keep me edited";
+    h.docListeners.get("input")({ target: h.composer });
+    // Even if text temporarily empties in DOM without an input event after user kept typing,
+    // the cancelled Enter timer must not wipe the saved draft.
+    h.composer.value = "";
+    await new Promise((r) => setTimeout(r, 260));
+    assert.equal(loadComposerDraft("hq0:delayed-enter", { storageImpl: h.storage })?.text, "Keep me edited");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("mo-i9f54m R1 Minor: storage event with key === null aborts first restore in progress", async () => {
+  let resolveRecording;
+  const storage = createMemoryStorage();
+  persistComposerDraft("hq0:null-storage", "Should not restore", { storageImpl: storage });
+  const audioStore = {
+    getRecording: () => new Promise((resolve) => { resolveRecording = resolve; }),
+    clearRecording: () => Promise.resolve(true),
+  };
+
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const pane = {
+    dataset: { t3SplitChat: "hq0:null-storage" },
+    getAttribute(k) { return k === "data-t3-split-chat" ? "hq0:null-storage" : null; },
+  };
+  const composer = {
+    tagName: "TEXTAREA",
+    value: "",
+    isContentEditable: false,
+    isConnected: true,
+    closest(sel) {
+      if (sel.includes("data-t3-split-chat")) return pane;
+      if (sel.includes("data-chat-composer-form")) return pane;
+      return null;
+    },
+    matches() { return false; },
+    dispatchEvent() {},
+  };
+  const doc = {
+    body: { appendChild() {} },
+    createElement: () => ({ style: {}, setAttribute() {}, addEventListener() {}, appendChild() {}, remove() {} }),
+    getElementById: () => null,
+    addEventListener(k, fn) { docListeners.set(k, fn); },
+    removeEventListener(k) { docListeners.delete(k); },
+    querySelectorAll: () => [composer],
+  };
+  const win = {
+    location: { pathname: "/threads/null-storage" },
+    addEventListener(k, fn) { winListeners.set(k, fn); },
+    removeEventListener(k) { winListeners.delete(k); },
+  };
+  const cleanup = installComposerDraftPersistence({
+    windowImpl: win,
+    documentImpl: doc,
+    storageImpl: storage,
+    audioStore,
+  });
+  try {
+    // Owner has never had bumpOwnerGeneration called; storage clear (key === null) must still abort restore.
+    winListeners.get("storage")({ key: null, newValue: null });
+    resolveRecording(null);
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(composer.value, "");
+  } finally {
+    resolveRecording?.(null);
+    cleanup();
+  }
+});
+
+test("mo-i9f54m R1 Minor: aborted restore due to detached element allows remount to retry genuine draft", async () => {
+  const resolvers = [];
+  const storage = createMemoryStorage();
+  persistComposerDraft("hq0:remount-retry", "Genuine draft", { storageImpl: storage });
+  const audioStore = {
+    getRecording: () => new Promise((resolve) => { resolvers.push(resolve); }),
+    clearRecording: () => Promise.resolve(true),
+  };
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const pane = {
+    dataset: { t3SplitChat: "hq0:remount-retry" },
+    getAttribute(k) { return k === "data-t3-split-chat" ? "hq0:remount-retry" : null; },
+  };
+  const makeComposer = () => ({
+    tagName: "TEXTAREA",
+    value: "",
+    isContentEditable: false,
+    isConnected: true,
+    closest(sel) {
+      if (sel.includes("data-t3-split-chat")) return pane;
+      if (sel.includes("data-chat-composer-form")) return pane;
+      return null;
+    },
+    matches() { return false; },
+    dispatchEvent() {},
+  });
+  let observerCb = null;
+  const prevMO = globalThis.MutationObserver;
+  globalThis.MutationObserver = class FakeMutationObserver {
+    constructor(cb) { observerCb = cb; }
+    observe() {}
+    disconnect() {}
+  };
+  const firstComposer = makeComposer();
+  let activeComposers = [firstComposer];
+  const doc = {
+    body: { appendChild() {} },
+    createElement: () => ({ style: {}, setAttribute() {}, addEventListener() {}, appendChild() {}, remove() {} }),
+    getElementById: () => null,
+    addEventListener(k, fn) { docListeners.set(k, fn); },
+    removeEventListener(k) { docListeners.delete(k); },
+    querySelectorAll: () => activeComposers,
+  };
+  const win = {
+    location: { pathname: "/threads/remount-retry" },
+    addEventListener(k, fn) { winListeners.set(k, fn); },
+    removeEventListener(k) { winListeners.delete(k); },
+    requestAnimationFrame: (cb) => { cb(); return 1; },
+    cancelAnimationFrame: () => {},
+  };
+  const cleanup = installComposerDraftPersistence({
+    windowImpl: win,
+    documentImpl: doc,
+    storageImpl: storage,
+    audioStore,
+  });
+  try {
+    // Detach first composer before IndexedDB resolves -> restore aborts & removes owner from restoredOwners.
+    firstComposer.isConnected = false;
+    resolvers[0]?.(null);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(firstComposer.value, "");
+
+    // Remount a fresh connected composer and notify MutationObserver -> must retry and restore.
+    const secondComposer = makeComposer();
+    activeComposers = [secondComposer];
+    observerCb?.([{ addedNodes: [{ nodeType: 1, tagName: "TEXTAREA" }] }]);
+    assert.equal(resolvers.length, 2, "Aborted restore must allow remount to retry");
+    resolvers[1]?.(null);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(secondComposer.value, "Genuine draft");
+  } finally {
+    globalThis.MutationObserver = prevMO;
+    resolvers.forEach((r) => r(null));
+    cleanup();
+  }
+});
+
+test("mo-i9f54m R2 P2: Mod+Alt+Enter and Mod+Shift+Enter clear draft on empty composer while bare Shift+Enter does not", async () => {
+  const h = createDraftPersistenceHarness({ chatKey: "hq0:mod-enter", debounceMs: 80 });
+  try {
+    // Bare Shift+Enter inserts a newline and must NOT schedule draft clearing.
+    persistComposerDraft("hq0:mod-enter", "Bare shift newline", { storageImpl: h.storage });
+    h.composer.value = "";
+    h.docListeners.get("keydown")({
+      key: "Enter",
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: true,
+      altKey: false,
+      isComposing: false,
+      target: h.composer,
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(loadComposerDraft("hq0:mod-enter", { storageImpl: h.storage })?.text, "Bare shift newline");
+
+    // Mod+Alt+Enter (sendAndNewThread / sendBackground) clears draft once composer empties.
+    persistComposerDraft("hq0:mod-enter", "Alt enter send", { storageImpl: h.storage });
+    h.composer.value = "Alt enter send";
+    h.docListeners.get("keydown")({
+      key: "Enter",
+      ctrlKey: false,
+      metaKey: true,
+      shiftKey: false,
+      altKey: true,
+      isComposing: false,
+      target: h.composer,
+    });
+    h.composer.value = "";
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(loadComposerDraft("hq0:mod-enter", { storageImpl: h.storage }), null);
+
+    // Mod+Shift+Enter (steer/send) clears draft once composer empties.
+    persistComposerDraft("hq0:mod-enter", "Shift mod enter send", { storageImpl: h.storage });
+    h.composer.value = "Shift mod enter send";
+    h.docListeners.get("keydown")({
+      key: "Enter",
+      ctrlKey: true,
+      metaKey: false,
+      shiftKey: true,
+      altKey: false,
+      isComposing: false,
+      target: h.composer,
+    });
+    h.composer.value = "";
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(loadComposerDraft("hq0:mod-enter", { storageImpl: h.storage }), null);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("mo-i9f54m R2 Non-blocking #1: Enter re-check does not clear thread A draft after switching to empty thread B", async () => {
+  const h = createDraftPersistenceHarness({ chatKey: "hq0:thread-a", debounceMs: 80 });
+  try {
+    persistComposerDraft("hq0:thread-a", "Unsent thread A draft", { storageImpl: h.storage });
+    h.composer.value = "Unsent thread A draft";
+    // User presses Enter (e.g. to accept a menu item) on thread A.
+    h.docListeners.get("keydown")({
+      key: "Enter",
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      altKey: false,
+      isComposing: false,
+      target: h.composer,
+    });
+    // Within 1 s, user switches to empty thread B while the composer node remains connected.
+    h.setChatKey("hq0:thread-b");
+    h.composer.value = "";
+
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(
+      loadComposerDraft("hq0:thread-a", { storageImpl: h.storage })?.text,
+      "Unsent thread A draft",
+      "Switching to an empty thread within 1 s must not delete thread A's unsent draft",
+    );
+  } finally {
+    h.cleanup();
+  }
+});
