@@ -1,4 +1,7 @@
-import { installComposerDraftPersistence } from "./voice-draft-persistence.mjs";
+import {
+  clearThreadAllDraftRecovery,
+  installComposerDraftPersistence,
+} from "./voice-draft-persistence.mjs";
 
 export const WIDGET_PROTOCOL = "t3.widget.v1";
 export const RUNTIME_CONFIG_PATH = "/t3-infinity-config.json";
@@ -1320,6 +1323,11 @@ function waitForEnabledSubmitAndClick(
           onScheduleRestore(draftToRestore);
         } else {
           scheduleDraftRestore(composer, draftToRestore, windowImpl, 600, () => !isAttached() || hasPendingQueue());
+        }
+      } else if (!shouldRestore) {
+        const paneKey = pane?.dataset?.t3SplitChat ?? pane?.getAttribute?.("data-t3-split-chat");
+        if (typeof paneKey === "string" && paneKey.trim()) {
+          void clearThreadAllDraftRecovery(paneKey.trim());
         }
       }
       resolve({ ok: true, action: "send" });
