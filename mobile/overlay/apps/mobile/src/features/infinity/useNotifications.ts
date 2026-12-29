@@ -145,9 +145,10 @@ export function handleInfinityNotificationResponse(
     pendingDeepLinkStore.set(resolved.pendingTarget);
     const questionId = resolved.pendingTarget.questionId;
     const hasInSnapshot = getMomentoSnapshot().questions.some((q) => q?.id === questionId);
-    if (!hasInSnapshot && typeof (momentoClient as { getQuestion?: unknown }).getQuestion === "function") {
-      void (momentoClient as { getQuestion: (id: string) => Promise<unknown> })
-        .getQuestion(questionId)
+    if (!hasInSnapshot && typeof momentoClient.getQuestion === "function") {
+      const controller = new AbortController();
+      void momentoClient
+        .getQuestion(questionId, controller.signal)
         .catch(() => {});
     }
   }
