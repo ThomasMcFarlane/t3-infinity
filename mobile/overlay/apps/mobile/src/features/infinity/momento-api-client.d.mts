@@ -113,6 +113,22 @@ export function collectAuthorizedMediaEntries(
   origin: string,
   options: { promptIndex: number },
 ): Media[];
+export type OrderedPromptMediaItem = {
+  kind: "image" | "video" | "audio";
+  url: string;
+  poster_url: string | null;
+  caption: string;
+  alt: string;
+  label: string;
+  aspect_ratio: string | null;
+  duration_seconds?: number;
+  raw: Record<string, unknown>;
+};
+export function collectOrderedPromptMediaItems(
+  q: Question,
+  origin: string,
+  options?: { promptIndex?: number | null },
+): OrderedPromptMediaItem[];
 interface Expiry {
   expiresAt?: string | number;
   expires_at?: string | number;
