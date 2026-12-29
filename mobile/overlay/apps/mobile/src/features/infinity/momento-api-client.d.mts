@@ -123,6 +123,8 @@ export function filterQuestionsByScope(
   options: Context & { subtaskThreadKeys?: string[]; issueIds?: string[]; requireValidRows?: boolean },
 ): Question[];
 export function isApprovalQuestion(question: Question): boolean;
+export function isReadyForTestQuestion(question: Question): boolean;
+export function groupReadyForTestPrompts(question: Question): Prompt[];
 export function hasConflictingQuestionEnvs(question: Question): boolean;
 export function isTransientMomentoSyncError(error: unknown): boolean;
 export function isMomentoAuthError(error: unknown): boolean;
@@ -166,6 +168,16 @@ export function resolveCpuControlSpec(control: unknown): {
   sliderMinMilli: number;
   sliderMaxMilli: number;
 } | null;
+export function resolveGrantScopeControlSpec(control: unknown): {
+  id: string;
+  label: string;
+  requestedScope: string;
+  options: Array<{
+    value: string;
+    label: string;
+    description: string;
+  }>;
+} | null;
 export function buildApprovalAnswerBody(
   question: Question,
   options: {
@@ -175,6 +187,7 @@ export function buildApprovalAnswerBody(
       duration_seconds?: number;
       memory_bytes?: number;
       cpu_millis?: number;
+      grant_scope?: string;
     };
   },
 ): unknown;

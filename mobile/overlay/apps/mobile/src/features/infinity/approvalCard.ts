@@ -834,7 +834,7 @@ export function parseDurationString(
 
   let totalRawSecs = 0;
   const bareMatch = str.match(DURATION_BARE_NUM_RE);
-  if (bareMatch) {
+  if (bareMatch && bareMatch[1] !== undefined) {
     const value = Number.parseFloat(bareMatch[1]);
     if (!Number.isFinite(value) || value <= 0) {
       return { ok: false, error: "Duration must be greater than 0." };
@@ -846,13 +846,16 @@ export function parseDurationString(
     DURATION_TOKEN_RE.lastIndex = 0;
     let token: RegExpExecArray | null;
     while ((token = DURATION_TOKEN_RE.exec(str)) !== null) {
+      const rawVal = token[1];
+      const rawUnit = token[2];
+      if (rawVal === undefined || rawUnit === undefined) continue;
       sawToken = true;
-      const value = Number.parseFloat(token[1]);
+      const value = Number.parseFloat(rawVal);
       if (!Number.isFinite(value) || value < 0) {
         return { ok: false, error: "Duration must be greater than 0." };
       }
       if (value > 0) sawPositive = true;
-      totalRawSecs += value * durationUnitSeconds(token[2].toLowerCase());
+      totalRawSecs += value * durationUnitSeconds(rawUnit.toLowerCase());
       if (!Number.isFinite(totalRawSecs)) return { ok: false, error: "Duration is out of range." };
     }
     if (!sawToken || !sawPositive) {
