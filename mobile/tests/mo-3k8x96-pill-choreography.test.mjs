@@ -36,8 +36,8 @@ test("mo-3k8x96: PillOverlay and InfinityPill wire two-stage animation, rapid ca
   assert.match(overlay, /AccessibilityInfo\.isReduceMotionEnabled/);
   assert.match(overlay, /closingStage === "closing-y"/);
   assert.match(overlay, /closingStage === "closing-x"/);
-  assert.match(overlay, /panelScaleX\.value = withTiming\(1/);
-  assert.match(overlay, /panelScaleY\.value = withDelay/);
+  assert.match(overlay, /panelScaleX\.set\(withTiming\(1/);
+  assert.match(overlay, /panelScaleY\.set\(\s*withDelay/);
   assert.match(overlay, /height - insets\.top - bottom - 8/);
   assert.doesNotMatch(overlay, /\bZoomIn\b|\bZoomOut\b/);
 

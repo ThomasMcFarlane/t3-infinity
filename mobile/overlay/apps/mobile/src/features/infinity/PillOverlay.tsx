@@ -75,37 +75,41 @@ export function PillOverlay({
   useEffect(() => {
     if (!hasPanel) return;
     if (reduceMotion) {
-      panelScaleX.value = closingStage ? 0.45 : 1;
-      panelScaleY.value = closingStage ? 0.01 : 1;
-      panelOpacity.value = closingStage ? 0 : 1;
+      panelScaleX.set(closingStage ? 0.45 : 1);
+      panelScaleY.set(closingStage ? 0.01 : 1);
+      panelOpacity.set(closingStage ? 0 : 1);
       return;
     }
     const openEasing = Easing.bezier(0.22, 1, 0.36, 1);
     const closeEasing = Easing.bezier(0.4, 0, 1, 1);
     if (closingStage === "closing-y") {
       // Stage 1 (close): collapse downward to the bar while staying wide
-      panelScaleY.value = withTiming(0.01, { duration: PILL_STAGE_DURATION_MS, easing: closeEasing });
-      panelOpacity.value = withTiming(0, { duration: PILL_STAGE_DURATION_MS, easing: closeEasing });
+      panelScaleY.set(withTiming(0.01, { duration: PILL_STAGE_DURATION_MS, easing: closeEasing }));
+      panelOpacity.set(withTiming(0, { duration: PILL_STAGE_DURATION_MS, easing: closeEasing }));
       return;
     }
     if (closingStage === "closing-x") {
       // Stage 2 (close): collapse horizontally back into the centre
-      panelScaleX.value = withTiming(0.45, { duration: PILL_STAGE_DURATION_MS, easing: closeEasing });
+      panelScaleX.set(withTiming(0.45, { duration: PILL_STAGE_DURATION_MS, easing: closeEasing }));
       return;
     }
     // Stage 1 (open): expand sideways outward from centre
-    panelScaleX.value = 0.45;
-    panelScaleY.value = 0.01;
-    panelOpacity.value = 0;
-    panelScaleX.value = withTiming(1, { duration: PILL_STAGE_DURATION_MS, easing: openEasing });
+    panelScaleX.set(0.45);
+    panelScaleY.set(0.01);
+    panelOpacity.set(0);
+    panelScaleX.set(withTiming(1, { duration: PILL_STAGE_DURATION_MS, easing: openEasing }));
     // Stage 2 (open): expand upward once horizontal expansion completes
-    panelScaleY.value = withDelay(
-      PILL_STAGE_DURATION_MS,
-      withTiming(1, { duration: PILL_STAGE_DURATION_MS, easing: openEasing }),
+    panelScaleY.set(
+      withDelay(
+        PILL_STAGE_DURATION_MS,
+        withTiming(1, { duration: PILL_STAGE_DURATION_MS, easing: openEasing }),
+      ),
     );
-    panelOpacity.value = withDelay(
-      PILL_STAGE_DURATION_MS,
-      withTiming(1, { duration: PILL_STAGE_DURATION_MS, easing: openEasing }),
+    panelOpacity.set(
+      withDelay(
+        PILL_STAGE_DURATION_MS,
+        withTiming(1, { duration: PILL_STAGE_DURATION_MS, easing: openEasing }),
+      ),
     );
   }, [hasPanel, closingStage, reduceMotion, panelOpacity, panelScaleX, panelScaleY]);
 
