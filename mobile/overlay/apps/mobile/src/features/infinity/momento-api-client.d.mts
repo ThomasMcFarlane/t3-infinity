@@ -58,7 +58,12 @@ interface Expiry {
 }
 export interface Question extends Task, Expiry {
   prompts?: Prompt[];
-  host_context?: { kind?: string; chat_key?: string };
+  host_context?: {
+    kind?: string;
+    chat_key?: string;
+    environment_id?: string;
+    environmentId?: string;
+  };
   approval?: Expiry & {
     controls?: Array<{ type: string }>;
     action?: string;
@@ -119,6 +124,7 @@ export function createMomentoApiClient(options: { origin: string; fetchImpl: unk
   resetAuthBackoff(): void;
 };
 export function resolveProjectKey(context: Context): string | null;
+export function extractQuestionThreadCandidates(question: Question): string[];
 export function parseThreadRef(
   value?: string,
   env?: string,
@@ -208,3 +214,4 @@ export function resolveApprovalOptions(
   approveOption: NonNullable<Prompt["options"]>[number];
   denyOption: NonNullable<Prompt["options"]>[number];
 } | null;
+export function extractQuestionDeclaredEnvs(question: Question): Set<string>;

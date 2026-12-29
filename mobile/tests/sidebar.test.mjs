@@ -1,0 +1,278 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  assignGroup,
+  assignProjectGroup,
+  clearHidden,
+  createStatusObserver,
+  attentionFor,
+  attentionIndex,
+  defaults,
+  editGroup,
+  groupsFor,
+  hiddenCount,
+  hideItem,
+  keyOf,
+  membership,
+  move,
+  needsInput,
+  organise,
+  unhideItem,
+} from "../overlay/apps/mobile/src/features/infinity/sidebar.ts";
+
+const group = { id: "games", name: "Games" };
+const thread = (id, overrides = {}) => ({
+  environmentId: "one",
+  projectId: "repo",
+  id,
+  title: id,
+  createdAt: "2026-02-01",
+  updatedAt: "2026-02-01",
+  ...overrides,
+});
+const row = (t) => ({ type: "list-thread", key: keyOf(t), item: { thread: t, pinned: false } });
+function build(threads, settings = {}, projects = null, selected = null) {
+  const prefs = { ...defaults(), ...settings };
+  const entries = threads.filter((t) => t.id);
+  const map = new Map(entries.map((t) => [keyOf(t), t]));
+  const pending = new Map(
+    entries.filter((t) => needsInput(attentionFor(t))).map((t) => [keyOf(t), attentionFor(t)]),
+  );
+  return organise(
+    threads.map((t) => (t.id ? row(t) : t)),
+    map,
+    prefs,
+    groupsFor(prefs, entries),
+    pending,
+    projects,
+    selected,
+    0,
+  );
+}
+const titles = (result) => result.rows.flatMap((r) => (r.item ? [r.item.thread.title] : []));
+
+test("server groups override stale device membership and never cross machine IDs", () => {
+  const a = thread("alpha", { group });
+  const b = thread("alpha", { environmentId: "two" });
+  const prefs = { assignments: { "one:alpha": "orchestrators" } };
+  const { owners } = build([a, b], prefs);
+  assert.equal(owners.get(keyOf(a)).key, "custom:games");
+  assert.equal(owners.get(keyOf(b)).key, "everything");
+  assert.equal(owners.size, 2);
+});
+test("Everything else cannot claim group members by moving or pinning above them", () => {
+  const local = thread("local");
+  const synced = thread("synced", { group, hasPendingUserInput: true });
+  const other = thread("other");
+  for (const pinned of [false, true]) {
+    const { ordered, owners } = build([local, synced, other], {
+      assignments: { [keyOf(local)]: group.id },
+      order: pinned ? [] : ["pending", "everything", "custom:games"],
+      sections: { everything: { pinned }, "custom:games": { keepPending: true } },
+    });
+    assert.equal(ordered[0].key, "everything");
+    assert.equal(owners.get(keyOf(other)).key, "everything");
+    assert.equal(owners.get(keyOf(local)).key, "custom:games");
+    assert.equal(owners.get(keyOf(synced)).key, "custom:games");
+  }
+});
+test("create, rename, assign, remove and delete retain chats and clean saved group settings", () => {
+  const a = thread("a");
+  let prefs = editGroup(defaults(), group.id, group);
+  assert.ok(build([], prefs).rows.some((r) => r.name === group.name && !r.count));
+  prefs.assignments[keyOf(a)] = group.id;
+  prefs = editGroup(prefs, group.id, { ...group, name: "Hobbies" });
+  assert.equal(build([a], prefs).owners.get(keyOf(a)).name, "Hobbies");
+  prefs.sections["custom:games"] = { collapsed: true };
+  assert.deepEqual(titles(build([a], prefs)), []);
+  assert.deepEqual(titles(build([a], prefs, null, keyOf(a))), ["a"]);
+  prefs.order = ["custom:games", "everything"];
+  prefs = editGroup(prefs, group.id, null);
+  assert.deepEqual(prefs.sections, {});
+  assert.deepEqual(prefs.order, ["everything"]);
+  assert.equal(membership(prefs, a), null);
+  assert.deepEqual(titles(build([a], prefs)), ["a"]);
+});
+test("attention covers native input, subagent requests, approvals and simultaneous flags", () => {
+  const a = thread("a", { hasPendingUserInput: true });
+  const b = thread("b", { pendingSubagentRequest: "approval" });
+  const c = thread("c", { hasPendingApprovals: true, pendingSubagentRequest: "user_input" });
+  assert.deepEqual(attentionFor(c), { approval: true, input: true, question: false });
+  assert.equal(needsInput(attentionFor(thread("none"))), false);
+  assert.deepEqual(titles(build([thread("none"), a, b, c], { needsInput: true })), ["a", "b", "c"]);
+  assert.deepEqual(titles(build([thread("none")], { needsInput: true })), []);
+});
+test("keep pending, pin and collapse only display a member once", () => {
+  const a = thread("a", { hasPendingApprovals: true, group });
+  const b = thread("b", { group });
+  assert.equal(build([a, b]).owners.get(keyOf(a)).key, "pending");
+  const prefs = { sections: { "custom:games": { collapsed: true, keepPending: true } } };
+  const result = build([a, b], prefs);
+  assert.deepEqual(titles(result), ["a"]);
+  assert.equal(result.owners.get(keyOf(a)).count, 2);
+  assert.equal(
+    build([a], { sections: { "custom:games": { pinned: true } } }).owners.get(keyOf(a)).key,
+    "custom:games",
+  );
+});
+test("sort modes, per-section overrides, pinned rows and manual positions", () => {
+  const threads = [
+    thread("Z", { updatedAt: "2026-02-02" }),
+    thread("A", { createdAt: "2026-02-02" }),
+    thread("B", { latestRun: { status: "running" } }),
+  ];
+  assert.deepEqual(titles(build(threads, { mode: "alphabetical" })), ["A", "B", "Z"]);
+  assert.deepEqual(titles(build(threads, { mode: "created_at" })), ["A", "B", "Z"]);
+  assert.deepEqual(titles(build(threads, { mode: "updated_at" })), ["Z", "A", "B"]);
+  assert.deepEqual(titles(build(threads, { mode: "status" })), ["B", "Z", "A"]);
+  const sections = { everything: { mode: "custom", pins: ["one:B"], order: ["one:Z", "one:A"] } };
+  assert.deepEqual(titles(build(threads, { mode: "alphabetical", sections })), ["B", "Z", "A"]);
+  assert.deepEqual(move(["a", "hidden", "b"], ["a", "b"], "a", 1), ["b", "hidden", "a"]);
+});
+test("project order and dedicated shelves keep every thread accessible", () => {
+  const map = new Map([["one:repo", { key: "repo", name: "Project" }]]);
+  const result = build(
+    [
+      thread("a"),
+      { type: "list-snoozed-shelf" },
+      thread("b"),
+      { type: "list-settled-shelf" },
+      thread("c"),
+    ],
+    { sections: { settled: { collapsed: false } } },
+    map,
+  );
+  assert.deepEqual(titles(result), ["a", "c"]);
+  assert.equal(result.owners.get("one:a").name, "Project");
+  assert.equal(result.owners.get("one:b").key, "snoozed");
+  assert.equal(result.owners.get("one:c").key, "settled");
+});
+test("ambiguous question keys fail closed and delegated attention reaches the correct parent", () => {
+  const a = thread("shared", { delegatedFrom: { environmentId: "two", threadId: "parent" } });
+  const b = thread("shared", { environmentId: "two" });
+  const parent = thread("parent", { environmentId: "two", hasPendingApprovals: true });
+  const map = new Map([a, b, parent].map((t) => [keyOf(t), t]));
+  const question = { bare: a.id, approval: false, env: null };
+  assert.deepEqual([...attentionIndex(map, [question]).keys()], ["two:parent"]);
+  const live = attentionIndex(map, [{ ...question, env: "one" }]);
+  assert.equal(live.has(keyOf(b)), false);
+  assert.equal(live.get(keyOf(a)).input, true);
+  assert.deepEqual(live.get(keyOf(parent)), { input: true, approval: true, question: true });
+  assert.equal(attentionIndex(map, []).get(keyOf(parent)).input, false);
+});
+
+test("the settled total includes the visible page, selected exceptions and unloaded chats once", () => {
+  const chat = thread("settled");
+  const map = new Map([[keyOf(chat), chat]]);
+  function shelf(total, expanded, selected = null) {
+    const prefs = { ...defaults(), sections: { settled: { collapsed: !expanded } } };
+    const items = [{ type: "list-settled-shelf", count: total }];
+    if (expanded || selected) items.push(row(chat));
+    return organise(items, map, prefs, new Map(), new Map(), null, selected, total);
+  }
+  assert.deepEqual(shelf(0, false).ordered, []);
+  assert.equal(shelf(1, false).ordered[0].count, 1);
+  assert.deepEqual(titles(shelf(1, true)), ["settled"]);
+  assert.equal(shelf(5, true).ordered[0].count, 5);
+  const selected = shelf(1, false, keyOf(chat));
+  assert.equal(selected.ordered[0].count, 1);
+  assert.deepEqual(titles(selected), ["settled"]);
+});
+
+test("Needs input keeps the navigation parent and obeys each group's display level", () => {
+  const parent = thread("parent", { group });
+  const remote = thread("remote", {
+    environmentId: "two",
+    delegatedFrom: { environmentId: "one", threadId: "parent" },
+  });
+  const child = thread("child", {
+    environmentId: "two",
+    lineage: { relationshipToParent: "subagent", parentThreadId: "remote" },
+  });
+  const peer = thread("peer", { hasPendingApprovals: true });
+  const nav = [parent, peer];
+  const all = new Map([...nav, remote, child].map((t) => [keyOf(t), t]));
+  const attention = attentionIndex(all, [{ env: "two", bare: "child", approval: false }]);
+  const filtered = nav.filter((t) => attention.has(keyOf(t)));
+  function show(inputLevel, entries = filtered) {
+    const prefs = {
+      ...defaults(),
+      needsInput: true,
+      sections: { "custom:games": { inputLevel, keepPending: true } },
+    };
+    return organise(
+      entries.map(row), new Map(nav.map((t) => [keyOf(t), t])), prefs, groupsFor(prefs, nav),
+      attention, null, null, 0, [row(child), row(remote), row(remote)],
+    );
+  }
+  assert.deepEqual(titles(show("subthreads")), ["peer", "parent", "remote", "child"]);
+  assert.deepEqual(titles(show("top-level")), ["peer", "parent"]);
+  assert.deepEqual(titles(show("subthreads", [peer])), ["peer"]);
+});
+
+test("status order follows the desktop comparator across completion, edits and transitions", async () => {
+  const { applySectionSortMode } = await import("../../src/sidebar-sections.js");
+  const observe = createStatusObserver();
+  const statusChangedMap = new Map();
+  const prefs = { ...defaults(), mode: "status" };
+  const chats = [
+    thread("a", { latestRun: { status: "completed", completedAt: "2026-02-03" }, updatedAt: "2026-02-04" }),
+    thread("B", { latestRun: { status: "completed", completedAt: "2026-02-02" }, updatedAt: "2026-02-05" }),
+    thread("b", { statusChangedAt: "2026-02-05", updatedAt: "2026-02-09" }),
+    thread("c", { latestRun: { status: "failed" }, runtime: { status: "running" } }),
+    thread("d", { latestRun: { status: "running", updatedAt: "2026-02-08" } }),
+    thread("e", { latestTurn: { completedAt: "2026-02-07" }, updatedAt: "2026-02-10" }),
+  ];
+  function checkOrder() {
+    const desktop = applySectionSortMode(chats, "everything", { sortMode: "status", statusChangedMap });
+    const mobile = organise(chats.map(row), new Map(), prefs, new Map(), new Map(), null, null, 0, [], observe);
+    assert.deepEqual(titles(mobile), desktop.map((t) => t.title));
+  }
+  checkOrder();
+  chats[0].updatedAt = "2026-02-11";
+  checkOrder();
+  chats[0].latestRun.status = "running";
+  checkOrder();
+});
+
+test("a local assignment keeps server group metadata after the remote member disappears", () => {
+  const local = thread("local");
+  const remote = thread("server", { group });
+  const destination = groupsFor(defaults(), [remote]).get(group.id);
+  const prefs = JSON.parse(JSON.stringify(assignGroup(defaults(), keyOf(local), destination, false)));
+  assert.equal(build([local], prefs).owners.get(keyOf(local)).name, "Games");
+  const renamed = assignGroup(prefs, keyOf(local), { ...group, name: "New name" }, false);
+  assert.equal(renamed.groups.filter((g) => g.id === group.id).length, 1);
+  assert.equal(build([local], renamed).owners.get(keyOf(local)).name, "New name");
+  assert.equal(membership(assignGroup(renamed, keyOf(local), null, false), local), null);
+  assert.equal(Object.hasOwn(assignGroup(renamed, keyOf(local), group, true).assignments, keyOf(local)), false);
+});
+
+test("project assignment groups threads and cleans up on group deletion", () => {
+  const a = thread("alpha", { projectId: "repo-a" });
+  const b = thread("beta", { projectId: "repo-b" });
+  let prefs = assignProjectGroup(defaults(), ["one:repo-a"], group);
+  assert.equal(build([a, b], prefs).owners.get(keyOf(a)).key, "custom:games");
+  assert.equal(build([a, b], prefs).owners.get(keyOf(b)).key, "everything");
+  prefs = editGroup(prefs, group.id, null);
+  assert.deepEqual(prefs.projectAssignments, {});
+  assert.equal(build([a, b], prefs).owners.get(keyOf(a)).key, "everything");
+});
+
+test("hiding sections, projects, and threads removes them until unhidden", () => {
+  const a = thread("alpha", { projectId: "repo-a" });
+  const b = thread("beta", { projectId: "repo-b" });
+  const c = thread("gamma", { projectId: "repo-c" });
+  let prefs = hideItem(defaults(), "thread", keyOf(a));
+  prefs = hideItem(prefs, "project", "one:repo-b");
+  assert.equal(hiddenCount(prefs), 2);
+  assert.deepEqual(titles(build([a, b, c], prefs)), ["gamma"]);
+  prefs = hideItem(prefs, "section", "everything");
+  assert.equal(hiddenCount(prefs), 3);
+  assert.deepEqual(titles(build([a, b, c], prefs)), []);
+  prefs = unhideItem(prefs, "section", "everything");
+  assert.deepEqual(titles(build([a, b, c], prefs)), ["gamma"]);
+  prefs = clearHidden(prefs);
+  assert.equal(hiddenCount(prefs), 0);
+  assert.deepEqual(titles(build([a, b, c], prefs)), ["alpha", "beta", "gamma"]);
+});

@@ -14,7 +14,7 @@ export const titles = {
 };
 const segments = ["waiting", "input", "approval"] as const;
 
-function SymbolIcon({ tab }: { tab: (typeof segments)[number] }) {
+export function SymbolIcon({ tab }: { tab: (typeof segments)[number] }) {
   const dark = useControlTheme().colorScheme === "dark";
   const color =
     tab === "waiting"
