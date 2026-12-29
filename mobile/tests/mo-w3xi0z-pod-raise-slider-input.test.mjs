@@ -154,8 +154,8 @@ test("mo-w3xi0z: Android QuestionDetail wires PanResponder draggable slider and 
   const src = readFileSync(new URL("QuestionDetail.tsx", INFINITY_DIR), "utf8");
   assert.match(src, /PanResponder\.create/);
   assert.match(src, /onPanResponderTerminationRequest:\s*\(\)\s*=>\s*false/);
-  assert.match(src, /trackPageXRef\.current = pageX - locationX/);
-  assert.match(src, /pageXToRatio\(pageX, trackPageXRef\.current, width\)/);
+  assert.match(src, /trackPageX\s*=\s*pageX - locationX/);
+  assert.match(src, /pageXToRatio\(pageX,\s*s\.trackPageX,\s*width\)/);
   assert.match(src, /shouldClaimSliderMove\(gs\.dx, gs\.dy\)/);
   assert.match(src, /onPanResponderRelease/);
   assert.match(src, /const \[memoryDraft, setMemoryDraft\] = useState<string \| null>\(null\)/);

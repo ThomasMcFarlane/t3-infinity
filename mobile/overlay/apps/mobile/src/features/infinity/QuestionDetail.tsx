@@ -94,6 +94,87 @@ export function Choice({
   );
 }
 
+interface SliderGestureState {
+  trackWidth: number;
+  trackPageX: number;
+  stops: readonly number[];
+  min: number;
+  max: number;
+  disabled: boolean;
+  onChange: (nextValue: number) => void;
+  didDrag: boolean;
+}
+
+function createResourceSliderController() {
+  const s: SliderGestureState = {
+    trackWidth: 0,
+    trackPageX: 0,
+    stops: [],
+    min: 0,
+    max: 0,
+    disabled: false,
+    onChange: () => {},
+    didDrag: false,
+  };
+
+  const applyRatio = (ratio: number) => {
+    if (s.disabled || s.trackWidth <= 0) return;
+    const next = sliderRatioToValue(ratio, s.stops, s.min, s.max);
+    s.onChange(next);
+  };
+
+  const panResponder = PanResponder.create({
+    onStartShouldSetPanResponder: () => !s.disabled,
+    onMoveShouldSetPanResponder: (_, gs) =>
+      !s.disabled && shouldClaimSliderMove(gs.dx, gs.dy),
+    onPanResponderTerminationRequest: () => false,
+    onShouldBlockNativeResponder: () => true,
+    onPanResponderGrant: (evt) => {
+      s.didDrag = false;
+      const { pageX, locationX } = evt.nativeEvent;
+      if (Number.isFinite(pageX) && Number.isFinite(locationX)) {
+        s.trackPageX = pageX - locationX;
+      }
+    },
+    onPanResponderMove: (evt, gs) => {
+      if (!s.didDrag && !shouldClaimSliderMove(gs.dx, gs.dy)) return;
+      s.didDrag = true;
+      const { pageX } = evt.nativeEvent;
+      const width = s.trackWidth;
+      if (width <= 0 || !Number.isFinite(pageX)) return;
+      applyRatio(pageXToRatio(pageX, s.trackPageX, width));
+    },
+    onPanResponderRelease: (evt, gs) => {
+      const width = s.trackWidth;
+      if (width <= 0 || s.disabled) return;
+      if (!s.didDrag && Math.abs(gs.dx) <= 6 && Math.abs(gs.dy) <= 6) {
+        const { pageX } = evt.nativeEvent;
+        if (Number.isFinite(pageX)) {
+          applyRatio(pageXToRatio(pageX, s.trackPageX, width));
+        } else {
+          applyRatio(locationXToRatio(evt.nativeEvent.locationX, width));
+        }
+      }
+      s.didDrag = false;
+    },
+    onPanResponderTerminate: () => {
+      s.didDrag = false;
+    },
+  });
+
+  return {
+    panHandlers: panResponder.panHandlers,
+    update(next: Partial<SliderGestureState>) {
+      if (next.trackWidth !== undefined) s.trackWidth = next.trackWidth;
+      if (next.stops !== undefined) s.stops = next.stops;
+      if (next.min !== undefined) s.min = next.min;
+      if (next.max !== undefined) s.max = next.max;
+      if (next.disabled !== undefined) s.disabled = next.disabled;
+      if (next.onChange !== undefined) s.onChange = next.onChange;
+    },
+  };
+}
+
 function ResourceTrackSlider({
   value,
   stops,
@@ -116,81 +197,26 @@ function ResourceTrackSlider({
   onStep: (delta: number) => void;
 }) {
   const [trackWidth, setTrackWidth] = useState(0);
-  const trackWidthRef = useRef(0);
-  const trackPageXRef = useRef(0);
-  const stopsRef = useRef(stops);
-  const minRef = useRef(min);
-  const maxRef = useRef(max);
-  const disabledRef = useRef(Boolean(disabled));
-  const onChangeRef = useRef(onChange);
-  const didDragRef = useRef(false);
+  const [sliderController] = useState(createResourceSliderController);
 
   useEffect(() => {
-    trackWidthRef.current = trackWidth;
-  }, [trackWidth]);
-
-  useEffect(() => {
-    stopsRef.current = stops;
-    minRef.current = min;
-    maxRef.current = max;
-    disabledRef.current = Boolean(disabled);
-    onChangeRef.current = onChange;
-  }, [stops, min, max, disabled, onChange]);
-
-  const [panResponder] = useState(() => {
-    const applyRatio = (ratio: number) => {
-      if (disabledRef.current || trackWidthRef.current <= 0) return;
-      const next = sliderRatioToValue(ratio, stopsRef.current, minRef.current, maxRef.current);
-      onChangeRef.current(next);
-    };
-
-    return PanResponder.create({
-      onStartShouldSetPanResponder: () => !disabledRef.current,
-      onMoveShouldSetPanResponder: (_, gs) =>
-        !disabledRef.current && shouldClaimSliderMove(gs.dx, gs.dy),
-      onPanResponderTerminationRequest: () => false,
-      onShouldBlockNativeResponder: () => true,
-      onPanResponderGrant: (evt) => {
-        didDragRef.current = false;
-        const { pageX, locationX } = evt.nativeEvent;
-        if (Number.isFinite(pageX) && Number.isFinite(locationX)) {
-          trackPageXRef.current = pageX - locationX;
-        }
-      },
-      onPanResponderMove: (evt, gs) => {
-        if (!didDragRef.current && !shouldClaimSliderMove(gs.dx, gs.dy)) return;
-        didDragRef.current = true;
-        const { pageX } = evt.nativeEvent;
-        const width = trackWidthRef.current;
-        if (width <= 0 || !Number.isFinite(pageX)) return;
-        applyRatio(pageXToRatio(pageX, trackPageXRef.current, width));
-      },
-      onPanResponderRelease: (evt, gs) => {
-        const width = trackWidthRef.current;
-        if (width <= 0 || disabledRef.current) return;
-        if (!didDragRef.current && Math.abs(gs.dx) <= 6 && Math.abs(gs.dy) <= 6) {
-          const { pageX } = evt.nativeEvent;
-          if (Number.isFinite(pageX)) {
-            applyRatio(pageXToRatio(pageX, trackPageXRef.current, width));
-          } else {
-            applyRatio(locationXToRatio(evt.nativeEvent.locationX, width));
-          }
-        }
-        didDragRef.current = false;
-      },
-      onPanResponderTerminate: () => {
-        didDragRef.current = false;
-      },
+    sliderController.update({
+      trackWidth,
+      stops,
+      min,
+      max,
+      disabled: Boolean(disabled),
+      onChange,
     });
-  });
+  }, [sliderController, trackWidth, stops, min, max, disabled, onChange]);
 
   const handleLayout = useCallback((e: LayoutChangeEvent) => {
     const w = e.nativeEvent.layout.width;
     if (w > 0) {
-      trackWidthRef.current = w;
+      sliderController.update({ trackWidth: w });
       setTrackWidth(w);
     }
-  }, []);
+  }, [sliderController]);
 
   const ratio = valueToSliderRatio(value, stops);
   const pct = Math.max(0, Math.min(100, ratio * 100));
@@ -209,7 +235,7 @@ function ResourceTrackSlider({
         if (e.nativeEvent.actionName === "decrement") onStep(-1);
       }}
       onLayout={handleLayout}
-      {...panResponder.panHandlers}
+      {...sliderController.panHandlers}
       className={`h-8 min-w-0 flex-1 justify-center ${disabled ? "opacity-40" : ""}`}
     >
       <View
@@ -748,7 +774,10 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
               { snap: true },
             );
             if (!parsedMem.ok) {
-              throw new Error("Check the grant controls and expiry.");
+              setError("Check the grant controls and expiry.");
+              lock.current = false;
+              setBusy(false);
+              return;
             }
             resolvedMemoryBytes = parsedMem.value;
             if (parsedMem.snapped) {
@@ -771,7 +800,10 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
               { snap: true },
             );
             if (!parsedCpu.ok) {
-              throw new Error("Check the grant controls and expiry.");
+              setError("Check the grant controls and expiry.");
+              lock.current = false;
+              setBusy(false);
+              return;
             }
             resolvedCpuMillis = parsedCpu.value;
             if (parsedCpu.snapped) {
