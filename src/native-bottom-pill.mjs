@@ -7852,8 +7852,9 @@ export function NativeBottomPill({
       if (cancelled) return;
       const doc = globalThis.document;
       const input = inboxProjectSearchInputRef.current;
-      if (!input || doc?.activeElement === input) return;
-      if (doc?.activeElement && inboxProjectPopoverRef.current?.contains?.(doc.activeElement)) return;
+      if (!input) return;
+      const active = doc?.activeElement;
+      if (active && active !== doc.body && !inboxProjectBtnRef.current?.contains?.(active)) return;
       focusSearch();
     });
     return () => {

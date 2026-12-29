@@ -23721,6 +23721,51 @@ test("NativeBottomPill Projects filter popover auto-focuses search input on open
     tree = render();
     assert.equal(portaled.length, 0, "outside pointerdown must close popover");
     assert.equal(btnFocusCalls.length, 1, "outside pointerdown should not override clicked target focus");
+
+    // 5. Firing pending rAF must not steal focus from an outside element (e.g. a textarea).
+    const flushRafs = () => {
+      const entries = [...rafQueue.entries()];
+      rafQueue.clear();
+      for (const [, cb] of entries) cb();
+    };
+    const fakeTextareaEl = { nodeName: "TEXTAREA" };
+    walk(tree, (n) => n.props?.["data-t3-pill-project-filter-toggle"] === "true")[0]
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    assert.equal(searchFocusCalls.length, 3);
+    assert.equal(rafQueue.size, 1);
+    activeEl = fakeTextareaEl;
+    flushRafs();
+    assert.equal(searchFocusCalls.length, 3, "rAF must not steal focus from an outside element");
+    assert.equal(activeEl, fakeTextareaEl);
+
+    // 6. Firing pending rAF DOES refocus search input when focus is still on document.body or the toggle button.
+    activeEl = fakeBody;
+    for (const h of [...(docListeners.get("pointerdown") ?? [])]) h({ target: fakeBody });
+    tree = render();
+    walk(tree, (n) => n.props?.["data-t3-pill-project-filter-toggle"] === "true")[0]
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    assert.equal(searchFocusCalls.length, 4);
+    assert.equal(rafQueue.size, 1);
+    activeEl = fakeBody;
+    flushRafs();
+    assert.equal(searchFocusCalls.length, 5, "rAF must focus search input when focus is on document.body");
+    assert.deepEqual(searchFocusCalls[4], { preventScroll: true });
+    assert.equal(activeEl, fakeSearchEl);
+
+    for (const h of [...(docListeners.get("pointerdown") ?? [])]) h({ target: fakeBody });
+    tree = render();
+    walk(tree, (n) => n.props?.["data-t3-pill-project-filter-toggle"] === "true")[0]
+      .props.onClick({ preventDefault() {}, stopPropagation() {} });
+    tree = render();
+    assert.equal(searchFocusCalls.length, 6);
+    assert.equal(rafQueue.size, 1);
+    activeEl = fakeBtnEl;
+    flushRafs();
+    assert.equal(searchFocusCalls.length, 7, "rAF must focus search input when focus is still on Projects toggle button");
+    assert.deepEqual(searchFocusCalls[6], { preventScroll: true });
+    assert.equal(activeEl, fakeSearchEl);
   } finally {
     for (const cleanup of cleanups.values()) {
       if (typeof cleanup === "function") cleanup();
