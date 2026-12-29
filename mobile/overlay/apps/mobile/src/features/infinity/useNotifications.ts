@@ -336,7 +336,7 @@ export function setNotificationLocale(locale: string | null | undefined): void {
       baseUrl: MOMENTO_ORIGIN,
       preferences: readNotificationPreferences(),
       locale: next,
-      hydrated: engine.isSourceHydrated("momento"),
+      ...(engine.isSourceHydrated("momento") ? { hydrated: true } : {}),
     });
   }
 }

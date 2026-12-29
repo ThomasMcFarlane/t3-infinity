@@ -269,12 +269,15 @@ object T3BgNotificationHelper {
     environmentId: String?,
     threadId: String?,
   ): Intent? {
-    val intent = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return null
-    intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
     val cleanDeepLink = deepLink?.trim()
-    if (cleanDeepLink != null && SAFE_DEEP_LINK_REGEX.matches(cleanDeepLink)) {
-      intent.data = Uri.parse("$APP_SCHEME:/$cleanDeepLink")
+    val intent = if (cleanDeepLink != null && SAFE_DEEP_LINK_REGEX.matches(cleanDeepLink)) {
+      Intent(Intent.ACTION_VIEW, Uri.parse("$APP_SCHEME:/$cleanDeepLink")).apply {
+        setPackage(context.packageName)
+      }
+    } else {
+      context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return null
     }
+    intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
     intent.putExtra("canonicalId", canonicalId)
     intent.putExtra("category", category)
     if (!questionId.isNullOrBlank()) intent.putExtra("questionId", questionId)

@@ -264,6 +264,7 @@ class T3BgSyncService : Service() {
 
   private fun runSyncLoop() {
     var failures = 0
+    var sseBackoffUntilMs = 0L
     try {
       while (!stopped.get() && !Thread.currentThread().isInterrupted) {
         val config = T3BgConfigStore.readConfig(this)
@@ -301,6 +302,11 @@ class T3BgSyncService : Service() {
             }
           }
 
+          if (System.currentTimeMillis() < sseBackoffUntilMs) {
+            Thread.sleep(POLL_INTERVAL_MS)
+            continue
+          }
+
           when (streamEvents(baseUrl)) {
             StreamResult.AUTH_PAUSED -> {
               stopSelfCleanly()
@@ -309,6 +315,12 @@ class T3BgSyncService : Service() {
             StreamResult.CLEAN_EOF -> {
               failures = 0
               sleepBackoff(0)
+            }
+            StreamResult.INVALID_REQUEST -> {
+              // HTTP 400 is non-transient: pause SSE stream requests and keep fallback polling.
+              sseBackoffUntilMs = System.currentTimeMillis() + SSE_INVALID_REQUEST_BACKOFF_MS
+              failures = 0
+              Thread.sleep(POLL_INTERVAL_MS)
             }
             StreamResult.RETRY -> {
               if (stopped.get()) return
@@ -337,6 +349,7 @@ class T3BgSyncService : Service() {
     STOPPED,
     AUTH_PAUSED,
     CLEAN_EOF,
+    INVALID_REQUEST,
     RETRY,
   }
 
@@ -473,6 +486,9 @@ class T3BgSyncService : Service() {
         }
         return StreamResult.RETRY
       }
+      if (code == 400) {
+        return StreamResult.INVALID_REQUEST
+      }
       if (code !in 200..299) {
         return StreamResult.RETRY
       }
@@ -548,6 +564,7 @@ class T3BgSyncService : Service() {
     private const val MAX_BACKOFF_MS = 60_000L
     private const val JITTER_MS = 1_000L
     private const val FALLBACK_INITIAL_DELAY_SECONDS = 60L
+    private const val SSE_INVALID_REQUEST_BACKOFF_MS = 900_000L
     private const val AUTH_RETRY_DELAY_SECONDS = 900L
     private const val STOP_AWAIT_TIMEOUT_MS = 2_000L
 

@@ -27,7 +27,7 @@ object T3BgMomentoClient {
   const val READ_TIMEOUT_MS = 15_000
   const val MAX_POLL_PAGES = 5
   const val SSE_EVENT_TYPES_QUERY =
-    "question.opened,question.created,question.refreshed,question.answered,question.cancelled,question.dismissed,question.expired,approval.created,approval.resolved"
+    "question.opened,question.refreshed,question.answered,question.cancelled,question.dismissed,question.expired"
 
   enum class PollResult {
     OK,
@@ -36,7 +36,7 @@ object T3BgMomentoClient {
     STOPPED,
   }
 
-  private val T3_THREAD_HREF_REGEX = Regex("^t3-thread://([^/]+)/([^/?#]+).*$")
+  private val T3_THREAD_HREF_REGEX = Regex("^t3-thread://v2/([^/?#]+)/([^/?#]+)$")
 
   private val IGNORED_SSE_EVENTS = setOf(
     "lease.heartbeat",
@@ -540,7 +540,7 @@ object T3BgMomentoClient {
     return when (value) {
       is Boolean -> value
       is JSONObject -> true
-      is String -> value.trim().equals("true", ignoreCase = true)
+      is String -> value.trim().let { it.isNotEmpty() && !it.equals("false", ignoreCase = true) }
       else -> false
     }
   }

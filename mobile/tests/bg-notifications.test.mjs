@@ -422,22 +422,24 @@ test("mo-kzsau5 R2: FGS startPending/pendingStop lifecycle (R2-B1), persisted in
   assert.match(service, /MAX_SSE_POLL_RETRIES/);
   assert.match(service, /cancelPendingRetryPoll\(\)/);
 
-  // R2-B3: SSE server-side types query param and Momento JSON `kind` field filtering.
-  assert.match(client, /const val SSE_EVENT_TYPES_QUERY =/);
-  for (const kind of [
+  // R2-B3 / R3-B1: SSE server-side types query param uses only valid Momento EventKind values.
+  const sseQueryMatch = client.match(/const val SSE_EVENT_TYPES_QUERY\s*=\s*"([^"]+)"/);
+  assert.ok(sseQueryMatch, "SSE_EVENT_TYPES_QUERY must be defined as a constant string");
+  const sseQueryTypes = sseQueryMatch[1].split(",");
+  assert.deepEqual(sseQueryTypes, [
     "question.opened",
-    "question.created",
     "question.refreshed",
     "question.answered",
     "question.cancelled",
     "question.dismissed",
     "question.expired",
-    "approval.created",
-    "approval.resolved",
-  ]) {
-    assert.ok(client.includes(kind), `SSE_EVENT_TYPES_QUERY must include ${kind}`);
+  ]);
+  for (const invalidKind of ["question.created", "approval.created", "approval.resolved"]) {
+    assert.ok(!sseQueryTypes.includes(invalidKind), `SSE_EVENT_TYPES_QUERY must NOT include invalid ${invalidKind}`);
   }
   assert.match(service, /\/api\/v1\/events\/stream\?types=\$\{T3BgMomentoClient\.SSE_EVENT_TYPES_QUERY\}/);
+  assert.match(service, /if \(code == 400\)[\s\S]*return StreamResult\.INVALID_REQUEST/);
+  assert.match(service, /SSE_INVALID_REQUEST_BACKOFF_MS/);
   assert.match(client, /json\.optString\("kind", ""\)/);
 
   // Simulate Momento SSE frame parsing matching T3BgMomentoClient.shouldIgnoreSseEvent semantics.
@@ -471,14 +473,36 @@ test("mo-kzsau5 R2: FGS startPending/pendingStop lifecycle (R2-B1), persisted in
     false,
   );
 
-  // Strict truthy check in isTruthyFlagOrPayload and re-armed localised auth alert.
+  // Parity with JS isTruthyFlagOrPayload and re-armed localised auth alert.
   const truthyBody = client.slice(
     client.indexOf("private fun isTruthyFlagOrPayload("),
     client.indexOf("private fun hasApprovalPromptSignal("),
   );
-  assert.match(truthyBody, /is String -> value\.trim\(\)\.equals\("true", ignoreCase = true\)/);
+  assert.match(
+    truthyBody,
+    /is String -> value\.trim\(\)\.let \{ it\.isNotEmpty\(\) && !it\.equals\("false", ignoreCase = true\) \}/,
+  );
   assert.doesNotMatch(truthyBody, /is JSONArray ->/);
   assert.doesNotMatch(truthyBody, /is Number ->/);
   assert.match(client, /Momento ไม่สามารถยืนยันสิทธิ์การแจ้งเตือนพื้นหลังได้/);
   assert.match(store, /removeSeenIdsWithPrefixLocked\(sp, editor, AUTH_ALERT_ID_PREFIX\)/);
+
+  // R3 should-fix #1: ACTION_VIEW deep-link tap intent and v2 t3-thread:// regex.
+  const helper = readFileSync(join(SRC_DIR, "T3BgNotificationHelper.kt"), "utf8");
+  assert.match(helper, /Intent\(Intent\.ACTION_VIEW, Uri\.parse\("\$APP_SCHEME:\/\$cleanDeepLink"\)\)/);
+  assert.match(helper, /setPackage\(context\.packageName\)/);
+  assert.ok(
+    client.includes('Regex("^t3-thread://v2/([^/?#]+)/([^/?#]+)$")'),
+    "T3_THREAD_HREF_REGEX must parse t3-thread://v2/<env>/<thread>",
+  );
+});
+
+test("mo-kzsau5 R3: setNotificationLocale never resets hydrated to false", () => {
+  const hook = readFileSync(join(INFINITY_DIR, "useNotifications.ts"), "utf8");
+  const setterBody = hook.slice(
+    hook.indexOf("export function setNotificationLocale("),
+    hook.indexOf("function dispatchAll("),
+  );
+  assert.doesNotMatch(setterBody, /hydrated:\s*engine\.isSourceHydrated/);
+  assert.match(setterBody, /\.\.\.\(engine\.isSourceHydrated\("momento"\) \? \{ hydrated: true \} : \{\}\)/);
 });
