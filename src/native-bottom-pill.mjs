@@ -44,7 +44,6 @@ import {
   filterIssuesByScope,
   filterQuestionsByScope,
   formatElapsedDurationMs,
-  formatProjectShortName,
   hasMarkdownReviewDraftContent,
   hydrateDraftsFromQuestion,
   isApprovalQuestion,
@@ -5875,9 +5874,12 @@ export function enrichHostApprovalsForPill(approvals, context = {}, allowedIconO
   const activeProjectName = normalizeProjectValue(context?.projectName);
   const activeProjectIconUrl = sanitizeProjectIconUrl(context?.projectIconUrl, allowedIconOrigins);
 
-  const lookupMapIcon = (key) => {
+  const lookupMapIcon = (key, ownerContextKey = null) => {
     if (!key || !projectIcons) return null;
-    return resolveContextProjectIconUrl(key, { projectIcons }, null, allowedIconOrigins);
+    const ctx = ownerContextKey
+      ? { projectKey: ownerContextKey, projectIcons }
+      : { projectIcons };
+    return resolveContextProjectIconUrl(key, ctx, null, allowedIconOrigins);
   };
 
   const cleanTitle = (value) => {
@@ -5919,14 +5921,14 @@ export function enrichHostApprovalsForPill(approvals, context = {}, allowedIconO
       ?? (isSameChat ? activeProjectName : null);
 
     const activeKeyMatches = !resolvedProjectKey
-      || !activeProjectKey
-      || resolvedProjectKey.toLowerCase() === activeProjectKey.toLowerCase();
+      || (Boolean(activeProjectKey) && resolvedProjectKey.toLowerCase() === activeProjectKey.toLowerCase())
+      || (!activeProjectKey && !resolvedProjectKey.includes("/")
+        && (!activeProjectName || resolvedProjectKey.toLowerCase() === activeProjectName.toLowerCase()));
     const resolvedProjectIconUrl =
       sanitizeProjectIconUrl(item.projectIconUrl, allowedIconOrigins)
       ?? sanitizeProjectIconUrl(threadProj?.projectIconUrl, allowedIconOrigins)
-      ?? (resolvedProjectKey
-        ? lookupMapIcon(resolvedProjectKey)
-        : lookupMapIcon(resolvedProjectName))
+      ?? (resolvedProjectKey ? lookupMapIcon(resolvedProjectKey) : null)
+      ?? (resolvedProjectName ? lookupMapIcon(resolvedProjectName, resolvedProjectKey) : null)
       ?? (isSameChat && activeKeyMatches ? activeProjectIconUrl : null);
 
     return {

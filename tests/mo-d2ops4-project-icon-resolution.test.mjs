@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildProjectIconsMetadata } from "../src/composer-widget-slot.mjs";
+import {
+  buildProjectIconsMetadata,
+  enrichHostApprovalsWithContext,
+} from "../src/composer-widget-slot.mjs";
 import { resolveContextProjectIconUrl } from "../src/momento-api-client.mjs";
 import { enrichHostApprovalsForPill } from "../src/native-bottom-pill.mjs";
 import { buildProjectLookup, resolveProjectIconUrl } from "../src/t3-transcript-rail.mjs";
@@ -244,4 +247,222 @@ test("mo-d2ops4: transcript rail buildProjectLookup refuses ambiguous bare title
     }),
     THOMAS_CLUSTER_ICON,
   );
+});
+
+test("mo-d2ops4 R1 #1: buildProjectIconsMetadata counts activeProjectKey as basename owner", () => {
+  const projects = [
+    {
+      id: "proj-dynacom-cluster",
+      title: ".cluster",
+      environmentId: "hq0",
+      workspaceRoot: "/repos/DynacomSolutions/.cluster",
+      repositoryIdentity: { nameWithOwner: "DynacomSolutions/.cluster" },
+      iconUrl: DYNACOM_CLUSTER_ICON,
+    },
+  ];
+
+  const meta = buildProjectIconsMetadata(projects, {
+    activeProjectKey: "ThomasMcFarlane/.cluster",
+    activeProjectName: ".cluster",
+  });
+
+  assert.equal(meta.projectIcons["DynacomSolutions/.cluster"], DYNACOM_CLUSTER_ICON);
+  assert.equal(Object.prototype.hasOwnProperty.call(meta.projectIcons, ".cluster"), false);
+  // Active ThomasMcFarlane/.cluster must NOT inherit DynacomSolutions/.cluster icon via name fallback.
+  assert.equal(meta.projectIconUrl, null);
+});
+
+test("mo-d2ops4 R1 #2: enrichHostApprovalsWithContext blocks cross-org icon leaks in embed helper", () => {
+  const context = {
+    chatKey: "hq0:thread-1",
+    threadId: "thread-1",
+    projectKey: "DynacomSolutions/.cluster",
+    projectName: ".cluster",
+    projectIconUrl: DYNACOM_CLUSTER_ICON,
+    projectIcons: {
+      "DynacomSolutions/.cluster": DYNACOM_CLUSTER_ICON,
+      "ThomasMcFarlane/.cluster": THOMAS_CLUSTER_ICON,
+      ".cluster": DYNACOM_CLUSTER_ICON,
+    },
+  };
+
+  const enriched = enrichHostApprovalsWithContext([
+    {
+      requestId: "req-dynacom",
+      chatKey: "hq0:thread-2",
+      projectKey: "DynacomSolutions/.cluster",
+      projectName: ".cluster",
+    },
+    {
+      requestId: "req-thomas-same-chat",
+      chatKey: "hq0:thread-1",
+      projectKey: "ThomasMcFarlane/.cluster",
+      projectName: ".cluster",
+    },
+    {
+      requestId: "req-other-same-chat",
+      chatKey: "hq0:thread-1",
+      projectKey: "OtherOrg/.cluster",
+      projectName: ".cluster",
+    },
+    {
+      requestId: "req-ambiguous-bare",
+      chatKey: "hq0:thread-4",
+      projectName: ".cluster",
+    },
+  ], context);
+
+  assert.equal(enriched[0].projectIconUrl, DYNACOM_CLUSTER_ICON);
+  assert.equal(enriched[1].projectIconUrl, THOMAS_CLUSTER_ICON);
+  assert.equal(enriched[2].projectIconUrl, undefined);
+  assert.equal(enriched[3].projectIconUrl, undefined);
+
+  // When activeProjectKey is missing, an item with its own explicit owner/repo key
+  // must NOT silently inherit activeProjectIconUrl.
+  const enrichedNoActiveKey = enrichHostApprovalsWithContext([
+    {
+      requestId: "req-explicit-no-active-key",
+      chatKey: "hq0:thread-1",
+      projectKey: "ThomasMcFarlane/.cluster",
+      projectName: ".cluster",
+    },
+  ], {
+    chatKey: "hq0:thread-1",
+    threadId: "thread-1",
+    projectName: ".cluster",
+    projectIconUrl: DYNACOM_CLUSTER_ICON,
+    projectIcons: {},
+  });
+  assert.equal(enrichedNoActiveKey[0].projectIconUrl, undefined);
+});
+
+test("mo-d2ops4 R1 #3: transcript rail buildProjectLookup treats shared-slug folder aliases as one repo", () => {
+  const T3_ICON = "data:image/png;base64,VDNJTkZJTklUWQ==";
+  const projects = [
+    {
+      id: "proj-hq0",
+      environmentId: "hq0",
+      title: "t3-infinity",
+      workspaceRoot: "/repositories/ThomasMcFarlane/t3-custom-frontend",
+      repositoryIdentity: { nameWithOwner: "ThomasMcFarlane/t3-infinity" },
+      iconUrl: T3_ICON,
+    },
+    {
+      id: "proj-hq1",
+      environmentId: "hq1",
+      title: "t3-infinity",
+      workspaceRoot: "/repositories/ThomasMcFarlane/t3-custom-frontend",
+      repositoryIdentity: null,
+      iconUrl: T3_ICON,
+    },
+  ];
+  const lookup = buildProjectLookup(projects);
+
+  assert.equal(
+    resolveProjectIconUrl({
+      source: { label: "t3-infinity" },
+      projectLookup: lookup,
+    }),
+    T3_ICON,
+  );
+});
+
+test("mo-d2ops4 R1 #4: buildProjectIconsMetadata deduplicates displayNameOwners across shared-slug aliases", () => {
+  const T3_ICON = "data:image/png;base64,VDNJTkZJTklUWQ==";
+  const projects = [
+    {
+      id: "proj-hq0",
+      title: "t3-infinity",
+      environmentId: "hq0",
+      workspaceRoot: "/repositories/ThomasMcFarlane/t3-custom-frontend",
+      repositoryIdentity: { nameWithOwner: "ThomasMcFarlane/t3-infinity" },
+      iconUrl: T3_ICON,
+    },
+    {
+      id: "proj-hq1",
+      title: "t3-infinity",
+      environmentId: "hq1",
+      workspaceRoot: "/repositories/ThomasMcFarlane/t3-custom-frontend",
+      repositoryIdentity: null,
+      iconUrl: T3_ICON,
+    },
+  ];
+
+  const meta = buildProjectIconsMetadata(projects);
+  assert.equal(meta.projectIcons["ThomasMcFarlane/t3-infinity"], T3_ICON);
+  assert.equal(meta.projectIcons["t3-infinity"], T3_ICON);
+});
+
+test("mo-d2ops4 R1 #5: resolveContextProjectIconUrl resolves unambiguous bare name when only projectIconUrl is set", () => {
+  const context = {
+    projectKey: "DynacomSolutions/Momento",
+    projectName: "Momento",
+    projectIconUrl: MOMENTO_ICON,
+  };
+
+  assert.equal(
+    resolveContextProjectIconUrl("Momento", context),
+    MOMENTO_ICON,
+  );
+  // Conflicting org key still must not steal context projectIconUrl.
+  assert.equal(
+    resolveContextProjectIconUrl("ThomasMcFarlane/Momento", context),
+    null,
+  );
+  // Ambiguous bare name with conflicting canonical in icon map still returns null.
+  assert.equal(
+    resolveContextProjectIconUrl("Momento", {
+      ...context,
+      projectIcons: {
+        "DynacomSolutions/Momento": MOMENTO_ICON,
+        "ThomasMcFarlane/Momento": THOMAS_CLUSTER_ICON,
+      },
+    }),
+    null,
+  );
+});
+
+test("mo-d2ops4 R1 #6 & #8: enrichHostApprovalsForPill falls back from unmatched alias to unambiguous name and guards missing activeProjectKey", () => {
+  const T3_ICON = "data:image/png;base64,VDNJTkZJTklUWQ==";
+  const context = {
+    chatKey: "hq0:thread-1",
+    threadId: "thread-1",
+    projectKey: null,
+    projectName: ".cluster",
+    projectIconUrl: DYNACOM_CLUSTER_ICON,
+    projectIcons: {
+      "ThomasMcFarlane/t3-infinity": T3_ICON,
+      "t3-infinity": T3_ICON,
+      "DynacomSolutions/.cluster": DYNACOM_CLUSTER_ICON,
+      ".cluster": DYNACOM_CLUSTER_ICON,
+    },
+  };
+
+  const enriched = enrichHostApprovalsForPill([
+    {
+      // #6: unmatched alias key falls back to unambiguous projectName "t3-infinity".
+      requestId: "req-alias",
+      chatKey: "hq0:thread-2",
+      projectKey: "ThomasMcFarlane/t3-custom-frontend",
+      projectName: "t3-infinity",
+    },
+    {
+      // #6 safety: unmatched conflicting org key must NOT fall back to bare ".cluster".
+      requestId: "req-conflict-alias",
+      chatKey: "hq0:thread-3",
+      projectKey: "OtherOrg/.cluster",
+      projectName: ".cluster",
+    },
+    {
+      // #8: missing activeProjectKey must NOT let an item with explicit owner/repo inherit activeProjectIconUrl.
+      requestId: "req-explicit-no-active",
+      chatKey: "hq0:thread-1",
+      projectKey: "OtherOrg/unlisted-repo",
+      projectName: "unlisted-repo",
+    },
+  ], context);
+
+  assert.equal(enriched[0].projectIconUrl, T3_ICON);
+  assert.equal(enriched[1].projectIconUrl, null);
+  assert.equal(enriched[2].projectIconUrl, null);
 });

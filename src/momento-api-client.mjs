@@ -1904,10 +1904,15 @@ export function resolveContextProjectIconUrl(
       && !ctxNameLower.includes("/")
       && (canonicalsByBasename.get(ctxNameLower)?.size ?? 0) > 1,
     );
+    const reqAmbiguous = Boolean(
+      trimmedLower
+      && !trimmedLower.includes("/")
+      && (canonicalsByBasename.get(trimmedLower)?.size ?? 0) > 1,
+    );
     if (
       !trimmedLower
       || (ctxKeyLower && trimmedLower === ctxKeyLower)
-      || (ctxNameLower && !ctxNameAmbiguous && trimmedLower === ctxNameLower && (!ctxKeyLower || !ctxKeyLower.includes("/")))
+      || (ctxNameLower && !ctxNameAmbiguous && !reqAmbiguous && trimmedLower === ctxNameLower)
     ) {
       return single;
     }

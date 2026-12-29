@@ -40,6 +40,7 @@ import {
   extractMomentoOriginFromWidget,
   isMomentoBottomPillWidget,
   publishHostQuestionSync,
+  resolveContextProjectIconUrl,
 } from "./momento-api-client.mjs";
 import {
   NativeBottomPill,
@@ -493,6 +494,34 @@ export function buildProjectIconsMetadata(
   const resolvedEntries = [];
   const repoCanonicalByBasename = new Map();
   const displayNameOwners = new Map();
+  const slugParent = new Map();
+
+  const findSlugRoot = (slug) => {
+    if (!slugParent.has(slug)) slugParent.set(slug, slug);
+    let root = slug;
+    while (slugParent.get(root) !== root) root = slugParent.get(root);
+    let cur = slug;
+    while (cur !== root) {
+      const next = slugParent.get(cur);
+      slugParent.set(cur, root);
+      cur = next;
+    }
+    return root;
+  };
+  const unionSlugs = (a, b) => {
+    const ra = findSlugRoot(a);
+    const rb = findSlugRoot(b);
+    if (ra !== rb) slugParent.set(rb, ra);
+  };
+  const countDistinctOwners = (ownerSet) => {
+    if (!ownerSet || ownerSet.size <= 1) return ownerSet?.size ?? 0;
+    const roots = new Set();
+    for (const owner of ownerSet) {
+      roots.add(findSlugRoot(owner));
+      if (roots.size > 1) return roots.size;
+    }
+    return roots.size;
+  };
 
   const addUniqueLower = (map, key, value) => {
     if (!key || !value) return;
@@ -505,9 +534,23 @@ export function buildProjectIconsMetadata(
     set.add(value.toLowerCase());
   };
 
+  const trimmedActiveKey = typeof activeProjectKey === "string" && activeProjectKey.trim()
+    ? activeProjectKey.trim()
+    : null;
+  if (trimmedActiveKey) {
+    const slashIdx = trimmedActiveKey.lastIndexOf("/");
+    if (slashIdx > 0 && slashIdx < trimmedActiveKey.length - 1) {
+      addUniqueLower(repoCanonicalByBasename, trimmedActiveKey.slice(slashIdx + 1), trimmedActiveKey);
+    }
+  }
+
   for (const project of list) {
     if (!project || typeof project !== "object") continue;
     const slugs = repoSlugsForProjectEntry(project);
+    const lowerSlugs = slugs.map((slug) => slug.toLowerCase());
+    for (let i = 1; i < lowerSlugs.length; i += 1) {
+      unionSlugs(lowerSlugs[0], lowerSlugs[i]);
+    }
     const projectName = typeof project.title === "string" && project.title.trim() ? project.title.trim() : null;
     const projectKey = slugs[0] ?? projectName ?? null;
     if (slugs[0]) {
@@ -535,8 +578,8 @@ export function buildProjectIconsMetadata(
     const trimmed = name.trim();
     if (!trimmed || trimmed.includes("/")) return false;
     const lower = trimmed.toLowerCase();
-    return (repoCanonicalByBasename.get(lower)?.size ?? 0) > 1
-      || (displayNameOwners.get(lower)?.size ?? 0) > 1;
+    return countDistinctOwners(repoCanonicalByBasename.get(lower)) > 1
+      || countDistinctOwners(displayNameOwners.get(lower)) > 1;
   };
 
   // Pass 1: primary canonical owner/repo slug always wins (avoid duplicating
@@ -802,6 +845,17 @@ export function enrichHostApprovalsWithContext(approvals, context = {}) {
     : null;
   const activeProjectIconUrl = resolveEmbedSafeIconUrl(context?.projectIconUrl, hostOrigin);
 
+  const lookupMapIcon = (key, ownerContextKey = null) => {
+    if (!key || !projectIcons) return null;
+    const ctx = ownerContextKey
+      ? { projectKey: ownerContextKey, projectIcons }
+      : { projectIcons };
+    return resolveEmbedSafeIconUrl(
+      resolveContextProjectIconUrl(key, ctx, null, hostOrigin),
+      hostOrigin,
+    );
+  };
+
   return approvals.map((item) => {
     if (!item || typeof item !== "object") return item;
     const itemChatKey = typeof item.chatKey === "string" ? item.chatKey : null;
@@ -827,12 +881,16 @@ export function enrichHostApprovalsWithContext(approvals, context = {}) {
       (typeof item.projectName === "string" && item.projectName.trim() ? item.projectName.trim() : null)
       ?? threadProj?.projectName
       ?? (isSameChat ? activeProjectName : null);
+    const activeKeyMatches = !resolvedProjectKey
+      || (Boolean(activeProjectKey) && resolvedProjectKey.toLowerCase() === activeProjectKey.toLowerCase())
+      || (!activeProjectKey && !resolvedProjectKey.includes("/")
+        && (!activeProjectName || resolvedProjectKey.toLowerCase() === activeProjectName.toLowerCase()));
     const resolvedProjectIconUrl =
       resolveEmbedSafeIconUrl(item.projectIconUrl, hostOrigin)
       ?? resolveEmbedSafeIconUrl(threadProj?.projectIconUrl, hostOrigin)
-      ?? (resolvedProjectKey && projectIcons ? resolveEmbedSafeIconUrl(projectIcons[resolvedProjectKey], hostOrigin) : null)
-      ?? (resolvedProjectName && projectIcons ? resolveEmbedSafeIconUrl(projectIcons[resolvedProjectName], hostOrigin) : null)
-      ?? (isSameChat ? activeProjectIconUrl : null);
+      ?? (resolvedProjectKey ? lookupMapIcon(resolvedProjectKey) : null)
+      ?? (resolvedProjectName ? lookupMapIcon(resolvedProjectName, resolvedProjectKey) : null)
+      ?? (isSameChat && activeKeyMatches ? activeProjectIconUrl : null);
 
     if (
       resolvedTitle === (item.threadTitle ?? null)
