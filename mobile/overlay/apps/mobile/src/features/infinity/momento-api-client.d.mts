@@ -74,6 +74,28 @@ export interface Feed {
   treeThreadKeys: string[];
   activeTreeIssueIds?: string[];
 }
+export interface WatchedIssue {
+  id: string;
+  ref: string;
+  project: string | null;
+  title: string;
+  kind: string;
+  status: string;
+  priority: string | null;
+  parent_ref: string | null;
+  updated_at: string | null;
+  finished_at: string | null;
+  watched_at: string | null;
+  note: string | null;
+  open_question_count: number;
+  url: string | null;
+}
+export const WATCHED_ISSUES_DEFAULT_LIMIT: number;
+export const MAX_WATCHED_ISSUES_CACHE_ENTRIES: number;
+export function isWatchedIssueRefreshEvent(evt: unknown, eventName?: string | null): boolean;
+export function isWatchedIssueCompleted(item: WatchedIssue | { status?: string } | null | undefined): boolean;
+export function partitionWatchedIssues(items: WatchedIssue[]): { active: WatchedIssue[]; completed: WatchedIssue[] };
+export function sanitizeWatchedIssueUrl(rawUrl: string | null | undefined, allowedOrigin?: string | null): string | null;
 export interface Context {
   scope: "inbox" | "project" | "thread";
   environmentId?: string;
@@ -102,7 +124,23 @@ export function createMomentoApiClient(options: { origin: string; fetchImpl: unk
   ): Promise<Question[] & { __fetchMeta?: { complete: boolean; truncated: boolean; failedCount: number } }>;
   getQuestion(id: string, signal: AbortSignal): Promise<Question | { question: Question }>;
   loadPinnedFeedData(context: Context, signal: AbortSignal): Promise<Feed>;
+  fetchWatchedIssues(
+    options: { threadKey: string; includeCompleted?: boolean; limit?: number },
+    signal?: AbortSignal,
+  ): Promise<WatchedIssue[]>;
+  watchIssue(
+    options: { issueId: string; threadKey: string; threadLink?: string | null; note?: string | null },
+    signal?: AbortSignal,
+  ): Promise<unknown>;
+  unwatchIssue(
+    options: { issueId: string; threadKey: string },
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; status: number }>;
+  getCachedWatchedIssues(threadKey: string): WatchedIssue[] | null;
   startLiveUpdates(options: {
+    eventTypes?: string[] | string | null;
+    intervalMs?: number;
+    onEvent?(event: unknown, id?: string | null, eventName?: string | null): boolean | void;
     onRefresh(source?: "poll"): void;
     onOpen(): void;
     onError(error: { status?: number }): void;
