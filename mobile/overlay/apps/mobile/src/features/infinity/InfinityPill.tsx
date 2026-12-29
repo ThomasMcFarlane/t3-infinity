@@ -149,6 +149,7 @@ export function InfinityPill(props: Props) {
   const { height, width } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const { colors, colorScheme } = useControlTheme();
+  const formattingLocale = useFormattingLocale();
   const dark = colorScheme === "dark";
   const threadKey = props.threadId ? `${props.environmentId ?? ""}:${props.threadId}` : null;
   useEffect(() => {
@@ -419,7 +420,6 @@ export function InfinityPill(props: Props) {
     hasActiveProjectFilter ? unfilteredCounts : counts,
     current?.tab,
   );
-  const formattingLocale = useFormattingLocale();
   const pillCopy = getPillCopy(formattingLocale);
   const tabTitle = (tab: Tab) =>
     tab === "own"
