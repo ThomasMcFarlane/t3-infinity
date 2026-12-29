@@ -408,8 +408,8 @@ test("B1: opening a list with 260px below the pill populates --t3-pill-available
   // before the early hidden return, and observes container resizes with ResizeObserver.
   const root = path.resolve(import.meta.dirname, "..");
   const pillSrc = readFileSync(path.join(root, "src/native-bottom-pill.mjs"), "utf8");
-  assert.match(pillSrc, /useLayoutEffectHook\(\(\) => \{\s*if \(!isPopupListViewForHook\) return undefined;/);
-  assert.match(pillSrc, /\}, \[isPopupListViewForHook, effectiveTab\]\);/);
+  assert.match(pillSrc, /useLayoutEffectHook\(\(\) => \{\s*if \(!isPopupSheetViewForHook\) return undefined;/);
+  assert.match(pillSrc, /\}, \[isPopupSheetViewForHook, effectiveTab, expandedInputId, expandedApprovalKey\]\);/);
   assert.match(pillSrc, /new ResizeObserver\(updateAvailableHeight\)/);
 });
 

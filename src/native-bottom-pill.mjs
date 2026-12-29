@@ -128,6 +128,7 @@ import {
   writePersistedInboxProjectFilter,
 } from "./inbox-project-filter.mjs";
 import {
+  buildAvailableHeightCssVars,
   buildPopupHeightCssVars,
   collectPopupResizeTargets,
   measureAvailablePopupPanelHeightPx,
@@ -13855,16 +13856,17 @@ export function NativeBottomPill({
     event?.stopPropagation?.();
   }, []);
 
-  const isPopupListViewForHook = Boolean(
+  const isPopupSheetViewForHook = Boolean(
     isVisible
     && effectiveExpanded
     && (
-      ((effectiveTab === "input" || effectiveTab === "ready_for_test") && !expandedInputId)
-      || (effectiveTab === "approval" && !expandedApprovalKey)
+      effectiveTab === "input"
+      || effectiveTab === "ready_for_test"
+      || effectiveTab === "approval"
     ),
   );
   useLayoutEffectHook(() => {
-    if (!isPopupListViewForHook) return undefined;
+    if (!isPopupSheetViewForHook) return undefined;
     const updateAvailableHeight = () => {
       if (!isPopupListViewRef.current) return;
       const shellEl = shellRef.current;
@@ -13896,7 +13898,7 @@ export function NativeBottomPill({
         window.removeEventListener?.("resize", updateAvailableHeight);
       }
     };
-  }, [isPopupListViewForHook, effectiveTab]);
+  }, [isPopupSheetViewForHook, effectiveTab, expandedInputId, expandedApprovalKey]);
 
   if (!isVisible) {
     return null;
@@ -13949,10 +13951,15 @@ export function NativeBottomPill({
     ((renderTab === "input" || renderTab === "ready_for_test") && !selectedInputQuestion)
     || (renderTab === "approval" && !selectedApprovalEntry)
   );
-  isPopupListViewRef.current = isPopupListView;
+  const isPopupBoundedSheet = !visuallyClosed && (
+    renderTab === "input"
+    || renderTab === "ready_for_test"
+    || renderTab === "approval"
+  );
+  isPopupListViewRef.current = isPopupBoundedSheet;
   const popupListCssVars = isPopupListView
     ? buildPopupHeightCssVars(popupVisibleItemsConfig, availablePopupPanelHeightPx)
-    : undefined;
+    : (isPopupBoundedSheet ? buildAvailableHeightCssVars(availablePopupPanelHeightPx) : undefined);
   if (effectiveExpanded) {
     lastOpenTabRef.current = effectiveTab;
     lastOpenIsWideRef.current = isWideTab;

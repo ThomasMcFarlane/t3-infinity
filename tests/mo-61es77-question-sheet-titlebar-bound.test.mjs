@@ -1,0 +1,199 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import test from "node:test";
+
+import {
+  buildAvailableHeightCssVars,
+  buildPopupHeightCssVars,
+  collectPopupResizeTargets,
+  findEnclosingThreadPane,
+  findThreadPaneHeaderEl,
+  measureAvailablePopupPanelHeightPx,
+  measureThreadPaneTopCeilingPx,
+} from "../src/popup-visible-items.mjs";
+
+const root = path.resolve(import.meta.dirname, "..");
+
+function makePaneFixture({
+  paneTop = 100,
+  paneBottom = 500,
+  headerHeight = 40,
+  barTop = 440,
+  barHeight = 36,
+  paneAttr = "data-t3-split-chat",
+  headerAttr = "data-workspace-titlebar",
+} = {}) {
+  let state = { paneTop, paneBottom, headerHeight, barTop, barHeight };
+  const headerEl = {
+    getBoundingClientRect: () => ({
+      top: state.paneTop,
+      bottom: state.paneTop + state.headerHeight,
+      height: state.headerHeight,
+    }),
+    closest: () => null,
+  };
+  const paneEl = {
+    getBoundingClientRect: () => ({
+      top: state.paneTop,
+      bottom: state.paneBottom,
+      height: state.paneBottom - state.paneTop,
+    }),
+    querySelector: (selector) => (selector.includes(headerAttr) ? headerEl : null),
+  };
+  const barEl = {
+    getBoundingClientRect: () => ({
+      top: state.barTop,
+      bottom: state.barTop + state.barHeight,
+      height: state.barHeight,
+    }),
+  };
+  const shellEl = {
+    getBoundingClientRect: () => ({
+      top: state.barTop,
+      bottom: state.barTop + state.barHeight,
+      height: state.barHeight,
+    }),
+    closest: (selector) => (selector.includes(paneAttr) ? paneEl : null),
+  };
+  return {
+    paneEl,
+    headerEl,
+    barEl,
+    shellEl,
+    resize: (next) => {
+      state = { ...state, ...next };
+    },
+  };
+}
+
+test("mo-61es77: measures thread panel title bar bottom as top ceiling for available height", () => {
+  const fixture = makePaneFixture({ paneTop: 120, paneBottom: 520, headerHeight: 44, barTop: 460 });
+  assert.equal(findEnclosingThreadPane(fixture.shellEl), fixture.paneEl);
+  assert.equal(findThreadPaneHeaderEl(fixture.paneEl), fixture.headerEl);
+  assert.equal(measureThreadPaneTopCeilingPx({ shellEl: fixture.shellEl }), 164);
+
+  const margin = 16;
+  const measured = measureAvailablePopupPanelHeightPx({
+    shellEl: fixture.shellEl,
+    barEl: fixture.barEl,
+    viewportHeightPx: 1080,
+    topMarginPx: margin,
+  });
+  assert.equal(measured, 460 - 164 - margin);
+  assert.ok(measured <= 460 - 164 - margin);
+
+  // Both list view and active question-answering sheet receive the exact same ceiling.
+  const listVars = buildPopupHeightCssVars({ mode: "count", count: 8 }, measured);
+  const sheetVars = buildAvailableHeightCssVars(measured);
+  assert.equal(listVars["--t3-pill-available-height"], `${measured}px`);
+  assert.equal(sheetVars["--t3-pill-available-height"], `${measured}px`);
+  assert.equal(listVars["--t3-pill-shell-available-height"], sheetVars["--t3-pill-shell-available-height"]);
+});
+
+test("mo-61es77: falls back to enclosing pane top when no title bar element exists", () => {
+  const paneEl = {
+    getBoundingClientRect: () => ({ top: 150, bottom: 500, height: 350 }),
+    querySelector: () => null,
+  };
+  const barEl = {
+    getBoundingClientRect: () => ({ top: 440, bottom: 476, height: 36 }),
+  };
+  const shellEl = {
+    closest: (selector) => (selector.includes("data-t3-split-chat") ? paneEl : null),
+  };
+
+  const ceiling = measureThreadPaneTopCeilingPx({ shellEl });
+  assert.equal(ceiling, 150);
+  const measured = measureAvailablePopupPanelHeightPx({
+    shellEl,
+    barEl,
+    viewportHeightPx: 1080,
+    topMarginPx: 16,
+  });
+  assert.equal(measured, 440 - 150 - 16);
+});
+
+test("mo-61es77: ignores headers nested inside the bottom pill itself", () => {
+  const innerPillHeader = {
+    closest: (selector) => (selector.includes(".t3-native-bottom-pill") ? {} : null),
+    getBoundingClientRect: () => ({ top: 400, bottom: 430, height: 30 }),
+  };
+  const paneEl = {
+    querySelector: () => innerPillHeader,
+    getBoundingClientRect: () => ({ top: 80, bottom: 500, height: 420 }),
+  };
+  assert.equal(findThreadPaneHeaderEl(paneEl), null);
+  assert.equal(measureThreadPaneTopCeilingPx({ paneEl }), 80);
+});
+
+test("mo-61es77: shrinking split pane immediately reduces --t3-pill-available-height below title bar", () => {
+  const fixture = makePaneFixture({ paneTop: 80, paneBottom: 800, headerHeight: 40, barTop: 740 });
+  const tall = measureAvailablePopupPanelHeightPx({
+    shellEl: fixture.shellEl,
+    barEl: fixture.barEl,
+    viewportHeightPx: 1080,
+    topMarginPx: 16,
+  });
+  assert.equal(tall, 740 - 120 - 16);
+
+  // User drags split divider so pane is now very short.
+  fixture.resize({ paneTop: 80, paneBottom: 280, headerHeight: 40, barTop: 220 });
+  const short = measureAvailablePopupPanelHeightPx({
+    shellEl: fixture.shellEl,
+    barEl: fixture.barEl,
+    viewportHeightPx: 1080,
+    topMarginPx: 16,
+  });
+  assert.equal(short, 220 - 120 - 16);
+  assert.ok(short < tall);
+  assert.ok(short <= 220 - 120 - 16);
+
+  const sheetVars = buildAvailableHeightCssVars(short);
+  assert.equal(sheetVars["--t3-pill-available-height"], `${short}px`);
+});
+
+test("mo-61es77: collectPopupResizeTargets includes enclosing thread pane and title bar", () => {
+  const fixture = makePaneFixture();
+  const targets = collectPopupResizeTargets({
+    shellEl: fixture.shellEl,
+    barEl: fixture.barEl,
+    documentObj: { querySelector: () => null, querySelectorAll: () => [], body: null },
+  });
+  assert.ok(targets.includes(fixture.barEl));
+  assert.ok(targets.includes(fixture.paneEl));
+  assert.ok(targets.includes(fixture.headerEl));
+});
+
+test("mo-61es77: Desktop CSS and pill wiring constrain both list and question sheets", () => {
+  const css = readFileSync(path.join(root, "src/native-bottom-pill.css"), "utf8");
+  const pill = readFileSync(path.join(root, "src/native-bottom-pill.mjs"), "utf8");
+
+  assert.match(css, /\.ast-shell:not\(\.is-closed\)[\s\S]*?--t3-pill-shell-available-height/);
+  assert.match(css, /\.ast-panel\.is-qview[\s\S]*?var\(--t3-pill-available-height,/);
+  assert.match(css, /\.ast-qbody[\s\S]*?min-height:\s*0;[\s\S]*?max-height:\s*min\(60vh,\s*520px,\s*var\(--t3-pill-available-height,/);
+  assert.match(css, /\.ast-qbody[\s\S]*?overflow-y:\s*auto;[\s\S]*?overflow-x:\s*hidden;/);
+  assert.match(pill, /isPopupSheetViewForHook/);
+  assert.match(pill, /buildAvailableHeightCssVars\(availablePopupPanelHeightPx\)/);
+  assert.match(pill, /isPopupListViewRef\.current\s*=\s*isPopupBoundedSheet/);
+});
+
+test("mo-61es77: Android computePillOverlayMaxHeight reserves top safe area and header clearance", async () => {
+  const { DEFAULT_PILL_HEADER_CLEARANCE_PX, computePillOverlayMaxHeight } = await import(
+    "../mobile/overlay/apps/mobile/src/features/infinity/keyboardOffset.ts"
+  );
+  const maxHeight = computePillOverlayMaxHeight({
+    windowHeight: 800,
+    safeAreaTop: 32,
+    bottom: 300,
+  });
+  assert.equal(maxHeight, 800 - 32 - DEFAULT_PILL_HEADER_CLEARANCE_PX - 300 - 8);
+
+  const customHeaderMax = computePillOverlayMaxHeight({
+    windowHeight: 800,
+    safeAreaTop: 32,
+    headerHeight: 72,
+    bottom: 300,
+  });
+  assert.equal(customHeaderMax, 800 - 32 - 72 - 300 - 8);
+});

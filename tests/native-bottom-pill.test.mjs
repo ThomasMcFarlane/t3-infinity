@@ -8249,7 +8249,7 @@ test("mo-tda0su: expanded native bottom pill opens out of document flow as an up
   assert.match(openShellBody, /left:\s*0/);
   assert.match(openShellBody, /right:\s*0/);
   assert.match(openShellBody, /margin-inline:\s*auto/);
-  assert.match(openShellBody, /max-height:\s*min\(72vh,\s*calc\(100dvh\s*-\s*180px\)\)/);
+  assert.match(openShellBody, /max-height:\s*min\(\s*72vh,\s*calc\(100dvh\s*-\s*180px\),\s*var\(--t3-pill-shell-available-height,/);
   assert.doesNotMatch(openShellBody, /max-height:\s*100%/);
 
   // The overlay retains its open bounds throughout the exit animation.

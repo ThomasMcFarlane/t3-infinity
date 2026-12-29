@@ -345,10 +345,90 @@ export function computePopupListMaxHeightPx({
   };
 }
 
+export const THREAD_PANE_CONTAINER_SELECTORS = Object.freeze([
+  "[data-t3-split-chat]",
+  "[data-pane-id]",
+  "[data-split-pane]",
+  '[data-slot="sidebar-inset"]',
+  "[data-t3-thread-pane]",
+]);
+
+export const THREAD_PANE_HEADER_SELECTORS = Object.freeze([
+  "[data-workspace-titlebar]",
+  "[data-workspace-topbar]",
+  "[data-thread-titlebar]",
+  "[data-thread-header]",
+  "[data-t3-pane-header]",
+  "[data-t3-split-header]",
+  '[data-slot="header"]',
+  "header",
+]);
+
 /**
- * Build inline CSS custom properties applied to the bottom pill shell so the
- * pop-up list grows up to the configured item count OR the available viewport
- * height (whichever is smaller).
+ * Find the closest enclosing thread pane / split pane container for the pill.
+ */
+export function findEnclosingThreadPane(shellEl) {
+  if (!shellEl || typeof shellEl.closest !== "function") return null;
+  for (const selector of THREAD_PANE_CONTAINER_SELECTORS) {
+    const match = shellEl.closest(selector);
+    if (match) return match;
+  }
+  return null;
+}
+
+/**
+ * Find the thread panel title bar / header element inside the enclosing pane.
+ */
+export function findThreadPaneHeaderEl(paneEl) {
+  if (!paneEl || typeof paneEl.querySelector !== "function") return null;
+  for (const selector of THREAD_PANE_HEADER_SELECTORS) {
+    const candidate = paneEl.querySelector(selector);
+    if (!candidate) continue;
+    // Ignore headers nested inside the bottom pill itself.
+    if (typeof candidate.closest === "function" && candidate.closest(".t3-native-bottom-pill")) {
+      continue;
+    }
+    return candidate;
+  }
+  return null;
+}
+
+/**
+ * Resolve the vertical ceiling (in viewport coordinates) below which the
+ * bottom pill pop-up (both list and detail/question sheets) must stay.
+ *
+ * Priority:
+ * 1. Bottom edge of the enclosing thread panel title bar / header.
+ * 2. Top edge of the enclosing thread panel / split pane container.
+ * 3. Viewport top (0).
+ */
+export function measureThreadPaneTopCeilingPx({ shellEl = null, paneEl = null, headerEl = null } = {}) {
+  const resolvedPane = paneEl ?? findEnclosingThreadPane(shellEl);
+  const resolvedHeader = headerEl ?? findThreadPaneHeaderEl(resolvedPane);
+
+  if (resolvedHeader && typeof resolvedHeader.getBoundingClientRect === "function") {
+    const headerRect = resolvedHeader.getBoundingClientRect();
+    if (headerRect && Number.isFinite(headerRect.bottom) && headerRect.bottom > 0) {
+      return headerRect.bottom;
+    }
+  }
+
+  if (resolvedPane && typeof resolvedPane.getBoundingClientRect === "function") {
+    const paneRect = resolvedPane.getBoundingClientRect();
+    if (paneRect && Number.isFinite(paneRect.top) && paneRect.top > 0) {
+      return paneRect.top;
+    }
+  }
+
+  return 0;
+}
+
+/**
+ * Build inline CSS custom properties applied to the bottom pill shell so:
+ * - Both list views and expanded question/approval/ready-for-test sheets share
+ *   the real available height ceiling (`--t3-pill-available-height`).
+ * - List views also grow up to the configured item count (`mo-6rfuzm`), clamped
+ *   to `--t3-pill-available-height`.
  */
 export function buildPopupHeightCssVars(config, availablePanelPx = null) {
   const normalized = normalizePopupVisibleItemsConfig(config);
@@ -385,47 +465,91 @@ export function buildPopupHeightCssVars(config, availablePanelPx = null) {
 }
 
 /**
- * Measure available vertical space above the bottom pill shell in the viewport.
+ * Build only the available-height ceiling CSS custom properties for non-list
+ * expanded sheets (question-answering, approval, ready-for-test details).
  */
-export function measureAvailablePopupPanelHeightPx({ shellEl, barEl, viewportHeightPx, topMarginPx = POPUP_VIEWPORT_TOP_MARGIN_PX } = {}) {
+export function buildAvailableHeightCssVars(availablePanelPx = null) {
+  if (!Number.isFinite(availablePanelPx) || availablePanelPx <= 0) {
+    return undefined;
+  }
+  const shellChromePx = POPUP_LIST_SHELL_CHROME_PX;
+  const clampedAvailablePanelPx = Math.max(0, Math.floor(availablePanelPx));
+  return {
+    "--t3-pill-shell-chrome-height": `${shellChromePx}px`,
+    "--t3-pill-available-height": `${clampedAvailablePanelPx}px`,
+    "--t3-pill-shell-available-height": `${clampedAvailablePanelPx + shellChromePx}px`,
+  };
+}
+
+/**
+ * Measure available vertical space between the enclosing thread panel's title
+ * bar (or top edge / viewport top) and the bottom pill bar.
+ *
+ * Strictly guarantees `panelHeight <= barTop - topCeiling - topMarginPx` when
+ * a positive space exists (never forcing a minimum height taller than the pane
+ * ceiling when a split pane is resized very short).
+ */
+export function measureAvailablePopupPanelHeightPx({
+  shellEl,
+  barEl,
+  paneEl = null,
+  headerEl = null,
+  viewportHeightPx,
+  topMarginPx = POPUP_VIEWPORT_TOP_MARGIN_PX,
+} = {}) {
   const win = getDefaultWindow();
   const vh = Number.isFinite(viewportHeightPx) && viewportHeightPx > 0
     ? viewportHeightPx
     : (Number.isFinite(win?.innerHeight) && win.innerHeight > 0 ? win.innerHeight : 720);
+  const safeTopMarginPx = Number.isFinite(topMarginPx) && topMarginPx >= 0 ? topMarginPx : POPUP_VIEWPORT_TOP_MARGIN_PX;
+  const topCeilingPx = measureThreadPaneTopCeilingPx({ shellEl, paneEl, headerEl });
+  const minPanelPx = POPUP_MIN_LIST_HEIGHT_PX + POPUP_LIST_HEADER_HEIGHT_PX + POPUP_LIST_PANEL_PADDING_PX;
+
+  const clampToCeiling = (rawAvailablePx, hasExplicitCeiling) => {
+    const floored = Math.floor(rawAvailablePx);
+    if (hasExplicitCeiling) {
+      // Never cross above the thread panel title bar on very short/resized panes.
+      return Math.max(0, floored);
+    }
+    return Math.max(minPanelPx, floored);
+  };
+  const hasExplicitCeiling = topCeilingPx > 0;
 
   const barRect = barEl && typeof barEl.getBoundingClientRect === "function"
     ? barEl.getBoundingClientRect()
     : null;
   if (barRect && Number.isFinite(barRect.top) && barRect.top > 0) {
-    const minPanelPx = POPUP_MIN_LIST_HEIGHT_PX + POPUP_LIST_HEADER_HEIGHT_PX + POPUP_LIST_PANEL_PADDING_PX;
-    return Math.max(minPanelPx, Math.floor(barRect.top - topMarginPx));
+    return clampToCeiling(barRect.top - topCeilingPx - safeTopMarginPx, hasExplicitCeiling);
   }
 
   const shellRect = shellEl && typeof shellEl.getBoundingClientRect === "function"
     ? shellEl.getBoundingClientRect()
     : null;
   if (shellRect && Number.isFinite(shellRect.bottom) && shellRect.bottom > 0) {
-    const minPanelPx = POPUP_MIN_LIST_HEIGHT_PX + POPUP_LIST_HEADER_HEIGHT_PX + POPUP_LIST_PANEL_PADDING_PX;
     const barHeight = barRect && Number.isFinite(barRect.height) && barRect.height > 0 ? barRect.height : 40;
-    return Math.max(minPanelPx, Math.floor(Math.min(vh, shellRect.bottom) - barHeight - topMarginPx));
+    return clampToCeiling(Math.min(vh, shellRect.bottom) - barHeight - topCeilingPx - safeTopMarginPx, hasExplicitCeiling);
   }
 
-  const minPanelPx = POPUP_MIN_LIST_HEIGHT_PX + POPUP_LIST_HEADER_HEIGHT_PX + POPUP_LIST_PANEL_PADDING_PX;
-  return Math.max(minPanelPx, Math.floor(vh - POPUP_LIST_CHROME_PX));
+  return clampToCeiling(vh - topCeilingPx - POPUP_LIST_CHROME_PX, hasExplicitCeiling);
 }
 
 /**
- * Collect DOM targets whose resizing can push the bottom pill vertically
- * (including `[data-chat-composer-stack]` and ancestor form/composer containers)
- * so the pop-up list recalculates `--t3-pill-available-height` immediately.
+ * Collect DOM targets whose resizing can shift the pill or its thread panel
+ * ceiling (split pane container, title bar/header, `[data-chat-composer-stack]`,
+ * and ancestor form/composer containers) so `--t3-pill-available-height`
+ * updates immediately on split-pane or window resize.
  */
-export function collectPopupResizeTargets({ shellEl = null, barEl = null, documentObj = getDefaultDocument() } = {}) {
+export function collectPopupResizeTargets({ shellEl = null, barEl = null, paneEl = null, headerEl = null, documentObj = getDefaultDocument() } = {}) {
   const pillRoot = shellEl?.closest?.(".t3-native-bottom-pill") ?? null;
+  const resolvedPane = paneEl ?? findEnclosingThreadPane(shellEl);
+  const resolvedHeader = headerEl ?? findThreadPaneHeaderEl(resolvedPane);
   const docComposerStacks = documentObj && typeof documentObj.querySelectorAll === "function"
     ? [...documentObj.querySelectorAll("[data-chat-composer-stack]")]
     : [];
   const candidates = [
     barEl,
+    resolvedPane,
+    resolvedHeader,
     shellEl?.parentElement ?? null,
     shellEl?.parentElement?.parentElement ?? null,
     pillRoot?.parentElement ?? null,

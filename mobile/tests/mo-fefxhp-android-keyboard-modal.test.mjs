@@ -31,7 +31,7 @@ test("mo-fefxhp: keyboardDidShow -> keyboardDidHide resets offset to 0 and resto
     bottom: restingBottom,
   });
   assert.equal(restingBottom, 88);
-  assert.equal(restingMaxHeight, windowHeight * 0.8);
+  assert.equal(restingMaxHeight, Math.min(windowHeight * 0.8, windowHeight - safeAreaTop - 56 - restingBottom - 8));
 
   // Soft keyboard pops up (376px)
   state = reduceKeyboardOffset(state, { type: "show", height: 376 });
@@ -49,7 +49,7 @@ test("mo-fefxhp: keyboardDidShow -> keyboardDidHide resets offset to 0 and resto
     bottom: openBottom,
   });
   assert.equal(openBottom, 376);
-  assert.equal(openMaxHeight, windowHeight - safeAreaTop - 376 - 8);
+  assert.equal(openMaxHeight, windowHeight - safeAreaTop - 56 - 376 - 8);
   assert.ok(openMaxHeight < restingMaxHeight);
 
   // Soft keyboard minimised (keyboardDidHide) -> immediately restores to 0 and full height
@@ -148,7 +148,7 @@ test("mo-fefxhp: re-measuring anchor after keyboard hide clears keyboard-poisone
     bottom: restoredBottom,
   });
   assert.equal(restoredBottom, 88);
-  assert.equal(restoredMaxHeight, windowHeight * 0.8);
+  assert.equal(restoredMaxHeight, Math.min(windowHeight * 0.8, windowHeight - safeAreaTop - 56 - restoredBottom - 8));
 });
 
 test("mo-fefxhp: PillOverlay and InfinityPill wire keyboard hide resets, listener cleanup, and Android layout fix", () => {

@@ -87,6 +87,7 @@ export function PillOverlay({
   bar,
   tooltip,
   closingStage,
+  headerHeight,
   back,
   close,
 }: {
@@ -95,6 +96,7 @@ export function PillOverlay({
   bar: ReactNode;
   tooltip?: ReactNode;
   closingStage?: "closing-y" | "closing-x" | null;
+  headerHeight?: number;
   back: () => void;
   close: () => void;
 }) {
@@ -161,6 +163,7 @@ export function PillOverlay({
   const maxHeight = computePillOverlayMaxHeight({
     windowHeight: height,
     safeAreaTop: insets.top,
+    headerHeight,
     bottom,
   });
   const left = Math.max(insets.left, anchor.left);

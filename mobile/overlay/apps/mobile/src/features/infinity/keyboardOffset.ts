@@ -61,20 +61,28 @@ export function computePillOverlayBottom({
   return Math.max(safeBottom, kb, anchorOffset);
 }
 
+export const DEFAULT_PILL_HEADER_CLEARANCE_PX = 56;
+
 export function computePillOverlayMaxHeight({
   windowHeight,
   safeAreaTop,
+  headerHeight = DEFAULT_PILL_HEADER_CLEARANCE_PX,
   bottom,
   margin = 8,
 }: {
   windowHeight: number;
   safeAreaTop: number;
+  headerHeight?: number;
   bottom: number;
   margin?: number;
 }): number {
   const safeWindowHeight = sanitizeHeight(windowHeight);
   const safeTop = sanitizeHeight(safeAreaTop);
+  const safeHeader = sanitizeHeight(headerHeight);
   const safeBottom = sanitizeHeight(bottom);
   const safeMargin = Number.isFinite(margin) && margin >= 0 ? margin : 0;
-  return Math.max(0, Math.min(safeWindowHeight * 0.8, safeWindowHeight - safeTop - safeBottom - safeMargin));
+  return Math.max(
+    0,
+    Math.min(safeWindowHeight * 0.8, safeWindowHeight - safeTop - safeHeader - safeBottom - safeMargin),
+  );
 }

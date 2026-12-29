@@ -138,7 +138,9 @@
 
 /* Open/expanding native bottom pill renders out of document flow as an upward
    overlay anchored to the bottom of the reserved collapsed-pill footprint, so
-   expanding or collapsing never shifts the chat feed above it (mo-tda0su). */
+   expanding or collapsing never shifts the chat feed above it (mo-tda0su).
+   Constrain BOTH list views and question/approval/ready-for-test sheets below
+   the enclosing thread panel's title bar via --t3-pill-available-height (mo-61es77). */
 .t3-native-bottom-pill .ast-shell:not(.is-closed) {
   position: absolute;
   bottom: var(--t3-np-pad-bottom);
@@ -148,7 +150,11 @@
   z-index: 30;
   isolation: isolate;
   max-width: calc(100% - (var(--t3-np-pad-x) * 2));
-  max-height: min(72vh, calc(100dvh - 180px));
+  max-height: min(
+    72vh,
+    calc(100dvh - 180px),
+    var(--t3-pill-shell-available-height, calc(var(--t3-pill-available-height, calc(100dvh - 180px)) + var(--t3-pill-shell-chrome-height, 39px)))
+  );
 }
 
 /* Pop-up list shell (Questions, Ready for test, Approvals): height follows the
@@ -362,6 +368,11 @@
 }
 
 .t3-native-bottom-pill .ast-panel.is-qview {
+  --ast-expand-max-height: min(
+    72vh,
+    var(--t3-pill-available-height, calc(100dvh - 180px))
+  );
+  max-height: var(--ast-expand-max-height);
   padding: 0;
   gap: 0;
   overflow-y: hidden;
@@ -408,7 +419,7 @@
   width: 100%;
   min-width: 0;
   max-width: 100%;
-  max-height: min(60vh, 480px);
+  max-height: min(60vh, 480px, var(--t3-pill-available-height, 480px));
   display: flex;
   flex-direction: column;
   gap: 0;
@@ -429,7 +440,7 @@
 .t3-native-bottom-pill .ast-qlist.is-single > .mo-host-ap-list > .ast-qview {
   flex: 1 1 auto;
   min-height: 0;
-  max-height: min(60vh, 480px);
+  max-height: min(60vh, 480px, var(--t3-pill-available-height, 480px));
 }
 
 .t3-native-bottom-pill .ast-qlist.is-single .ast-qbody {
@@ -1015,11 +1026,11 @@
   z-index: 0;
   flex: 1 1 auto;
   min-height: 0;
-  max-height: min(60vh, 520px);
+  max-height: min(60vh, 520px, var(--t3-pill-available-height, 520px));
   min-width: 0;
   max-width: 100%;
   overflow-y: auto;
-  overflow-x: clip;
+  overflow-x: hidden;
   overscroll-behavior: contain;
   scrollbar-width: thin;
   scrollbar-color: var(--ast-hair-strong) transparent;
