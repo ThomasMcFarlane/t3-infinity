@@ -2921,19 +2921,58 @@ export function formatOrchestratorDisplayTitle(title) {
   return stripped || trimmed;
 }
 
+const orchestratorDisplayThreadCache = new WeakMap();
+const orchestratorRenameHandlerCache = new WeakMap();
+
+/**
+ * Memoized helper returning a referentially stable thread object with the trailing
+ * "Orchestrator" suffix removed when `hideSuffix` is enabled.
+ * Preserving object identity prevents upstream sidebar hover cards (`b_`/`AX`/`Cbn`)
+ * from resetting on unrelated parent re-renders.
+ */
+export function applyOrchestratorDisplayTitleToThread(thread, hideSuffix = true) {
+  if (!hideSuffix || !thread || typeof thread !== "object" || !isOrchestratorThread(thread)) {
+    return thread;
+  }
+  const originalTitle = thread.title;
+  const displayTitle = formatOrchestratorDisplayTitle(originalTitle);
+  if (displayTitle === originalTitle) return thread;
+  const cached = orchestratorDisplayThreadCache.get(thread);
+  if (cached && cached.originalTitle === originalTitle && cached.displayTitle === displayTitle) {
+    return cached.result;
+  }
+  const result = { ...thread, title: displayTitle };
+  orchestratorDisplayThreadCache.set(thread, { originalTitle, displayTitle, result });
+  return result;
+}
+
+function getMemoizedOrchestratorRenameHandler(origStartRename, originalTitle) {
+  let byTitle = orchestratorRenameHandlerCache.get(origStartRename);
+  if (!byTitle) {
+    byTitle = new Map();
+    orchestratorRenameHandlerCache.set(origStartRename, byTitle);
+  }
+  let handler = byTitle.get(originalTitle);
+  if (!handler) {
+    handler = (ref, _title) => origStartRename(ref, originalTitle);
+    byTitle.set(originalTitle, handler);
+  }
+  return handler;
+}
+
 export function applyOrchestratorDisplayTitle(React, element, thread, hideSuffix = true) {
   if (!hideSuffix || !isOrchestratorThread(thread) || !element?.props || typeof React?.cloneElement !== "function") {
     return element;
   }
   const originalTitle = thread.title;
-  const displayTitle = formatOrchestratorDisplayTitle(originalTitle);
-  if (displayTitle === originalTitle) return element;
+  const transformedThread = applyOrchestratorDisplayTitleToThread(thread, hideSuffix);
+  if (transformedThread === thread) return element;
   const origStartRename = element.props.onStartRename;
   return React.cloneElement(element, {
-    thread: { ...thread, title: displayTitle },
+    thread: transformedThread,
     trialHideOrchestratorSuffix: true,
     ...(typeof origStartRename === "function"
-      ? { onStartRename: (ref, _title) => origStartRename(ref, originalTitle) }
+      ? { onStartRename: getMemoizedOrchestratorRenameHandler(origStartRename, originalTitle) }
       : {}),
   });
 }
@@ -5558,7 +5597,6 @@ export function customGroupThreadRow(jsx, threadKey, child, groupId, {
     ...makeRowThreadDropHandlers({ sectionId: secId, rowKey: threadKey, sectionRowKeys }),
     children: threadDragWrap(jsx, threadKey, jsx("div", {
       className: "t3-custom-thread-main",
-      title: originalTitle || undefined,
       children: child,
     }, "main"), { sectionId: secId, pinned: pinnedInGroup, pendingInGroup }),
   }, `custom-row:${groupId}:${threadKey}`);
@@ -5610,7 +5648,6 @@ export function inboxTopRow(jsx, thread, {
     "data-t3-thread-key": key,
     "data-t3-compact": "true",
     "data-thread-selection-safe": true,
-    title: typeof thread?.title === "string" && thread.title.trim() ? thread.title.trim() : "Inbox",
     children: jsx("div", {
       className: "t3-inbox-main",
       children: row,
@@ -5715,7 +5752,6 @@ export function orchestratorParentRow(jsx, orchestratorKey, child, {
   const attentionKind = classifySidebarAttention({ hasApproval, hasInput });
   const mainNode = jsx("div", {
     className: "t3-orchestrator-main",
-    title: originalTitle || undefined,
     children: child,
   }, "main");
   const toggleBtn = hasChildren
@@ -5821,16 +5857,30 @@ function renderNativeCutoutAttentionIcon(jsx, kind) {
   }, `icon-${kind}`);
 }
 
+const sidebarAttentionThreadCache = new WeakMap();
+
 // Apply the same scoped snapshot after the native row re-reads its store.
 // Clearing false values matters as much as setting true ones. Inherited
 // requests are represented by the visible tree, never by stale shell hints.
+// Memoized per thread object so upstream hover cards keep a stable thread reference.
 export function reconcileSidebarAttention(thread, props) {
+  if (!thread || typeof thread !== "object") return thread;
   if (props.trialNeedsApproval === undefined && props.trialNeedsInput === undefined) return thread;
   const hasPendingApprovals = Boolean(props.trialNeedsApproval);
   const hasPendingUserInput = Boolean(props.trialNeedsInput);
   if (thread.hasPendingApprovals === hasPendingApprovals &&
       thread.hasPendingUserInput === hasPendingUserInput && !thread.pendingSubagentRequest) return thread;
-  return { ...thread, hasPendingApprovals, hasPendingUserInput, pendingSubagentRequest: null };
+  const cached = sidebarAttentionThreadCache.get(thread);
+  if (
+    cached &&
+    cached.hasPendingApprovals === hasPendingApprovals &&
+    cached.hasPendingUserInput === hasPendingUserInput
+  ) {
+    return cached.result;
+  }
+  const result = { ...thread, hasPendingApprovals, hasPendingUserInput, pendingSubagentRequest: null };
+  sidebarAttentionThreadCache.set(thread, { hasPendingApprovals, hasPendingUserInput, result });
+  return result;
 }
 
 export function sidebarRequestKeys(requests, toKey) {
@@ -5913,7 +5963,6 @@ export function orchestratorChildRow(jsx, orchestratorKey, childKey, child, {
         orchestratorToggleButton(jsx, childKey, expanded, count, true),
         jsx("div", {
           className: "t3-orchestrator-main",
-          title: originalTitle || undefined,
           children: child,
         }, "main"),
       ]
@@ -5934,7 +5983,6 @@ export function orchestratorChildRow(jsx, orchestratorKey, childKey, child, {
     "data-t3-orchestrator-parent": orchestratorKey,
     "data-t3-compact": compact ? "true" : "false",
     "data-t3-icon-only-status": "true",
-    title: originalTitle || undefined,
     ...(attentionKind !== "none" ? { "data-t3-attention-kind": attentionKind } : {}),
     ...(hasChildren ? {
       "data-t3-orchestrator-key": childKey,
@@ -7447,7 +7495,6 @@ function wrapNativeThreadRow(React, element, { compact = false, sectionId = null
         "data-t3-compact": compact ? "true" : "false",
         ...(pinnedInGroup ? { "data-t3-thread-pinned": "true" } : {}),
         ...(multiSelect ? { "data-t3-multi-select": "true", "data-t3-thread-selected": selected ? "true" : "false" } : {}),
-        ...(compact && title ? { title } : {}),
         draggable: true,
         onDragStart: (event) => {
           startThreadDrag(event, nativeKey, secId);
