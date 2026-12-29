@@ -421,6 +421,14 @@ export function InfinityPill(props: Props) {
       }
     };
   }, []);
+  const clearClosing = () => {
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    setClosingDrawer(null);
+    setClosingStage(null);
+  };
   useEffect(() => {
     if (!focused || !pendingTarget) return;
     if (Date.now() >= pendingTarget.expiresAt) {
@@ -476,14 +484,6 @@ export function InfinityPill(props: Props) {
       if (frameId !== null) cancelAnimationFrame(frameId);
     };
   }, [focused, pendingTarget, rows, overlay, width, height, threadKey]);
-  const clearClosing = () => {
-    if (closeTimerRef.current) {
-      clearTimeout(closeTimerRef.current);
-      closeTimerRef.current = null;
-    }
-    setClosingDrawer(null);
-    setClosingStage(null);
-  };
   if (!rows.length && !paused && !voiceDock) return null;
   const visible = current ? displayRows.filter((row) => row.tab === current.tab) : [];
   const selected = visible.find((row) => row.id === current?.selected);
