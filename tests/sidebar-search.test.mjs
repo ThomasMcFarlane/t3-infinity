@@ -26,6 +26,11 @@ test("mo-vjkx3m: thread classification helpers detect archived, settled, and all
   assert.equal(isSearchArchivedThread({ archivedAt: null }), false);
 
   assert.equal(isSearchSettledThread({ settledOverride: "settled" }, "hq0:t1"), true);
+  assert.equal(isSearchSettledThread({ settledOverride: "active", settledAt: "2026-12-06T10:42:02Z" }, "hq0:t1"), false);
+  assert.equal(isSearchSettledThread({ settledOverride: "active", settled: true }, "hq0:t1"), false);
+  assert.equal(isSearchSettledThread({ settledOverride: "active" }, "hq0:t1", new Set(["hq0:t1"])), false);
+  assert.equal(isSearchSettledThread({ settledAt: "2026-12-06T10:42:02Z" }, "hq0:t1"), true);
+  assert.equal(isSearchSettledThread({ settled: true }, "hq0:t1"), true);
   assert.equal(isSearchSettledThread({}, "hq0:t1", new Set(["hq0:t1"])), true);
   assert.equal(isSearchSettledThread({}, "hq0:t1", new Set(["hq0:t2"])), false);
 
