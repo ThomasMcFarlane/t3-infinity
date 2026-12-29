@@ -5,7 +5,8 @@ import { afterEach, expect, it, vi } from "vite-plus/test";
 import { QuestionDetail } from "./QuestionDetail";
 
 const getQuestion = vi.hoisted(() => vi.fn());
-vi.mock("./useMomento", () => ({ client: { getQuestion } }));
+const answerQuestion = vi.hoisted(() => vi.fn());
+vi.mock("./useMomento", () => ({ client: { getQuestion, answerQuestion } }));
 vi.mock("react-native", () => ({
   View: "div",
   Pressable: ({
@@ -56,6 +57,7 @@ function expectRetryOnly(container: HTMLElement) {
 afterEach(() => {
   act(() => root.unmount());
   getQuestion.mockReset();
+  answerQuestion.mockReset();
   vi.unstubAllGlobals();
 });
 
@@ -113,9 +115,7 @@ for (const source of ["inline", "fetched"]) {
 }
 
 it("renders grant_scope_select inline segmented bar, switches scope, and submits selected scope on Approve", async () => {
-  const answerQuestion = vi.fn().mockResolvedValue({});
-  const mod = await import("./useMomento");
-  (mod.client as { answerQuestion?: typeof answerQuestion }).answerQuestion = answerQuestion;
+  answerQuestion.mockResolvedValue({});
 
   const gwsQuestion = {
     id: "gws-1",
