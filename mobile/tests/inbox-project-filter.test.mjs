@@ -429,3 +429,74 @@ test("mo-064j5y (R2-B3): active project filter keeps pinned deep-link item open 
   display = computeDisplayRows(pendingTarget, pinnedDeepLinkTarget, drawer);
   assert.equal(display.some((r) => r.id === "question:q-excluded"), false, "exemption must clear on close");
 });
+
+test("Android InboxProjectsPicker auto-focuses search input on mount/reopen with rAF cleanup and keeps ScrollView tappable (mo-8e53nu)", () => {
+  const pickerSource = fs.readFileSync(
+    path.join(repoRoot, "mobile/overlay/apps/mobile/src/features/infinity/InboxProjectsPicker.tsx"),
+    "utf8",
+  );
+  assert.match(pickerSource, /const searchInputRef = useRef<TextInput \| null>\(null\);/);
+  assert.match(pickerSource, /searchInputRef\.current\?\.focus\?\.\(\);/);
+  assert.match(pickerSource, /cancelAnimationFrame\(rafId\);/);
+  assert.match(pickerSource, /<TextInput[\s\S]*?ref=\{searchInputRef\}[\s\S]*?autoFocus/);
+  assert.match(pickerSource, /<ScrollView[\s\S]*?keyboardShouldPersistTaps="handled"/);
+
+  // Verify the mount/unmount rAF cancellation logic directly.
+  let rafIdCounter = 1;
+  const rafs = new Map();
+  const canceled = [];
+  const focusCalls = [];
+  const runEffect = (inputRef, rAF, cAF) => {
+    const focusSearch = () => inputRef.current?.focus?.();
+    focusSearch();
+    let cancelled = false;
+    let rafId = rAF(() => {
+      rafId = null;
+      if (cancelled) return;
+      focusSearch();
+    });
+    return () => {
+      cancelled = true;
+      if (rafId !== null) {
+        cAF(rafId);
+        rafId = null;
+      }
+    };
+  };
+  const fakeInputRef = { current: { focus: () => focusCalls.push("focused") } };
+  const cleanup = runEffect(
+    fakeInputRef,
+    (cb) => {
+      const id = rafIdCounter++;
+      rafs.set(id, cb);
+      return id;
+    },
+    (id) => {
+      canceled.push(id);
+      rafs.delete(id);
+    },
+  );
+  assert.equal(focusCalls.length, 1, "must focus immediately on mount");
+  assert.equal(rafs.size, 1, "must schedule a single follow-up rAF");
+  cleanup();
+  assert.deepEqual(canceled, [1], "must cancel pending rAF on unmount/close");
+  assert.equal(rafs.size, 0);
+
+  // Re-opening mounts a fresh picker and focuses again.
+  const cleanup2 = runEffect(
+    fakeInputRef,
+    (cb) => {
+      const id = rafIdCounter++;
+      rafs.set(id, cb);
+      return id;
+    },
+    (id) => {
+      canceled.push(id);
+      rafs.delete(id);
+    },
+  );
+  assert.equal(focusCalls.length, 2, "must re-focus on reopen");
+  for (const cb of [...rafs.values()]) cb();
+  assert.equal(focusCalls.length, 3, "follow-up rAF reinforces focus when still mounted");
+  cleanup2();
+});
