@@ -10,15 +10,22 @@ import {
   POPUP_LIST_PANEL_PADDING_PX,
   POPUP_LIST_ROW_GAP_PX,
   POPUP_LIST_ROW_HEIGHT_PX,
+  POPUP_LIST_SHELL_BORDER_PX,
+  POPUP_LIST_SHELL_CHROME_PX,
+  POPUP_LIST_TAB_BAR_HEIGHT_PX,
   POPUP_MIN_LIST_HEIGHT_PX,
   POPUP_VISIBLE_ITEMS_CHANGE_EVENT,
   POPUP_VISIBLE_ITEMS_COPY,
+  PopupVisibleItemsSettingsRow,
   STORAGE_KEY_POPUP_VISIBLE_ITEMS,
   STORAGE_KEY_UI_LOCALE,
   UI_LOCALE_CHANGE_EVENT,
   buildPopupHeightCssVars,
+  buildPopupVisibleItemsSettingElement,
   computePopupListMaxHeightPx,
   getPopupVisibleItemsCopy,
+  installPopupVisibleItemsSettingsInjector,
+  isAppearanceSettingsRoute,
   measureAvailablePopupPanelHeightPx,
   normalizePopupVisibleItemsConfig,
   readPopupVisibleItemsConfig,
@@ -235,4 +242,322 @@ test("CSS and build wiring include popup-visible-items module with clip-x and mi
   assert.match(buildAssets, /popup-visible-items\.mjs/);
   assert.match(buildAssets, /popup-visible-items\.css/);
   assert.match(chatSplits, /\/assets\/popup-visible-items\.css/);
+});
+
+// Minimal real-behaviour DOM harness for injector, input drafts, and routes.
+function makeDomNode(tagName) {
+  const attrs = new Map();
+  const listeners = new Map();
+  const children = [];
+  const node = {
+    tagName: String(tagName).toUpperCase(),
+    className: "",
+    textContent: "",
+    value: "",
+    type: "",
+    min: "",
+    step: "",
+    inputMode: "",
+    placeholder: "",
+    hidden: false,
+    validity: { badInput: false },
+    parentElement: null,
+    children,
+    setAttribute(name, value) {
+      attrs.set(name, String(value));
+      if (name === "id") node.id = String(value);
+    },
+    getAttribute(name) {
+      return attrs.has(name) ? attrs.get(name) : null;
+    },
+    appendChild(child) {
+      if (child.parentElement) child.parentElement.removeChild(child);
+      child.parentElement = node;
+      children.push(child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = children.indexOf(child);
+      if (idx >= 0) children.splice(idx, 1);
+      child.parentElement = null;
+      return child;
+    },
+    remove() {
+      if (node.parentElement) node.parentElement.removeChild(node);
+    },
+    contains(target) {
+      if (target === node) return true;
+      return children.some((c) => c.contains(target));
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = listeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    dispatchEvent(event) {
+      const list = listeners.get(event.type) ?? [];
+      for (const fn of [...list]) fn({ ...event, target: event.target ?? node });
+      return true;
+    },
+    querySelector(selector) {
+      return node.querySelectorAll(selector)[0] ?? null;
+    },
+    querySelectorAll(selector) {
+      const out = [];
+      const matches = (el) => {
+        if (selector === "section#appearance") return el.tagName === "SECTION" && el.getAttribute("id") === "appearance";
+        if (selector === "[data-t3-popup-items-setting='true']" || selector === '[data-t3-popup-items-setting="true"]') {
+          return el.getAttribute("data-t3-popup-items-setting") === "true";
+        }
+        return false;
+      };
+      const walk = (el) => {
+        for (const child of el.children) {
+          if (matches(child)) out.push(child);
+          walk(child);
+        }
+      };
+      walk(node);
+      return out;
+    },
+  };
+  return node;
+}
+
+function makeFakeDoc({ pathname = "/" } = {}) {
+  const body = makeDomNode("body");
+  return {
+    body,
+    documentElement: { lang: "en-GB" },
+    location: { pathname },
+    createElement: makeDomNode,
+    querySelector: (sel) => body.querySelector(sel),
+    querySelectorAll: (sel) => body.querySelectorAll(sel),
+  };
+}
+
+function makeFakeReact() {
+  const states = [];
+  const effects = [];
+  let stateIdx = 0;
+  let effectIdx = 0;
+  const jsx = (type, props) => ({ type, props: props ?? {} });
+  const jsxs = jsx;
+  const React = {
+    useState(initial) {
+      const idx = stateIdx++;
+      if (!(idx in states)) states[idx] = typeof initial === "function" ? initial() : initial;
+      const setState = (next) => {
+        states[idx] = typeof next === "function" ? next(states[idx]) : next;
+      };
+      return [states[idx], setState];
+    },
+    useEffect(fn, deps) {
+      const idx = effectIdx++;
+      const prev = effects[idx];
+      const changed = !prev || !deps || deps.length !== prev.deps.length || deps.some((d, i) => d !== prev.deps[i]);
+      if (changed) {
+        prev?.cleanup?.();
+        effects[idx] = { deps, cleanup: fn() };
+      }
+    },
+  };
+  return {
+    React,
+    jsx,
+    jsxs,
+    render(Component, props) {
+      stateIdx = 0;
+      effectIdx = 0;
+      return Component({ React, jsx, jsxs, ...props });
+    },
+  };
+}
+
+function findVNode(node, predicate) {
+  if (!node || typeof node !== "object") return null;
+  if (predicate(node)) return node;
+  const children = node.props?.children;
+  if (Array.isArray(children)) {
+    for (const child of children) {
+      const hit = findVNode(child, predicate);
+      if (hit) return hit;
+    }
+  } else if (children) {
+    return findVNode(children, predicate);
+  }
+  return null;
+}
+
+test("B1: opening a list with 260px below the pill populates --t3-pill-available-height immediately", () => {
+  // Viewport 900px, pill bar sits 260px above the bottom (top=600, bottom=640, height=40).
+  const barEl = { getBoundingClientRect: () => ({ top: 600, bottom: 640, height: 40 }) };
+  const measured = measureAvailablePopupPanelHeightPx({ barEl, viewportHeightPx: 900, topMarginPx: 16 });
+  assert.equal(measured, 584);
+  const vars = buildPopupHeightCssVars({ mode: "count", count: 8 }, measured);
+  assert.equal(vars["--t3-pill-available-height"], "584px");
+  assert.equal(vars["--t3-pill-shell-available-height"], `${584 + POPUP_LIST_SHELL_CHROME_PX}px`);
+
+  // Verify the hook in NativeBottomPill runs when a popup list opens (not only on mount [])
+  // before the early hidden return, and observes container resizes with ResizeObserver.
+  const root = path.resolve(import.meta.dirname, "..");
+  const pillSrc = readFileSync(path.join(root, "src/native-bottom-pill.mjs"), "utf8");
+  assert.match(pillSrc, /useLayoutEffectHook\(\(\) => \{\s*if \(!isPopupListViewForHook\) return undefined;/);
+  assert.match(pillSrc, /\}, \[isPopupListViewForHook, effectiveTab\]\);/);
+  assert.match(pillSrc, /new ResizeObserver\(updateAvailableHeight\)/);
+});
+
+test("B2: configured N (1, 3, 8) includes shell chrome overhead so all N full rows fit", () => {
+  assert.equal(POPUP_LIST_SHELL_CHROME_PX, POPUP_LIST_TAB_BAR_HEIGHT_PX + POPUP_LIST_SHELL_BORDER_PX);
+  for (const n of [1, 3, 8]) {
+    const vars = buildPopupHeightCssVars({ mode: "count", count: n }, 900);
+    const listPx = n * POPUP_LIST_ROW_HEIGHT_PX + Math.max(0, n - 1) * POPUP_LIST_ROW_GAP_PX;
+    const panelPx = listPx + POPUP_LIST_HEADER_HEIGHT_PX + POPUP_LIST_PANEL_PADDING_PX;
+    const shellPx = panelPx + POPUP_LIST_SHELL_CHROME_PX;
+    assert.equal(vars["--t3-pill-list-configured-height"], `${listPx}px`);
+    assert.equal(vars["--t3-pill-panel-configured-height"], `${panelPx}px`);
+    assert.equal(vars["--t3-pill-shell-configured-height"], `${shellPx}px`);
+    assert.equal(shellPx - POPUP_LIST_SHELL_CHROME_PX - POPUP_LIST_HEADER_HEIGHT_PX - POPUP_LIST_PANEL_PADDING_PX, listPx);
+  }
+  const root = path.resolve(import.meta.dirname, "..");
+  const pillCss = readFileSync(path.join(root, "src/native-bottom-pill.css"), "utf8");
+  assert.match(pillCss, /--t3-pill-shell-configured-height/);
+  assert.match(pillCss, /--t3-pill-shell-available-height/);
+});
+
+test("B3: DOM injector keeps empty field as draft while typing 8 -> '' -> 12 and handles badInput", () => {
+  const storage = makeMemoryStorage();
+  const win = makeEventWindow();
+  const doc = makeFakeDoc({ pathname: "/settings/appearance" });
+  const built = buildPopupVisibleItemsSettingElement({ documentObj: doc, storage, windowObj: win });
+  const selectEl = built.element.children[1].children[0];
+  const countWrap = built.element.children[1].children[1];
+  const inputEl = countWrap.children[0];
+  const errorEl = built.element.children[1].children[2];
+
+  assert.equal(selectEl.value, "count");
+  assert.equal(countWrap.hidden, false);
+  assert.equal(inputEl.value, "8");
+
+  // User clears "8" to type "12". Must NOT switch to unlimited or hide input.
+  inputEl.value = "";
+  inputEl.validity = { badInput: false };
+  inputEl.dispatchEvent({ type: "input" });
+  assert.equal(selectEl.value, "count");
+  assert.equal(countWrap.hidden, false);
+  assert.equal(errorEl.hidden, true);
+  assert.deepEqual(readPopupVisibleItemsConfig(storage), { mode: "count", count: 8 });
+
+  // User types "12". Saves count=12 immediately.
+  inputEl.value = "12";
+  inputEl.dispatchEvent({ type: "input" });
+  assert.equal(selectEl.value, "count");
+  assert.equal(countWrap.hidden, false);
+  assert.deepEqual(readPopupVisibleItemsConfig(storage), { mode: "count", count: 12 });
+
+  // Browser reports invalid numeric text via validity.badInput (value is "").
+  inputEl.value = "";
+  inputEl.validity = { badInput: true };
+  inputEl.dispatchEvent({ type: "input" });
+  assert.equal(selectEl.value, "count");
+  assert.equal(countWrap.hidden, false);
+  assert.equal(errorEl.hidden, false);
+  assert.equal(inputEl.getAttribute("aria-invalid"), "true");
+  assert.deepEqual(readPopupVisibleItemsConfig(storage), { mode: "count", count: 12 });
+
+  // Committing valid blank input on blur explicitly switches to unlimited.
+  inputEl.value = "";
+  inputEl.validity = { badInput: false };
+  inputEl.dispatchEvent({ type: "blur" });
+  assert.equal(selectEl.value, "unlimited");
+  assert.equal(countWrap.hidden, true);
+  assert.deepEqual(readPopupVisibleItemsConfig(storage), { mode: "unlimited", count: null });
+
+  built.dispose();
+});
+
+test("B3: React PopupVisibleItemsSettingsRow keeps empty field as draft and handles badInput", () => {
+  const storage = makeMemoryStorage();
+  const win = makeEventWindow();
+  const harness = makeFakeReact();
+
+  let tree = harness.render(PopupVisibleItemsSettingsRow, { storage, windowObj: win, locale: "en-GB" });
+  let input = findVNode(tree, (n) => n.props?.["data-t3-popup-items-input"] === "true");
+  assert.ok(input);
+  assert.equal(input.props.value, "8");
+
+  // Clear "8" -> "" while typing. Input must stay mounted and config stays 8.
+  input.props.onChange({ target: { value: "", validity: { badInput: false } } });
+  tree = harness.render(PopupVisibleItemsSettingsRow, { storage, windowObj: win, locale: "en-GB" });
+  input = findVNode(tree, (n) => n.props?.["data-t3-popup-items-input"] === "true");
+  assert.ok(input, "input must stay visible while empty draft is typed");
+  assert.equal(input.props.value, "");
+  assert.deepEqual(readPopupVisibleItemsConfig(storage), { mode: "count", count: 8 });
+
+  // badInput shows error and does not switch to unlimited.
+  input.props.onChange({ target: { value: "", validity: { badInput: true } } });
+  tree = harness.render(PopupVisibleItemsSettingsRow, { storage, windowObj: win, locale: "en-GB" });
+  const errNode = findVNode(tree, (n) => n.props?.["data-t3-popup-items-error"] === "true");
+  assert.ok(errNode, "badInput must display validation error");
+  assert.deepEqual(readPopupVisibleItemsConfig(storage), { mode: "count", count: 8 });
+
+  // Enter commits "12".
+  input = findVNode(tree, (n) => n.props?.["data-t3-popup-items-input"] === "true");
+  input.props.onKeyDown({ key: "Enter", target: { value: "12", validity: { badInput: false } } });
+  tree = harness.render(PopupVisibleItemsSettingsRow, { storage, windowObj: win, locale: "en-GB" });
+  assert.deepEqual(readPopupVisibleItemsConfig(storage), { mode: "count", count: 12 });
+});
+
+test("B4: injector never mutates chat messages with <h2>Appearance</h2> and only mounts on /settings/appearance", () => {
+  const observers = [];
+  class FakeMutationObserver {
+    constructor(cb) { this.cb = cb; observers.push(this); }
+    observe() {}
+    disconnect() {}
+  }
+
+  // Case 1: chat thread containing <h2>Appearance</h2> must NOT be mutated.
+  const chatDoc = makeFakeDoc({ pathname: "/threads/abc-123" });
+  const msgSection = makeDomNode("section");
+  const h2 = makeDomNode("h2");
+  h2.textContent = "Appearance";
+  msgSection.appendChild(h2);
+  chatDoc.body.appendChild(msgSection);
+  const chatWin = { ...makeEventWindow(), location: chatDoc.location, MutationObserver: FakeMutationObserver };
+
+  assert.equal(isAppearanceSettingsRoute(chatWin, chatDoc), false);
+  const disposeChat = installPopupVisibleItemsSettingsInjector({ documentObj: chatDoc, windowObj: chatWin, storage: makeMemoryStorage() });
+  assert.equal(chatDoc.body.querySelector("[data-t3-popup-items-setting='true']"), null);
+  disposeChat();
+
+  // Case 2: even on /settings/appearance, a bare <h2>Appearance</h2> without section#appearance is NOT mounted.
+  const wrongContainerDoc = makeFakeDoc({ pathname: "/settings/appearance" });
+  const bareH2 = makeDomNode("h2");
+  bareH2.textContent = "Appearance";
+  const bareWrap = makeDomNode("div");
+  bareWrap.appendChild(bareH2);
+  wrongContainerDoc.body.appendChild(bareWrap);
+  const wrongWin = { ...makeEventWindow(), location: wrongContainerDoc.location, MutationObserver: FakeMutationObserver };
+  const disposeWrong = installPopupVisibleItemsSettingsInjector({ documentObj: wrongContainerDoc, windowObj: wrongWin, storage: makeMemoryStorage() });
+  assert.equal(wrongContainerDoc.body.querySelector("[data-t3-popup-items-setting='true']"), null);
+  disposeWrong();
+
+  // Case 3: real <section id="appearance"> on /settings/appearance IS mounted and unmounts on route leave.
+  const settingsDoc = makeFakeDoc({ pathname: "/settings/appearance" });
+  const section = makeDomNode("section");
+  section.setAttribute("id", "appearance");
+  settingsDoc.body.appendChild(section);
+  const settingsWin = { ...makeEventWindow(), location: settingsDoc.location, MutationObserver: FakeMutationObserver };
+  const disposeSettings = installPopupVisibleItemsSettingsInjector({ documentObj: settingsDoc, windowObj: settingsWin, storage: makeMemoryStorage() });
+  assert.ok(section.querySelector("[data-t3-popup-items-setting='true']"));
+
+  settingsDoc.location.pathname = "/threads/abc-123";
+  settingsWin.dispatchEvent({ type: "popstate" });
+  assert.equal(section.querySelector("[data-t3-popup-items-setting='true']"), null);
+  disposeSettings();
 });

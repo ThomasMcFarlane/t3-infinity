@@ -23,6 +23,9 @@ export const POPUP_LIST_ROW_HEIGHT_PX = 50;
 export const POPUP_LIST_ROW_GAP_PX = 4;
 export const POPUP_LIST_HEADER_HEIGHT_PX = 36;
 export const POPUP_LIST_PANEL_PADDING_PX = 20;
+export const POPUP_LIST_TAB_BAR_HEIGHT_PX = 36;
+export const POPUP_LIST_SHELL_BORDER_PX = 3;
+export const POPUP_LIST_SHELL_CHROME_PX = POPUP_LIST_TAB_BAR_HEIGHT_PX + POPUP_LIST_SHELL_BORDER_PX;
 export const POPUP_LIST_CHROME_PX = 180;
 export const POPUP_VIEWPORT_TOP_MARGIN_PX = 16;
 export const POPUP_MIN_LIST_HEIGHT_PX = 54;
@@ -350,10 +353,13 @@ export function computePopupListMaxHeightPx({
 export function buildPopupHeightCssVars(config, availablePanelPx = null) {
   const normalized = normalizePopupVisibleItemsConfig(config);
   const vars = {};
+  const shellChromePx = POPUP_LIST_SHELL_CHROME_PX;
+  vars["--t3-pill-shell-chrome-height"] = `${shellChromePx}px`;
 
   if (normalized.mode === "unlimited") {
     vars["--t3-pill-list-configured-height"] = "100dvh";
     vars["--t3-pill-panel-configured-height"] = "100dvh";
+    vars["--t3-pill-shell-configured-height"] = "100dvh";
     vars["--t3-pill-visible-items-mode"] = "unlimited";
     vars["--t3-pill-visible-items-count"] = "unlimited";
   } else {
@@ -363,13 +369,16 @@ export function buildPopupHeightCssVars(config, availablePanelPx = null) {
     const panelPx = listPx + POPUP_LIST_HEADER_HEIGHT_PX + POPUP_LIST_PANEL_PADDING_PX;
     vars["--t3-pill-list-configured-height"] = `${listPx}px`;
     vars["--t3-pill-panel-configured-height"] = `${panelPx}px`;
+    vars["--t3-pill-shell-configured-height"] = `${panelPx + shellChromePx}px`;
     vars["--t3-pill-visible-items-mode"] = "count";
     vars["--t3-pill-visible-items-count"] = String(n);
   }
 
   if (Number.isFinite(availablePanelPx) && availablePanelPx > 0) {
     const minPanelPx = POPUP_MIN_LIST_HEIGHT_PX + POPUP_LIST_HEADER_HEIGHT_PX + POPUP_LIST_PANEL_PADDING_PX;
-    vars["--t3-pill-available-height"] = `${Math.max(minPanelPx, Math.floor(availablePanelPx))}px`;
+    const clampedAvailablePanelPx = Math.max(minPanelPx, Math.floor(availablePanelPx));
+    vars["--t3-pill-available-height"] = `${clampedAvailablePanelPx}px`;
+    vars["--t3-pill-shell-available-height"] = `${clampedAvailablePanelPx + shellChromePx}px`;
   }
 
   return vars;
@@ -479,9 +488,12 @@ export function PopupVisibleItemsSettingsRow({ React, jsx, jsxs, storage, window
     }
   };
 
-  const handleCountChange = (event) => {
-    const raw = String(event?.target?.value ?? "");
-    setDraft(raw);
+  const commitCountDraft = (rawValue, badInput = false) => {
+    if (badInput) {
+      setError(copy.errorWholeNumber);
+      return;
+    }
+    const raw = String(rawValue ?? "");
     const check = validatePopupVisibleItemsInput(raw, uiLocale);
     if (!check.valid) {
       setError(check.error);
@@ -492,7 +504,45 @@ export function PopupVisibleItemsSettingsRow({ React, jsx, jsxs, storage, window
       ? { mode: "unlimited", count: null }
       : { mode: "count", count: check.count };
     setConfig(next);
+    setDraft(next.mode === "unlimited" ? "" : String(next.count));
     writePopupVisibleItemsConfig(next, storage, windowObj);
+  };
+
+  const handleCountChange = (event) => {
+    const target = event?.target;
+    const badInput = Boolean(target?.validity?.badInput);
+    const raw = String(target?.value ?? "");
+    setDraft(raw);
+    if (badInput) {
+      setError(copy.errorWholeNumber);
+      return;
+    }
+    // Keep an empty field as an in-progress draft while typing so clearing "8"
+    // to enter "12" never switches to Unlimited or hides the input mid-edit.
+    if (raw.trim() === "") {
+      setError(null);
+      return;
+    }
+    const check = validatePopupVisibleItemsInput(raw, uiLocale);
+    if (!check.valid) {
+      setError(check.error);
+      return;
+    }
+    setError(null);
+    const next = { mode: "count", count: check.count };
+    setConfig(next);
+    writePopupVisibleItemsConfig(next, storage, windowObj);
+  };
+
+  const handleCountBlur = (event) => {
+    const target = event?.target;
+    commitCountDraft(target?.value ?? draft, Boolean(target?.validity?.badInput));
+  };
+
+  const handleCountKeyDown = (event) => {
+    if (event?.key !== "Enter") return;
+    const target = event?.target;
+    commitCountDraft(target?.value ?? draft, Boolean(target?.validity?.badInput));
   };
 
   return jsxs("div", {
@@ -547,6 +597,8 @@ export function PopupVisibleItemsSettingsRow({ React, jsx, jsxs, storage, window
                     placeholder: copy.countPlaceholder,
                     value: draft,
                     onChange: handleCountChange,
+                    onBlur: handleCountBlur,
+                    onKeyDown: handleCountKeyDown,
                   }),
                   jsx("span", {
                     className: "t3-popup-items-unit",
@@ -569,25 +621,15 @@ export function PopupVisibleItemsSettingsRow({ React, jsx, jsxs, storage, window
   });
 }
 
+export function isAppearanceSettingsRoute(win, doc) {
+  const loc = win?.location ?? doc?.location ?? null;
+  const pathname = typeof loc?.pathname === "string" ? loc.pathname : "";
+  return pathname === "/settings/appearance" || pathname.startsWith("/settings/appearance/");
+}
+
 function findAppearanceSettingsContainer(doc) {
   if (!doc || typeof doc.querySelector !== "function") return null;
-
-  const direct = doc.querySelector(
-    '[data-settings-section="appearance"], [data-t3-settings-section="appearance"], section#appearance, div#appearance',
-  );
-  if (direct) return direct;
-
-  if (typeof doc.querySelectorAll !== "function") return null;
-  const headings = doc.querySelectorAll("h1, h2, h3");
-  for (const heading of headings) {
-    const text = String(heading?.textContent ?? "").trim().toLowerCase();
-    if (text === "appearance" || text === "รูปลักษณ์" || text === "ลักษณะที่ปรากฏ") {
-      const section = heading.closest?.("section, [role='region'], [data-slot='card']");
-      if (section) return section;
-      if (heading.parentElement) return heading.parentElement;
-    }
-  }
-  return null;
+  return doc.querySelector("section#appearance") ?? null;
 }
 
 /**
@@ -709,12 +751,27 @@ export function buildPopupVisibleItemsSettingElement({ documentObj, storage, win
     }
   });
 
-  inputEl.addEventListener("input", () => {
+  const showValidationError = (message) => {
+    inputEl.setAttribute("aria-invalid", "true");
+    errorEl.textContent = message;
+    errorEl.hidden = false;
+  };
+
+  const clearValidationError = () => {
+    inputEl.setAttribute("aria-invalid", "false");
+    errorEl.textContent = "";
+    errorEl.hidden = true;
+  };
+
+  const commitInput = () => {
+    const copy = getPopupVisibleItemsCopy(currentLocale);
+    if (inputEl.validity?.badInput) {
+      showValidationError(copy.errorWholeNumber);
+      return;
+    }
     const check = validatePopupVisibleItemsInput(inputEl.value, currentLocale);
     if (!check.valid) {
-      inputEl.setAttribute("aria-invalid", "true");
-      errorEl.textContent = check.error;
-      errorEl.hidden = false;
+      showValidationError(check.error);
       return;
     }
     const next = writePopupVisibleItemsConfig(
@@ -722,7 +779,39 @@ export function buildPopupVisibleItemsSettingElement({ documentObj, storage, win
       storage,
       windowObj,
     );
+    syncState(next);
+  };
+
+  inputEl.addEventListener("input", () => {
+    const copy = getPopupVisibleItemsCopy(currentLocale);
+    if (inputEl.validity?.badInput) {
+      showValidationError(copy.errorWholeNumber);
+      return;
+    }
+    // Keep an empty field as an in-progress draft while typing so clearing "8"
+    // to enter "12" never switches to Unlimited or hides the input mid-edit.
+    if (String(inputEl.value ?? "").trim() === "") {
+      clearValidationError();
+      return;
+    }
+    const check = validatePopupVisibleItemsInput(inputEl.value, currentLocale);
+    if (!check.valid) {
+      showValidationError(check.error);
+      return;
+    }
+    const next = writePopupVisibleItemsConfig(
+      { mode: "count", count: check.count },
+      storage,
+      windowObj,
+    );
     syncState(next, { preserveInput: true });
+  });
+
+  inputEl.addEventListener("blur", commitInput);
+  inputEl.addEventListener("keydown", (event) => {
+    if (event?.key === "Enter") {
+      commitInput();
+    }
   });
 
   const unsubConfig = subscribePopupVisibleItemsConfig((next) => {
@@ -772,6 +861,14 @@ export function installPopupVisibleItemsSettingsInjector({ documentObj, windowOb
 
   const ensureMounted = () => {
     scheduled = false;
+    if (!isAppearanceSettingsRoute(win, doc)) {
+      if (mounted) {
+        mounted.dispose();
+        mounted.element.remove?.();
+        mounted = null;
+      }
+      return;
+    }
     const container = findAppearanceSettingsContainer(doc);
     if (!container) {
       if (mounted) {
@@ -804,10 +901,14 @@ export function installPopupVisibleItemsSettingsInjector({ documentObj, windowOb
 
   const observer = new win.MutationObserver(schedule);
   observer.observe(doc.body, { childList: true, subtree: true });
+  win.addEventListener?.("popstate", ensureMounted);
+  win.addEventListener?.("hashchange", ensureMounted);
   ensureMounted();
 
   return () => {
     observer.disconnect();
+    win.removeEventListener?.("popstate", ensureMounted);
+    win.removeEventListener?.("hashchange", ensureMounted);
     if (mounted) {
       mounted.dispose();
       mounted.element.remove?.();

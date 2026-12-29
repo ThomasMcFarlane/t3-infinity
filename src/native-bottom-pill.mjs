@@ -8759,22 +8759,6 @@ export function NativeBottomPill({
     });
   }, []);
 
-  useLayoutEffectHook(() => {
-    const updateAvailableHeight = () => {
-      if (!isPopupListViewRef.current) return;
-      const shellEl = shellRef.current;
-      const barEl = shellEl?.querySelector?.(".ast-tabs-wrap") ?? null;
-      const measured = measureAvailablePopupPanelHeightPx({ shellEl, barEl });
-      setAvailablePopupPanelHeightPx((prev) => (prev === measured ? prev : measured));
-    };
-    updateAvailableHeight();
-    if (typeof window === "undefined" || typeof window.addEventListener !== "function") return undefined;
-    window.addEventListener("resize", updateAvailableHeight);
-    return () => {
-      window.removeEventListener?.("resize", updateAvailableHeight);
-    };
-  }, []);
-
   const measureOpenPanelHeight = useCallback(() => {
     const shell = shellRef.current;
     const panel = shell?.querySelector?.(".ast-panel");
@@ -13310,6 +13294,57 @@ export function NativeBottomPill({
   const handleContainerStopPropagation = useCallback((event) => {
     event?.stopPropagation?.();
   }, []);
+
+  const isPopupListViewForHook = Boolean(
+    isVisible
+    && effectiveExpanded
+    && (
+      ((effectiveTab === "input" || effectiveTab === "ready_for_test") && !expandedInputId)
+      || (effectiveTab === "approval" && !expandedApprovalKey)
+    ),
+  );
+  useLayoutEffectHook(() => {
+    if (!isPopupListViewForHook) return undefined;
+    const updateAvailableHeight = () => {
+      if (!isPopupListViewRef.current) return;
+      const shellEl = shellRef.current;
+      const barEl = shellEl?.querySelector?.(".ast-tabs-wrap") ?? null;
+      const measured = measureAvailablePopupPanelHeightPx({ shellEl, barEl });
+      setAvailablePopupPanelHeightPx((prev) => (prev === measured ? prev : measured));
+    };
+    updateAvailableHeight();
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("resize", updateAvailableHeight);
+    }
+    let resizeObserver = null;
+    if (typeof ResizeObserver === "function") {
+      resizeObserver = new ResizeObserver(updateAvailableHeight);
+      const shellEl = shellRef.current;
+      const barEl = shellEl?.querySelector?.(".ast-tabs-wrap") ?? null;
+      const targets = [
+        barEl,
+        shellEl?.parentElement,
+        shellEl?.parentElement?.parentElement,
+        shellEl?.closest?.(".t3-native-bottom-pill")?.parentElement,
+      ];
+      const seen = new Set();
+      for (const target of targets) {
+        if (target && !seen.has(target)) {
+          seen.add(target);
+          resizeObserver.observe(target);
+        }
+      }
+      if (typeof document !== "undefined" && document.body && !seen.has(document.body)) {
+        resizeObserver.observe(document.body);
+      }
+    }
+    return () => {
+      resizeObserver?.disconnect();
+      if (typeof window !== "undefined") {
+        window.removeEventListener?.("resize", updateAvailableHeight);
+      }
+    };
+  }, [isPopupListViewForHook, effectiveTab]);
 
   if (!isVisible) {
     return null;

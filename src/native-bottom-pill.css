@@ -152,13 +152,17 @@
 }
 
 /* Pop-up list shell (Questions, Ready for test, Approvals): height follows the
-   configured visible item count up to the available viewport height (mo-6rfuzm). */
+   configured visible item count plus tab bar/borders chrome overhead, clamped
+   to the available viewport height above the tab bar (mo-6rfuzm). */
 .t3-native-bottom-pill .ast-shell:not(.is-closed).is-popup-list-shell {
   --ast-expand-max-height: min(
     var(--t3-pill-panel-configured-height, 484px),
     var(--t3-pill-available-height, calc(100dvh - 180px))
   );
-  max-height: var(--ast-expand-max-height);
+  max-height: min(
+    var(--t3-pill-shell-configured-height, calc(var(--t3-pill-panel-configured-height, 484px) + 39px)),
+    var(--t3-pill-shell-available-height, calc(var(--t3-pill-available-height, calc(100dvh - 180px)) + var(--t3-pill-shell-chrome-height, 39px)))
+  );
 }
 
 /* Two-stage choreography (mo-3k8x96):
