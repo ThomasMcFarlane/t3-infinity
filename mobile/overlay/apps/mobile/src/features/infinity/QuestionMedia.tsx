@@ -1,6 +1,6 @@
 import { File, Paths } from "expo-file-system";
 import { VideoView, useVideoPlayer } from "expo-video";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type ComponentRef, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Image,
   Modal,
@@ -248,7 +248,7 @@ function ImageGalleryLightbox({
   );
   const bottomInset = insets.bottom;
   const { width, height } = useWindowDimensions();
-  const scrollRef = useRef<ScrollView>(null);
+  const scrollRef = useRef<ComponentRef<typeof ScrollView> | null>(null);
   const [activeIndex, setActiveIndex] = useState(
     Math.max(0, Math.min(items.length - 1, initialIndex)),
   );
@@ -459,6 +459,7 @@ export function QuestionMedia({
   if (!imageMetas.length && !videoEntries.length && !audioItems.length) return null;
 
   const isStrip = imageMetas.length > 1;
+  const firstImage = imageMetas[0];
   const readyLightboxItems = imageMetas
     .map((m) => resolvedMap[m.url] ?? { ...m, uri: undefined, retry: () => {} })
     .filter((it) => Boolean(it.uri));
@@ -499,10 +500,10 @@ export function QuestionMedia({
                 />
               ))}
             </ScrollView>
-          ) : (
+          ) : firstImage ? (
             <ImageGalleryItem
-              key={`img-${imageMetas[0].url}`}
-              meta={imageMetas[0]}
+              key={`img-${firstImage.url}`}
+              meta={firstImage}
               index={0}
               total={1}
               isStrip={false}
@@ -510,7 +511,7 @@ export function QuestionMedia({
               onRegisterResolved={onRegisterResolved}
               onOpenLightbox={setLightboxUrl}
             />
-          )}
+          ) : null}
         </View>
       )}
       {videoEntries.map((entry) => (
