@@ -1974,3 +1974,68 @@ test("mo-ug8ly5 R5: extractProjectionApprovals & serialiseApprovalUserInput pres
   assert.equal(declineRes.ok, true);
   assert.equal(responderCalls, 1, "decline should still be allowed");
 });
+
+test("mo-z8x8s9: isApprovalUserInput matches SSH, host_ssh_approval, access_approval, and pod_raise prompts by id or header", () => {
+  const cases = [
+    {
+      requestId: "req-ssh-id",
+      responseCapability: "live",
+      questions: [{
+        id: "ssh_approval",
+        header: "Run uptime on hq0",
+        question: "Allow command?",
+        options: [
+          { label: "Approve once" },
+          { label: "Approve for this session" },
+          { label: "Refuse" },
+        ],
+      }],
+    },
+    {
+      requestId: "req-host-ssh-id",
+      responseCapability: "live",
+      questions: [{
+        id: "host_ssh_approval",
+        header: "Remote access",
+        question: "Connect to eu4?",
+        options: [
+          { label: "Approve once" },
+          { label: "Approve always" },
+          { label: "Deny" },
+        ],
+      }],
+    },
+    {
+      requestId: "req-access-header",
+      responseCapability: "live",
+      questions: [{
+        id: "grant",
+        header: "access_approval",
+        question: "Grant access to production?",
+        options: [
+          { label: "Allow once" },
+          { label: "Allow always" },
+          { label: "Deny" },
+        ],
+      }],
+    },
+    {
+      requestId: "req-pod-raise",
+      responseCapability: "live",
+      questions: [{
+        id: "pod_raise",
+        header: "Memory limit",
+        question: "Increase pod RAM to 16 GiB?",
+        options: [
+          { label: "Approve 16 GiB" },
+          { label: "Approve 24 GiB" },
+          { label: "Deny" },
+        ],
+      }],
+    },
+  ];
+
+  for (const prompt of cases) {
+    assert.equal(isApprovalUserInput(prompt), true, `Expected ${prompt.requestId} to route to Approvals`);
+  }
+});

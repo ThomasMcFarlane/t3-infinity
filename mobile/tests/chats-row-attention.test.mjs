@@ -263,3 +263,57 @@ test("mo-9i6m65: project-only secret_request routes to orchestrator and Inbox wi
   assert.equal(map.get("hq0:inbox-thread")?.totalApproval, 1);
   assert.equal(map.has("hq0:otherkin-worker"), false);
 });
+
+test("mo-z8x8s9: Android routes SSH approval cards strictly to approval badge, never input (?)", () => {
+  const now = Date.parse("2026-12-29T00:00:00Z");
+  const threads = [
+    { environmentId: "hq0", id: "inbox-thread", title: "Inbox" },
+    { environmentId: "hq0", id: "t3-orch", title: "T3 Orchestrator", projectName: "ThomasMcFarlane/t3-infinity" },
+  ];
+  const binaryOpts = [{
+    id: "ssh_approval",
+    prompt: "Approve SSH to hq0?",
+    allow_free_text: false,
+    options: [
+      { id: "allow", label: "Approve this exact SSH request" },
+      { id: "deny", label: "Refuse this exact SSH request" },
+    ],
+  }];
+  const questions = [
+    {
+      id: "q-ssh-kind",
+      status: "open",
+      kind: "ssh_approval",
+      project: "ThomasMcFarlane/t3-infinity",
+      host_context: { environment_id: "hq0", thread_id: "t3-orch" },
+      title: "SSH to hq0",
+      prompts: binaryOpts,
+    },
+    {
+      id: "q-ssh-action",
+      status: "open",
+      project: "ThomasMcFarlane/t3-infinity",
+      host_context: { environment_id: "hq0", thread_id: "t3-orch", action: "host_ssh" },
+      title: "Host SSH",
+      prompts: binaryOpts,
+    },
+    {
+      id: "q-ssh-signal",
+      status: "open",
+      project: "ThomasMcFarlane/t3-infinity",
+      host_context: { environment_id: "hq0", thread_id: "t3-orch" },
+      title: "Keywarden T3 SSH approval v1",
+      prompts: binaryOpts,
+    },
+  ];
+  for (const q of questions) {
+    assert.equal(isApprovalQuestion(q), true, `Expected ${q.id} to be classified as approval`);
+  }
+  const map = buildThreadAttentionMap(questions, threads, deps, now);
+  assert.equal(map.get("hq0:t3-orch")?.kind, "approval");
+  assert.equal(map.get("hq0:t3-orch")?.totalApproval, 3);
+  assert.equal(map.get("hq0:t3-orch")?.totalInput, 0);
+  assert.equal(map.get("hq0:inbox-thread")?.kind, "approval");
+  assert.equal(map.get("hq0:inbox-thread")?.totalApproval, 3);
+  assert.equal(map.get("hq0:inbox-thread")?.totalInput, 0);
+});

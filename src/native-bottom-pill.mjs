@@ -5289,7 +5289,11 @@ const APPROVAL_ACTION_LABELS = Object.freeze({
   pod_raise: "Pod raise",
   host_raise: "Host raise",
   ssh_lease: "SSH lease",
+  ssh_approval: "SSH approval",
+  host_ssh: "Host SSH",
+  host_ssh_approval: "Host SSH approval",
   access_grant: "Access grant",
+  access_approval: "Access approval",
   secret_request: "Secret request",
 });
 

@@ -126,27 +126,52 @@ const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
 const APPROVAL_HOST_CONTEXT_KINDS = new Set([
   "approval",
+  "approval_request",
   "permission",
   "permission_request",
   "secret_request",
   "access",
+  "access_approval",
   "access_request",
   "access_grant",
   "command_approval",
+  "host_approval",
+  "host_ssh",
+  "host_ssh_approval",
+  "host_raise",
   "mcp_approval",
   "mcp_permission",
+  "pod_raise",
   "resource",
+  "resource_raise",
+  "ssh_approval",
   "ssh_lease",
+  "ssh_request",
+  "keywarden",
+  "keywarden_approval",
 ]);
 
 const APPROVAL_SOURCES = new Set([
   "cloudwarden",
   "keywarden",
+  "keywarden-ssh",
+  "keywarden_ssh",
   "agent-resource",
   "agent_resource",
   "agent-ssh",
+  "agent_ssh",
   "agent-access",
+  "agent_access",
+  "host-ssh",
+  "host_ssh",
+  "ssh_approval",
+  "host_ssh_approval",
+  "access_approval",
+  "pod_raise",
 ]);
+
+const APPROVAL_PROMPT_SIGNAL_RE =
+  /\b(keywarden|cloudwarden|agent[-_]resource|ssh[_\s-]?(?:approval|lease|request)|host[_\s-]?ssh(?:[_\s-]?(?:approval|lease|request))?|command[_\s-]?approval|host[_\s-]?approval|access[_\s-]?approval|secret[_\s-]?request|pod[_\s-]?raise)\b/i;
 
 const APPROVE_LABEL_RE = /^\s*(?:always\s+)?(?:approve|allow|grant|permit|accept|yes)\b/i;
 const DENY_LABEL_RE = /^\s*(?:deny|refuse|decline|reject|block|cancel)\b|^\s*no(?:\s*$|[.,!?:;]|(?:\s+(?:thanks|way|don'?t|do\s+not|cancel|deny|refuse|reject|block|stop|keep|abort|skip))\b)/i;
@@ -330,7 +355,12 @@ function hasApprovalHostContext(question) {
   if (ctx.approval === true || ctx.permission === true) return true;
   const kind = typeof ctx.kind === "string" ? ctx.kind.trim().toLowerCase() : "";
   const type = typeof ctx.type === "string" ? ctx.type.trim().toLowerCase() : "";
-  if (APPROVAL_HOST_CONTEXT_KINDS.has(kind) || APPROVAL_HOST_CONTEXT_KINDS.has(type)) {
+  const action = typeof ctx.action === "string" ? ctx.action.trim().toLowerCase() : "";
+  if (
+    APPROVAL_HOST_CONTEXT_KINDS.has(kind)
+    || APPROVAL_HOST_CONTEXT_KINDS.has(type)
+    || APPROVAL_HOST_CONTEXT_KINDS.has(action)
+  ) {
     return true;
   }
   const source = typeof ctx.source === "string" ? ctx.source.trim().toLowerCase() : "";
@@ -345,25 +375,57 @@ function hasApprovalHostContext(question) {
   ) {
     return true;
   }
-  if (isTruthyFlagOrPayload(ctx.secret_request) || isTruthyFlagOrPayload(ctx.access_request)) {
+  if (
+    isTruthyFlagOrPayload(ctx.secret_request)
+    || isTruthyFlagOrPayload(ctx.access_request)
+    || isTruthyFlagOrPayload(ctx.access_approval)
+    || isTruthyFlagOrPayload(ctx.ssh_approval)
+    || isTruthyFlagOrPayload(ctx.host_ssh_approval)
+    || isTruthyFlagOrPayload(ctx.ssh_lease)
+    || isTruthyFlagOrPayload(ctx.ssh_request)
+    || isTruthyFlagOrPayload(ctx.keywarden_approval)
+    || isTruthyFlagOrPayload(ctx.pod_raise)
+  ) {
     return true;
   }
   if (ctx.mcp_approval === true || ctx.mcp_permission === true) return true;
   return false;
 }
 
+function hasApprovalPromptSignal(question) {
+  if (!question || typeof question !== "object") return false;
+  if (typeof question.title === "string" && APPROVAL_PROMPT_SIGNAL_RE.test(question.title)) {
+    return true;
+  }
+  const prompts = Array.isArray(question.prompts) ? question.prompts : [];
+  if (prompts.length !== 1) return false;
+  const prompt = prompts[0];
+  if (!prompt || typeof prompt !== "object") return false;
+  if (typeof prompt.id === "string" && APPROVAL_PROMPT_SIGNAL_RE.test(prompt.id)) {
+    return true;
+  }
+  if (typeof prompt.prompt === "string" && APPROVAL_PROMPT_SIGNAL_RE.test(prompt.prompt)) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Whether a Momento question should be rendered as a binary Approve/Deny approval card.
  * Structured approvals (`question.approval != null`) always render as approval cards.
- * Host-marked or `kind === "approval"` option-based questions render as binary approval
- * cards ONLY when `resolveApprovalOptions(question)` finds an unambiguous single positive
- * and single negative option; multi-scope/ambiguous option sets stay in the normal
- * Question view so the user explicitly sees and chooses every option label.
+ * Host-marked, approval-`kind`, or approval-signalled option-based questions render as
+ * binary approval cards ONLY when `resolveApprovalOptions(question)` finds an unambiguous
+ * single positive and single negative option; multi-scope/ambiguous option sets stay in
+ * the normal Question view so the user explicitly sees and chooses every option label.
  */
 export function isApprovalQuestion(question) {
   if (!question || typeof question !== "object") return false;
   if (question.approval != null) return true;
-  const isMarkedApproval = question.kind === "approval" || hasApprovalHostContext(question);
+  const kind = typeof question.kind === "string" ? question.kind.trim().toLowerCase() : "";
+  const isMarkedApproval =
+    APPROVAL_HOST_CONTEXT_KINDS.has(kind)
+    || hasApprovalHostContext(question)
+    || hasApprovalPromptSignal(question);
   if (!isMarkedApproval) return false;
   return resolveApprovalOptions(question) !== null;
 }

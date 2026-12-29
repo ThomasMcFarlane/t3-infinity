@@ -22,7 +22,7 @@ const APPROVAL_KIND_LABELS = Object.freeze({
 // an access, secret, resource, or permission approval (Keywarden SSH approvals,
 // agent-resource raise prompts, Cloudwarden secret_request, MCP allow-access).
 const APPROVAL_PROMPT_TITLE_RE =
-  /\b(keywarden|cloudwarden|agent-resource|ssh approval|command approval|host approval|allow access|secret[_\s-]?request|raise\s+(?:limit|quota|memory|ram|cpu|disk)|permission\s+(?:request|prompt|approval)|session\s+\S+\s+asks\s+to\s+(?:read|write|delete|rotate|create|update|access|run|execute|connect|modify|raise))\b/i;
+  /\b(keywarden|cloudwarden|agent[-_]resource|ssh[_\s-]?(?:approval|lease|request)|host[_\s-]?ssh(?:[_\s-]?(?:approval|lease|request))?|command[_\s-]?approval|host[_\s-]?approval|access[_\s-]?approval|allow access|secret[_\s-]?request|pod[_\s-]?raise|host[_\s-]?raise|approval[_\s-]?request|raise\s+(?:limit|quota|memory|ram|cpu|disk)|permission\s+(?:request|prompt|approval)|session\s+\S+\s+asks\s+to\s+(?:read|write|delete|rotate|create|update|access|run|execute|connect|modify|raise))\b/i;
 
 const APPROVAL_OPTION_POSITIVE_RE =
   /^\s*(?:always\s+)?(?:approve|allow|grant|permit|accept|yes)\b/i;
@@ -132,7 +132,12 @@ export function isApprovalUserInput(userInput) {
 
   const headerText = cleanString(q.header) ?? "";
   const questionText = cleanString(q.question) ?? "";
-  if (APPROVAL_PROMPT_TITLE_RE.test(headerText) || APPROVAL_PROMPT_TITLE_RE.test(questionText)) {
+  const questionIdText = cleanString(q.id) ?? "";
+  if (
+    APPROVAL_PROMPT_TITLE_RE.test(headerText)
+    || APPROVAL_PROMPT_TITLE_RE.test(questionText)
+    || APPROVAL_PROMPT_TITLE_RE.test(questionIdText)
+  ) {
     return true;
   }
 

@@ -12,6 +12,7 @@ import {
   buildApprovalAnswerBody,
   buildFeedItems,
   createMomentoApiClient,
+  isApprovalQuestion,
   isQuestionDetail,
   resolveCpuControlSpec,
   resolveDurationControlSpec,
@@ -1683,5 +1684,85 @@ test("mo-f3t2jh: buildApprovalAnswerBody honours validated grantedOverrides for 
       grantedOverrides: { memory_bytes: 8 * gib, cpu_millis: 4000 },
     }).approval_decision.granted,
     {},
+  );
+});
+
+test("mo-z8x8s9: SSH, Keywarden, pod_raise, and access_approval cards classify as approvals (never Questions)", () => {
+  const binaryOpts = [{
+    id: "p1",
+    allow_free_text: false,
+    options: [
+      { id: "allow", label: "Approve this exact SSH request" },
+      { id: "deny", label: "Refuse this exact SSH request" },
+    ],
+  }];
+
+  const approvalPayloads = [
+    { id: "q-kind-ssh", kind: "ssh_approval", prompts: binaryOpts },
+    { id: "q-kind-host-ssh", kind: "host_ssh_approval", prompts: binaryOpts },
+    { id: "q-kind-host-ssh-short", kind: "host_ssh", prompts: binaryOpts },
+    { id: "q-kind-access", kind: "access_approval", prompts: binaryOpts },
+    { id: "q-kind-pod-raise", kind: "pod_raise", prompts: binaryOpts },
+    { id: "q-ctx-action-ssh", host_context: { action: "host_ssh" }, prompts: binaryOpts },
+    { id: "q-ctx-action-pod", host_context: { action: "pod_raise" }, prompts: binaryOpts },
+    { id: "q-ctx-source-agent-ssh", host_context: { source: "agent_ssh" }, prompts: binaryOpts },
+    { id: "q-ctx-source-kw-ssh", host_context: { source: "keywarden_ssh" }, prompts: binaryOpts },
+    { id: "q-ctx-flag-ssh", host_context: { ssh_approval: true }, prompts: binaryOpts },
+    { id: "q-ctx-flag-host-ssh", host_context: { host_ssh_approval: { host: "hq0" } }, prompts: binaryOpts },
+    { id: "q-ctx-flag-access", host_context: { access_approval: true }, prompts: binaryOpts },
+    { id: "q-ctx-flag-pod", host_context: { pod_raise: true }, prompts: binaryOpts },
+    { id: "q-signal-title", title: "Keywarden T3 SSH approval v1", prompts: binaryOpts },
+    {
+      id: "q-signal-prompt-id",
+      title: "Run uptime on hq0?",
+      prompts: [{
+        id: "ssh_approval",
+        prompt: "Allow command on hq0?",
+        allow_free_text: false,
+        options: [
+          { id: "yes", label: "Approve" },
+          { id: "no", label: "Deny" },
+        ],
+      }],
+    },
+    { id: "q-structured-ssh", approval: { action: "host_ssh" }, prompts: [] },
+  ];
+
+  for (const payload of approvalPayloads) {
+    assert.equal(isApprovalQuestion(payload), true, `Expected ${payload.id} to classify as approval`);
+  }
+
+  // Non-approval questions mentioning SSH must stay in Questions (?).
+  assert.equal(
+    isApprovalQuestion({
+      id: "q-normal-ssh-choice",
+      title: "Should we use SSH for git?",
+      prompts: [{
+        id: "git_proto",
+        prompt: "Pick transport",
+        allow_free_text: false,
+        options: [
+          { id: "ssh", label: "Use SSH" },
+          { id: "https", label: "Use HTTPS" },
+        ],
+      }],
+    }),
+    false,
+  );
+  assert.equal(
+    isApprovalQuestion({
+      id: "q-normal-ssh-yesno",
+      title: "Keep SSH key rotation manual?",
+      prompts: [{
+        id: "rotation",
+        prompt: "Keep SSH key rotation manual?",
+        allow_free_text: false,
+        options: [
+          { id: "yes", label: "Yes" },
+          { id: "no", label: "No" },
+        ],
+      }],
+    }),
+    false,
   );
 });
