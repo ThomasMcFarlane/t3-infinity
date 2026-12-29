@@ -300,6 +300,37 @@ test("requestOpenPillItem delivers direct-open payload to subscribers", () => {
   }
 });
 
+test("requestOpenPillItem delivers direct-open payload with Momento notification metadata", () => {
+  const received = [];
+  const unsub = subscribeOpenPillItem((payload) => received.push(payload));
+  try {
+    const ok = requestOpenPillItem({
+      questionId: "moq-77",
+      tab: "questions",
+      itemKind: "sign_off",
+      sourceThreadId: "thread-src",
+      environmentId: "hq1",
+      title: "Verify UI",
+    });
+    assert.equal(ok, true);
+    assert.equal(received.length, 1);
+    assert.deepEqual(received[0], {
+      kind: "question",
+      id: "moq-77",
+      questionId: "moq-77",
+      tab: "questions",
+      itemKind: "sign_off",
+      environmentId: "hq1",
+      sourceThreadId: "thread-src",
+      entryKey: null,
+      chatKey: "hq1:thread-src",
+      title: "Verify UI",
+    });
+  } finally {
+    unsub();
+  }
+});
+
 test("resolveCardStatus reconciles live questions, approvals, and settled sets", () => {
   const qCard = { kind: "question", id: "moq-live1", status: "Answered" };
   assert.equal(resolveCardStatus(qCard, { regularQuestions: [{ id: "moq-live1" }] }), "Open");

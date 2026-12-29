@@ -53,6 +53,8 @@ export const getMomentoFeed = inbox.getFeed;
 export const setMomentoFeed = inbox.setFeed;
 export const clearMomentoFeeds = inbox.clearFeeds;
 export const isMomentoFeedStale = inbox.isFeedStale;
+export const upsertMomentoQuestion = inbox.upsertQuestion;
+export const refreshMomento = inbox.refresh;
 export { makeFeedScopeKey };
 
 const ICON_FETCH_CONCURRENCY = 4;

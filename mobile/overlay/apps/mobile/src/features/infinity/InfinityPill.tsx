@@ -26,6 +26,12 @@ import { Asked, QuestionText, ThreadLink } from "./QuestionText";
 import { deriveWidgetScope, parseT3ThreadHref } from "./t3-composer-bridge.mjs";
 import { useInlineVoiceDock } from "../voice-input/GlobalVoiceInputControl";
 import { isMomentoApiIconUrl, MOMENTO_ORIGIN, useMomento } from "./useMomento";
+import {
+  clearPendingNotificationTarget,
+  consumePendingNotificationTarget,
+  getPendingNotificationTarget,
+  subscribePendingNotificationTarget,
+} from "./useNotifications";
 import { parseApprovalCard } from "./approvalCard";
 import {
   resolveProjectKey,
@@ -163,6 +169,15 @@ export function InfinityPill(props: Props) {
   const filterLocale = useSyncExternalStore(subscribeSidebarLocale, readSidebarLocale);
   const root = useRef<ViewInstance>(null);
   const [anchor, setAnchor] = useState<Anchor>();
+  const pendingTarget = useSyncExternalStore(
+    subscribePendingNotificationTarget,
+    getPendingNotificationTarget,
+    getPendingNotificationTarget,
+  );
+  const [pinnedDeepLinkTarget, setPinnedDeepLinkTarget] = useState<{
+    readonly questionId: string;
+    readonly approvalId: string | null;
+  } | null>(null);
   const [seen, setSeen] = useState<Seen>(() => JSON.parse(Storage.getItemSync(seenKey) ?? "{}"));
   const { height, width } = useWindowDimensions();
   const insets = useSafeAreaInsets();
@@ -185,6 +200,7 @@ export function InfinityPill(props: Props) {
   useEffect(() => {
     setShowProjectPicker(false);
     setProjectSearchQuery("");
+    setPinnedDeepLinkTarget(null);
   }, [threadKey, props.scope]);
   useEffect(() => {
     setLatchedWorking((prev) => {
@@ -323,9 +339,30 @@ export function InfinityPill(props: Props) {
   const filteredCatalog = isInboxPill
     ? filterInboxProjectsByQuery(projectCatalog, projectSearchQuery)
     : [];
+  const matchesDeepLinkRow = (
+    row: Item,
+    target: { readonly questionId: string; readonly approvalId?: string | null } | null,
+  ): boolean => {
+    if (!target) return false;
+    if (row.id === `question:${target.questionId}`) return true;
+    if (target.approvalId) {
+      return (
+        row.id === `approval:${target.approvalId}` ||
+        row.id === `host:${target.approvalId}` ||
+        row.id === `question:${target.approvalId}`
+      );
+    }
+    return false;
+  };
   const displayRows = hasActiveProjectFilter
     ? rows.filter((row) => {
         if (row.tab !== "ready_for_test" && row.tab !== "input" && row.tab !== "approval") return true;
+        if (
+          matchesDeepLinkRow(row, pendingTarget) ||
+          (drawer?.selected ? matchesDeepLinkRow(row, pinnedDeepLinkTarget) : false)
+        ) {
+          return true;
+        }
         return matchesSelectedProjects(row.project || null, activeSelectedProjects);
       })
     : rows;
@@ -419,6 +456,85 @@ export function InfinityPill(props: Props) {
     setClosingDrawer(null);
     setClosingStage(null);
   };
+  useEffect(() => {
+    if (!focused || !pendingTarget) return;
+    if (Date.now() >= pendingTarget.expiresAt) {
+      clearPendingNotificationTarget();
+      return;
+    }
+    const targetRowId = `question:${pendingTarget.questionId}`;
+    const approvalId = pendingTarget.approvalId ?? null;
+    const matched = rows.find(
+      (row) =>
+        row.id === targetRowId ||
+        (approvalId &&
+          (row.id === `approval:${approvalId}` ||
+            row.id === `host:${approvalId}` ||
+            row.id === `question:${approvalId}`)),
+    );
+    const isApprovalOnly =
+      !matched &&
+      pendingTarget.tab === "approvals" &&
+      Boolean(approvalId) &&
+      pendingTarget.questionId === approvalId;
+    if (!matched && !isApprovalOnly) return;
+
+    let cancelled = false;
+    let frameId: number | null = null;
+    const openMatched = (attempt = 0) => {
+      if (cancelled) return;
+      const openNow = () => {
+        const consumed = consumePendingNotificationTarget(pendingTarget.questionId);
+        if (!consumed) return;
+        if (matched) {
+          const latest = { ...JSON.parse(Storage.getItemSync(seenKey) ?? "{}"), [matched.id]: matched.revision };
+          Storage.setItemSync(seenKey, JSON.stringify(latest));
+          setSeen(latest);
+        }
+        clearClosing();
+        setShowReason(false);
+        setShowProjectPicker(false);
+        setProjectSearchQuery("");
+        if (matched) {
+          setPinnedDeepLinkTarget({
+            questionId: consumed.questionId,
+            approvalId: consumed.approvalId ?? null,
+          });
+          setDrawer({ tab: matched.tab, selected: matched.id });
+        } else {
+          setPinnedDeepLinkTarget(null);
+          setDrawer({ tab: "approval", selected: undefined });
+        }
+      };
+      if (overlay) {
+        openNow();
+        return;
+      }
+      root.current?.measureInWindow((left, top, measuredWidth, measuredHeight) => {
+        if (cancelled) return;
+        if (!measuredWidth || !measuredHeight) {
+          if (attempt < 10) {
+            frameId = requestAnimationFrame(() => openMatched(attempt + 1));
+          }
+          return;
+        }
+        setAnchor({
+          left,
+          width: measuredWidth,
+          bottom: top + measuredHeight,
+          barHeight: measuredHeight,
+          windowWidth: width,
+          windowHeight: height,
+        });
+        openNow();
+      });
+    };
+    openMatched();
+    return () => {
+      cancelled = true;
+      if (frameId !== null) cancelAnimationFrame(frameId);
+    };
+  }, [focused, pendingTarget, rows, overlay, width, height, threadKey]);
   if (!rows.length && !paused && !voiceDock) return null;
   const visible = current ? displayRows.filter((row) => row.tab === current.tab) : [];
   const selected = visible.find((row) => row.id === current?.selected);
@@ -445,6 +561,7 @@ export function InfinityPill(props: Props) {
     setShowReason(false);
     setShowProjectPicker(false);
     setProjectSearchQuery("");
+    setPinnedDeepLinkTarget(null);
     Keyboard.dismiss();
     if (!activeDrawer) {
       clearClosing();
@@ -481,6 +598,7 @@ export function InfinityPill(props: Props) {
     }
     if (!activeDrawer.selected) return close();
     Keyboard.dismiss();
+    setPinnedDeepLinkTarget(null);
     setDrawer({ tab: activeDrawer.tab });
   };
   function withAnchor(openOverlay: () => void) {
@@ -502,6 +620,7 @@ export function InfinityPill(props: Props) {
     setShowReason(false);
     if (!next) return close();
     clearClosing();
+    setPinnedDeepLinkTarget(null);
     if (activeDrawer) Keyboard.dismiss();
     withAnchor(() => setDrawer(next));
   }
@@ -513,6 +632,7 @@ export function InfinityPill(props: Props) {
     const latest = { ...JSON.parse(Storage.getItemSync(seenKey) ?? "{}"), [row.id]: row.revision };
     Storage.setItemSync(seenKey, JSON.stringify(latest));
     setSeen(latest);
+    setPinnedDeepLinkTarget(null);
     setDrawer({ tab: row.tab, selected: row.id });
   };
   const task = selected?.task;
@@ -741,6 +861,7 @@ export function InfinityPill(props: Props) {
                         question={selected.question}
                         onResolved={() => {
                           resolve(selected.question!.id);
+                          setPinnedDeepLinkTarget(null);
                           setDrawer((prev) =>
                             prev?.selected === selected.id ? { tab: prev.tab } : prev,
                           );
@@ -751,6 +872,7 @@ export function InfinityPill(props: Props) {
                       <Choice
                         label={pillCopy.openThread}
                         onPress={() => {
+                          setPinnedDeepLinkTarget(null);
                           setDrawer(null);
                           props.onOpenThread({ environmentId: ref.env!, threadId: ref.bare });
                         }}
