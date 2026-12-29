@@ -4971,6 +4971,17 @@ function getDraggedThreadSection() {
   return draggedThread?.sectionId ?? null;
 }
 
+function dispatchSidebarThreadDrag(phase, detail = {}) {
+  if (typeof window === "undefined" || typeof window.dispatchEvent !== "function") return;
+  try {
+    if (typeof CustomEvent === "function") {
+      window.dispatchEvent(new CustomEvent("t3-sidebar-thread-drag", { detail: { phase, ...detail } }));
+    }
+  } catch {
+    // Best-effort bridge to split workspace.
+  }
+}
+
 function startThreadDrag(event, threadKey, sectionId = null) {
   const secId = normaliseCompactSectionId(sectionId);
   const selected = isMultiSelectMode() && isThreadSelected(threadKey)
@@ -4978,6 +4989,7 @@ function startThreadDrag(event, threadKey, sectionId = null) {
     : [];
   const keys = selected.length > 1 ? selected : [threadKey];
   draggedThread = { key: threadKey, keys, sectionId: secId };
+  globalThis.__t3DraggedThread = draggedThread;
   draggedSection = null;
   event?.dataTransfer?.setData?.(threadDragType, threadKey);
   if (keys.length > 1) {
@@ -5001,11 +5013,14 @@ function startThreadDrag(event, threadKey, sectionId = null) {
     }
   }
   if (event?.dataTransfer) event.dataTransfer.effectAllowed = "move";
+  dispatchSidebarThreadDrag("start", { key: threadKey, keys, sectionId: secId });
 }
 
 function endThreadDrag() {
   draggedThread = null;
+  globalThis.__t3DraggedThread = null;
   clearDropMarks();
+  dispatchSidebarThreadDrag("end");
 }
 
 function performThreadDropIntoSection(threadKey, targetSectionId, sourceSectionId = null) {
@@ -6979,6 +6994,8 @@ export function sectionDragWrap(jsx, id, child) {
     onDragStart: (event) => {
       draggedSection = id;
       draggedThread = null;
+      globalThis.__t3DraggedThread = null;
+      dispatchSidebarThreadDrag("end");
       event.dataTransfer?.setData(sectionDragType, id);
       if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
     },

@@ -444,7 +444,11 @@
 [data-t3-split-dragging] .t3-warm-embed-host,
 [data-t3-split-dragging] .t3-warm-embed-pane,
 [data-t3-split-dragging] .t3-warm-embed-item,
-[data-t3-split-dragging] .t3-composer-voice-dock {
+[data-t3-split-dragging] .t3-composer-voice-dock,
+[data-t3-split-thread-dragging] .t3-warm-embed-host,
+[data-t3-split-thread-dragging] .t3-warm-embed-pane,
+[data-t3-split-thread-dragging] .t3-warm-embed-item,
+[data-t3-split-thread-dragging] .t3-composer-voice-dock {
   pointer-events: none !important;
 }
 
