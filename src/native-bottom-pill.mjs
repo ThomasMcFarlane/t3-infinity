@@ -3407,6 +3407,16 @@ const PILL_COPY_BY_LOCALE = {
     audioUnavailable: "Audio unavailable",
     retryAudio: "Retry",
     audioSeekLabel: "Seek audio",
+    galleryLabel: "Screenshots",
+    galleryCount: (n) => (n === 1 ? "1 screenshot" : `${n} screenshots`),
+    galleryCounter: (index, total) => `${index} / ${total}`,
+    galleryOpenAria: (index, total, label) => (label ? `Open screenshot ${index} of ${total}: ${label}` : `Open screenshot ${index} of ${total}`),
+    galleryPrev: "Previous image",
+    galleryNext: "Next image",
+    galleryClose: "Close preview",
+    galleryLoading: "Loading image…",
+    galleryUnavailable: "Image unavailable",
+    galleryRetry: "Retry",
   },
   th: {
     customDurationPlaceholder: "เช่น 45m",
@@ -3489,6 +3499,16 @@ const PILL_COPY_BY_LOCALE = {
     audioUnavailable: "ไม่สามารถเล่นเสียงได้",
     retryAudio: "ลองอีกครั้ง",
     audioSeekLabel: "เลื่อนตำแหน่งเสียง",
+    galleryLabel: "ภาพหน้าจอ",
+    galleryCount: (n) => `${n} ภาพหน้าจอ`,
+    galleryCounter: (index, total) => `${index} / ${total}`,
+    galleryOpenAria: (index, total, label) => (label ? `เปิดภาพหน้าจอ ${index} จาก ${total}: ${label}` : `เปิดภาพหน้าจอ ${index} จาก ${total}`),
+    galleryPrev: "ภาพก่อนหน้า",
+    galleryNext: "ภาพถัดไป",
+    galleryClose: "ปิดภาพตัวอย่าง",
+    galleryLoading: "กำลังโหลดภาพ…",
+    galleryUnavailable: "ไม่สามารถโหลดภาพได้",
+    galleryRetry: "ลองอีกครั้ง",
   },
 };
 
@@ -8125,6 +8145,8 @@ export function NativeBottomPill({
   const composerTextareaRef = useRef(null);
   const lightboxDialogRef = useRef(null);
   const lightboxCloseBtnRef = useRef(null);
+  const lightboxPrevBtnRef = useRef(null);
+  const lightboxNextBtnRef = useRef(null);
   const lightboxPrevFocusRef = useRef(null);
   const lightboxOpenRef = useRef(false);
   const attachmentLocalSeqRef = useRef(0);
@@ -9010,12 +9032,13 @@ export function NativeBottomPill({
     };
   }, [isLightboxOpen]);
 
-  // Trap Tab/Space/Enter and close lightbox on Escape even if focus moved outside the pill root.
+  // Trap Tab/ArrowLeft/ArrowRight/Space/Enter and close lightbox on Escape even if focus moved outside the pill root.
   useEffect(() => {
     if (!lightbox) return undefined;
     const target = globalThis?.window ?? globalThis?.document ?? null;
     if (!target || typeof target.addEventListener !== "function") return undefined;
     const onKeyDown = (event) => {
+      if (event?.isComposing || event?.keyCode === 229) return;
       const key = event?.key;
       if (key === "Escape") {
         event?.preventDefault?.();
@@ -9023,14 +9046,63 @@ export function NativeBottomPill({
         setLightbox(null);
         return;
       }
+      if (key === "ArrowLeft") {
+        if (Array.isArray(lightbox.items) && lightbox.items.length > 1) {
+          event?.preventDefault?.();
+          event?.stopPropagation?.();
+          setLightbox((prev) => {
+            if (!prev || !Array.isArray(prev.items) || prev.items.length <= 1) return prev;
+            const len = prev.items.length;
+            const cur = typeof prev.index === "number" ? prev.index : 0;
+            const nextIdx = (cur - 1 + len) % len;
+            const nextItem = prev.items[nextIdx];
+            return { ...prev, ...nextItem, index: nextIdx, items: prev.items };
+          });
+        }
+        return;
+      }
+      if (key === "ArrowRight") {
+        if (Array.isArray(lightbox.items) && lightbox.items.length > 1) {
+          event?.preventDefault?.();
+          event?.stopPropagation?.();
+          setLightbox((prev) => {
+            if (!prev || !Array.isArray(prev.items) || prev.items.length <= 1) return prev;
+            const len = prev.items.length;
+            const cur = typeof prev.index === "number" ? prev.index : 0;
+            const nextIdx = (cur + 1) % len;
+            const nextItem = prev.items[nextIdx];
+            return { ...prev, ...nextItem, index: nextIdx, items: prev.items };
+          });
+        }
+        return;
+      }
       if (key === "Tab") {
         event?.preventDefault?.();
         event?.stopPropagation?.();
-        lightboxCloseBtnRef.current?.focus?.();
+        const focusables = [
+          lightboxPrevBtnRef.current,
+          lightboxNextBtnRef.current,
+          lightboxCloseBtnRef.current,
+        ].filter((el) => el && typeof el.focus === "function" && !el.disabled);
+        if (focusables.length <= 1) {
+          lightboxCloseBtnRef.current?.focus?.();
+          return;
+        }
+        const active = globalThis?.document?.activeElement ?? null;
+        const curIdx = focusables.indexOf(active);
+        const dir = event?.shiftKey ? -1 : 1;
+        const nextIdx = curIdx >= 0
+          ? (curIdx + dir + focusables.length) % focusables.length
+          : 0;
+        focusables[nextIdx]?.focus?.();
         return;
       }
       if (key === " " || key === "Spacebar" || key === "Enter") {
-        if (event?.target !== lightboxCloseBtnRef.current) {
+        const activeBtn = event?.target;
+        const isAllowed = activeBtn === lightboxCloseBtnRef.current
+          || activeBtn === lightboxPrevBtnRef.current
+          || activeBtn === lightboxNextBtnRef.current;
+        if (!isAllowed) {
           event?.preventDefault?.();
           event?.stopPropagation?.();
         }
@@ -9444,6 +9516,19 @@ export function NativeBottomPill({
   const retryAudioMedia = useCallback((safeUrl) => {
     if (!safeUrl) return;
     const entryKey = `audio:${safeUrl}`;
+    mediaLoadStateRef.current.delete(entryKey);
+    setMediaLoadState((prev) => {
+      if (!(entryKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[entryKey];
+      return next;
+    });
+    setMediaRetryNonce((n) => n + 1);
+  }, []);
+
+  const retryImageMedia = useCallback((safeUrl) => {
+    if (!safeUrl) return;
+    const entryKey = `image:${safeUrl}`;
     mediaLoadStateRef.current.delete(entryKey);
     setMediaLoadState((prev) => {
       if (!(entryKey in prev)) return prev;
@@ -13813,18 +13898,54 @@ export function NativeBottomPill({
       return;
     }
     if (lightbox) {
+      if (event?.isComposing || event?.keyCode === 229) return;
       if (key === "Escape") {
         event?.preventDefault?.();
         setLightbox(null);
         return;
       }
+      if (key === "ArrowLeft" || key === "ArrowRight") {
+        if (Array.isArray(lightbox.items) && lightbox.items.length > 1) {
+          event?.preventDefault?.();
+          event?.stopPropagation?.();
+          const delta = key === "ArrowLeft" ? -1 : 1;
+          setLightbox((prev) => {
+            if (!prev || !Array.isArray(prev.items) || prev.items.length <= 1) return prev;
+            const len = prev.items.length;
+            const cur = typeof prev.index === "number" ? prev.index : 0;
+            const nextIdx = (cur + delta + len) % len;
+            const nextItem = prev.items[nextIdx];
+            return { ...prev, ...nextItem, index: nextIdx, items: prev.items };
+          });
+        }
+        return;
+      }
       if (key === "Tab") {
         event?.preventDefault?.();
-        lightboxCloseBtnRef.current?.focus?.();
+        const focusables = [
+          lightboxPrevBtnRef.current,
+          lightboxNextBtnRef.current,
+          lightboxCloseBtnRef.current,
+        ].filter((el) => el && typeof el.focus === "function" && !el.disabled);
+        if (focusables.length <= 1) {
+          lightboxCloseBtnRef.current?.focus?.();
+          return;
+        }
+        const active = globalThis?.document?.activeElement ?? null;
+        const curIdx = focusables.indexOf(active);
+        const dir = event?.shiftKey ? -1 : 1;
+        const nextIdx = curIdx >= 0
+          ? (curIdx + dir + focusables.length) % focusables.length
+          : 0;
+        focusables[nextIdx]?.focus?.();
         return;
       }
       if (key === " " || key === "Spacebar" || key === "Enter") {
-        if (event?.target !== lightboxCloseBtnRef.current) {
+        const activeBtn = event?.target;
+        const isAllowed = activeBtn === lightboxCloseBtnRef.current
+          || activeBtn === lightboxPrevBtnRef.current
+          || activeBtn === lightboxNextBtnRef.current;
+        if (!isAllowed) {
           event?.preventDefault?.();
         }
         return;
@@ -14613,7 +14734,8 @@ export function NativeBottomPill({
                         }, "pt"),
                         ...(Array.isArray(activePrompt.media) && activePrompt.media.length > 0
                           ? (() => {
-                            const mediaNodes = [];
+                            const imageGalleryItems = [];
+                            const otherMediaNodes = [];
                             let priorPromptMediaCount = 0;
                             for (let pIdx = 0; pIdx < stepIndex; pIdx += 1) {
                               const prevPrompt = qPrompts[pIdx];
@@ -14635,7 +14757,10 @@ export function NativeBottomPill({
                                 ? item.caption.trim()
                                 : null;
                               const alt = typeof item.alt === "string" ? item.alt : (caption ?? "");
-                                if (item.kind === "image") {
+                              const shortLabel = typeof item.label === "string" && item.label.trim()
+                                ? item.label.trim()
+                                : null;
+                              if (item.kind === "image") {
                                 renderedCount += 1;
                                 const safeRaw = sanitizeMediaUrl(item.url, { allowedOrigin: momentoOrigin, allowDataImage: true });
                                 const fallbackImgInfo = safeRaw ? null : safeQuestionImageUrl(item.url, momentoOrigin);
@@ -14643,58 +14768,19 @@ export function NativeBottomPill({
                                 const src = safeRaw
                                   ? resolveRenderableMediaSrc(item.url, { kind: "image", allowDataImage: true })
                                   : resolveQuestionImageSrc(item.url);
-                                if (!src) {
-                                  const state = safeRaw && mediaLoadState[`image:${safeRaw}`] === "error" ? "error" : "loading";
-                                  const label = state === "error" ? "Image unavailable" : "Loading image…";
-                                  mediaNodes.push(jsx("figure", {
-                                    className: "ast-qmedia-item",
-                                    "data-t3-pill-media-kind": "image",
-                                    "data-t3-pill-media-state": state,
-                                    children: [
-                                      jsx("div", {
-                                        className: "ast-qmedia-placeholder",
-                                        style: ratio ? { aspectRatio: ratio } : undefined,
-                                        children: alt && alt !== caption ? `${label} — ${alt}` : label,
-                                      }, "ph"),
-                                      ...(caption
-                                        ? [jsx("figcaption", { className: "ast-qmedia-caption", children: caption }, "cap")]
-                                        : []),
-                                    ],
-                                  }, `media-img-${mediaIdx}`));
-                                  continue;
-                                }
-                                mediaNodes.push(jsx("figure", {
-                                  className: "ast-qmedia-item",
-                                  "data-t3-pill-media-kind": "image",
-                                  children: [
-                                    jsx("a", {
-                                      className: "ast-qmedia-img-link",
-                                      href: src,
-                                      target: "_blank",
-                                      rel: "noopener noreferrer",
-                                      onClick: (ev) => {
-                                        ev?.stopPropagation?.();
-                                        ev?.preventDefault?.();
-                                        setLightbox({
-                                          src,
-                                          alt: alt || caption || "Image preview",
-                                          caption: caption || "",
-                                          label: alt || caption || "",
-                                        });
-                                      },
-                                      children: jsx("img", {
-                                        className: "ast-qmedia-img",
-                                        src,
-                                        alt,
-                                        loading: "lazy",
-                                        style: ratio ? { aspectRatio: ratio } : undefined,
-                                      }, "img"),
-                                    }, "link"),
-                                    ...(caption
-                                      ? [jsx("figcaption", { className: "ast-qmedia-caption", children: caption }, "cap")]
-                                      : []),
-                                  ],
-                                }, `media-img-${mediaIdx}`));
+                                const state = !src
+                                  ? (safeRaw && mediaLoadState[`image:${safeRaw}`] === "error" ? "error" : "loading")
+                                  : "ready";
+                                imageGalleryItems.push({
+                                  mediaIdx,
+                                  safeRaw,
+                                  src,
+                                  state,
+                                  ratio,
+                                  caption,
+                                  alt,
+                                  shortLabel,
+                                });
                               } else if (item.kind === "video") {
                                 renderedCount += 1;
                                 const safeRaw = sanitizeMediaUrl(item.url, { allowedOrigin: momentoOrigin, allowDataImage: false });
@@ -14703,7 +14789,7 @@ export function NativeBottomPill({
                                 if (!src) {
                                   const state = mediaLoadState[`video:${safeRaw}`] === "error" ? "error" : "loading";
                                   const label = state === "error" ? "Video unavailable" : "Loading video…";
-                                  mediaNodes.push(jsx("figure", {
+                                  otherMediaNodes.push(jsx("figure", {
                                     className: "ast-qmedia-item",
                                     "data-t3-pill-media-kind": "video",
                                     "data-t3-pill-media-state": state,
@@ -14723,7 +14809,7 @@ export function NativeBottomPill({
                                 const poster = item.poster_url
                                   ? resolveRenderableMediaSrc(item.poster_url, { kind: "image", allowDataImage: true })
                                   : null;
-                                mediaNodes.push(jsx("figure", {
+                                otherMediaNodes.push(jsx("figure", {
                                   className: "ast-qmedia-item",
                                   "data-t3-pill-media-kind": "video",
                                   children: [
@@ -14753,7 +14839,7 @@ export function NativeBottomPill({
                                 const audioState = audioMeta.needsAuth
                                   ? (mediaLoadState[`audio:${audioMeta.url}`] ?? "loading")
                                   : "ready";
-                                mediaNodes.push(jsx("figure", {
+                                otherMediaNodes.push(jsx("figure", {
                                   className: "ast-qmedia-item ast-qmedia-audio-item",
                                   "data-t3-pill-media-kind": "audio",
                                   children: jsx(InlineAudioPlayer, {
@@ -14767,6 +14853,117 @@ export function NativeBottomPill({
                                 }, `media-aud-${mediaIdx}`));
                               }
                             }
+                            const readyGalleryItems = imageGalleryItems
+                              .filter((it) => Boolean(it.src))
+                              .map((it) => ({
+                                kind: "image",
+                                src: it.src,
+                                alt: it.alt || it.caption || it.shortLabel || "Image preview",
+                                caption: it.caption || "",
+                                label: it.shortLabel || it.alt || it.caption || "",
+                              }));
+                            const mediaNodes = [];
+                            if (imageGalleryItems.length > 0) {
+                              const totalImgs = imageGalleryItems.length;
+                              const isStrip = totalImgs > 1;
+                              mediaNodes.push(jsx("div", {
+                                className: isStrip ? "ast-qmedia-gallery" : "ast-qmedia-gallery is-single",
+                                "data-t3-pill-gallery": "true",
+                                "data-t3-pill-gallery-count": String(totalImgs),
+                                role: "region",
+                                "aria-label": `${pillCopy.galleryLabel}: ${pillCopy.galleryCount(totalImgs)}`,
+                                children: [
+                                  ...(isStrip
+                                    ? [jsx("div", {
+                                      className: "ast-qmedia-gallery-head",
+                                      children: jsx("span", {
+                                        className: "ast-qmedia-gallery-badge",
+                                        "data-t3-pill-gallery-badge": "true",
+                                        children: pillCopy.galleryCount(totalImgs),
+                                      }, "badge"),
+                                    }, "ghead")]
+                                    : []),
+                                  jsx("div", {
+                                    className: isStrip ? "ast-qmedia-strip" : "ast-qmedia-strip is-single",
+                                    children: imageGalleryItems.map((imgItem, gIdx) => {
+                                      const { mediaIdx, safeRaw, src, state, ratio, caption, alt, shortLabel } = imgItem;
+                                      const displayCaption = caption || shortLabel;
+                                      if (!src) {
+                                        const phLabel = state === "error" ? pillCopy.galleryUnavailable : pillCopy.galleryLoading;
+                                        const phText = alt && alt !== caption ? `${phLabel} — ${alt}` : phLabel;
+                                        const showRetry = state === "error" && Boolean(safeRaw);
+                                        return jsx("figure", {
+                                          className: isStrip ? "ast-qmedia-item ast-qmedia-thumb-card" : "ast-qmedia-item",
+                                          "data-t3-pill-media-kind": "image",
+                                          "data-t3-pill-media-state": state,
+                                          children: [
+                                            jsx("div", {
+                                              className: "ast-qmedia-placeholder",
+                                              style: ratio ? { aspectRatio: ratio } : undefined,
+                                              children: phText,
+                                            }, "ph"),
+                                            ...(showRetry
+                                              ? [jsx("button", {
+                                                type: "button",
+                                                className: "ast-qmedia-retry-btn",
+                                                onClick: (ev) => {
+                                                  ev?.stopPropagation?.();
+                                                  ev?.preventDefault?.();
+                                                  retryImageMedia(safeRaw);
+                                                },
+                                                children: pillCopy.galleryRetry,
+                                              }, "rbtn")]
+                                              : []),
+                                            ...(displayCaption
+                                              ? [jsx("figcaption", { className: "ast-qmedia-caption", children: displayCaption }, "cap")]
+                                              : []),
+                                          ],
+                                        }, `media-img-${mediaIdx}`);
+                                      }
+                                      const readyIndex = readyGalleryItems.findIndex((ri) => ri.src === src && ri.caption === (caption || ""));
+                                      const openAtIndex = readyIndex >= 0 ? readyIndex : 0;
+                                      return jsx("figure", {
+                                        className: isStrip ? "ast-qmedia-item ast-qmedia-thumb-card" : "ast-qmedia-item",
+                                        "data-t3-pill-media-kind": "image",
+                                        children: [
+                                          jsx("a", {
+                                            className: isStrip ? "ast-qmedia-img-link ast-qmedia-thumb-btn" : "ast-qmedia-img-link",
+                                            href: src,
+                                            target: "_blank",
+                                            rel: "noopener noreferrer",
+                                            "aria-label": pillCopy.galleryOpenAria(gIdx + 1, totalImgs, displayCaption || alt),
+                                            onClick: (ev) => {
+                                              ev?.stopPropagation?.();
+                                              ev?.preventDefault?.();
+                                              setLightbox({
+                                                kind: "image",
+                                                src,
+                                                alt: alt || caption || "Image preview",
+                                                caption: caption || "",
+                                                label: shortLabel || alt || caption || "",
+                                                items: readyGalleryItems.length > 1 ? readyGalleryItems : undefined,
+                                                index: readyGalleryItems.length > 1 ? openAtIndex : undefined,
+                                              });
+                                            },
+                                            children: jsx("img", {
+                                              className: "ast-qmedia-img",
+                                              src,
+                                              alt,
+                                              loading: "lazy",
+                                              style: !isStrip && ratio ? { aspectRatio: ratio } : undefined,
+                                            }, "img"),
+                                          }, "link"),
+                                          ...(displayCaption
+                                            ? [jsx("figcaption", { className: "ast-qmedia-caption", title: displayCaption, children: displayCaption }, "cap")]
+                                            : []),
+                                        ],
+                                      }, `media-img-${mediaIdx}`);
+                                    }),
+                                  }, "strip"),
+                                ],
+                              }, "gallery"));
+                            }
+                            for (const node of otherMediaNodes) mediaNodes.push(node);
                             return mediaNodes.length > 0
                               ? [jsx("div", {
                                 className: "ast-qmedia-grid",
@@ -17295,24 +17492,70 @@ export function NativeBottomPill({
         alt: typeof lightbox.alt === "string" ? lightbox.alt : "",
         caption: typeof lightbox.caption === "string" ? lightbox.caption : "",
         label: typeof lightbox.label === "string" ? lightbox.label : "",
+        items: null,
+        index: 0,
       };
     }
-    const rawSrc = typeof lightbox.src === "string" ? lightbox.src.trim() : "";
-    if (!rawSrc) return null;
-    const isBlobUrl = /^blob:/i.test(rawSrc) && !/[\u0000-\u001f\u007f\\]/.test(rawSrc);
-    const safeSrc = isBlobUrl
-      ? rawSrc
-      : (sanitizeMediaUrl(rawSrc, { allowDataImage: true }) ?? safeQuestionImageUrl(rawSrc, momentoOrigin)?.url ?? null);
+    const validateLightboxSrc = (candidate) => {
+      const s = typeof candidate === "string" ? candidate.trim() : "";
+      if (!s) return null;
+      const isBlob = /^blob:/i.test(s) && !/[\u0000-\u001f\u007f\\]/.test(s);
+      return isBlob
+        ? s
+        : (sanitizeMediaUrl(s, { allowDataImage: true }) ?? safeQuestionImageUrl(s, momentoOrigin)?.url ?? null);
+    };
+    const safeSrc = validateLightboxSrc(lightbox.src);
     if (!safeSrc) return null;
+    let safeItems = null;
+    let safeIndex = 0;
+    if (Array.isArray(lightbox.items) && lightbox.items.length > 1) {
+      const filtered = lightbox.items
+        .map((it) => {
+          const itemSrc = validateLightboxSrc(it?.src);
+          if (!itemSrc) return null;
+          return {
+            kind: "image",
+            src: itemSrc,
+            alt: typeof it?.alt === "string" ? it.alt : "",
+            caption: typeof it?.caption === "string" ? it.caption : "",
+            label: typeof it?.label === "string" ? it.label : "",
+          };
+        })
+        .filter(Boolean);
+      if (filtered.length > 1) {
+        safeItems = filtered;
+        const reqIdx = typeof lightbox.index === "number" && Number.isFinite(lightbox.index)
+          ? Math.floor(lightbox.index)
+          : 0;
+        safeIndex = Math.max(0, Math.min(filtered.length - 1, reqIdx));
+      }
+    }
+    const activeItem = safeItems ? safeItems[safeIndex] : null;
     return {
       kind: "image",
-      src: safeSrc,
-      alt: typeof lightbox.alt === "string" ? lightbox.alt : "",
-      caption: typeof lightbox.caption === "string" ? lightbox.caption : "",
-      label: typeof lightbox.label === "string" ? lightbox.label : "",
+      src: activeItem?.src ?? safeSrc,
+      alt: activeItem?.alt ?? (typeof lightbox.alt === "string" ? lightbox.alt : ""),
+      caption: activeItem?.caption ?? (typeof lightbox.caption === "string" ? lightbox.caption : ""),
+      label: activeItem?.label ?? (typeof lightbox.label === "string" ? lightbox.label : ""),
+      items: safeItems,
+      index: safeIndex,
     };
   })();
 
+  const stepLightbox = (delta, event) => {
+    event?.stopPropagation?.();
+    event?.preventDefault?.();
+    setLightbox((prev) => {
+      if (!prev || !Array.isArray(prev.items) || prev.items.length <= 1) return prev;
+      const len = prev.items.length;
+      const cur = typeof prev.index === "number" ? prev.index : 0;
+      const nextIdx = (cur + delta + len) % len;
+      const nextItem = prev.items[nextIdx];
+      return { ...prev, ...nextItem, index: nextIdx, items: prev.items };
+    });
+  };
+
+  const lightboxHasGallery = Boolean(safeLightbox?.items && safeLightbox.items.length > 1);
   const lightboxDialogEl = safeLightbox
     ? jsx("dialog", {
       ref: lightboxDialogRef,
@@ -17321,6 +17564,8 @@ export function NativeBottomPill({
       "aria-modal": "true",
       "aria-label": safeLightbox.alt || safeLightbox.label || "Image preview",
       "data-t3-pill-lightbox": "true",
+      "data-t3-pill-lightbox-count": lightboxHasGallery ? String(safeLightbox.items.length) : "1",
+      "data-t3-pill-lightbox-index": lightboxHasGallery ? String(safeLightbox.index) : "0",
       onCancel: (event) => {
         event?.preventDefault?.();
         event?.stopPropagation?.();
@@ -17337,36 +17582,114 @@ export function NativeBottomPill({
           event?.stopPropagation?.();
         },
         children: [
-          jsx("button", {
-            ref: lightboxCloseBtnRef,
-            type: "button",
-            className: "mo-preview-lightbox-close",
-            "aria-label": "Close preview",
-            title: "Close",
-            onClick: (event) => {
-              event?.stopPropagation?.();
-              setLightbox(null);
-            },
-            children: "×",
-          }, "lb-close"),
-          ...(safeLightbox.kind === "html" && safeLightbox.html
-            ? [jsx("iframe", {
-              className: "mo-preview-lightbox-iframe",
-              srcDoc: safeLightbox.html,
-              sandbox: "",
-              title: safeLightbox.alt || safeLightbox.label || "Option preview",
-              style: safeLightbox.aspectRatio ? { aspectRatio: safeLightbox.aspectRatio } : undefined,
-            }, "lb-iframe")]
-            : [jsx("img", {
-              className: "mo-preview-lightbox-img",
-              src: safeLightbox.src,
-              alt: safeLightbox.alt || safeLightbox.label || "",
-            }, "lb-img")]),
-          ...(safeLightbox.caption
+          jsx("div", {
+            className: "mo-preview-lightbox-topbar",
+            children: [
+              ...(lightboxHasGallery
+                ? [jsx("span", {
+                  className: "mo-preview-lightbox-counter",
+                  "data-t3-pill-lightbox-counter": "true",
+                  children: pillCopy.galleryCounter(safeLightbox.index + 1, safeLightbox.items.length),
+                }, "lb-counter")]
+                : [jsx("span", { className: "mo-preview-lightbox-spacer" }, "lb-spacer")]),
+              ...(safeLightbox.label && safeLightbox.label !== safeLightbox.caption
+                ? [jsx("span", {
+                  className: "mo-preview-lightbox-title",
+                  title: safeLightbox.label,
+                  children: safeLightbox.label,
+                }, "lb-title")]
+                : []),
+              jsx("button", {
+                ref: lightboxCloseBtnRef,
+                type: "button",
+                className: "mo-preview-lightbox-close",
+                "aria-label": pillCopy.galleryClose,
+                title: pillCopy.galleryClose,
+                onClick: (event) => {
+                  event?.stopPropagation?.();
+                  setLightbox(null);
+                },
+                children: "×",
+              }, "lb-close"),
+            ],
+          }, "lb-top"),
+          jsx("div", {
+            className: "mo-preview-lightbox-stage",
+            children: [
+              ...(lightboxHasGallery
+                ? [jsx("button", {
+                  ref: lightboxPrevBtnRef,
+                  type: "button",
+                  className: "mo-preview-lightbox-nav is-prev",
+                  "aria-label": pillCopy.galleryPrev,
+                  title: pillCopy.galleryPrev,
+                  "data-t3-pill-lightbox-prev": "true",
+                  onClick: (event) => stepLightbox(-1, event),
+                  children: "‹",
+                }, "lb-prev")]
+                : []),
+              ...(safeLightbox.kind === "html" && safeLightbox.html
+                ? [jsx("iframe", {
+                  className: "mo-preview-lightbox-iframe",
+                  srcDoc: safeLightbox.html,
+                  sandbox: "",
+                  title: safeLightbox.alt || safeLightbox.label || "Option preview",
+                  style: safeLightbox.aspectRatio ? { aspectRatio: safeLightbox.aspectRatio } : undefined,
+                }, "lb-iframe")]
+                : [jsx("img", {
+                  className: "mo-preview-lightbox-img",
+                  src: safeLightbox.src,
+                  alt: safeLightbox.alt || safeLightbox.label || "",
+                }, "lb-img")]),
+              ...(lightboxHasGallery
+                ? [jsx("button", {
+                  ref: lightboxNextBtnRef,
+                  type: "button",
+                  className: "mo-preview-lightbox-nav is-next",
+                  "aria-label": pillCopy.galleryNext,
+                  title: pillCopy.galleryNext,
+                  "data-t3-pill-lightbox-next": "true",
+                  onClick: (event) => stepLightbox(1, event),
+                  children: "›",
+                }, "lb-next")]
+                : []),
+            ],
+          }, "lb-stage"),
+          ...(safeLightbox.caption || lightboxHasGallery
             ? [jsx("div", {
-              className: "mo-preview-lightbox-caption",
-              children: safeLightbox.caption,
-            }, "lb-cap")]
+              className: "mo-preview-lightbox-footer",
+              children: [
+                ...(safeLightbox.caption
+                  ? [jsx("div", {
+                    className: "mo-preview-lightbox-caption",
+                    children: safeLightbox.caption,
+                  }, "lb-cap")]
+                  : []),
+                ...(lightboxHasGallery
+                  ? [jsx("div", {
+                    className: "mo-preview-lightbox-dots",
+                    role: "tablist",
+                    "aria-label": pillCopy.galleryLabel,
+                    children: safeLightbox.items.map((thumb, tIdx) => jsx("button", {
+                      type: "button",
+                      role: "tab",
+                      "aria-selected": tIdx === safeLightbox.index ? "true" : "false",
+                      "aria-label": pillCopy.galleryCounter(tIdx + 1, safeLightbox.items.length),
+                      className: `mo-preview-lightbox-dot${tIdx === safeLightbox.index ? " is-active" : ""}`,
+                      onClick: (event) => {
+                        event?.stopPropagation?.();
+                        event?.preventDefault?.();
+                        setLightbox((prev) => {
+                          if (!prev || !Array.isArray(prev.items)) return prev;
+                          const nextItem = prev.items[tIdx];
+                          return nextItem ? { ...prev, ...nextItem, index: tIdx, items: prev.items } : prev;
+                        });
+                      },
+                    }, `lb-dot-${tIdx}`)),
+                  }, "lb-dots")]
+                  : []),
+              ],
+            }, "lb-footer")]
             : []),
         ],
       }, "lb-card"),

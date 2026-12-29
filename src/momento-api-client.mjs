@@ -2039,6 +2039,35 @@ export function collectAuthorizedMediaEntries(question, allowedOrigin = null, { 
   };
 
   let promptMediaCount = 0;
+  // Question-level media/attachments arrays (when promptIndex is null or 0).
+  const questionLevelMedia = [
+    ...(Array.isArray(question.media) ? question.media : []),
+    ...(Array.isArray(question.attachments) ? question.attachments : []),
+  ];
+  if (questionLevelMedia.length > 0 && (promptIndex === null || promptIndex === 0)) {
+    for (const item of questionLevelMedia) {
+      if (promptMediaCount >= MAX_QUESTION_MEDIA_ITEMS) break;
+      if (!item || typeof item !== "object") continue;
+      const itemKind = typeof item.kind === "string" ? item.kind.trim().toLowerCase() : "";
+      if (itemKind === "image") {
+        pushIfAuthed(item.url, "image", true, true);
+        promptMediaCount += 1;
+      } else if (itemKind === "video") {
+        pushIfAuthed(item.url, "video", false, true);
+        if (item.poster_url) pushIfAuthed(item.poster_url, "image", true, true);
+        promptMediaCount += 1;
+      } else if (itemKind === "audio") {
+        pushIfAuthed(item.url, "audio", false, true);
+        promptMediaCount += 1;
+      } else if (typeof item.content_type === "string" && item.url) {
+        const mime = item.content_type.trim().toLowerCase();
+        if (mime.startsWith("image/")) {
+          pushIfAuthed(item.url, "image", true, true);
+          promptMediaCount += 1;
+        }
+      }
+    }
+  }
   for (let pIdx = 0; pIdx < prompts.length; pIdx += 1) {
     const prompt = prompts[pIdx];
     if (!prompt || typeof prompt !== "object") continue;

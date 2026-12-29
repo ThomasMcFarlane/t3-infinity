@@ -58,6 +58,16 @@ export type PillCopy = {
   audioUnavailable: string;
   retryAudio: string;
   audioSeekLabel: string;
+  galleryLabel: string;
+  galleryCount: (n: number) => string;
+  galleryCounter: (index: number, total: number) => string;
+  galleryOpenAria: (index: number, total: number, label?: string) => string;
+  galleryPrev: string;
+  galleryNext: string;
+  galleryClose: string;
+  galleryLoading: string;
+  galleryUnavailable: string;
+  galleryRetry: string;
 };
 
 const COPY: Record<PillLocale, PillCopy> = {
@@ -120,6 +130,16 @@ const COPY: Record<PillLocale, PillCopy> = {
     audioUnavailable: "Audio unavailable",
     retryAudio: "Retry",
     audioSeekLabel: "Seek audio",
+    galleryLabel: "Screenshots",
+    galleryCount: (n) => (n === 1 ? "1 screenshot" : `${n} screenshots`),
+    galleryCounter: (index, total) => `${index} / ${total}`,
+    galleryOpenAria: (index, total, label) => (label ? `Open screenshot ${index} of ${total}: ${label}` : `Open screenshot ${index} of ${total}`),
+    galleryPrev: "Previous image",
+    galleryNext: "Next image",
+    galleryClose: "Close preview",
+    galleryLoading: "Loading image…",
+    galleryUnavailable: "Image unavailable",
+    galleryRetry: "Retry",
   },
   th: {
     customDurationPlaceholder: "เช่น 45m",
@@ -180,6 +200,16 @@ const COPY: Record<PillLocale, PillCopy> = {
     audioUnavailable: "ไม่สามารถเล่นเสียงได้",
     retryAudio: "ลองอีกครั้ง",
     audioSeekLabel: "เลื่อนตำแหน่งเสียง",
+    galleryLabel: "ภาพหน้าจอ",
+    galleryCount: (n) => `${n} ภาพหน้าจอ`,
+    galleryCounter: (index, total) => `${index} / ${total}`,
+    galleryOpenAria: (index, total, label) => (label ? `เปิดภาพหน้าจอ ${index} จาก ${total}: ${label}` : `เปิดภาพหน้าจอ ${index} จาก ${total}`),
+    galleryPrev: "ภาพก่อนหน้า",
+    galleryNext: "ภาพถัดไป",
+    galleryClose: "ปิดภาพตัวอย่าง",
+    galleryLoading: "กำลังโหลดภาพ…",
+    galleryUnavailable: "ไม่สามารถโหลดภาพได้",
+    galleryRetry: "ลองอีกครั้ง",
   },
 };
 
