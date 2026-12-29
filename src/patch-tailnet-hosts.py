@@ -26,7 +26,7 @@ DIRECT_UPLOAD_CONNECTION_RE = re.compile(
     r"if\((?P=tag)!==[`'\"]PrimaryConnectionTarget[`'\"]&&(?P=tag)!==[`'\"]BearerConnectionTarget[`'\"]\)return\s*(?:!1|false);"
     r"try\{let\s+(?P<kind>[A-Za-z0-9_$]+)=[A-Za-z0-9_$]+\(new URL\((?P=conn)\.httpBaseUrl\)\.hostname,)"
     r"(?P=ts)"
-    r"(?P<tail>\);return\s+(?P=kind)===[`'\"]loopback[`'\"]\|\|(?P=kind)===[`'\"]lan[`'\"]\|\|(?P=kind)===[`'\"]tailnet[`'\"]\|\|(?P=kind)===[`'\"]vpn[`'\"]\}"
+    r"(?P<tail>\);return\s+(?P=kind)===[`'\"]loopback[`'\"]\|\|(?:(?P=kind)===[`'\"]lan[`'\"]\|\|)?(?P=kind)===[`'\"]tailnet[`'\"]\|\|(?P=kind)===[`'\"]vpn[`'\"]\}"
     r"catch\{return\s*(?:!1|false)\}\})"
 )
 

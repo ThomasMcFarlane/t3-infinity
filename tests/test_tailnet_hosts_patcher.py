@@ -1,4 +1,5 @@
 import json
+import os
 import runpy
 import subprocess
 import unittest
@@ -131,24 +132,52 @@ class TailnetHostsPatcherTest(unittest.TestCase):
         self.mod["patch_tailnet_hosts"](fake_patch_bundle, lambda *_args: None)
         self.assertEqual(calls, [("isDirectUploadConnection", True, False)])
 
+    def test_matches_0117_variant_without_lan_clause(self):
+        sample = (
+            "function dht(e,t=!1){let n=e?.target._tag;"
+            "if(n!==`PrimaryConnectionTarget`&&n!==`BearerConnectionTarget`)return!1;"
+            "try{let n=directKind(new URL(e.httpBaseUrl).hostname,t);"
+            "return n===`loopback`||n===`tailnet`||n===`vpn`}"
+            "catch{return!1}}"
+        )
+        actual = self._run_patched(
+            sample,
+            "dht",
+            [
+                {"conn": {"target": {"_tag": "PrimaryConnectionTarget"}, "httpBaseUrl": "https://t3.hq0.dynacom.dev"}, "tailscalePeer": False},
+                {"conn": {"target": {"_tag": "BearerConnectionTarget"}, "httpBaseUrl": "https://dynacom.dev"}, "tailscalePeer": False},
+                {"conn": {"target": {"_tag": "BearerConnectionTarget"}, "httpBaseUrl": "http://127.0.0.1:3773/"}, "tailscalePeer": False},
+                {"conn": {"target": {"_tag": "BearerConnectionTarget"}, "httpBaseUrl": "http://t3.hq0.dynacom.dev"}, "tailscalePeer": False},
+                {"conn": {"target": {"_tag": "BearerConnectionTarget"}, "httpBaseUrl": "https://evil-dynacom.dev"}, "tailscalePeer": False},
+                {"conn": {"target": {"_tag": "RelayConnectionTarget"}, "httpBaseUrl": "https://t3.hq0.dynacom.dev"}, "tailscalePeer": False},
+            ],
+        )
+        self.assertEqual(actual, [True, True, True, False, False, False])
+
     def test_matches_real_0117_and_0119_upstream_bundles_when_present(self):
-        for label, assets_dir in (
-            (
-                "0.1.17",
-                Path("/home/Storage/Projects/repositories/.data/ThomasMcFarlane/t3-custom-frontend/upstream-0.1.17/client/assets"),
-            ),
-            (
-                "0.1.19",
-                Path("/home/Storage/Projects/repositories/.data/ThomasMcFarlane/t3-infinity/review-pr112-r1/up-0119/client/assets"),
-            ),
-        ):
-            if not assets_dir.is_dir():
+        raw = os.environ.get("T3_UPSTREAM_BUNDLES_DIR", "").strip()
+        if not raw:
+            self.skipTest("T3_UPSTREAM_BUNDLES_DIR not set")
+        assets_dirs = []
+        for entry in raw.split(os.pathsep):
+            entry = entry.strip()
+            if not entry:
                 continue
+            base = Path(entry)
+            if (base / "client" / "assets").is_dir():
+                assets_dirs.append(base / "client" / "assets")
+            elif base.is_dir() and any(base.glob("*.js")):
+                assets_dirs.append(base)
+            elif base.is_dir():
+                assets_dirs.extend(sorted(p for p in base.glob("*/client/assets") if p.is_dir()))
+        if not assets_dirs:
+            self.skipTest(f"No upstream asset directories found under T3_UPSTREAM_BUNDLES_DIR={raw!r}")
+        for assets_dir in assets_dirs:
             matches = [
                 p for p in sorted(assets_dir.glob("*.js"))
                 if self.mod["DIRECT_UPLOAD_CONNECTION_RE"].search(p.read_text(errors="ignore"))
             ]
-            self.assertEqual(len(matches), 1, f"{label}: expected 1 isDirectUploadConnection bundle")
+            self.assertEqual(len(matches), 1, f"{assets_dir}: expected 1 isDirectUploadConnection bundle")
             patched = self.mod["patch_direct_upload_connection_bundle"](matches[0].read_text())
             self.assertIn(".dynacom.dev", patched)
 
