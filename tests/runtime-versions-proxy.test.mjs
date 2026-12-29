@@ -391,4 +391,46 @@ describe("runtime-versions-proxy", () => {
     await new Promise((r) => setTimeout(r, 40));
     assert.strictEqual(calls, callsAfterStop);
   });
+
+  test("prefers telemetry-bearing upstream over faster empty payload and aborts in-flight fetch on stop", async () => {
+    const emptyPayload = { threads: {} };
+    const goodPayload = { nodes: { hq0: { cpuPercent: 18 } }, threads: { t1: { node: "hq0" } } };
+    const fetcher = createRuntimeVersionsUpstreamFetcher({
+      upstreams: [
+        "http://t3-eu2:9479/api/runtime-versions",
+        "http://t3-eu3:9479/api/runtime-versions",
+      ],
+      cacheTtlMs: 1,
+      staleWhileRevalidateMs: 60_000,
+      fetchTimeoutMs: 5_000,
+      fetchImpl: async (url) => {
+        if (url.includes("t3-eu2")) {
+          return { ok: true, status: 200, json: async () => emptyPayload };
+        }
+        await new Promise((r) => setTimeout(r, 25));
+        return { ok: true, status: 200, json: async () => goodPayload };
+      },
+    });
+    const buf = await fetcher.fetchSnapshot();
+    assert.deepStrictEqual(JSON.parse(buf.toString("utf8")), goodPayload);
+
+    // stopBackgroundRefresh() must abort an in-flight upstream fetch immediately.
+    let aborted = false;
+    const abortFetcher = createRuntimeVersionsUpstreamFetcher({
+      upstreams: ["http://t3-eu2:9479/api/runtime-versions"],
+      fetchTimeoutMs: 10_000,
+      fetchImpl: async (_url, init) => new Promise((_resolve, reject) => {
+        init.signal?.addEventListener("abort", () => {
+          aborted = true;
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      }),
+    });
+    abortFetcher.startBackgroundRefresh(5_000);
+    await new Promise((r) => setTimeout(r, 15));
+    abortFetcher.stopBackgroundRefresh();
+    assert.strictEqual(aborted, true, "stopBackgroundRefresh must abort in-flight upstream request");
+  });
 });

@@ -2618,4 +2618,84 @@ describe("mo-kaj2gq live thread keys, cross-node K8s scheduling, stale retention
     assert.equal(store.getSnapshot().stale, false);
     store.stop();
   });
+
+  test("mo-kaj2gq R2: primary 502 with legacy 200 keeps primary snapshot stale instead of dropping cross-node telemetry", async () => {
+    let primaryFails = false;
+    const primaryPayload = {
+      nodes: {
+        hq0: { cpuPercent: 10, t3Version: "0.1.19-hq0", brokerVersion: "1.2.0-hq0" },
+        hq1: { cpuPercent: 20, t3Version: "0.1.18-hq1", brokerVersion: "1.1.0-hq1", diskUsedBytes: 50 * 1024 ** 3, diskTotalBytes: 100 * 1024 ** 3, diskPercent: 50 },
+      },
+      threads: {
+        "mcp:launch:cross-node": {
+          node: "hq1",
+          environmentId: null,
+          resources: {
+            cpuUsedMillicores: 500,
+            cpuLimitMillicores: 4000,
+            cpuPercent: 12.5,
+            memoryUsedBytes: 1024 ** 3,
+            memoryLimitBytes: 4 * 1024 ** 3,
+            memoryPercent: 25,
+          },
+        },
+      },
+    };
+    const legacyPayload = {
+      nodes: { hq0: { cpuPercent: 10, t3Version: "0.1.19-hq0" } },
+      threads: {
+        "mcp:launch:cross-node": {
+          node: "hq1",
+          environmentId: null,
+          resources: { cpuPercent: 12.5 },
+        },
+      },
+    };
+    const store = createRuntimeVersionsStore({
+      win: { location: { origin: "https://t3-infinity.dynacom.dev", protocol: "https:" } },
+      pollIntervalMs: 0,
+      fetchImpl: async (url) => {
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH) {
+          return primaryFails ? new Response(null, { status: 502 }) : Response.json(primaryPayload);
+        }
+        if (url.startsWith("https://t3.hq0.dynacom.dev")) {
+          return Response.json(legacyPayload);
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+    store.setRemoteOrigins([
+      { environmentId: "env0", origin: "https://t3.hq0.dynacom.dev", nodes: ["hq0"] },
+      { environmentId: "env1", origin: "https://t3.hq1.dynacom.dev", nodes: ["hq1"] },
+    ]);
+
+    await store.refresh();
+    const initial = store.getThreadEntry("mcp:launch:cross-node", "env0");
+    assert.ok(initial, "Cross-node thread must resolve from primary");
+    assert.equal(initial.stale, false);
+    assert.equal(initial.thread.resources.cpuPercent, 12.5);
+    // Owner node (env0 -> hq0) provides T3/Broker versions, pod node (hq1) provides disk.
+    assert.equal(initial.node?.t3Version, "0.1.18-hq1");
+    assert.equal(initial.ownerNode?.t3Version, "0.1.19-hq0");
+    assert.equal(initial.ownerNode?.brokerVersion, "1.2.0-hq0");
+
+    const React = {
+      useSyncExternalStore: () => store.getSnapshot(),
+      useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+      useEffect: () => {},
+    };
+    const Details = createRuntimeDetailsComponent(React, fakeJsx, fakeJsx, null);
+    const detailsText = collectAllText(Details({ threadId: "mcp:launch:cross-node", environmentId: "env0" }));
+    assert.match(detailsText, /0\.1\.19-hq0/, "T3 server version must come from owning environment");
+    assert.doesNotMatch(detailsText, /0\.1\.18-hq1/, "T3 server version must not come from pod worker node");
+
+    // Primary returns 502 while legacy returns 200: must keep primary snapshot marked stale!
+    primaryFails = true;
+    await store.refresh();
+    const after502 = store.getThreadEntry("mcp:launch:cross-node", "env0");
+    assert.ok(after502, "Cross-node thread must NOT disappear when primary returns 502 and legacy returns 200");
+    assert.equal(after502.stale, true);
+    assert.equal(after502.thread.resources.cpuPercent, 12.5);
+    store.stop();
+  });
 });

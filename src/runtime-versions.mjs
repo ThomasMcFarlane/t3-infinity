@@ -1375,10 +1375,12 @@ function resolveThreadEntry(snapshot, threadId, environmentId) {
     : [];
   const nodeMaps = [source.payload.nodes, snapshot.nodes].filter(isPlainObject);
   const node = resolveNodeCandidate(nodeMaps, [nodeKey, envKey, ...envNodeAliases]);
+  const ownerNode = resolveNodeCandidate(nodeMaps, [envKey, ...envNodeAliases, nodeKey]);
   return {
     thread,
     latest,
     node,
+    ownerNode,
     status: getRuntimeStatus(thread, latest),
     receivedAtMs: source.receivedAtMs ?? snapshot.receivedAtMs ?? null,
     stale: Boolean(snapshot.stale),
@@ -1653,6 +1655,14 @@ export function createRuntimeVersionsStore({
             return recordSuccess(sources);
           }
         }
+        // If we already have a valid snapshot from the authoritative primary
+        // cluster proxy, never overwrite it with legacy per-origin endpoints
+        // on a transient primary error (502/timeout): keep it marked stale so
+        // cross-node thread telemetry never blanks out.
+        if (snapshot?.sources?.some((source) => source.primary)) {
+          recordFailure("Runtime telemetry refresh failed");
+          return snapshot;
+        }
       }
 
       const candidates = explicitCandidates.length
@@ -1687,7 +1697,8 @@ export function createRuntimeVersionsStore({
         }
       }
 
-      if (!hasAnyThreadTelemetry()) {
+      const hadPrimarySnapshot = Boolean(snapshot?.sources?.some((s) => s.primary));
+      if (!hasAnyThreadTelemetry() && !(primaryCandidates.length > 0 && hadPrimarySnapshot)) {
         for (const candidate of fallbackCandidates) {
           if (hasAnyThreadTelemetry()) break;
           const payload = await fetchCandidate(candidate.url, request);
@@ -2097,17 +2108,17 @@ function renderResourceBar(jsx, item, { compact = false, inline = false, raised 
 function renderTooltipSummary(React, jsx, threadId, environmentId = null) {
   const info = useThreadRuntimeVersion(React, threadId, environmentId);
   if (!info) return null;
-  const { thread, node, status } = info;
+  const { thread, node, ownerNode = node, status } = info;
   const shortDigest = formatShortDigest(thread.agentRuntimeDigest);
   const shortGuard = formatShortVersion(thread.agentGuard);
   const cliText = formatCliVersion(thread.cli);
   const providerText = !cliText ? nonEmptyString(thread.provider) : null;
   const shortAis = formatShortVersion(thread.ais);
-  const rawT3Version = nonEmptyString(thread.t3Version) ?? nonEmptyString(node?.t3Version);
-  const rawT3Image = nonEmptyString(thread.t3Image) ?? nonEmptyString(node?.t3Image);
+  const rawT3Version = nonEmptyString(thread.t3Version) ?? nonEmptyString(ownerNode?.t3Version);
+  const rawT3Image = nonEmptyString(thread.t3Image) ?? nonEmptyString(ownerNode?.t3Image);
   const nodeT3Version = formatShortVersion(rawT3Version);
-  const rawBrokerVersion = nonEmptyString(thread.brokerVersion) ?? nonEmptyString(node?.brokerVersion);
-  const rawBrokerImage = nonEmptyString(thread.brokerImage) ?? nonEmptyString(node?.brokerImage);
+  const rawBrokerVersion = nonEmptyString(thread.brokerVersion) ?? nonEmptyString(ownerNode?.brokerVersion);
+  const rawBrokerImage = nonEmptyString(thread.brokerImage) ?? nonEmptyString(ownerNode?.brokerImage);
   const nodeBrokerVersion = formatShortVersion(rawBrokerVersion);
   const resourceItems = buildResourceItems(thread.resources);
   const nodeDiskItems = buildNodeDiskItems(node, { compact: true });
@@ -2433,7 +2444,7 @@ function renderDetailsSection(
   const [focusedKey, setFocusedKey] = hasStateHook ? React.useState(null) : [null, () => {}];
   const [pinnedKey, setPinnedKey] = hasStateHook ? React.useState(null) : [null, () => {}];
   if (!info) return null;
-  const { thread, latest, node, status, receivedAtMs = null } = info;
+  const { thread, latest, node, ownerNode = node, status, receivedAtMs = null } = info;
   const nowMs = typeof nowOverride === "number" && Number.isFinite(nowOverride) ? nowOverride : clockNow;
   const outdatedSet = new Set(status?.outdatedComponents ?? []);
 
@@ -2449,12 +2460,12 @@ function renderDetailsSection(
     : null;
   const shortAis = formatShortVersion(thread.ais);
   const latestAis = latest ? formatShortVersion(latest.ais) : null;
-  const rawT3Version = nonEmptyString(thread.t3Version) ?? nonEmptyString(node?.t3Version);
-  const rawT3Image = nonEmptyString(thread.t3Image) ?? nonEmptyString(node?.t3Image);
+  const rawT3Version = nonEmptyString(thread.t3Version) ?? nonEmptyString(ownerNode?.t3Version);
+  const rawT3Image = nonEmptyString(thread.t3Image) ?? nonEmptyString(ownerNode?.t3Image);
   const nodeT3Version = formatShortVersion(rawT3Version);
   const latestT3 = latest ? formatShortVersion(latest.t3Version) : null;
-  const rawBrokerVersion = nonEmptyString(thread.brokerVersion) ?? nonEmptyString(node?.brokerVersion);
-  const rawBrokerImage = nonEmptyString(thread.brokerImage) ?? nonEmptyString(node?.brokerImage);
+  const rawBrokerVersion = nonEmptyString(thread.brokerVersion) ?? nonEmptyString(ownerNode?.brokerVersion);
+  const rawBrokerImage = nonEmptyString(thread.brokerImage) ?? nonEmptyString(ownerNode?.brokerImage);
   const nodeBrokerVersion = formatShortVersion(rawBrokerVersion);
   const latestBroker = latest ? formatShortVersion(latest.brokerVersion) : null;
   const startedLabel = formatStartedAt(thread.podStartedAt);

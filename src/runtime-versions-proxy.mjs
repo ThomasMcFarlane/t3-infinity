@@ -148,6 +148,15 @@ export function createRuntimeVersionsUpstreamFetcher({
     }
   }
 
+  function hasUsefulRuntimeTelemetry(parsed) {
+    if (!parsed || typeof parsed !== "object") return false;
+    const hasNodes = parsed.nodes && typeof parsed.nodes === "object" && Object.keys(parsed.nodes).length > 0;
+    const hasThreads = parsed.threads && typeof parsed.threads === "object" && Object.keys(parsed.threads).length > 0;
+    return Boolean(hasNodes || hasThreads);
+  }
+
+  let activeCancelState = null;
+
   async function fetchOneUpstream(url, cancelState = null) {
     if (typeof fetchImpl !== "function") return null;
     const controller = typeof AbortController === "function" ? new AbortController() : null;
@@ -184,7 +193,10 @@ export function createRuntimeVersionsUpstreamFetcher({
         reportUpstreamError(url, res.status, "invalid_payload");
         return null;
       }
-      return Buffer.from(JSON.stringify(parsed), "utf8");
+      return {
+        body: Buffer.from(JSON.stringify(parsed), "utf8"),
+        hasTelemetry: hasUsefulRuntimeTelemetry(parsed),
+      };
     } catch (err) {
       if (cancelState?.settled) return null;
       const errorCode = err?.name === "AbortError"
@@ -202,49 +214,63 @@ export function createRuntimeVersionsUpstreamFetcher({
     }
   }
 
-  function storeCache(body) {
+  function storeCache(entry) {
     const ts = now();
     cache = {
-      body,
+      body: entry.body,
+      hasTelemetry: Boolean(entry.hasTelemetry),
       updatedAt: ts,
       expiresAt: ts + effectiveCacheTtlMs,
       staleUntil: ts + effectiveStaleMs,
     };
-    return body;
+    return entry.body;
+  }
+
+  function abortCancelState(cancelState) {
+    if (!cancelState) return;
+    cancelState.settled = true;
+    for (const controller of cancelState.controllers) {
+      try {
+        controller.abort();
+      } catch {
+        // Ignore abort errors on loser controllers.
+      }
+    }
+    cancelState.controllers.clear();
   }
 
   function raceUpstreamsConcurrently() {
+    const cancelState = { settled: false, controllers: new Set() };
+    activeCancelState = cancelState;
     if (upstreamList.length === 1) {
-      return fetchOneUpstream(upstreamList[0]);
+      return fetchOneUpstream(upstreamList[0], cancelState).finally(() => {
+        if (activeCancelState === cancelState) activeCancelState = null;
+      });
     }
     return new Promise((resolve) => {
-      const cancelState = { settled: false, controllers: new Set() };
       let remaining = upstreamList.length;
+      let fallbackResult = null;
 
-      function abortLosers() {
-        for (const controller of cancelState.controllers) {
-          try {
-            controller.abort();
-          } catch {
-            // Ignore abort errors on loser controllers.
-          }
-        }
-        cancelState.controllers.clear();
+      function finish(result) {
+        if (cancelState.settled) return;
+        abortCancelState(cancelState);
+        if (activeCancelState === cancelState) activeCancelState = null;
+        resolve(result);
       }
 
       for (const url of upstreamList) {
-        void fetchOneUpstream(url, cancelState).then((body) => {
+        void fetchOneUpstream(url, cancelState).then((result) => {
           if (cancelState.settled) return;
-          if (body) {
-            cancelState.settled = true;
-            abortLosers();
-            resolve(body);
+          if (result?.hasTelemetry) {
+            finish(result);
             return;
+          }
+          if (result && !fallbackResult) {
+            fallbackResult = result;
           }
           remaining -= 1;
           if (remaining <= 0) {
-            cancelState.settled = true;
-            resolve(null);
+            finish(fallbackResult);
           }
         });
       }
@@ -254,9 +280,13 @@ export function createRuntimeVersionsUpstreamFetcher({
   async function refreshFromUpstreams() {
     if (inFlight) return inFlight;
     inFlight = (async () => {
-      const body = await raceUpstreamsConcurrently();
-      if (body) {
-        return storeCache(body);
+      const result = await raceUpstreamsConcurrently();
+      if (result) {
+        // Never overwrite a cached payload that has real telemetry with an empty fallback.
+        if (!result.hasTelemetry && cache?.hasTelemetry) {
+          return cache.body;
+        }
+        return storeCache(result);
       }
       return null;
     })().finally(() => {
@@ -306,6 +336,8 @@ export function createRuntimeVersionsUpstreamFetcher({
       clearIntervalImpl(refreshTimer);
       refreshTimer = null;
     }
+    abortCancelState(activeCancelState);
+    activeCancelState = null;
   }
 
   return {
