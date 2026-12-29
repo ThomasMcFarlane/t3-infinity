@@ -1,6 +1,6 @@
 import type { WatchedIssue } from "./momento-api-client.mjs";
 
-const WATCHED_ISSUE_COMPLETED_STATUSES = new Set(["done", "closed", "cancelled", "dropped"]);
+const WATCHED_ISSUE_COMPLETED_STATUSES = new Set(["done", "closed", "cancelled", "dropped", "superseded"]);
 
 export type WatchedTasksLocale = "en-GB" | "th";
 export type WatchedTaskBadgeTone = "active" | "ready" | "blocked" | "waiting" | "done" | "neutral";
@@ -12,7 +12,7 @@ const STATUS_LABELS: Record<WatchedTasksLocale, Record<string, string>> = {
     working: "Working",
     ready_for_test: "Ready for Test",
     blocked: "Blocked",
-    blocked_on_owner: "Blocked",
+    blocked_on_owner: "Waiting for owner",
     waiting: "Waiting",
     needs_input: "Needs Input",
     in_review: "In Review",
@@ -21,10 +21,12 @@ const STATUS_LABELS: Record<WatchedTasksLocale, Record<string, string>> = {
     todo: "To Do",
     backlog: "Backlog",
     queued: "Queued",
+    parked: "Parked",
     done: "Done",
     closed: "Closed",
     cancelled: "Cancelled",
     dropped: "Cancelled",
+    superseded: "Superseded",
     deferred: "Deferred",
     unknown: "Unknown",
   },
@@ -43,10 +45,12 @@ const STATUS_LABELS: Record<WatchedTasksLocale, Record<string, string>> = {
     todo: "ต้องทำ",
     backlog: "รอดำเนินการ",
     queued: "อยู่ในคิว",
+    parked: "พักไว้",
     done: "เสร็จสิ้น",
     closed: "ปิดแล้ว",
     cancelled: "ยกเลิก",
     dropped: "ยกเลิก",
+    superseded: "ถูกแทนที่",
     deferred: "เลื่อนออกไป",
     unknown: "ไม่ทราบสถานะ",
   },
@@ -60,6 +64,7 @@ const COPY = {
     syncPaused: "Sync paused",
     completedToggle: (n: number) => `Completed (${n})`,
     openQuestions: (n: number) => `${n} Q`,
+    truncated: (limit: number) => `Showing first ${limit}`,
   },
   th: {
     title: "งานที่ติดตาม",
@@ -68,6 +73,7 @@ const COPY = {
     syncPaused: "หยุดซิงก์ชั่วคราว",
     completedToggle: (n: number) => `เสร็จสิ้น (${n})`,
     openQuestions: (n: number) => `${n} คำถาม`,
+    truncated: (limit: number) => `แสดง ${limit} รายการแรก`,
   },
 } as const;
 
@@ -115,8 +121,8 @@ export function getWatchedTaskBadgeTone(status?: string | null): WatchedTaskBadg
   if (key === "in_progress" || key === "running" || key === "working") return "active";
   if (key === "ready_for_test") return "ready";
   if (key === "blocked" || key === "blocked_on_owner") return "blocked";
-  if (key === "waiting" || key === "needs_input" || key === "in_review" || key === "review") return "waiting";
-  if (key === "done" || key === "closed" || key === "cancelled" || key === "dropped") return "done";
+  if (key === "waiting" || key === "needs_input" || key === "in_review" || key === "review" || key === "parked") return "waiting";
+  if (key === "done" || key === "closed" || key === "cancelled" || key === "dropped" || key === "superseded") return "done";
   return "neutral";
 }
 

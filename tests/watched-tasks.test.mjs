@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   MAX_WATCHED_ISSUES_CACHE_ENTRIES,
+  WATCHED_ISSUES_DEFAULT_LIMIT,
   createMomentoApiClient,
   isWatchedIssueCompleted,
   isWatchedIssueRefreshEvent,
@@ -129,7 +130,7 @@ function textOf(node) {
 }
 
 describe("Momento watched-issues API client helpers (mo-aenf56)", () => {
-  it("fetches, normalises, and caches watched issues by thread_key", async () => {
+  it("fetches, normalises real WatchedIssueSummary payloads using issue_id and optional ref", async () => {
     const requests = [];
     const client = createMomentoApiClient({
       origin: ORIGIN,
@@ -139,10 +140,10 @@ describe("Momento watched-issues API client helpers (mo-aenf56)", () => {
         return makeJsonResponse({
           items: [
             {
-              id: "iss-1",
-              ref: "mo-abc123",
-              project: "ThomasMcFarlane/t3-infinity",
-              title: "Ship watched tasks panel",
+              issue_id: "mo-projA-0250",
+              ref: "0.250",
+              project: "ThomasMcFarlane/alpha",
+              title: "Alpha shared ref task",
               kind: "task",
               status: "in_progress",
               priority: "P1",
@@ -152,13 +153,22 @@ describe("Momento watched-issues API client helpers (mo-aenf56)", () => {
               watched_at: "2026-12-29T09:00:00Z",
               note: "owner tracking",
               open_question_count: 2,
-              url: `${ORIGIN}/issues/mo-abc123`,
+              url: `${ORIGIN}/issues/mo-projA-0250`,
             },
             {
-              id: "iss-2",
-              ref: "mo-badurl",
-              title: "Unsafe URL filtered",
-              status: "done",
+              issue_id: "mo-projB-0250",
+              ref: "0.250",
+              project: "ThomasMcFarlane/beta",
+              title: "Beta shared ref task",
+              status: "ready_for_test",
+              priority: "P0",
+              url: `${ORIGIN}/issues/mo-projB-0250`,
+            },
+            {
+              issue_id: "mo-noref-1",
+              project: "ThomasMcFarlane/t3-infinity",
+              title: "Task without ref",
+              status: "superseded",
               priority: "P2",
               url: "javascript:alert(1)",
             },
@@ -168,13 +178,50 @@ describe("Momento watched-issues API client helpers (mo-aenf56)", () => {
     });
 
     const items = await client.fetchWatchedIssues({ threadKey: "thread-1", includeCompleted: true, limit: 25 });
-    assert.equal(items.length, 2);
-    assert.equal(items[0].ref, "mo-abc123");
-    assert.equal(items[0].open_question_count, 2);
-    assert.equal(items[0].url, `${ORIGIN}/issues/mo-abc123`);
-    assert.equal(items[1].url, null);
+    assert.equal(items.length, 3);
+    assert.equal(items[0].issue_id, "mo-projA-0250");
+    assert.equal(items[0].ref, "0.250");
+    assert.equal(items[1].issue_id, "mo-projB-0250");
+    assert.equal(items[1].ref, "0.250");
+    assert.notEqual(items[0].issue_id, items[1].issue_id);
+    assert.equal(items[2].issue_id, "mo-noref-1");
+    assert.equal(items[2].ref, null);
+    assert.equal(items[2].url, null);
     assert.match(requests[0].url, /\/api\/v1\/watched-issues\?thread_key=thread-1&include_completed=true&limit=25$/);
     assert.deepEqual(client.getCachedWatchedIssues("thread-1"), items);
+  });
+
+  it("clears watched-issues cache on invalidateToken and 401/403 responses", async () => {
+    let status = 200;
+    const client = createMomentoApiClient({
+      origin: ORIGIN,
+      tokenExchangeImpl: async () => ({ token: "tok-1", expiresIn: 600 }),
+      fetchImpl: async () => {
+        if (status === 200) {
+          return makeJsonResponse({
+            items: [{ issue_id: "iss-cache-1", title: "Cached", status: "in_progress" }],
+          });
+        }
+        return makeJsonResponse({ error: "forbidden" }, status);
+      },
+    });
+
+    await client.fetchWatchedIssues({ threadKey: "t-auth" });
+    assert.equal(client.getCachedWatchedIssues("t-auth")?.length, 1);
+
+    client.invalidateToken();
+    assert.equal(client.getCachedWatchedIssues("t-auth"), null);
+
+    await client.fetchWatchedIssues({ threadKey: "t-auth" });
+    assert.equal(client.getCachedWatchedIssues("t-auth")?.length, 1);
+
+    status = 403;
+    await assert.rejects(() => client.fetchWatchedIssues({ threadKey: "t-auth" }));
+    assert.equal(client.getCachedWatchedIssues("t-auth"), null);
+  });
+
+  it("defaults WATCHED_ISSUES_DEFAULT_LIMIT to 100", () => {
+    assert.equal(WATCHED_ISSUES_DEFAULT_LIMIT, 100);
   });
 
   it("supports watchIssue and unwatchIssue endpoints", async () => {
@@ -217,7 +264,7 @@ describe("Momento watched-issues API client helpers (mo-aenf56)", () => {
     assert.deepEqual(client.getCachedWatchedIssues(`thread-${MAX_WATCHED_ISSUES_CACHE_ENTRIES + 4}`), []);
   });
 
-  it("validates URLs, completion status, partitioning, and SSE refresh events", () => {
+  it("validates URLs, completion status (incl. superseded), partitioning, and real SSE refresh events", () => {
     assert.equal(sanitizeWatchedIssueUrl("https://momento.example/issues/1", ORIGIN), "https://momento.example/issues/1");
     assert.equal(sanitizeWatchedIssueUrl("http://momento.example/issues/1", ORIGIN), null);
     assert.equal(sanitizeWatchedIssueUrl("https://evil.example/issues/1", ORIGIN), null);
@@ -226,19 +273,25 @@ describe("Momento watched-issues API client helpers (mo-aenf56)", () => {
     assert.equal(isWatchedIssueCompleted({ status: "done" }), true);
     assert.equal(isWatchedIssueCompleted({ status: "closed" }), true);
     assert.equal(isWatchedIssueCompleted({ status: "cancelled" }), true);
+    assert.equal(isWatchedIssueCompleted({ status: "superseded" }), true);
+    assert.equal(isWatchedIssueCompleted({ status: "parked" }), false);
     assert.equal(isWatchedIssueCompleted({ status: "in_progress" }), false);
 
     const { active, completed } = partitionWatchedIssues([
-      { id: "1", status: "in_progress" },
-      { id: "2", status: "done" },
-      { id: "3", status: "ready_for_test" },
-      { id: "4", status: "closed" },
+      { issue_id: "1", status: "in_progress" },
+      { issue_id: "2", status: "done" },
+      { issue_id: "3", status: "parked" },
+      { issue_id: "4", status: "superseded" },
     ]);
-    assert.deepEqual(active.map((i) => i.id), ["1", "3"]);
-    assert.deepEqual(completed.map((i) => i.id), ["2", "4"]);
+    assert.deepEqual(active.map((i) => i.issue_id), ["1", "3"]);
+    assert.deepEqual(completed.map((i) => i.issue_id), ["2", "4"]);
 
     assert.equal(isWatchedIssueRefreshEvent({ type: "issue_watch_added" }), true);
-    assert.equal(isWatchedIssueRefreshEvent({ type: "issue_watch_removed" }), true);
+    assert.equal(isWatchedIssueRefreshEvent({ type: "transitioned" }), true);
+    assert.equal(isWatchedIssueRefreshEvent({ type: "fields_updated" }), true);
+    assert.equal(isWatchedIssueRefreshEvent({ type: "question.opened" }), true);
+    assert.equal(isWatchedIssueRefreshEvent({ type: "question.answered" }), true);
+    assert.equal(isWatchedIssueRefreshEvent({ type: "comment_added" }), true);
     assert.equal(isWatchedIssueRefreshEvent({ kind: "issue_status_changed" }), true);
     assert.equal(isWatchedIssueRefreshEvent(null, "issue_watch_added"), true);
     assert.equal(isWatchedIssueRefreshEvent({ type: "lease.heartbeat" }), false);
@@ -257,41 +310,49 @@ describe("Desktop WatchedTasksSection helpers and rendering (mo-aenf56)", () => 
 
     assert.equal(formatWatchedTaskBadge("in_progress", "P1", "en-GB"), "In Progress · P1");
     assert.equal(formatWatchedTaskBadge("ready_for_test", "P0", "en-GB"), "Ready for Test · P0");
+    assert.equal(formatWatchedTaskBadge("blocked_on_owner", "P0", "en-GB"), "Waiting for owner · P0");
+    assert.equal(formatWatchedTaskBadge("blocked_on_owner", "P0", "th"), "รอเจ้าของ · P0");
+    assert.equal(formatWatchedTaskBadge("superseded", null, "en-GB"), "Superseded");
+    assert.equal(formatWatchedTaskBadge("superseded", null, "th"), "ถูกแทนที่");
+    assert.equal(formatWatchedTaskBadge("parked", null, "en-GB"), "Parked");
+    assert.equal(formatWatchedTaskBadge("parked", null, "th"), "พักไว้");
     assert.equal(formatWatchedTaskBadge("done", "P1", "en-GB"), "Done · P1");
     assert.equal(formatWatchedTaskBadge("in_progress", "P1", "th"), "กำลังดำเนินการ · P1");
     assert.equal(formatWatchedTaskStatus("custom_state", "en-GB"), "Custom State");
     assert.equal(getWatchedTaskBadgeTone("ready_for_test"), "ready");
     assert.equal(getWatchedTaskBadgeTone("blocked_on_owner"), "blocked");
+    assert.equal(getWatchedTaskBadgeTone("superseded"), "done");
+    assert.equal(getWatchedTaskBadgeTone("parked"), "waiting");
   });
 
-  it("renders active items, explicit badges, safe links, and auto-collapsed Completed (N)", async () => {
+  it("renders real issue_id items including colliding refs, no-ref items, safe links, and auto-collapsed Completed (N)", async () => {
     const sample = [
       {
-        id: "a1",
-        ref: "mo-aenf56",
-        title: "Watched Tasks panel",
+        issue_id: "iss-alpha-250",
+        ref: "0.250",
+        title: "Alpha 0.250",
         status: "in_progress",
         priority: "P1",
         open_question_count: 1,
-        url: `${ORIGIN}/issues/mo-aenf56`,
+        url: `${ORIGIN}/issues/iss-alpha-250`,
       },
       {
-        id: "a2",
-        ref: "mo-unsafe",
-        title: "Unsafe link item",
+        issue_id: "iss-beta-250",
+        ref: "0.250",
+        title: "Beta 0.250",
         status: "ready_for_test",
         priority: "P0",
         open_question_count: 0,
         url: "https://evil.example/steal",
       },
       {
-        id: "c1",
-        ref: "mo-done01",
-        title: "Old finished task",
-        status: "done",
-        priority: "P1",
+        issue_id: "iss-noref",
+        ref: null,
+        title: "No ref item",
+        status: "superseded",
+        priority: "P2",
         open_question_count: 0,
-        url: `${ORIGIN}/issues/mo-done01`,
+        url: `${ORIGIN}/issues/iss-noref`,
       },
     ];
 
@@ -315,39 +376,113 @@ describe("Desktop WatchedTasksSection helpers and rendering (mo-aenf56)", () => 
     const tree = h.render(Comp, { threadId: "inbox-thread-1", locale: "en-GB" });
     await Promise.resolve();
 
-    const badges = findNodes(tree, (n) => n.props?.["data-t3-wt-status-badge"]).map(textOf);
-    assert.deepEqual(badges, ["In Progress · P1", "Ready for Test · P0"]);
+    const activeItems = findNodes(tree, (n) => n.props?.["data-t3-wt-item"]);
+    assert.deepEqual(activeItems.map((n) => n.key), ["active:iss-alpha-250", "active:iss-beta-250"]);
 
     const links = findNodes(tree, (n) => n.type === "a");
     assert.equal(links.length, 1);
-    assert.equal(links[0].props.href, `${ORIGIN}/issues/mo-aenf56`);
+    assert.equal(links[0].props.href, `${ORIGIN}/issues/iss-alpha-250`);
 
-    // Completed section starts collapsed.
     assert.equal(findNodes(tree, (n) => n.props?.["data-t3-wt-completed-list"]).length, 0);
     const toggle = findNodes(tree, (n) => n.props?.["data-t3-wt-completed-toggle"])[0];
     assert.equal(textOf(toggle).includes("Completed (1)"), true);
 
-    // Expanding Completed reveals Done · P1.
     toggle.props.onClick();
     const expandedTree = h.render(Comp, { threadId: "inbox-thread-1", locale: "en-GB" });
     const completedBadges = findNodes(expandedTree, (n) => n.props?.["data-t3-wt-status-badge"]).map(textOf);
-    assert.equal(completedBadges.includes("Done · P1"), true);
+    assert.equal(completedBadges.includes("Superseded · P2"), true);
 
-    // SSE watch event triggers refresh.
     assert.equal(typeof liveOpts?.onEvent, "function");
-    assert.equal(liveOpts.onEvent({ type: "issue_watch_added" }), true);
+    assert.equal(liveOpts.onEvent({ type: "transitioned" }), true);
     h.reset();
   });
 
-  it("retains last-known-good items on transient fetch errors and shows Sync paused", async () => {
+  it("coalesces concurrent refreshes instead of aborting in-flight requests", async () => {
+    let calls = 0;
+    let aborted = 0;
+    const resolvers = [];
+    let liveOpts = null;
+    const mockClient = {
+      origin: ORIGIN,
+      getCachedWatchedIssues: () => null,
+      fetchWatchedIssues: (_opts, signal) => {
+        calls += 1;
+        signal?.addEventListener("abort", () => {
+          aborted += 1;
+        });
+        return new Promise((resolve) => {
+          resolvers.push(resolve);
+        });
+      },
+      startLiveUpdates: (opts) => {
+        liveOpts = opts;
+        return () => {};
+      },
+    };
+
+    const h = makeMiniReact();
+    const Comp = createWatchedTasksComponent(h.React, h.jsx, h.jsxs, {
+      client: mockClient,
+      locale: "en-GB",
+    });
+
+    h.render(Comp, { threadId: "t-coal", locale: "en-GB" });
+    assert.equal(calls, 1);
+
+    // Trigger multiple SSE events while first request is in flight.
+    liveOpts.onEvent({ type: "transitioned" });
+    liveOpts.onEvent({ type: "fields_updated" });
+    liveOpts.onEvent({ type: "question.opened" });
+    assert.equal(aborted, 0);
+    assert.equal(calls, 1);
+
+    // Finish first request -> exactly one trailing refresh should run.
+    resolvers[0]([{ issue_id: "i1", title: "First", status: "in_progress" }]);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(calls, 2);
+
+    resolvers[1]([{ issue_id: "i2", title: "Second", status: "in_progress" }]);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(calls, 2);
+    h.reset();
+  });
+
+  it("never flashes thread A tasks when switching to thread B", async () => {
+    const mockClient = {
+      origin: ORIGIN,
+      getCachedWatchedIssues: (id) => (id === "thread-a"
+        ? [{ issue_id: "a-only", ref: "mo-a", title: "Thread A item", status: "in_progress" }]
+        : null),
+      fetchWatchedIssues: async ({ threadKey }) => (threadKey === "thread-a"
+        ? [{ issue_id: "a-only", ref: "mo-a", title: "Thread A item", status: "in_progress" }]
+        : []),
+      startLiveUpdates: () => () => {},
+    };
+
+    const h = makeMiniReact();
+    const Comp = createWatchedTasksComponent(h.React, h.jsx, h.jsxs, {
+      client: mockClient,
+      locale: "en-GB",
+    });
+
+    const treeA = h.render(Comp, { threadId: "thread-a", locale: "en-GB" });
+    assert.equal(findNodes(treeA, (n) => n.props?.["data-t3-wt-item"] === "a-only").length, 1);
+
+    const treeBFirstRender = h.render(Comp, { threadId: "thread-b", locale: "en-GB" });
+    assert.equal(findNodes(treeBFirstRender, (n) => n.props?.["data-t3-wt-item"] === "a-only").length, 0);
+    h.reset();
+  });
+
+  it("clears items on 401/403 auth errors and retains them on transient errors", async () => {
     const cached = [
-      { id: "k1", ref: "mo-keep1", title: "Keep visible", status: "in_progress", priority: "P0", url: null },
+      { issue_id: "k1", ref: "mo-keep1", title: "Keep visible", status: "in_progress", priority: "P0", url: null },
     ];
+    let errToThrow = new Error("Network down");
     const mockClient = {
       origin: ORIGIN,
       getCachedWatchedIssues: () => cached,
       fetchWatchedIssues: async () => {
-        throw new Error("Network down");
+        throw errToThrow;
       },
       startLiveUpdates: () => () => {},
     };
@@ -360,11 +495,16 @@ describe("Desktop WatchedTasksSection helpers and rendering (mo-aenf56)", () => 
 
     h.render(Comp, { threadId: "t-err", locale: "th" });
     await new Promise((r) => setTimeout(r, 10));
-    const afterErr = h.render(Comp, { threadId: "t-err", locale: "th" });
+    const afterTransient = h.render(Comp, { threadId: "t-err", locale: "th" });
+    assert.equal(findNodes(afterTransient, (n) => n.props?.["data-t3-wt-item"] === "k1").length, 1);
+    assert.equal(textOf(findNodes(afterTransient, (n) => n.props?.["data-t3-wt-sync-paused"])[0]), "หยุดซิงก์ชั่วคราว");
 
-    assert.equal(findNodes(afterErr, (n) => n.props?.["data-t3-wt-item"] === "k1").length, 1);
-    assert.equal(findNodes(afterErr, (n) => n.props?.["data-t3-wt-sync-paused"]).length, 1);
-    assert.equal(textOf(findNodes(afterErr, (n) => n.props?.["data-t3-wt-sync-paused"])[0]), "หยุดซิงก์ชั่วคราว");
+    errToThrow = Object.assign(new Error("Unauthorized"), { status: 401 });
+    h.render(Comp, { threadId: "t-auth-err", locale: "en-GB" });
+    await new Promise((r) => setTimeout(r, 10));
+    const afterAuth = h.render(Comp, { threadId: "t-auth-err", locale: "en-GB" });
+    assert.equal(findNodes(afterAuth, (n) => n.props?.["data-t3-wt-item"] === "k1").length, 0);
+    assert.equal(findNodes(afterAuth, (n) => n.props?.["data-t3-wt-sync-paused"]).length, 1);
     h.reset();
   });
 });

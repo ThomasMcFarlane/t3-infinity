@@ -1,0 +1,22 @@
+--- a/apps/mobile/src/features/threads/ThreadAgentsSheet.tsx
++++ b/apps/mobile/src/features/threads/ThreadAgentsSheet.tsx
+@@ -57,6 +57,7 @@
+ } from "./SubagentRow";
+ import { SUBAGENT_TONE_TEXT_CLASS, SubagentStatusDot } from "./SubagentStatusDot";
+ import { resolveSubagentRowPresentation } from "./threadAgentsPresentation";
++import { WatchedTasksPanel } from "../infinity/WatchedTasksPanel";
+ import { useVisibleElapsedClock } from "./use-visible-second-clock";
+ import { useSubagentStop } from "./useSubagentStop";
+ import { MetaSeparator, ThreadWorkflowGroup } from "./ThreadWorkflowGroup";
+@@ -427,6 +428,11 @@
+       renderScrollComponent={NativeScrollView}
+       nestedScrollEnabled
+       data={listItems}
++      ListHeaderComponent={
++        <View style={{ marginBottom: 12 }}>
++          <WatchedTasksPanel key={target.threadId} threadId={target.threadId} />
++        </View>
++      }
+       ListEmptyComponent={
+         <Text className="pt-6 text-center text-sm text-foreground-muted">
+           <T>No agents yet</T>

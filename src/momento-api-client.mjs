@@ -3622,22 +3622,33 @@ export function buildApprovalAnswerBody(question, { decision = "approved", reaso
   };
 }
 
-export const WATCHED_ISSUES_DEFAULT_LIMIT = 50;
+export const WATCHED_ISSUES_DEFAULT_LIMIT = 100;
 export const MAX_WATCHED_ISSUES_CACHE_ENTRIES = 64;
-export const WATCHED_ISSUE_COMPLETED_STATUSES = Object.freeze(new Set(["done", "closed", "cancelled", "dropped"]));
+export const WATCHED_ISSUE_COMPLETED_STATUSES = Object.freeze(new Set(["done", "closed", "cancelled", "dropped", "superseded"]));
 export const WATCHED_ISSUE_REFRESH_EVENTS = Object.freeze(new Set([
   "issue_watch_added",
   "issue_watch_removed",
   "issue.watch.added",
   "issue.watch.removed",
+  "watch_added",
+  "watch_removed",
   "issue_updated",
   "issue.updated",
+  "fields_updated",
+  "issue.fields_updated",
+  "transitioned",
+  "issue_transitioned",
+  "issue.transitioned",
   "issue_status_changed",
   "issue.status_changed",
   "issue_priority_changed",
   "issue.priority_changed",
   "issue_created",
   "issue.created",
+  "comment_added",
+  "issue.comment_added",
+  "question_opened",
+  "question.opened",
   "question_created",
   "question.created",
   "question_answered",
@@ -3705,13 +3716,16 @@ export function sanitizeWatchedIssueUrl(rawUrl, allowedOrigin = null) {
 
 function normalizeWatchedIssueItem(raw, allowedOrigin) {
   if (!raw || typeof raw !== "object") return null;
-  const id = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : "";
-  const ref = typeof raw.ref === "string" && raw.ref.trim() ? raw.ref.trim() : id;
-  if (!id && !ref) return null;
+  const issueId = typeof raw.issue_id === "string" && raw.issue_id.trim()
+    ? raw.issue_id.trim()
+    : (typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : "");
+  if (!issueId) return null;
+  const ref = typeof raw.ref === "string" && raw.ref.trim() ? raw.ref.trim() : null;
   const openCount = Number(raw.open_question_count);
   return {
-    id: id || ref,
-    ref: ref || id,
+    issue_id: issueId,
+    id: issueId,
+    ref,
     project: typeof raw.project === "string" && raw.project.trim() ? raw.project.trim() : null,
     title: typeof raw.title === "string" ? raw.title.trim() : "",
     kind: typeof raw.kind === "string" && raw.kind.trim() ? raw.kind.trim() : "task",
@@ -3943,6 +3957,7 @@ export function createMomentoApiClient({
       inboxSnapshot = null;
       projectDirectory = null;
       lastTasks.clear();
+      watchedIssuesCache.clear();
       cachedToken = null;
       expiresAtMs = 0;
     }
@@ -4553,11 +4568,15 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     if (typeof limit === "number" && Number.isFinite(limit) && limit > 0) {
       params.set("limit", String(Math.floor(limit)));
     }
-    const data = await authedJson(`/api/v1/watched-issues?${params.toString()}`, {
+    const response = await authedFetch(`/api/v1/watched-issues?${params.toString()}`, {
       method: "GET",
       signal,
       onEarlyError,
     });
+    if (response.status === 401 || response.status === 403) {
+      watchedIssuesCache.clear();
+    }
+    const data = await readJsonResponse(response);
     const rawItems = Array.isArray(data?.items)
       ? data.items
       : (Array.isArray(data) ? data : null);

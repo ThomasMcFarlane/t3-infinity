@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Linking, Pressable, View } from "react-native";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useControlTheme } from "../../components/ui/useControlTheme";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
+import { WATCHED_ISSUES_DEFAULT_LIMIT } from "./momento-api-client.mjs";
 import { useWatchedTasks } from "./useWatchedTasks";
 import {
   formatWatchedTaskBadge,
@@ -67,10 +68,15 @@ export function WatchedTasksPanel({
   const formattingLocale = useFormattingLocale();
   const locale = resolveWatchedTasksLocale(explicitLocale ?? formattingLocale);
   const copy = getWatchedTasksCopy(locale);
-  const { items, loading, syncPaused, origin } = useWatchedTasks(threadId);
+  const cleanThreadId = typeof threadId === "string" ? threadId.trim() : "";
+  const { items, loading, syncPaused, origin, truncated } = useWatchedTasks(cleanThreadId);
   const [completedExpanded, setCompletedExpanded] = useState(false);
 
-  if (!threadId || !threadId.trim()) return null;
+  useEffect(() => {
+    setCompletedExpanded(false);
+  }, [cleanThreadId]);
+
+  if (!cleanThreadId) return null;
 
   const { active, completed } = partitionWatchedIssues(items);
   const cardBg = dark ? "rgba(24,24,27,0.92)" : "rgba(255,255,255,0.96)";
@@ -80,7 +86,8 @@ export function WatchedTasksPanel({
   const primaryFg = dark ? "#f4f4f5" : "#18181b";
 
   const renderRow = (item: WatchedIssue, keyPrefix: string) => {
-    const refText = item.ref || item.id;
+    const itemId = item.issue_id || item.id || "";
+    const refText = item.ref || itemId;
     const titleText = item.title || refText;
     const badgeText = formatWatchedTaskBadge(item.status, item.priority, locale);
     const tone = getWatchedTaskBadgeTone(item.status);
@@ -173,7 +180,7 @@ export function WatchedTasksPanel({
     if (safeUrl) {
       return (
         <Pressable
-          key={`${keyPrefix}:${item.id || refText}`}
+          key={`${keyPrefix}:${itemId}`}
           accessibilityRole="link"
           accessibilityLabel={`${refText} ${titleText} ${badgeText}`}
           onPress={() => {
@@ -187,7 +194,7 @@ export function WatchedTasksPanel({
     }
 
     return (
-      <View key={`${keyPrefix}:${item.id || refText}`} style={{ minWidth: 0, flexShrink: 1 }}>
+      <View key={`${keyPrefix}:${itemId}`} style={{ minWidth: 0, flexShrink: 1 }}>
         {content}
       </View>
     );
@@ -302,6 +309,12 @@ export function WatchedTasksPanel({
             </View>
           ) : null}
         </View>
+      ) : null}
+
+      {truncated ? (
+        <Text style={{ paddingHorizontal: 6, paddingTop: 2, fontSize: 11, color: mutedFg }}>
+          {copy.truncated(WATCHED_ISSUES_DEFAULT_LIMIT)}
+        </Text>
       ) : null}
     </View>
   );

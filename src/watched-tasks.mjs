@@ -3,13 +3,16 @@
 
 import {
   DEFAULT_POLL_INTERVAL_MS,
+  WATCHED_ISSUES_DEFAULT_LIMIT,
   createMomentoApiClient,
+  isMomentoAuthError,
   isWatchedIssueRefreshEvent,
   partitionWatchedIssues,
   sanitizeWatchedIssueUrl,
   validateMomentoOrigin,
 } from "./momento-api-client.mjs";
 import { DEFAULT_MOMENTO_BASE_URL } from "./momento-bridge.mjs";
+import { getSharedMomentoApiClient } from "./native-bottom-pill.mjs";
 
 const STATUS_LABELS = Object.freeze({
   "en-GB": Object.freeze({
@@ -18,7 +21,7 @@ const STATUS_LABELS = Object.freeze({
     working: "Working",
     ready_for_test: "Ready for Test",
     blocked: "Blocked",
-    blocked_on_owner: "Blocked",
+    blocked_on_owner: "Waiting for owner",
     waiting: "Waiting",
     needs_input: "Needs Input",
     in_review: "In Review",
@@ -27,10 +30,12 @@ const STATUS_LABELS = Object.freeze({
     todo: "To Do",
     backlog: "Backlog",
     queued: "Queued",
+    parked: "Parked",
     done: "Done",
     closed: "Closed",
     cancelled: "Cancelled",
     dropped: "Cancelled",
+    superseded: "Superseded",
     deferred: "Deferred",
     unknown: "Unknown",
   }),
@@ -49,10 +54,12 @@ const STATUS_LABELS = Object.freeze({
     todo: "ต้องทำ",
     backlog: "รอดำเนินการ",
     queued: "อยู่ในคิว",
+    parked: "พักไว้",
     done: "เสร็จสิ้น",
     closed: "ปิดแล้ว",
     cancelled: "ยกเลิก",
     dropped: "ยกเลิก",
+    superseded: "ถูกแทนที่",
     deferred: "เลื่อนออกไป",
     unknown: "ไม่ทราบสถานะ",
   }),
@@ -66,6 +73,7 @@ const COPY = Object.freeze({
     syncPaused: "Sync paused",
     completedToggle: (n) => `Completed (${n})`,
     openQuestions: (n) => `${n} Q`,
+    truncated: (limit) => `Showing first ${limit}`,
   }),
   th: Object.freeze({
     title: "งานที่ติดตาม",
@@ -74,6 +82,7 @@ const COPY = Object.freeze({
     syncPaused: "หยุดซิงก์ชั่วคราว",
     completedToggle: (n) => `เสร็จสิ้น (${n})`,
     openQuestions: (n) => `${n} คำถาม`,
+    truncated: (limit) => `แสดง ${limit} รายการแรก`,
   }),
 });
 
@@ -132,8 +141,8 @@ export function getWatchedTaskBadgeTone(status) {
   if (key === "in_progress" || key === "running" || key === "working") return "active";
   if (key === "ready_for_test") return "ready";
   if (key === "blocked" || key === "blocked_on_owner") return "blocked";
-  if (key === "waiting" || key === "needs_input" || key === "in_review" || key === "review") return "waiting";
-  if (key === "done" || key === "closed" || key === "cancelled" || key === "dropped") return "done";
+  if (key === "waiting" || key === "needs_input" || key === "in_review" || key === "review" || key === "parked") return "waiting";
+  if (key === "done" || key === "closed" || key === "cancelled" || key === "dropped" || key === "superseded") return "done";
   return "neutral";
 }
 
@@ -153,10 +162,22 @@ export function resolveWatchedTasksOrigin(explicitOrigin = null) {
 export function getSharedWatchedTasksClient(origin) {
   const valid = validateMomentoOrigin(origin);
   if (!valid) return null;
+  if (typeof getSharedMomentoApiClient === "function") {
+    const shared = getSharedMomentoApiClient(valid);
+    if (shared) return shared;
+  }
   if (!sharedClients.has(valid)) {
     sharedClients.set(valid, createMomentoApiClient({ origin: valid }));
   }
   return sharedClients.get(valid);
+}
+
+function getWatchedItemId(item) {
+  return item?.issue_id || item?.id || "";
+}
+
+function getWatchedItemLabel(item) {
+  return item?.ref || item?.issue_id || item?.id || "";
 }
 
 export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
@@ -168,7 +189,8 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
   } = options ?? {};
 
   function renderTaskRow(item, copy, locale, allowedOrigin, keyPrefix) {
-    const refText = item.ref || item.id;
+    const itemId = getWatchedItemId(item);
+    const refText = getWatchedItemLabel(item);
     const titleText = item.title || refText;
     const badgeText = formatWatchedTaskBadge(item.status, item.priority, locale);
     const tone = getWatchedTaskBadgeTone(item.status);
@@ -216,17 +238,17 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
         target: "_blank",
         rel: "noopener noreferrer",
         className: "t3-wt-row t3-wt-row--link",
-        "data-t3-wt-item": item.id || refText,
+        "data-t3-wt-item": itemId,
         "data-t3-wt-url": safeUrl,
         children: inner,
-      }, `${keyPrefix}:${item.id || refText}`);
+      }, `${keyPrefix}:${itemId}`);
     }
 
     return jsx("div", {
       className: "t3-wt-row",
-      "data-t3-wt-item": item.id || refText,
+      "data-t3-wt-item": itemId,
       children: inner,
-    }, `${keyPrefix}:${item.id || refText}`);
+    }, `${keyPrefix}:${itemId}`);
   }
 
   return function WatchedTasksSection(props) {
@@ -240,27 +262,25 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
       return origin ? getSharedWatchedTasksClient(origin) : null;
     }, [props?.client, props?.momentoOrigin]);
 
-    const [items, setItems] = React.useState(() => {
-      if (!client || !threadId || typeof client.getCachedWatchedIssues !== "function") return [];
-      return client.getCachedWatchedIssues(threadId) ?? [];
-    });
-    const [loading, setLoading] = React.useState(() => {
-      if (!client || !threadId) return false;
+    const [snapshot, setSnapshot] = React.useState(() => {
+      if (!client || !threadId) {
+        return { threadId, items: [], loading: false, syncPaused: false, completedExpanded: false };
+      }
       const cached = typeof client.getCachedWatchedIssues === "function"
         ? client.getCachedWatchedIssues(threadId)
         : null;
-      return !cached;
+      return {
+        threadId,
+        items: cached ?? [],
+        loading: !cached,
+        syncPaused: false,
+        completedExpanded: false,
+      };
     });
-    const [syncPaused, setSyncPaused] = React.useState(false);
-    const [completedExpanded, setCompletedExpanded] = React.useState(false);
-    const itemsRef = React.useRef(items);
-    itemsRef.current = items;
 
     React.useEffect(() => {
       if (!client || !threadId) {
-        setItems([]);
-        setLoading(false);
-        setSyncPaused(false);
+        setSnapshot({ threadId, items: [], loading: false, syncPaused: false, completedExpanded: false });
         return undefined;
       }
 
@@ -268,37 +288,56 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
       const cached = typeof client.getCachedWatchedIssues === "function"
         ? client.getCachedWatchedIssues(threadId)
         : null;
-      if (cached) {
-        setItems(cached);
-        setLoading(false);
-      } else {
-        setItems([]);
-        setLoading(true);
-      }
-      setSyncPaused(false);
-      setCompletedExpanded(false);
+      setSnapshot({
+        threadId,
+        items: cached ?? [],
+        loading: !cached,
+        syncPaused: false,
+        completedExpanded: false,
+      });
 
-      let abortController = null;
+      let abortController = typeof AbortController === "function" ? new AbortController() : null;
+      let inFlight = false;
+      let pendingRefresh = false;
+
       const load = async () => {
         if (disposed) return;
-        abortController?.abort();
-        abortController = typeof AbortController === "function" ? new AbortController() : null;
+        if (inFlight) {
+          pendingRefresh = true;
+          return;
+        }
+        inFlight = true;
         try {
-          const next = await client.fetchWatchedIssues(
-            { threadKey: threadId, includeCompleted: true },
-            abortController?.signal,
-          );
-          if (disposed) return;
-          if (Array.isArray(next)) {
-            setItems(next);
-          }
-          setSyncPaused(false);
-          setLoading(false);
-        } catch (err) {
-          if (disposed || err?.name === "AbortError") return;
-          // Retain last-known-good watched items on transient errors.
-          setSyncPaused(true);
-          setLoading(false);
+          do {
+            pendingRefresh = false;
+            try {
+              const next = await client.fetchWatchedIssues(
+                { threadKey: threadId, includeCompleted: true, limit: WATCHED_ISSUES_DEFAULT_LIMIT },
+                abortController?.signal,
+              );
+              if (disposed) return;
+              setSnapshot((prev) => ({
+                ...prev,
+                threadId,
+                items: Array.isArray(next) ? next : prev.items,
+                syncPaused: false,
+                loading: false,
+              }));
+            } catch (err) {
+              if (disposed || err?.name === "AbortError") return;
+              const isAuthErr = isMomentoAuthError(err) || err?.status === 401 || err?.status === 403;
+              setSnapshot((prev) => ({
+                ...prev,
+                threadId,
+                items: isAuthErr ? [] : prev.items,
+                syncPaused: true,
+                loading: false,
+              }));
+              if (isAuthErr) return;
+            }
+          } while (pendingRefresh && !disposed);
+        } finally {
+          inFlight = false;
         }
       };
 
@@ -318,6 +357,16 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
           onRefresh: () => {
             void load();
           },
+          onOpen: () => {
+            if (!disposed) {
+              setSnapshot((prev) => (prev.threadId === threadId && prev.syncPaused ? { ...prev, syncPaused: false } : prev));
+            }
+          },
+          onError: () => {
+            if (!disposed) {
+              setSnapshot((prev) => (prev.threadId === threadId ? { ...prev, syncPaused: true } : prev));
+            }
+          },
         });
       }
 
@@ -329,6 +378,28 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
     }, [client, threadId]);
 
     if (!threadId || !client) return null;
+
+    const sameThread = snapshot.threadId === threadId;
+    const cachedForThread = !sameThread && typeof client.getCachedWatchedIssues === "function"
+      ? client.getCachedWatchedIssues(threadId)
+      : null;
+    const items = sameThread ? snapshot.items : (cachedForThread ?? []);
+    const loading = sameThread ? snapshot.loading : !cachedForThread;
+    const syncPaused = sameThread ? snapshot.syncPaused : false;
+    const completedExpanded = sameThread ? snapshot.completedExpanded : false;
+    const isTruncated = items.length >= WATCHED_ISSUES_DEFAULT_LIMIT;
+    const setCompletedExpanded = (updater) => {
+      setSnapshot((prev) => {
+        const current = prev.threadId === threadId ? prev.completedExpanded : false;
+        const nextExpanded = typeof updater === "function" ? updater(current) : updater;
+        return {
+          ...prev,
+          threadId,
+          items: prev.threadId === threadId ? prev.items : (cachedForThread ?? []),
+          completedExpanded: Boolean(nextExpanded),
+        };
+      });
+    };
 
     const { active, completed } = partitionWatchedIssues(items);
     const allowedOrigin = client.origin ?? null;
@@ -409,6 +480,13 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
                 : null,
             ],
           }, "completed")
+          : null,
+        isTruncated
+          ? jsx("div", {
+            className: "t3-wt-truncated",
+            "data-t3-wt-truncated": "true",
+            children: copy.truncated(WATCHED_ISSUES_DEFAULT_LIMIT),
+          }, "truncated")
           : null,
       ],
     });

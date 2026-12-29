@@ -75,8 +75,9 @@ export interface Feed {
   activeTreeIssueIds?: string[];
 }
 export interface WatchedIssue {
-  id: string;
-  ref: string;
+  issue_id: string;
+  id?: string;
+  ref: string | null;
   project: string | null;
   title: string;
   kind: string;

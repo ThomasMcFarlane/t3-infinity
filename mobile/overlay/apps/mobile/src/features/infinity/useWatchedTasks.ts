@@ -1,5 +1,12 @@
+import { useIsFocused } from "@react-navigation/native";
 import { useEffect, useState } from "react";
-import { isWatchedIssueRefreshEvent, type WatchedIssue } from "./momento-api-client.mjs";
+import { AppState } from "react-native";
+import {
+  WATCHED_ISSUES_DEFAULT_LIMIT,
+  isMomentoAuthError,
+  isWatchedIssueRefreshEvent,
+  type WatchedIssue,
+} from "./momento-api-client.mjs";
 import { client as sharedClient } from "./useMomento";
 
 export interface WatchedTasksState {
@@ -7,59 +14,109 @@ export interface WatchedTasksState {
   readonly loading: boolean;
   readonly syncPaused: boolean;
   readonly origin: string;
+  readonly truncated: boolean;
+}
+
+interface WatchedTasksSnapshot {
+  readonly threadId: string;
+  readonly items: WatchedIssue[];
+  readonly loading: boolean;
+  readonly syncPaused: boolean;
+}
+
+function isAuthError(err: unknown): boolean {
+  if (isMomentoAuthError(err)) return true;
+  const status = err && typeof err === "object" && "status" in err ? err.status : null;
+  return status === 401 || status === 403;
 }
 
 export function useWatchedTasks(threadId?: string | null): WatchedTasksState {
+  const focused = useIsFocused();
+  const [appActive, setAppActive] = useState(() => AppState.currentState === "active");
   const cleanThreadId = typeof threadId === "string" ? threadId.trim() : "";
-  const [items, setItems] = useState<WatchedIssue[]>(() => {
-    if (!cleanThreadId) return [];
-    return sharedClient.getCachedWatchedIssues(cleanThreadId) ?? [];
+
+  const [snapshot, setSnapshot] = useState<WatchedTasksSnapshot>(() => {
+    if (!cleanThreadId) {
+      return { threadId: "", items: [], loading: false, syncPaused: false };
+    }
+    const cached = sharedClient.getCachedWatchedIssues(cleanThreadId);
+    return {
+      threadId: cleanThreadId,
+      items: cached ?? [],
+      loading: !cached,
+      syncPaused: false,
+    };
   });
-  const [loading, setLoading] = useState<boolean>(() => {
-    if (!cleanThreadId) return false;
-    return !sharedClient.getCachedWatchedIssues(cleanThreadId);
-  });
-  const [syncPaused, setSyncPaused] = useState(false);
+
+  useEffect(() => {
+    const subscription = AppState.addEventListener("change", (nextState) => {
+      setAppActive(nextState === "active");
+    });
+    return () => {
+      subscription.remove();
+    };
+  }, []);
 
   useEffect(() => {
     if (!cleanThreadId) {
-      setItems([]);
-      setLoading(false);
-      setSyncPaused(false);
+      setSnapshot({ threadId: "", items: [], loading: false, syncPaused: false });
+      return undefined;
+    }
+
+    const cached = sharedClient.getCachedWatchedIssues(cleanThreadId);
+    setSnapshot({
+      threadId: cleanThreadId,
+      items: cached ?? [],
+      loading: !cached,
+      syncPaused: false,
+    });
+
+    if (!focused || !appActive) {
       return undefined;
     }
 
     let disposed = false;
-    const cached = sharedClient.getCachedWatchedIssues(cleanThreadId);
-    if (cached) {
-      setItems(cached);
-      setLoading(false);
-    } else {
-      setItems([]);
-      setLoading(true);
-    }
-    setSyncPaused(false);
+    const abortController = new AbortController();
+    let inFlight = false;
+    let pendingRefresh = false;
 
-    let abortController: AbortController | null = null;
     const load = async () => {
       if (disposed) return;
-      abortController?.abort();
-      abortController = new AbortController();
+      if (inFlight) {
+        pendingRefresh = true;
+        return;
+      }
+      inFlight = true;
       try {
-        const next = await sharedClient.fetchWatchedIssues(
-          { threadKey: cleanThreadId, includeCompleted: true },
-          abortController.signal,
-        );
-        if (disposed) return;
-        setItems(next);
-        setSyncPaused(false);
-        setLoading(false);
-      } catch (err) {
-        const isAbort = Boolean(err && typeof err === "object" && "name" in err && err.name === "AbortError");
-        if (disposed || isAbort) return;
-        // Retain last-known-good watched items on transient errors.
-        setSyncPaused(true);
-        setLoading(false);
+        do {
+          pendingRefresh = false;
+          try {
+            const next = await sharedClient.fetchWatchedIssues(
+              { threadKey: cleanThreadId, includeCompleted: true, limit: WATCHED_ISSUES_DEFAULT_LIMIT },
+              abortController.signal,
+            );
+            if (disposed) return;
+            setSnapshot({
+              threadId: cleanThreadId,
+              items: next,
+              syncPaused: false,
+              loading: false,
+            });
+          } catch (err) {
+            const isAbort = Boolean(err && typeof err === "object" && "name" in err && err.name === "AbortError");
+            if (disposed || isAbort) return;
+            const authErr = isAuthError(err);
+            setSnapshot((prev) => ({
+              threadId: cleanThreadId,
+              items: authErr ? [] : (prev.threadId === cleanThreadId ? prev.items : []),
+              syncPaused: true,
+              loading: false,
+            }));
+            if (authErr) return;
+          }
+        } while (pendingRefresh && !disposed);
+      } finally {
+        inFlight = false;
       }
     };
 
@@ -77,24 +134,45 @@ export function useWatchedTasks(threadId?: string | null): WatchedTasksState {
         void load();
       },
       onOpen: () => {
-        // Initial load already ran; reconnect triggers onRefresh from client.
+        if (!disposed) {
+          setSnapshot((prev) =>
+            prev.threadId === cleanThreadId && prev.syncPaused
+              ? { ...prev, syncPaused: false }
+              : prev,
+          );
+        }
       },
       onError: () => {
-        if (!disposed) setSyncPaused(true);
+        if (!disposed) {
+          setSnapshot((prev) =>
+            prev.threadId === cleanThreadId
+              ? { ...prev, syncPaused: true }
+              : prev,
+          );
+        }
       },
     });
 
     return () => {
       disposed = true;
-      abortController?.abort();
+      abortController.abort();
       stopLive();
     };
-  }, [cleanThreadId]);
+  }, [cleanThreadId, focused, appActive]);
+
+  const sameThread = snapshot.threadId === cleanThreadId;
+  const cachedForThread = !sameThread && cleanThreadId
+    ? sharedClient.getCachedWatchedIssues(cleanThreadId)
+    : null;
+  const items = sameThread ? snapshot.items : (cachedForThread ?? []);
+  const loading = sameThread ? snapshot.loading : (Boolean(cleanThreadId) && !cachedForThread);
+  const syncPaused = sameThread ? snapshot.syncPaused : false;
 
   return {
     items,
     loading,
     syncPaused,
     origin: sharedClient.origin,
+    truncated: items.length >= WATCHED_ISSUES_DEFAULT_LIMIT,
   };
 }

@@ -11,6 +11,8 @@ import {
 } from "../overlay/apps/mobile/src/features/infinity/watchedTasks.ts";
 
 const OVERLAY_DIR = new URL("../overlay/apps/mobile/src/features/infinity/", import.meta.url);
+const PATCH_PATH = new URL("../patches/08-watched-tasks.patch", import.meta.url);
+const VERIFY_PATH = new URL("../scripts/verify.mjs", import.meta.url);
 const readOverlay = (name) => readFileSync(new URL(name, OVERLAY_DIR), "utf8");
 
 describe("Android Watched Tasks helpers and parity (mo-aenf56)", () => {
@@ -26,20 +28,29 @@ describe("Android Watched Tasks helpers and parity (mo-aenf56)", () => {
 
     assert.equal(formatWatchedTaskBadge("in_progress", "P1", "en-GB"), "In Progress · P1");
     assert.equal(formatWatchedTaskBadge("ready_for_test", "P0", "en-GB"), "Ready for Test · P0");
+    assert.equal(formatWatchedTaskBadge("blocked_on_owner", "P0", "en-GB"), "Waiting for owner · P0");
+    assert.equal(formatWatchedTaskBadge("blocked_on_owner", "P0", "th"), "รอเจ้าของ · P0");
+    assert.equal(formatWatchedTaskBadge("superseded", null, "en-GB"), "Superseded");
+    assert.equal(formatWatchedTaskBadge("superseded", null, "th"), "ถูกแทนที่");
+    assert.equal(formatWatchedTaskBadge("parked", null, "en-GB"), "Parked");
+    assert.equal(formatWatchedTaskBadge("parked", null, "th"), "พักไว้");
     assert.equal(formatWatchedTaskBadge("done", "P1", "en-GB"), "Done · P1");
     assert.equal(formatWatchedTaskBadge("in_progress", "P1", "th"), "กำลังดำเนินการ · P1");
     assert.equal(getWatchedTaskBadgeTone("in_progress"), "active");
     assert.equal(getWatchedTaskBadgeTone("done"), "done");
+    assert.equal(getWatchedTaskBadgeTone("superseded"), "done");
+    assert.equal(getWatchedTaskBadgeTone("parked"), "waiting");
   });
 
-  it("partitions completed items and validates safe https origin URLs", () => {
+  it("partitions completed items (incl. superseded) using real WatchedIssueSummary shape and validates URLs", () => {
     const { active, completed } = partitionWatchedIssues([
-      { id: "1", status: "in_progress" },
-      { id: "2", status: "done" },
-      { id: "3", status: "cancelled" },
+      { issue_id: "alpha-250", ref: "0.250", status: "in_progress" },
+      { issue_id: "beta-250", ref: "0.250", status: "parked" },
+      { issue_id: "noref-1", ref: null, status: "superseded" },
+      { issue_id: "done-1", ref: "mo-done1", status: "done" },
     ]);
-    assert.deepEqual(active.map((i) => i.id), ["1"]);
-    assert.deepEqual(completed.map((i) => i.id), ["2", "3"]);
+    assert.deepEqual(active.map((i) => i.issue_id), ["alpha-250", "beta-250"]);
+    assert.deepEqual(completed.map((i) => i.issue_id), ["noref-1", "done-1"]);
 
     assert.equal(
       safeWatchedTaskUrl("https://momento.example/issues/mo-aenf56", "https://momento.example"),
@@ -52,14 +63,32 @@ describe("Android Watched Tasks helpers and parity (mo-aenf56)", () => {
     assert.equal(safeWatchedTaskUrl("javascript:alert(1)", "https://momento.example"), null);
   });
 
-  it("keeps mobile overlay component and hook wired to shared momento-api-client contract", () => {
+  it("mounts WatchedTasksPanel via numbered mobile patch and checks it in verify.mjs", () => {
+    const patch = readFileSync(PATCH_PATH, "utf8");
+    assert.match(patch, /a\/apps\/mobile\/src\/features\/threads\/ThreadAgentsSheet\.tsx/);
+    assert.match(patch, /import \{ WatchedTasksPanel \} from "\.\.\/infinity\/WatchedTasksPanel"/);
+    assert.match(patch, /<WatchedTasksPanel key=\{target\.threadId\} threadId=\{target\.threadId\}/);
+
+    const verifyScript = readFileSync(VERIFY_PATH, "utf8");
+    assert.match(verifyScript, /ThreadAgentsSheet\.tsx/);
+    assert.match(verifyScript, /<WatchedTasksPanel\\b/);
+  });
+
+  it("keeps mobile overlay hook and component wired with coalescing, lifecycle, auth clear, and issue_id keys", () => {
     const hook = readOverlay("useWatchedTasks.ts");
     assert.match(hook, /sharedClient\.fetchWatchedIssues/);
     assert.match(hook, /sharedClient\.getCachedWatchedIssues/);
     assert.match(hook, /isWatchedIssueRefreshEvent/);
-    assert.match(hook, /setSyncPaused\(true\)/);
+    assert.match(hook, /pendingRefresh/);
+    assert.match(hook, /useIsFocused/);
+    assert.match(hook, /AppState\.addEventListener/);
+    assert.match(hook, /onOpen:/);
+    assert.match(hook, /isAuthError/);
+    assert.match(hook, /WATCHED_ISSUES_DEFAULT_LIMIT/);
 
     const panel = readOverlay("WatchedTasksPanel.tsx");
+    assert.match(panel, /item\.issue_id \|\| item\.id/);
+    assert.match(panel, /setCompletedExpanded\(false\)/);
     assert.match(panel, /formatWatchedTaskBadge/);
     assert.match(panel, /safeWatchedTaskUrl/);
     assert.match(panel, /Linking\.openURL/);
@@ -67,5 +96,6 @@ describe("Android Watched Tasks helpers and parity (mo-aenf56)", () => {
     assert.match(panel, /flexShrink:\s*1/);
     assert.match(panel, /accessibilityState=\{\{\s*expanded:\s*completedExpanded\s*\}\}/);
     assert.match(panel, /copy\.completedToggle/);
+    assert.match(panel, /copy\.truncated/);
   });
 });
