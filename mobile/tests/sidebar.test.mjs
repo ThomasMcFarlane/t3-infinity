@@ -348,3 +348,31 @@ test("deleting a group clears normal member assignments for project fallback whi
   assert.equal(membership(prefs, regular), team.id);
   assert.equal(membership(prefs, orch), null);
 });
+
+test("hidden threads and projects stay filtered when Needs input and search are both active", () => {
+  const hiddenPending = thread("hidden-pending", {
+    projectId: "repo-a",
+    hasPendingUserInput: true,
+  });
+  const hiddenProjPending = thread("hidden-proj-pending", {
+    projectId: "repo-b",
+    hasPendingApprovals: true,
+  });
+  const visiblePending = thread("visible-pending", {
+    projectId: "repo-c",
+    hasPendingUserInput: true,
+  });
+  const visibleIdle = thread("visible-idle", { projectId: "repo-c" });
+  let prefs = { ...defaults(), needsInput: true };
+  prefs = hideItem(prefs, "thread", keyOf(hiddenPending));
+  prefs = hideItem(prefs, "project", "one:repo-b");
+
+  // Search forces native (non-custom) layout even when needsInput is enabled.
+  assert.equal(usesCustomLayout("groups", prefs, true), false);
+  const all = [hiddenPending, hiddenProjPending, visiblePending, visibleIdle];
+  const filtered = filterNativeThreads(all, prefs).filter((t) => needsInput(attentionFor(t)));
+  assert.deepEqual(
+    filtered.map((t) => t.title),
+    ["visible-pending"],
+  );
+});

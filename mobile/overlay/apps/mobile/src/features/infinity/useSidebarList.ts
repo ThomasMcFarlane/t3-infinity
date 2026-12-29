@@ -182,11 +182,16 @@ export function useSidebarList(
   // Ask the native partitioner for the complete filtered shelves. Grouping a second
   // time after its collapse and paging step would silently drop hidden members.
   const source = useMemo(() => {
+    const visibleThreads =
+      !custom && (prefs.hiddenProjects?.length || prefs.hiddenThreads?.length)
+        ? filterNativeThreads(threads, prefs)
+        : threads;
     if (!custom && !prefs.needsInput) {
-      if (!prefs.hiddenProjects?.length && !prefs.hiddenThreads?.length) return threads;
-      return filterNativeThreads(threads, prefs);
+      return visibleThreads;
     }
-    const filtered = prefs.needsInput ? threads.filter((t) => attention.has(keyOf(t))) : threads;
+    const filtered = prefs.needsInput
+      ? visibleThreads.filter((t) => attention.has(keyOf(t)))
+      : visibleThreads;
     return filtered.map((t) => {
       const alert = attention.get(keyOf(t));
       if (alert?.question || (alert && prefs.needsInput))

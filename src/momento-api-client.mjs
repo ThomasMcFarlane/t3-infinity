@@ -5063,6 +5063,12 @@ function validateMarkdownReviewPayloadSize(answersMap) {
               reader.onerror = () => reject(reader.error ?? new Error("Icon could not be read."));
               reader.readAsDataURL(blob);
             });
+            if (typeof dataUri === "string" && /^data:[^;,]*;base64,/i.test(dataUri)) {
+              const uriMime = dataUri.slice(5, dataUri.indexOf(";")).trim().toLowerCase();
+              if (!ALLOWED_ICON_MEDIA_TYPES.has(uriMime)) {
+                dataUri = `data:${mediaType};base64,${dataUri.slice(dataUri.indexOf(",") + 1)}`;
+              }
+            }
           } else if (typeof response.arrayBuffer === "function") {
             const buf = await response.arrayBuffer();
             const bytes = new Uint8Array(buf);

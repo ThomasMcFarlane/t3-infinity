@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
   Keyboard,
   Pressable,
@@ -9,11 +9,19 @@ import {
 } from "react-native";
 import Storage from "expo-sqlite/kv-store";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { KeyboardEvents } from "react-native-keyboard-controller";
 import { Circle, Path, Svg } from "react-native-svg";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useControlTheme } from "../../components/ui/useControlTheme";
 import { ProviderIcon } from "../../components/ProviderIcon";
+import { useProjects } from "../../state/entities";
 import { PillOverlay, useReduceMotion, type Anchor } from "./PillOverlay";
+import {
+  buildCanonicalProjectIconGroupIndex,
+  buildCanonicalProjectIconIndex,
+  matchCanonicalEnvironmentProject,
+  matchCanonicalEnvironmentProjects,
+} from "./projectIconMatch";
 import { Asked, QuestionText, ThreadLink } from "./QuestionText";
 import { deriveWidgetScope, parseT3ThreadHref } from "./t3-composer-bridge.mjs";
 import { useInlineVoiceDock } from "../voice-input/GlobalVoiceInputControl";
@@ -130,6 +138,15 @@ function RowStatusDot({ color }: { color: string }) {
 
 export function InfinityPill(props: Props) {
   const { questions, feed, paused, retrying, focused, refresh, resolve, projectIcons: hookProjectIcons } = useMomento(props);
+  const t3Projects = useProjects();
+  const canonicalProjectGroupIndex = useMemo(
+    () => buildCanonicalProjectIconGroupIndex(t3Projects),
+    [t3Projects],
+  );
+  const canonicalProjectIndex = useMemo(
+    () => buildCanonicalProjectIconIndex(t3Projects),
+    [t3Projects],
+  );
   const voiceDock = useInlineVoiceDock(focused);
   const [showReason, setShowReason] = useState(false);
   const [drawer, setDrawer] = useState<Drawer>(null);
@@ -340,6 +357,50 @@ export function InfinityPill(props: Props) {
     );
   if (drawerChanged) setDrawer(activeDrawer);
   if (showReason && !pauseVisible) setShowReason(false);
+  useEffect(() => {
+    if (!overlay || closingStage) return;
+    let cancelled = false;
+    let frameId: number | null = null;
+    const remeasureAnchor = () => {
+      if (cancelled) return;
+      if (frameId !== null) cancelAnimationFrame(frameId);
+      frameId = requestAnimationFrame(() => {
+        frameId = null;
+        if (cancelled) return;
+        root.current?.measureInWindow((left, top, measuredWidth, measuredHeight) => {
+          if (cancelled || !measuredWidth || !measuredHeight) return;
+          const nextBottom = top + measuredHeight;
+          setAnchor((prev) => {
+            if (
+              prev &&
+              prev.left === left &&
+              prev.width === measuredWidth &&
+              prev.bottom === nextBottom &&
+              prev.barHeight === measuredHeight &&
+              prev.windowWidth === width &&
+              prev.windowHeight === height
+            ) {
+              return prev;
+            }
+            return {
+              left,
+              width: measuredWidth,
+              bottom: nextBottom,
+              barHeight: measuredHeight,
+              windowWidth: width,
+              windowHeight: height,
+            };
+          });
+        });
+      });
+    };
+    const sub = KeyboardEvents.addListener("keyboardDidHide", remeasureAnchor);
+    return () => {
+      cancelled = true;
+      if (frameId !== null) cancelAnimationFrame(frameId);
+      sub.remove();
+    };
+  }, [overlay, closingStage, width, height]);
   useEffect(() => {
     return () => {
       if (closeTimerRef.current) {
@@ -631,6 +692,12 @@ export function InfinityPill(props: Props) {
                   onSearchChange={setProjectSearchQuery}
                   projects={filteredCatalog}
                   totalProjectCount={projectCatalog.length}
+                  resolveEnvironmentProject={(key) =>
+                    matchCanonicalEnvironmentProject(key, canonicalProjectIndex)
+                  }
+                  resolveEnvironmentProjects={(key) =>
+                    matchCanonicalEnvironmentProjects(key, canonicalProjectGroupIndex)
+                  }
                   onToggleProject={toggleInboxProject}
                   onClear={clearInboxProjects}
                   onSelectLanguage={selectInboxLocale}
