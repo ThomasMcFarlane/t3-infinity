@@ -699,7 +699,8 @@ test("orchestrator hierarchy detects suffix, persists expand/collapse, and prese
     assert.equal(expandedChev.type, "svg");
     assert.equal(expandedChev.props["data-expanded"], "true");
     assert.match(expandedChev.props.className, /\bt3-orchestrator-chevron-expanded\b/);
-    assert.equal(expandedParentEl.props.children.props.children[1].props.title, "Core Orchestrator");
+    // Wrapper omits native HTML title so upstream glass hover popover renders without conflict (mo-d2owg4).
+    assert.equal(expandedParentEl.props.children.props.children[1].props.title, undefined);
 
     // Parent row with 0 children renders NO chevron/toggle button at all.
     const emptyParentEl = orchestratorParentRow(jsx, "e1:o-empty", "native-row", {
@@ -1601,6 +1602,42 @@ test("section actions overlay out of flow so counts stay flush right and hover n
   assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*?\.t3-section-actions[\s\S]*?transition:\s*none;/);
 });
 
+test("attention badges stay right-aligned and hover actions render left of the badge (mo-fjttss)", () => {
+  const css = readFileSync(new URL("../src/chat-splits.css", import.meta.url), "utf8");
+  const slotRule = css.match(
+    /:is\(\.group\\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\),\s*:is\(\.group\\\/sidebar-row, \.group\\\/thread-group\):hover :is\(\.group\\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\)\s*\{([^}]+)\}/,
+  )?.[1];
+  assert.ok(slotRule, "expected attention status-slot rule");
+  assert.match(slotRule, /margin-left:\s*auto;/);
+  assert.match(slotRule, /justify-content:\s*flex-end;/);
+  assert.match(slotRule, /opacity:\s*1 !important;/);
+  assert.doesNotMatch(slotRule, /display:\s*flex;/, "must not override Tailwind .hidden or .grid jump-hint mode");
+
+  const badgeRule = css.match(
+    /:is\(\.group\\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\) > :first-child,\s*:is\(\.group\\\/sidebar-row, \.group\\\/thread-group\):hover :is\(\.group\\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\) > :first-child\s*\{([^}]+)\}/,
+  )?.[1];
+  assert.ok(badgeRule, "expected attention badge (> :first-child) rule");
+  assert.match(badgeRule, /order:\s*2;/);
+  assert.match(badgeRule, /position:\s*relative !important;/);
+  assert.match(badgeRule, /right:\s*auto !important;/);
+  assert.match(badgeRule, /opacity:\s*1 !important;/);
+
+  const hoverActionsRule = css.match(
+    /:is\(\[data-thread-item\], \.t3-compact-row, \.group\\\/sidebar-row\):is\(:hover, :has\(:focus-visible\)\) :is\(\.group\\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\) > :nth-child\(2\):not\(\[data-jump-hint\]\),\s*:is\(\.group\\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\):is\(:hover, :has\(:focus-visible\)\) > :nth-child\(2\):not\(\[data-jump-hint\]\)\s*\{([^}]+)\}/,
+  )?.[1];
+  assert.ok(hoverActionsRule, "expected hover actions (> :nth-child(2)) rule");
+  assert.match(hoverActionsRule, /order:\s*1;/);
+  assert.match(hoverActionsRule, /position:\s*static !important;/);
+  assert.match(hoverActionsRule, /opacity:\s*1 !important;/);
+  assert.match(hoverActionsRule, /pointer-events:\s*auto !important;/);
+
+  const compactBadgeRule = css.match(
+    /\.t3-compact-row:is\(:hover, :has\(:focus-visible\)\) \.group\\\/sidebar-status-slot:has\(\.t3-attention-icons\) > :first-child\s*\{([^}]+)\}/,
+  )?.[1];
+  assert.ok(compactBadgeRule, "expected compact row hover badge rule");
+  assert.match(compactBadgeRule, /order:\s*2;/);
+});
+
 test("orchestrator chevron toggle disables drag and stops pointerdown propagation inside draggable rows (mo-eovmwk)", () => {
   withMemoryStorage(() => {
     const jsx = (type, props, key) => ({ type, props, key });
@@ -1979,21 +2016,22 @@ test("compact row rendering applies .t3-compact-row and preserves full title too
     assert.equal(ordered[0].props["data-t3-section-compact"], "true");
     assert.match(ordered[1].props.className, /\bt3-compact-row\b/);
     assert.equal(ordered[1].props["data-t3-compact"], "true");
-    assert.equal(ordered[1].props.title, "Working Full Title");
+    // No conflicting native title attribute on compact rows; upstream glass hover card displays full title (mo-d2owg4).
+    assert.equal(ordered[1].props.title, undefined);
 
     assert.equal(ordered[2].props["data-t3-section-compact"], "false");
     assert.doesNotMatch(ordered[3].props.className, /\bt3-compact-row\b/);
     assert.equal(ordered[3].props["data-t3-compact"], "false");
     assert.equal(ordered[3].props.title, undefined);
 
-    // Custom group thread row respects compact flag and preserves full title tooltip.
+    // Custom group thread row respects compact flag without conflicting native title tooltip.
     const compactCustomRow = customGroupThreadRow(jsx, "e1:c1", "child", "g1", {
       compact: true,
       originalTitle: "Full Custom Thread Title",
     });
     assert.match(compactCustomRow.props.className, /\bt3-compact-row\b/);
     assert.equal(compactCustomRow.props["data-t3-compact"], "true");
-    assert.equal(compactCustomRow.props.children.props.children.props.title, "Full Custom Thread Title");
+    assert.equal(compactCustomRow.props.children.props.children.props.title, undefined);
 
     const normalCustomRow = customGroupThreadRow(jsx, "e1:c2", "child", "g1", { compact: false });
     assert.doesNotMatch(normalCustomRow.props.className, /\bt3-compact-row\b/);
@@ -2024,8 +2062,54 @@ test("compact row rendering applies .t3-compact-row and preserves full title too
     });
     assert.match(compactChild.props.className, /\bt3-compact-row\b/);
     assert.equal(compactChild.props["data-t3-compact"], "true");
-    assert.equal(compactChild.props.title, "Child Task Full Title");
+    assert.equal(compactChild.props.title, undefined);
   });
+});
+
+test("mo-d2owg4: sidebar thread wrappers omit conflicting native title and preserve referential identity for hover popovers", async () => {
+  const {
+    reconcileSidebarAttention,
+    applyOrchestratorDisplayTitleToThread,
+    applyOrchestratorDisplayTitle,
+    inboxTopRow,
+  } = await import("../src/sidebar-sections.js");
+  const jsx = (type, props, key) => ({ type, props: props ?? {}, key });
+
+  // Inbox row omits native HTML title attribute so hover popover works consistently
+  const inboxEl = inboxTopRow(jsx, { id: "inbox-1", title: "Inbox" }, { key: "e1:inbox-1", row: "native-row" });
+  assert.equal(inboxEl.props.title, undefined);
+
+  // reconcileSidebarAttention returns referentially identical object across repeated renders
+  const baseThread = {
+    id: "mcp:launch:1234",
+    title: "Infra Orchestrator",
+    hasPendingApprovals: false,
+    hasPendingUserInput: false,
+    pendingSubagentRequest: { id: "stale" },
+  };
+  const r1 = reconcileSidebarAttention(baseThread, { trialNeedsApproval: true, trialNeedsInput: false });
+  const r2 = reconcileSidebarAttention(baseThread, { trialNeedsApproval: true, trialNeedsInput: false });
+  assert.equal(r1, r2);
+  assert.equal(r1.hasPendingApprovals, true);
+  assert.equal(r1.pendingSubagentRequest, null);
+
+  // applyOrchestratorDisplayTitleToThread returns referentially identical object across repeated renders
+  const t1 = applyOrchestratorDisplayTitleToThread(baseThread, true);
+  const t2 = applyOrchestratorDisplayTitleToThread(baseThread, true);
+  assert.equal(t1, t2);
+  assert.equal(t1.title, "Infra");
+  assert.equal(applyOrchestratorDisplayTitleToThread(baseThread, false), baseThread);
+
+  // applyOrchestratorDisplayTitle also reuses memoized thread and rename handler references
+  const fakeReact = {
+    cloneElement: (el, patch) => ({ ...el, props: { ...el.props, ...patch } }),
+  };
+  const onStartRename = () => {};
+  const nativeEl = { type: "Row", props: { thread: baseThread, onStartRename } };
+  const c1 = applyOrchestratorDisplayTitle(fakeReact, nativeEl, baseThread, true);
+  const c2 = applyOrchestratorDisplayTitle(fakeReact, nativeEl, baseThread, true);
+  assert.equal(c1.props.thread, c2.props.thread);
+  assert.equal(c1.props.onStartRename, c2.props.onStartRename);
 });
 
 function makeDragHarness() {

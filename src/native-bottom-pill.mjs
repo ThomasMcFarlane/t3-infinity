@@ -5289,7 +5289,11 @@ const APPROVAL_ACTION_LABELS = Object.freeze({
   pod_raise: "Pod raise",
   host_raise: "Host raise",
   ssh_lease: "SSH lease",
+  ssh_approval: "SSH approval",
+  host_ssh: "Host SSH",
+  host_ssh_approval: "Host SSH approval",
   access_grant: "Access grant",
+  access_approval: "Access approval",
   secret_request: "Secret request",
 });
 
@@ -5302,7 +5306,7 @@ const GRANT_SCOPE_LABELS = Object.freeze({
 export function formatActionBadge(action) {
   if (typeof action !== "string" || !action.trim()) return "Approval";
   const key = action.trim();
-  if (APPROVAL_ACTION_LABELS[key]) return APPROVAL_ACTION_LABELS[key];
+  if (Object.hasOwn(APPROVAL_ACTION_LABELS, key)) return APPROVAL_ACTION_LABELS[key];
   const cleaned = key.replace(/[._-]+/g, " ");
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
 }
@@ -5310,7 +5314,7 @@ export function formatActionBadge(action) {
 export function formatGrantScope(scope) {
   if (typeof scope !== "string" || !scope.trim()) return null;
   const key = scope.trim();
-  if (GRANT_SCOPE_LABELS[key]) return GRANT_SCOPE_LABELS[key];
+  if (Object.hasOwn(GRANT_SCOPE_LABELS, key)) return GRANT_SCOPE_LABELS[key];
   const cleaned = key.replace(/[._-]+/g, " ");
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
 }
@@ -5672,7 +5676,7 @@ export function createGlobalPillStateStore({
     return next;
   }
 
-  function mergeQuestionIntoEntry(key, entry, question, nowMs) {
+  function mergeQuestionIntoEntry(key, entry, question, nowMs, { advanceSnapshot = true } = {}) {
     const prevList = Array.isArray(entry.rawQuestions) ? entry.rawQuestions : EMPTY_LIST;
     const existingIdx = prevList.findIndex((item) => item?.id === question.id);
     let nextList;
@@ -5686,11 +5690,13 @@ export function createGlobalPillStateStore({
     const next = {
       ...entry,
       rawQuestions: nextList,
-      questionsLoaded: true,
+      questionsLoaded: advanceSnapshot ? true : Boolean(entry.questionsLoaded),
       counts: computePillStoreCounts(nextList, entry.feedState),
       hasCachedItems: computeHasCachedItems(nextList, entry.feedState, entry.rawIssues),
       updatedAt: Math.max(entry.updatedAt || 0, nowMs),
-      questionsUpdatedAt: Math.max(entry.questionsUpdatedAt || 0, nowMs),
+      questionsUpdatedAt: advanceSnapshot
+        ? Math.max(entry.questionsUpdatedAt || 0, nowMs)
+        : (entry.questionsUpdatedAt || 0),
     };
     touchLru(key, next);
     return true;
@@ -5731,7 +5737,7 @@ export function createGlobalPillStateStore({
       }
       let changed = false;
       const inbox = entries.get(GLOBAL_PILL_INBOX_KEY) ?? makeBaseEntry(GLOBAL_PILL_INBOX_KEY, { scope: "inbox" });
-      if (mergeQuestionIntoEntry(GLOBAL_PILL_INBOX_KEY, inbox, question, nowMs)) {
+      if (mergeQuestionIntoEntry(GLOBAL_PILL_INBOX_KEY, inbox, question, nowMs, { advanceSnapshot: false })) {
         changed = true;
       }
       for (const [key, entry] of [...entries.entries()]) {
@@ -6674,6 +6680,19 @@ export function collectHostWork(context) {
   return [...rows.values()];
 }
 
+const EMPTY_CONTEXT = Object.freeze({});
+const UTF8_TEXT_ENCODER = typeof TextEncoder === "function" ? new TextEncoder() : null;
+
+function utf8ByteLength(str) {
+  if (UTF8_TEXT_ENCODER) {
+    return UTF8_TEXT_ENCODER.encode(str).byteLength;
+  }
+  if (typeof Buffer !== "undefined" && typeof Buffer.byteLength === "function") {
+    return Buffer.byteLength(str, "utf8");
+  }
+  return str.length;
+}
+
 /**
  * NativeBottomPill React component (hook-compatible with T3's React + jsx runtime).
  */
@@ -6711,12 +6730,17 @@ export function NativeBottomPill({
   const useMemoHook = typeof React.useMemo === "function" ? React.useMemo : (factory) => factory();
   const useLayoutEffectHook = typeof React.useLayoutEffect === "function" ? React.useLayoutEffect : useEffect;
 
+  // Keep the latest context on a mutable ref so V8 never context-allocates the
+  // full context object (which carries 11k+ threadTitles / threadProjectMeta maps)
+  // into the shared closure scope retained across renders by useCallback hooks.
+  const contextRef = useRef(context);
+  contextRef.current = context;
+
   const chatKey = context.chatKey ?? null;
   const scope = context.scope ?? "thread";
   const projectKey = context.projectKey ?? null;
   const threadId = context.threadId ?? null;
   const environmentId = context.environmentId ?? null;
-  const threadTitles = context.threadTitles ?? {};
 
   const effectiveVoiceDockStore = explicitVoiceDockStore ?? getVoiceDockStore();
   const effectiveAttentionStore = explicitAttentionStore ?? getWidgetAttentionStore();
@@ -7231,16 +7255,6 @@ export function NativeBottomPill({
       }
     }
   }, []);
-
-  const utf8ByteLength = (str) => {
-    if (typeof TextEncoder === "function") {
-      return new TextEncoder().encode(str).byteLength;
-    }
-    if (typeof Buffer !== "undefined" && typeof Buffer.byteLength === "function") {
-      return Buffer.byteLength(str, "utf8");
-    }
-    return str.length;
-  };
 
   const drainQuestionDraftQueue = useCallback((questionId) => {
     if (!client || typeof client.saveQuestionDraft !== "function") return;
@@ -7762,8 +7776,8 @@ export function NativeBottomPill({
     const serverIcon = cleanKey
       ? (serverProjectIcons[cleanKey] ?? serverProjectIcons[formatProjectShortName(cleanKey) ?? ""] ?? null)
       : null;
-    return resolveContextProjectIconUrl(cleanKey, context, serverIcon, allowedIconOrigins);
-  }, [context, serverProjectIcons, allowedIconOrigins]);
+    return resolveContextProjectIconUrl(cleanKey, contextRef.current ?? EMPTY_CONTEXT, serverIcon, allowedIconOrigins);
+  }, [context?.projectIcons, context?.projectIconUrl, context?.projectIconsSignature, serverProjectIcons, allowedIconOrigins]);
 
   const resolveProjectIconUrl = useCallback((projKey) => {
     const rawUrl = resolveRawProjectIconUrl(projKey);
@@ -8396,7 +8410,7 @@ export function NativeBottomPill({
   const hostApprovals = useSyncExternalStore(subscribeApprovals, getApprovalsSnapshot, getApprovalsSnapshot);
   const effectiveNowMs = Math.max(nowMs, Date.now());
   const allEnrichedHostApprovals = useMemoHook(
-    () => enrichHostApprovalsForPill(hostApprovals, context, allowedIconOrigins),
+    () => enrichHostApprovalsForPill(hostApprovals, contextRef.current ?? EMPTY_CONTEXT, allowedIconOrigins),
     [hostApprovals, context, allowedIconOrigins],
   );
   const enrichedHostApprovals = useMemoHook(
@@ -8603,8 +8617,8 @@ export function NativeBottomPill({
         ? client.loadPinnedFeedData({
           scope,
           projectKey,
-          projectName: context.projectName ?? null,
-          workspacePath: context.workspacePath ?? null,
+          projectName: contextRef.current?.projectName ?? null,
+          workspacePath: contextRef.current?.workspacePath ?? null,
           chatKey,
           threadId,
           environmentId,
@@ -8634,8 +8648,8 @@ export function NativeBottomPill({
     for (const p of (effectiveAttentionStore?.getRoutedProjectsForChat?.(chatKey) ?? EMPTY_LIST)) {
       addRoutedProjectForFetch(p);
     }
-    if (Array.isArray(context?.routedProjects)) {
-      for (const p of context.routedProjects) addRoutedProjectForFetch(p);
+    if (Array.isArray(contextRef.current?.routedProjects)) {
+      for (const p of contextRef.current.routedProjects) addRoutedProjectForFetch(p);
     }
     const routedTargetsForFetch = effectiveAttentionStore?.getRoutedTargetsForChat?.(chatKey) ?? EMPTY_LIST;
 
@@ -8667,8 +8681,8 @@ export function NativeBottomPill({
         if (feedStateRef.current?.project) {
           addExtra(feedStateRef.current.project);
         }
-        if (Array.isArray(context?.projectAliases)) {
-          for (const p of context.projectAliases) addExtra(p);
+        if (Array.isArray(contextRef.current?.projectAliases)) {
+          for (const p of contextRef.current.projectAliases) addExtra(p);
         }
       }
       if (extraProjects.length === 0) {
@@ -9005,13 +9019,10 @@ export function NativeBottomPill({
             }
             return ordered;
           };
-          rawQuestionsRef.current = mergeAndPrune(rawQuestionsRef.current);
-          setRawQuestions((prev) => {
-            const mergedPrev = mergeAndPrune(prev);
-            rawQuestionsRef.current = mergedPrev;
-            effectivePillStore?.setQuestions?.(pillStoreKey, mergedPrev, { meta: pillStoreMetaRef.current });
-            return mergedPrev;
-          });
+          const nextMerged = mergeAndPrune(rawQuestionsRef.current);
+          rawQuestionsRef.current = nextMerged;
+          setRawQuestions((prev) => mergeAndPrune(prev));
+          effectivePillStore?.setQuestions?.(pillStoreKey, nextMerged, { meta: pillStoreMetaRef.current });
         }
       } else {
         rawQuestionsRef.current = filteredQuestions;
@@ -9055,8 +9066,8 @@ export function NativeBottomPill({
           if (typeof projectKey === "string" && projectKey.trim()) {
             routedForChat.add(projectKey.trim().toLowerCase());
           }
-          if (Array.isArray(context?.projectAliases)) {
-            for (const alias of context.projectAliases) {
+          if (Array.isArray(contextRef.current?.projectAliases)) {
+            for (const alias of contextRef.current.projectAliases) {
               if (typeof alias === "string" && alias.trim()) {
                 routedForChat.add(alias.trim().toLowerCase());
               }
@@ -10026,8 +10037,9 @@ export function NativeBottomPill({
       out.push(clean);
     };
     for (const p of storeRoutedProjects) add(p);
-    if (Array.isArray(context?.routedProjects)) {
-      for (const p of context.routedProjects) add(p);
+    const currentRoutedProjects = contextRef.current?.routedProjects;
+    if (Array.isArray(currentRoutedProjects)) {
+      for (const p of currentRoutedProjects) add(p);
     }
     return out.length > 0 ? out : EMPTY_LIST;
   }, [storeRoutedProjects, context?.routedProjects]);
@@ -10046,11 +10058,12 @@ export function NativeBottomPill({
     };
     add(projectKey);
     add(feedState.project);
-    if (Array.isArray(context?.projectAliases)) {
-      for (const p of context.projectAliases) add(p);
+    const currentContext = contextRef.current;
+    if (Array.isArray(currentContext?.projectAliases)) {
+      for (const p of currentContext.projectAliases) add(p);
     }
-    if (typeof context?.projectName === "string" && context.projectName.includes("/")) {
-      add(context.projectName);
+    if (typeof currentContext?.projectName === "string" && currentContext.projectName.includes("/")) {
+      add(currentContext.projectName);
     }
     return out.length > 0 ? out : EMPTY_LIST;
   }, [projectKey, feedState.project, context?.projectAliases, context?.projectName]);
@@ -10182,7 +10195,7 @@ export function NativeBottomPill({
     collectProject(projectKey);
     collectProject(feedState.project);
     for (const q of scopedQuestionsAll) collectProject(q?.project ?? projectKey);
-    for (const h of enrichedHostApprovals) collectProject(h?.projectKey);
+    for (const h of allEnrichedHostApprovals) collectProject(h?.projectKey);
     for (const t of activeTasks) collectProject(t?.project ?? t?.project_key ?? projectKey);
     for (const t of waitingTasks) collectProject(t?.project ?? t?.project_key ?? projectKey);
     if (needed.size === 0) return undefined;
@@ -10238,7 +10251,7 @@ export function NativeBottomPill({
         }
       }
     };
-  }, [client, projectKey, feedState.project, scopedQuestionsAll, activeTasks, waitingTasks, resolveRawProjectIconUrl, isMomentoApiIconUrl]);
+  }, [client, projectKey, feedState.project, scopedQuestionsAll, activeTasks, waitingTasks, allEnrichedHostApprovals, resolveRawProjectIconUrl, isMomentoApiIconUrl]);
 
   // Clear expandedInputId when the selected question resolves (never during initial load
   // while a pending direct-open target is waiting for pill data).
@@ -12325,7 +12338,7 @@ export function NativeBottomPill({
               const qPrompts = Array.isArray(question.prompts) ? question.prompts : EMPTY_LIST;
               const promptCount = Math.max(1, qPrompts.length);
               const threadTarget = resolveQuestionThreadTarget(question);
-              const threadLabel = resolveQuestionThreadLabel(question, threadTitles);
+              const threadLabel = resolveQuestionThreadLabel(question, contextRef.current?.threadTitles ?? EMPTY_CONTEXT);
               const qProject = question.project ?? projectKey ?? null;
               const qMomentoHref = buildCanonicalQuestionUrl(momentoOrigin, question.id);
               const askedTime = formatQuestionAskedTime(question.created_at, effectiveNowMs);
@@ -12417,7 +12430,7 @@ export function NativeBottomPill({
         const qError = failedUpload ? "Retry or remove failed attachments before submitting."
           : errorByQuestionId[question.id] ?? draftErrorByQuestionId[question.id] ?? null;
         const threadTarget = resolveQuestionThreadTarget(question);
-        const threadLabel = resolveQuestionThreadLabel(question, threadTitles);
+        const threadLabel = resolveQuestionThreadLabel(question, context.threadTitles ?? EMPTY_CONTEXT);
         const qProject = question.project ?? projectKey ?? null;
         const qMomentoHref = buildCanonicalQuestionUrl(momentoOrigin, question.id);
         const askedTime = formatQuestionAskedTime(question.created_at, effectiveNowMs);
@@ -13384,10 +13397,11 @@ export function NativeBottomPill({
         const momentoRows = momentoApprovals.map((q) => {
           const entryKey = `momento:${q.id}`;
           const cardTitle = q.approval?.title || q.title || "Approval required";
-          const qResolvedMeta = resolveApprovalMetadata(q, context);
+          const currentCtx = contextRef.current ?? EMPTY_CONTEXT;
+          const qResolvedMeta = resolveApprovalMetadata(q, currentCtx);
           const qProject = qResolvedMeta.project?.projectKey ?? qResolvedMeta.project?.projectName ?? null;
           const qProjectName = qResolvedMeta.project?.projectName ?? null;
-          const qThreadTitle = resolveQuestionThreadLabel(q, threadTitles, context);
+          const qThreadTitle = resolveQuestionThreadLabel(q, currentCtx.threadTitles ?? EMPTY_CONTEXT, currentCtx);
           const actionBadge = q.approval?.action ? formatActionBadge(q.approval.action) : "Approval";
           const expiryRaw = getApprovalExpiryValue(q);
           const expiry = (q.approval || (expiryRaw !== null && expiryRaw !== undefined && expiryRaw !== ""))
@@ -13710,7 +13724,8 @@ export function NativeBottomPill({
                 const approveLabel = approveOption?.label || "Approve";
                 const denyLabel = denyOption?.label || (q.approval ? "Decline" : "Deny");
                 const details = extractApprovalDetails(q.approval, q.asked_by);
-                const resolvedMeta = resolveApprovalMetadata(q, context);
+                const currentCtx = contextRef.current ?? EMPTY_CONTEXT;
+                const resolvedMeta = resolveApprovalMetadata(q, currentCtx);
                 const renderThreadRef = (entry, keySuffix) => {
                   if (!entry) return null;
                   const text = entry.label;
@@ -13804,8 +13819,8 @@ export function NativeBottomPill({
                   : EMPTY_LIST;
                 const qProject = resolvedMeta.project?.projectKey ?? resolvedMeta.project?.projectName ?? null;
                 const qProjectName = resolvedMeta.project?.projectName ?? null;
-                const qThreadTitle = resolveQuestionThreadLabel(q, threadTitles, context);
-                const qThreadTarget = resolveQuestionThreadTarget(q, context);
+                const qThreadTitle = resolveQuestionThreadLabel(q, currentCtx.threadTitles ?? EMPTY_CONTEXT, currentCtx);
+                const qThreadTarget = resolveQuestionThreadTarget(q, currentCtx);
                 const qMomentoHref = buildCanonicalQuestionUrl(momentoOrigin, q.id);
                 const actionBadge = q.approval?.action ? formatActionBadge(q.approval.action) : "Approval";
                 const scopeLabel = q.approval
@@ -14374,8 +14389,9 @@ export function NativeBottomPill({
               const issueHref = issueProj && !String(issue.id ?? "").startsWith("worker-")
                 ? buildCanonicalIssueUrl(momentoOrigin, issueProj, issue.id)
                 : null;
-              const issueThreadTarget = resolveIssueThreadTarget(issue, context);
-              const issueThreadTitle = resolveIssueThreadLabel(issue, threadTitles, null);
+              const currentCtx = contextRef.current ?? EMPTY_CONTEXT;
+              const issueThreadTarget = resolveIssueThreadTarget(issue, currentCtx);
+              const issueThreadTitle = resolveIssueThreadLabel(issue, currentCtx.threadTitles ?? EMPTY_CONTEXT, null);
               return jsx("li", {
                 className: "ast-step-item",
                 "data-t3-pill-issue-id": issue.id,
@@ -14460,8 +14476,9 @@ export function NativeBottomPill({
               const issueHref = issueProj && !String(issue.id ?? "").startsWith("worker-")
                 ? buildCanonicalIssueUrl(momentoOrigin, issueProj, issue.id)
                 : null;
-              const issueThreadTarget = resolveIssueThreadTarget(issue, context);
-              const issueThreadTitle = resolveIssueThreadLabel(issue, threadTitles, null);
+              const currentCtx = contextRef.current ?? EMPTY_CONTEXT;
+              const issueThreadTarget = resolveIssueThreadTarget(issue, currentCtx);
+              const issueThreadTitle = resolveIssueThreadLabel(issue, currentCtx.threadTitles ?? EMPTY_CONTEXT, null);
               const waitDurationMs = computeTaskDurationMs(issue, effectiveNowMs);
               const waitElapsed = waitDurationMs !== null ? formatElapsedDurationMs(waitDurationMs) : null;
               return jsx("div", {

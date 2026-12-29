@@ -20,6 +20,10 @@ import {
   getWarmEmbedHostRegistry,
 } from "./composer-widget-slot.mjs";
 
+export const sidebarSectionDragType = "application/x-t3-sidebar-section";
+export const sidebarThreadDragType = "application/x-t3-sidebar-thread";
+export const sidebarBulkThreadDragType = "application/x-t3-sidebar-threads";
+
 const storageKey = "t3code:hosted-chat-splits:v1";
 const maxSavedTreeDepth = 256;
 const maxPaneKeyLength = 1024;
@@ -312,6 +316,53 @@ function dropZoneAt(bounds, clientX, clientY) {
   const distances = [x, 1 - x, y, 1 - y];
   const nearest = Math.min(...distances);
   return nearest < 0.25 ? edges[distances.indexOf(nearest)] : "centre";
+}
+
+function hasDragType(event, type) {
+  const types = event?.dataTransfer?.types;
+  if (!types) return false;
+  return typeof types.includes === "function" ? types.includes(type) : Array.from(types).includes(type);
+}
+
+export function isSidebarThreadDrag(event) {
+  if (hasDragType(event, sidebarSectionDragType)) return false;
+  return hasDragType(event, sidebarThreadDragType) || hasDragType(event, sidebarBulkThreadDragType);
+}
+
+export function getSidebarDraggedThreadKey(event) {
+  const direct = event?.dataTransfer?.getData?.(sidebarThreadDragType);
+  if (direct && parsePaneKey(direct)) return direct;
+  const fallback = globalThis.__t3DraggedThread?.key;
+  if (typeof fallback === "string" && parsePaneKey(fallback)) return fallback;
+  const rawBulk = event?.dataTransfer?.getData?.(sidebarBulkThreadDragType);
+  if (rawBulk) {
+    try {
+      const parsed = JSON.parse(rawBulk);
+      if (Array.isArray(parsed)) {
+        const first = parsed.find((item) => typeof item === "string" && parsePaneKey(item));
+        if (first) return first;
+      }
+    } catch {
+      // Ignore malformed bulk drag payloads.
+    }
+  }
+  return null;
+}
+
+export function dropZoneLabel(zone) {
+  if (zone === "left") return "+ Split left";
+  if (zone === "right") return "+ Split right";
+  if (zone === "top") return "+ Split top";
+  if (zone === "bottom") return "+ Split bottom";
+  if (zone === "centre") return "Open here";
+  return null;
+}
+
+function setThreadDraggingAttr(active) {
+  const docEl = typeof document !== "undefined" ? document.documentElement : null;
+  if (!docEl) return;
+  if (active) docEl.setAttribute("data-t3-split-thread-dragging", "");
+  else docEl.removeAttribute("data-t3-split-thread-dragging");
 }
 
 function endDrag() {
@@ -833,10 +884,89 @@ export function createSplitWorkspace({
     }
 
     function place(source, destination, zone) {
+      if (!parsePaneKey(source)) return;
+      if (source === destination) {
+        activate(source);
+        return;
+      }
       const tree = placeChat(layout.tree, source, destination, zone);
       if (!findLeaf(tree, source)) return;
-      setLayout({ ...layout, active: source, tree: selectChat(tree, source) });
+      const isEdge = edges.includes(zone);
+      setLayout({
+        ...layout,
+        active: source,
+        tree: selectChat(tree, source),
+        maximised: isEdge ? false : layout.maximised,
+      });
       if (source !== layout.active) go(source, true);
+    }
+
+    function resolveDropChrome(event) {
+      const container = root.current;
+      if (!container) return null;
+      const targetEl = event?.target;
+      if (targetEl && typeof targetEl.closest === "function") {
+        const direct = targetEl.closest(".t3-split-chrome");
+        if (direct && container.contains?.(direct)) return direct;
+      }
+      if (typeof document !== "undefined" && typeof document.elementsFromPoint === "function"
+        && Number.isFinite(event?.clientX) && Number.isFinite(event?.clientY)) {
+        const hit = document.elementsFromPoint(event.clientX, event.clientY).find((element) =>
+          element.classList?.contains?.("t3-split-chrome") && container.contains?.(element));
+        if (hit) return hit;
+      }
+      if (typeof container.querySelector === "function") {
+        return container.querySelector(".t3-split-chrome[data-t3-split-focused]")
+          ?? container.querySelector(".t3-split-chrome");
+      }
+      return null;
+    }
+
+    function clearThreadDragState() {
+      setDrop((old) => (old?.source === "thread" ? null : old));
+      setThreadDraggingAttr(false);
+    }
+
+    function handleThreadDragOver(event) {
+      if (modalOpen || !layout.tree || !isSidebarThreadDrag(event)) return;
+      const chrome = resolveDropChrome(event);
+      const targetKey = chrome?.dataset?.t3SplitPane ?? chrome?.getAttribute?.("data-t3-split-pane");
+      if (!chrome || !targetKey) return;
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+      const bounds = chrome.getBoundingClientRect();
+      const zone = bounds?.width > 0 && bounds?.height > 0
+        ? dropZoneAt(bounds, event.clientX, event.clientY)
+        : "centre";
+      setThreadDraggingAttr(true);
+      setDrop((old) => (old?.key === targetKey && old.zone === zone && old.source === "thread"
+        ? old
+        : { key: targetKey, zone, source: "thread" }));
+    }
+
+    function handleThreadDragLeave(event) {
+      const container = root.current;
+      const related = event?.relatedTarget;
+      if (container && related && container.contains?.(related)) return;
+      setDrop((old) => (old?.source === "thread" ? null : old));
+    }
+
+    function handleThreadDrop(event) {
+      if (modalOpen || !layout.tree || !isSidebarThreadDrag(event)) return;
+      const chrome = resolveDropChrome(event);
+      const targetKey = chrome?.dataset?.t3SplitPane ?? chrome?.getAttribute?.("data-t3-split-pane");
+      if (!chrome || !targetKey) return;
+      event.preventDefault();
+      event.stopPropagation?.();
+      const sourceKey = getSidebarDraggedThreadKey(event);
+      const bounds = chrome.getBoundingClientRect();
+      const zone = bounds?.width > 0 && bounds?.height > 0
+        ? dropZoneAt(bounds, event.clientX, event.clientY)
+        : "centre";
+      globalThis.__t3DraggedThread = null;
+      setDrop(null);
+      setThreadDraggingAttr(false);
+      if (sourceKey) place(sourceKey, targetKey, zone);
     }
 
     function close(key) {
@@ -978,12 +1108,40 @@ export function createSplitWorkspace({
       };
       window.addEventListener("blur", onWindowBlur);
       window.addEventListener("focus", onWindowFocus);
+      const onSidebarThreadDrag = ({ detail }) => {
+        if (detail?.phase === "start") {
+          setThreadDraggingAttr(Boolean(routeKey && layout.tree));
+          return;
+        }
+        clearThreadDragState();
+      };
+      const onGlobalDragEnd = () => {
+        globalThis.__t3DraggedThread = null;
+        clearThreadDragState();
+      };
+      const onGlobalKeyDown = (event) => {
+        if (event?.key === "Escape") {
+          globalThis.__t3DraggedThread = null;
+          clearThreadDragState();
+        }
+      };
+      window.addEventListener("t3-sidebar-thread-drag", onSidebarThreadDrag);
+      window.addEventListener("dragend", onGlobalDragEnd);
+      window.addEventListener("drop", onGlobalDragEnd);
+      window.addEventListener("blur", clearThreadDragState);
+      window.addEventListener("keydown", onGlobalKeyDown, true);
       return () => {
         clearIframeFocusTimer();
+        setThreadDraggingAttr(false);
         window.removeEventListener("blur", onWindowBlur);
         window.removeEventListener("focus", onWindowFocus);
         window.removeEventListener("t3-split-pointer-drag", pointerDrag);
         window.removeEventListener("t3-split-pane-command", command);
+        window.removeEventListener("t3-sidebar-thread-drag", onSidebarThreadDrag);
+        window.removeEventListener("dragend", onGlobalDragEnd);
+        window.removeEventListener("drop", onGlobalDragEnd);
+        window.removeEventListener("blur", clearThreadDragState);
+        window.removeEventListener("keydown", onGlobalKeyDown, true);
       };
     }, [layout, routeKey, modalOpen, navigate]);
 
@@ -1186,12 +1344,17 @@ export function createSplitWorkspace({
           jsx("div", {
             className: "t3-split-root",
             ref: root,
+            onDragOver: handleThreadDragOver,
+            onDragLeave: handleThreadDragLeave,
+            onDrop: handleThreadDrop,
             children: [
               ...leaves.flatMap(({ node, box, paneId }) => {
                 const focused = node.tabs.includes(layout.active);
                 const visible = show && (!anyMaximised || focused);
                 const rect = anyMaximised && focused ? full : box;
                 const selected = node.selected;
+                const isDropTarget = drop?.key === selected;
+                const activeDropLabel = isDropTarget ? dropZoneLabel(drop?.zone) : null;
                 return [
                   ...node.tabs.map((key) => jsx(Chat, {
                     chatKey: key, active: key === activeKey,
@@ -1203,8 +1366,16 @@ export function createSplitWorkspace({
                     className: "t3-split-chrome",
                     "data-t3-split-pane": selected,
                     "data-t3-split-focused": focused || undefined,
-                    "data-drop-zone": drop?.key === selected ? drop.zone : undefined,
+                    "data-drop-zone": isDropTarget ? drop.zone : undefined,
+                    "data-drop-source": isDropTarget ? (drop.source ?? "pane") : undefined,
                     style: position(rect),
+                    children: activeDropLabel
+                      ? jsx("span", {
+                          className: "t3-split-drop-badge",
+                          "data-drop-zone": drop.zone,
+                          children: activeDropLabel,
+                        }, "drop-badge")
+                      : null,
                   }, "chrome:" + paneId),
                 ];
               }),

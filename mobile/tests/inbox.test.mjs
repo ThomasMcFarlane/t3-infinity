@@ -682,3 +682,67 @@ test("createInbox feed cache safely handles __proto__, constructor, and inbox th
   assert.equal(f.store.getFeed("inbox"), undefined);
   assert.equal(({}).polluted, undefined);
 });
+
+test("createInbox clears cached feeds on 401/403 from question read, stream, and feed read", async () => {
+  let readResult = () => questions;
+  let feedResult = () => Promise.resolve();
+  const f = fixture(() => readResult(), () => null);
+  let feedNotifications = 0;
+  const unsubFeed = f.store.subscribeFeed(() => feedNotifications++);
+  const inboxKey = makeFeedScopeKey({ scope: "inbox" });
+  const threadKey = makeFeedScopeKey({ scope: "thread", environmentId: "hq0", threadId: "t-a" });
+  const seedFeeds = () => {
+    f.store.setFeed(inboxKey, { activeTasks: [{ id: "a1" }], waitingTasks: [] }, 1_000);
+    f.store.setFeed(threadKey, { activeTasks: [{ id: "t1" }], waitingTasks: [] }, 1_000);
+    assert.equal(f.store.feedSize(), 2);
+  };
+
+  // Non-auth error (500) must NOT clear cached feeds.
+  seedFeeds();
+  readResult = () => Promise.reject({ status: 500 });
+  const stop = f.store.start();
+  const leaveFeed = f.store.watchFeed(() => feedResult());
+  try {
+    await flushed();
+    assert.equal(f.store.feedSize(), 2, "500 error must keep cached feeds");
+
+    // 401 on question read clears cached feeds.
+    const beforeQ401 = feedNotifications;
+    readResult = () => Promise.reject({ status: 401 });
+    f.store.retry();
+    await flushed();
+    assert.equal(f.store.feedSize(), 0, "401 on question read must clear cached feeds");
+    assert.equal(f.store.getFeed(threadKey), undefined);
+    assert.equal(feedNotifications, beforeQ401 + 1);
+
+    // 403 on event stream clears cached feeds.
+    readResult = () => questions;
+    seedFeeds();
+    const beforeStream403 = feedNotifications;
+    f.stream().onError({ status: 403 });
+    assert.equal(f.store.feedSize(), 0, "403 on event stream must clear cached feeds");
+    assert.equal(feedNotifications, beforeStream403 + 1);
+
+    // 401 on feed read clears cached feeds.
+    seedFeeds();
+    const beforeFeed401 = feedNotifications;
+    feedResult = () => Promise.reject({ status: 401 });
+    f.store.retry();
+    await flushed();
+    assert.equal(f.store.feedSize(), 0, "401 on feed read must clear cached feeds");
+    assert.equal(feedNotifications, beforeFeed401 + 1);
+
+    // 403 on feed read clears cached feeds.
+    seedFeeds();
+    const beforeFeed403 = feedNotifications;
+    feedResult = () => Promise.reject({ status: 403 });
+    f.store.retry();
+    await flushed();
+    assert.equal(f.store.feedSize(), 0, "403 on feed read must clear cached feeds");
+    assert.equal(feedNotifications, beforeFeed403 + 1);
+  } finally {
+    leaveFeed();
+    stop();
+    unsubFeed();
+  }
+});

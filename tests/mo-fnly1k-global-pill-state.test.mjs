@@ -566,3 +566,192 @@ test("R1 P12: 401 auth revocation clears cached pill store entries", async () =>
   assert.match(res.settled, /Unauthorised/);
   h.done();
 });
+
+test("R2 F1: partial refresh writes merged questions to store before deferred React updater runs", async () => {
+  const slots = [];
+  const effects = [];
+  const queuedUpdaters = [];
+  let idx = 0;
+
+  function depsChanged(prev, next) {
+    if (!Array.isArray(prev) || !Array.isArray(next)) return true;
+    if (prev.length !== next.length) return true;
+    for (let i = 0; i < prev.length; i += 1) {
+      if (!Object.is(prev[i], next[i])) return true;
+    }
+    return false;
+  }
+
+  const deferredReact = {
+    Fragment: Symbol.for("react.fragment"),
+    createElement(type, props, ...children) {
+      return jsx(type, { ...(props ?? {}), children: children.length <= 1 ? children[0] : children });
+    },
+    useState(init) {
+      const i = idx++;
+      if (!(i in slots)) {
+        slots[i] = { value: typeof init === "function" ? init() : init };
+      }
+      const slot = slots[i];
+      const setState = (next) => {
+        if (typeof next === "function") {
+          queuedUpdaters.push({ slot, fn: next });
+        } else {
+          slot.value = next;
+        }
+      };
+      return [slot.value, setState];
+    },
+    useRef(init) {
+      const i = idx++;
+      if (!(i in slots)) slots[i] = { current: init };
+      return slots[i];
+    },
+    useMemo(factory, deps) {
+      const i = idx++;
+      const slot = slots[i];
+      if (!slot || depsChanged(slot.deps, deps)) {
+        slots[i] = { value: factory(), deps };
+      }
+      return slots[i].value;
+    },
+    useCallback(fn, deps) {
+      return deferredReact.useMemo(() => fn, deps);
+    },
+    useSyncExternalStore(subscribe, getSnapshot) {
+      const i = idx++;
+      const snap = getSnapshot();
+      const prev = slots[i];
+      if (!prev || prev.subscribe !== subscribe) {
+        prev?.unsub?.();
+        const unsub = subscribe(() => {});
+        slots[i] = { subscribe, unsub, value: snap };
+      } else {
+        prev.value = snap;
+      }
+      return snap;
+    },
+    useEffect(fn, deps) {
+      const i = idx++;
+      const slot = slots[i];
+      if (!slot || depsChanged(slot.deps, deps)) {
+        effects.push({ i, fn, deps, prevCleanup: slot?.cleanup ?? null });
+      }
+    },
+    useLayoutEffect(fn, deps) {
+      deferredReact.useEffect(fn, deps);
+    },
+    render(component, props) {
+      const pending = queuedUpdaters.splice(0, queuedUpdaters.length);
+      for (const item of pending) {
+        item.slot.value = item.fn(item.slot.value);
+      }
+      idx = 0;
+      effects.length = 0;
+      return component(props);
+    },
+    flushEffects() {
+      const pending = effects.splice(0, effects.length);
+      for (const eff of pending) {
+        if (typeof eff.prevCleanup === "function") {
+          try { eff.prevCleanup(); } catch { /* ignore */ }
+        }
+        const cleanup = eff.fn();
+        slots[eff.i] = { deps: eff.deps, cleanup: typeof cleanup === "function" ? cleanup : null };
+      }
+    },
+    unmount() {
+      for (const slot of slots) {
+        if (slot && typeof slot.cleanup === "function") {
+          try { slot.cleanup(); } catch { /* ignore */ }
+        }
+        if (slot && typeof slot.unsub === "function") {
+          try { slot.unsub(); } catch { /* ignore */ }
+        }
+      }
+    },
+  };
+
+  const state = makeClientState();
+  const threadKey = makeGlobalPillStoreKey({ scope: "thread", chatKey: "hq0:A" });
+  const qOld = mkQuestion("q-old", "A");
+  const qNew = mkQuestion("q-new", "A");
+  state.questions = [qOld];
+  state.qmeta = { complete: true, globalComplete: true, directComplete: true };
+
+  const attentionStore = createWidgetAttentionStore({ storage: null });
+  const renderOnce = (context) => renderText(deferredReact.render(NativeBottomPill, {
+    React: deferredReact,
+    jsx,
+    widgetId: "w-deferred",
+    apiClient: state.client,
+    attentionStore,
+    pillStateStore: state.store,
+    context,
+    resolveThreadId: null,
+  }));
+
+  // Initial load with q-old
+  renderOnce(mkCtx("A"));
+  deferredReact.flushEffects();
+  await new Promise((r) => setTimeout(r, 20));
+  renderOnce(mkCtx("A"));
+  deferredReact.flushEffects();
+  await new Promise((r) => setTimeout(r, 20));
+
+  // Trigger a partial (non-global-complete) refresh returning q-new.
+  // The store must already have q-new when subscribers are notified (before deferred updaters flush).
+  state.questions = [qNew];
+  state.qmeta = { complete: false, globalComplete: false, directComplete: false };
+  const observedIdsOnNotify = [];
+  const unsub = state.store.subscribe(() => {
+    const entry = state.store.get(threadKey);
+    observedIdsOnNotify.push((entry?.rawQuestions ?? []).map((q) => q.id));
+  });
+
+  // Trigger refresh via SSE event while deferred updaters are NOT yet flushed.
+  for (const listener of [...state.subs]) {
+    listener.onRefresh?.("poll");
+  }
+  await new Promise((r) => setTimeout(r, 40));
+  unsub();
+
+  assert.ok(
+    observedIdsOnNotify.some((ids) => ids.includes("q-new")),
+    `store subscribers must observe q-new before deferred React updaters run; saw ${JSON.stringify(observedIdsOnNotify)}`,
+  );
+  const entryBeforeRender = state.store.get(threadKey);
+  assert.ok(
+    entryBeforeRender.rawQuestions.some((q) => q.id === "q-new"),
+    "store must contain q-new even before React flushes deferred state updaters",
+  );
+  deferredReact.unmount();
+});
+
+test("R2 F3: single-question upsert does not advance inbox snapshot time or questionsLoaded", () => {
+  const store = createGlobalPillStateStore();
+
+  // Case A: empty store receives a single SSE upsert for thread B.
+  assert.equal(store.upsertQuestion(mkQuestion("q-b1", "B"), { nowMs: 500 }), true);
+  assert.equal(store.getInbox().questionsLoaded, false);
+  assert.equal(store.getInbox().questionsUpdatedAt, 0);
+
+  // Case B: stale inbox snapshot at t=100 contains answered question for thread A;
+  // thread A direct entry at t=200 is clean/empty; single upsert for thread B at t=300
+  // must NOT make inbox look newer than thread A or resurrect the answered question.
+  const storeB = createGlobalPillStateStore();
+  const keyA = makeGlobalPillStoreKey({ scope: "thread", chatKey: "hq0:A" });
+  storeB.setInboxQuestions(
+    [mkQuestion("q-answered-A", "A"), mkQuestion("q-other-B", "B")],
+    { nowMs: 100 },
+  );
+  storeB.setQuestions(
+    keyA,
+    [],
+    { nowMs: 200, meta: { scope: "thread", chatKey: "hq0:A", threadId: "A", environmentId: "hq0", projectKey: "acme/repo" } },
+  );
+  assert.equal(storeB.upsertQuestion(mkQuestion("q-new-B", "B"), { nowMs: 300 }), true);
+  assert.equal(storeB.getInbox().questionsUpdatedAt, 100);
+  const entryA = storeB.get(keyA, { scope: "thread", chatKey: "hq0:A", threadId: "A", environmentId: "hq0", projectKey: "acme/repo" });
+  assert.deepEqual(entryA.rawQuestions, []);
+});

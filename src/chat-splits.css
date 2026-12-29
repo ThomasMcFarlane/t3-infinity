@@ -46,8 +46,18 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
   flex: none;
   -webkit-app-region: drag;
 }
-.t3-split-chrome { pointer-events: none; z-index: 2; }
-[data-t3-split-dragging] .t3-split-chrome { pointer-events: auto; }
+.t3-split-chrome { pointer-events: none; z-index: 2; overflow: hidden; min-width: 0; }
+[data-t3-split-dragging] .t3-split-chrome,
+[data-t3-split-thread-dragging] .t3-split-chrome { pointer-events: auto; }
+[data-t3-split-thread-dragging] .t3-split-chrome:not([data-drop-zone])::after {
+  content: "";
+  position: absolute;
+  inset: 6px;
+  border: 1.5px dashed color-mix(in srgb, var(--ring) 45%, transparent);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--ring) 4%, transparent);
+  pointer-events: none;
+}
 .t3-split-divider {
   position: absolute;
   z-index: 3;
@@ -75,6 +85,33 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
 .t3-split-chrome[data-drop-zone="top"]::after { bottom: 50%; }
 .t3-split-chrome[data-drop-zone="bottom"]::after { top: 50%; }
 .t3-split-chrome[data-drop-zone="centre"]::after { inset: 25%; }
+.t3-split-drop-badge {
+  position: absolute;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  max-width: calc(100% - 24px);
+  padding: 5px 12px;
+  border: 1px solid var(--ring);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--popover, var(--background)) 92%, transparent);
+  color: var(--foreground);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-shadow: 0 8px 24px color-mix(in srgb, #000 35%, transparent);
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+}
+.t3-split-drop-badge[data-drop-zone="left"] { left: 25%; top: 50%; }
+.t3-split-drop-badge[data-drop-zone="right"] { left: 75%; top: 50%; }
+.t3-split-drop-badge[data-drop-zone="top"] { left: 50%; top: 25%; }
+.t3-split-drop-badge[data-drop-zone="bottom"] { left: 50%; top: 75%; }
+.t3-split-drop-badge[data-drop-zone="centre"] { left: 50%; top: 50%; }
 /* Breadcrumb pane controls. They show only inside the split workspace. */
 .t3-split-breadcrumb-controls { display: none; }
 .t3-split-chat .t3-split-breadcrumb-controls {
@@ -1124,17 +1161,23 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
 /* Native hover actions normally replace the status. Give them their own
    space when there is an unanswered request, including in compact rows and
    when 0.1.19 omits data-t3-attention-kind or hides via
-   group-any-hover/sidebar-row or group-any-hover/thread-group. */
+   group-any-hover/sidebar-row or group-any-hover/thread-group.
+   Keep the status slot pinned flush right (margin-left: auto) and put the
+   attention icon after any hover actions (order: 2 vs order: 1) so the blue
+   `?` / approval shield never jumps left or gets pushed over on hover. */
 :is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons),
 :is(.group\/sidebar-row, .group\/thread-group):hover :is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons) {
+  margin-left: auto;
   gap: 4px;
   align-items: center;
+  justify-content: flex-end;
   opacity: 1 !important;
 }
 :is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons) > :first-child,
 :is(.group\/sidebar-row, .group\/thread-group):hover :is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons) > :first-child {
   position: relative !important;
   right: auto !important;
+  order: 2;
   opacity: 1 !important;
   pointer-events: auto;
 }
@@ -1146,12 +1189,14 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
 :is([data-thread-item], .t3-compact-row, .group\/sidebar-row):is(:hover, :has(:focus-visible)) :is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons) > :nth-child(2):not([data-jump-hint]),
 :is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons):is(:hover, :has(:focus-visible)) > :nth-child(2):not([data-jump-hint]) {
   position: static !important;
+  order: 1;
   opacity: 1 !important;
   pointer-events: auto !important;
 }
 .t3-compact-row:is(:hover, :has(:focus-visible)) .group\/sidebar-status-slot:has(.t3-attention-icons) > :first-child {
   position: relative !important;
   right: auto !important;
+  order: 2;
   opacity: 1 !important;
 }
 .t3-orchestrator-child[data-t3-active="true"] {

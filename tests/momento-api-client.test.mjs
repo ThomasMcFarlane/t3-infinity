@@ -12,6 +12,7 @@ import {
   buildApprovalAnswerBody,
   buildFeedItems,
   createMomentoApiClient,
+  isApprovalQuestion,
   isQuestionDetail,
   resolveCpuControlSpec,
   resolveDurationControlSpec,
@@ -1684,4 +1685,238 @@ test("mo-f3t2jh: buildApprovalAnswerBody honours validated grantedOverrides for 
     }).approval_decision.granted,
     {},
   );
+});
+
+test("mo-z8x8s9: SSH, Keywarden, pod_raise, and access_approval cards classify as approvals (never Questions)", () => {
+  const binaryOpts = [{
+    id: "p1",
+    allow_free_text: false,
+    options: [
+      { id: "allow", label: "Approve this exact SSH request" },
+      { id: "deny", label: "Refuse this exact SSH request" },
+    ],
+  }];
+
+  const approvalPayloads = [
+    { id: "q-kind-ssh", kind: "ssh_approval", prompts: binaryOpts },
+    { id: "q-kind-host-ssh", kind: "host_ssh_approval", prompts: binaryOpts },
+    { id: "q-kind-host-ssh-short", kind: "host_ssh", prompts: binaryOpts },
+    { id: "q-kind-access", kind: "access_approval", prompts: binaryOpts },
+    { id: "q-kind-pod-raise", kind: "pod_raise", prompts: binaryOpts },
+    { id: "q-ctx-action-ssh", host_context: { action: "host_ssh" }, prompts: binaryOpts },
+    { id: "q-ctx-action-pod", host_context: { action: "pod_raise" }, prompts: binaryOpts },
+    { id: "q-ctx-source-agent-ssh", host_context: { source: "agent_ssh" }, prompts: binaryOpts },
+    { id: "q-ctx-source-kw-ssh", host_context: { source: "keywarden_ssh" }, prompts: binaryOpts },
+    { id: "q-ctx-flag-ssh", host_context: { ssh_approval: true }, prompts: binaryOpts },
+    { id: "q-ctx-flag-host-ssh", host_context: { host_ssh_approval: { host: "hq0" } }, prompts: binaryOpts },
+    { id: "q-ctx-flag-access", host_context: { access_approval: true }, prompts: binaryOpts },
+    { id: "q-ctx-flag-pod", host_context: { pod_raise: true }, prompts: binaryOpts },
+    { id: "q-signal-title", title: "Keywarden T3 SSH approval v1", prompts: binaryOpts },
+    { id: "q-signal-legacy-ssh", title: "SSH approval", prompts: binaryOpts },
+    { id: "q-signal-host-ssh-approval", title: "Host SSH approval", prompts: binaryOpts },
+    { id: "q-signal-keywarden-approval", title: "Keywarden approval", prompts: binaryOpts },
+    { id: "q-signal-pod-raise-approval", title: "Pod raise approval", prompts: binaryOpts },
+    { id: "q-signal-access-approval", title: "Access approval", prompts: binaryOpts },
+    { id: "q-signal-secret-request-colon", title: "Secret request: read APP_SECRET", prompts: binaryOpts },
+    { id: "q-signal-permission-request-colon", title: "Permission request: mcp tools", prompts: binaryOpts },
+    { id: "q-signal-access-request-colon", title: "Access request: production DB", prompts: binaryOpts },
+    { id: "q-signal-ssh-for-hq0", title: "SSH approval for hq0", prompts: binaryOpts },
+    { id: "q-signal-ssh-to-hq0", title: "SSH approval to hq0", prompts: binaryOpts },
+    { id: "q-signal-ssh-on-hq0", title: "SSH approval on hq0", prompts: binaryOpts },
+    { id: "q-signal-ssh-dash-hq0", title: "SSH approval — hq0", prompts: binaryOpts },
+    { id: "q-ctx-source-broker", host_context: { source: "agent-resource-broker" }, prompts: binaryOpts },
+    {
+      id: "q-signal-prompt-id",
+      title: "Run uptime on hq0?",
+      prompts: [{
+        id: "ssh_approval",
+        prompt: "Allow command on hq0?",
+        allow_free_text: false,
+        options: [
+          { id: "yes", label: "Approve" },
+          { id: "no", label: "Deny" },
+        ],
+      }],
+    },
+    { id: "q-structured-ssh", approval: { action: "host_ssh" }, prompts: [] },
+    {
+      id: "q-broker-product-decision",
+      kind: "product_decision",
+      asked_by: "agent-resource-broker",
+      prompts: [],
+      approval: {
+        action: "host_ssh",
+        subject: { environment_id: "hq0", host: "hq0" },
+        controls: [],
+      },
+    },
+  ];
+
+  for (const payload of approvalPayloads) {
+    assert.equal(isApprovalQuestion(payload), true, `Expected ${payload.id} to classify as approval`);
+  }
+
+  // Non-approval product questions mentioning SSH, Keywarden, or pod raise must stay in Questions (?).
+  const nonApprovalPayloads = [
+    {
+      id: "q-normal-ssh-choice",
+      title: "Should we use SSH for git?",
+      prompts: [{
+        id: "git_proto",
+        prompt: "Pick transport",
+        allow_free_text: false,
+        options: [
+          { id: "ssh", label: "Use SSH" },
+          { id: "https", label: "Use HTTPS" },
+        ],
+      }],
+    },
+    {
+      id: "q-normal-ssh-yesno",
+      title: "Keep SSH key rotation manual?",
+      prompts: [{
+        id: "rotation",
+        prompt: "Keep SSH key rotation manual?",
+        allow_free_text: false,
+        options: [
+          { id: "yes", label: "Yes" },
+          { id: "no", label: "No" },
+        ],
+      }],
+    },
+    {
+      id: "q-keywarden-thai-yesno",
+      title: "Should Keywarden support Thai?",
+      prompts: [{
+        id: "i18n",
+        prompt: "Should Keywarden support Thai?",
+        allow_free_text: false,
+        options: [
+          { id: "yes", label: "Yes" },
+          { id: "no", label: "No" },
+        ],
+      }],
+    },
+    {
+      id: "q-pod-raise-redesign-approve-deny",
+      title: "Redesign the pod raise card?",
+      prompts: [{
+        id: "ui_redesign",
+        prompt: "Redesign the pod raise card?",
+        allow_free_text: false,
+        options: [
+          { id: "approve", label: "Approve" },
+          { id: "deny", label: "Deny" },
+        ],
+      }],
+    },
+    {
+      id: "q-pod-raise-redesign-yesno",
+      title: "Redesign the pod raise card?",
+      prompts: [{
+        id: "ui_redesign",
+        prompt: "Redesign the pod raise card?",
+        allow_free_text: false,
+        options: [
+          { id: "yes", label: "Yes" },
+          { id: "no", label: "No" },
+        ],
+      }],
+    },
+    {
+      id: "q-which-ssh-library",
+      title: "Which SSH library should we use?",
+      prompts: [{
+        id: "ssh_lib",
+        prompt: "Which SSH library should we use?",
+        allow_free_text: false,
+        options: [
+          { id: "russh", label: "russh" },
+          { id: "libssh2", label: "libssh2" },
+        ],
+      }],
+    },
+    {
+      id: "q-title-signal-generic-yesno",
+      title: "Keywarden approval",
+      prompts: [{
+        id: "decision",
+        prompt: "Proceed?",
+        allow_free_text: false,
+        options: [
+          { id: "yes", label: "Yes" },
+          { id: "no", label: "No" },
+        ],
+      }],
+    },
+    {
+      id: "q-r2-redesign-access-request",
+      title: "Redesign the access request card?",
+      prompts: [{
+        id: "decision",
+        prompt: "Redesign the access request card?",
+        allow_free_text: false,
+        options: [
+          { id: "approve", label: "Approve" },
+          { id: "reject", label: "Reject" },
+        ],
+      }],
+    },
+    {
+      id: "q-r2-approve-new-ssh-card",
+      title: "Approve the new SSH approval card design?",
+      prompts: [{
+        id: "decision",
+        prompt: "Approve the new SSH approval card design?",
+        allow_free_text: false,
+        options: [
+          { id: "approve", label: "Approve" },
+          { id: "reject", label: "Reject" },
+        ],
+      }],
+    },
+    {
+      id: "q-r2-ship-secret-request",
+      title: "Ship the secret request redesign?",
+      prompts: [{
+        id: "decision",
+        prompt: "Ship the secret request redesign?",
+        allow_free_text: false,
+        options: [
+          { id: "approve", label: "Approve" },
+          { id: "reject", label: "Reject" },
+        ],
+      }],
+    },
+    {
+      id: "q-r2-should-allow-access-beta",
+      title: "Should we allow access to the beta for all users?",
+      prompts: [{
+        id: "decision",
+        prompt: "Should we allow access to the beta for all users?",
+        allow_free_text: false,
+        options: [
+          { id: "approve", label: "Approve" },
+          { id: "reject", label: "Reject" },
+        ],
+      }],
+    },
+    {
+      id: "q-r2-should-site-host-request-logs",
+      title: "Should the site host request logs?",
+      prompts: [{
+        id: "decision",
+        prompt: "Should the site host request logs?",
+        allow_free_text: false,
+        options: [
+          { id: "approve", label: "Approve" },
+          { id: "reject", label: "Reject" },
+        ],
+      }],
+    },
+  ];
+
+  for (const payload of nonApprovalPayloads) {
+    assert.equal(isApprovalQuestion(payload), false, `Expected ${payload.id} to stay in Questions`);
+  }
 });
