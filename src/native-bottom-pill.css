@@ -1656,6 +1656,17 @@
   border-radius: 8px;
 }
 
+.mo-preview-lightbox-video,
+.t3-native-bottom-pill .mo-preview-lightbox-video {
+  display: block;
+  max-width: 100%;
+  max-height: calc(92vh - 76px);
+  width: auto;
+  height: auto;
+  border-radius: 8px;
+  background: #000;
+}
+
 .mo-preview-lightbox-iframe,
 .t3-native-bottom-pill .mo-preview-lightbox-iframe {
   display: block;
@@ -1669,6 +1680,16 @@
   background: var(--ast-card);
 }
 
+.mo-preview-lightbox-footer,
+.t3-native-bottom-pill .mo-preview-lightbox-footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
 .mo-preview-lightbox-caption,
 .t3-native-bottom-pill .mo-preview-lightbox-caption {
   font-size: 12px;
@@ -1677,6 +1698,29 @@
   text-align: center;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.mo-preview-lightbox-download,
+.t3-native-bottom-pill .mo-preview-lightbox-download {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--ast-hair-strong);
+  background: var(--ast-fill);
+  color: var(--ast-text);
+  font-size: 12px;
+  line-height: 1.25;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.mo-preview-lightbox-download:hover,
+.t3-native-bottom-pill .mo-preview-lightbox-download:hover {
+  filter: brightness(1.06);
 }
 
 .t3-native-bottom-pill .ast-qopt-rec {

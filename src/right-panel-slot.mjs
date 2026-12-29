@@ -771,6 +771,105 @@ function postToPanel(targetWindow, origin, payload) {
 
 const MAX_LIGHTBOX_HTML_CHARS = 262_144;
 const MAX_LIGHTBOX_TEXT_CHARS = 512;
+const MAX_LIGHTBOX_URL_CHARS = 65_536;
+const MAX_LIGHTBOX_DATA_URI_BYTES = 16 * 1024 * 1024;
+const MAX_LIGHTBOX_BLOB_BYTES = 100 * 1024 * 1024;
+const MAX_LIGHTBOX_FILENAME_CHARS = 128;
+
+const SAFE_LIGHTBOX_RASTER_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|webp|gif|avif);base64,[A-Za-z0-9+/]+=*$/i;
+const SAFE_LIGHTBOX_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+]);
+const SAFE_LIGHTBOX_VIDEO_MIMES = new Set([
+  "video/mp4",
+  "video/webm",
+  "video/ogg",
+  "video/quicktime",
+]);
+const LIGHTBOX_MIME_EXT = new Map([
+  ["image/png", "png"],
+  ["image/jpeg", "jpg"],
+  ["image/webp", "webp"],
+  ["image/gif", "gif"],
+  ["image/avif", "avif"],
+  ["video/mp4", "mp4"],
+  ["video/webm", "webm"],
+  ["video/ogg", "ogv"],
+  ["video/quicktime", "mov"],
+]);
+
+function isBlobLike(value) {
+  if (!value || typeof value !== "object") return false;
+  if (typeof Blob === "function" && value instanceof Blob) return true;
+  return typeof value.size === "number"
+    && typeof value.type === "string"
+    && typeof value.arrayBuffer === "function";
+}
+
+function estimateLightboxBase64Bytes(dataUri) {
+  const commaIdx = dataUri.indexOf(",");
+  if (commaIdx === -1) return Number.POSITIVE_INFINITY;
+  const b64 = dataUri.slice(commaIdx + 1);
+  if (!b64) return 0;
+  let padding = 0;
+  if (b64.endsWith("==")) padding = 2;
+  else if (b64.endsWith("=")) padding = 1;
+  return Math.max(0, Math.floor((b64.length * 3) / 4) - padding);
+}
+
+function resolveLightboxOriginUrl(rawUrl, expectedOrigin) {
+  if (!rawUrl.startsWith("/") || !expectedOrigin) return null;
+  if (/\s/.test(rawUrl) || /(?:^|\/)\.\.(?:\/|$)/.test(rawUrl)) return null;
+  try {
+    const resolved = new URL(rawUrl, expectedOrigin);
+    const base = new URL(expectedOrigin);
+    if (resolved.origin !== base.origin || resolved.username || resolved.password) return null;
+    return resolved.href;
+  } catch {
+    return null;
+  }
+}
+
+export function sanitizeLightboxFilename(rawFilename, { kind = "image", mimeType = "", src = "" } = {}) {
+  const fallbackExt = (() => {
+    const normalizedMime = typeof mimeType === "string" ? mimeType.split(";", 1)[0].trim().toLowerCase() : "";
+    if (LIGHTBOX_MIME_EXT.has(normalizedMime)) return LIGHTBOX_MIME_EXT.get(normalizedMime);
+    if (typeof src === "string" && src && !src.toLowerCase().startsWith("data:") && !src.toLowerCase().startsWith("blob:")) {
+      try {
+        const pathname = new URL(src, "https://placeholder.invalid").pathname;
+        const m = pathname.match(/\.([a-zA-Z0-9]{1,5})$/);
+        if (m) return m[1].toLowerCase();
+      } catch {
+        // Ignore invalid URL during fallback extension lookup.
+      }
+    }
+    return kind === "video" ? "mp4" : "png";
+  })();
+  const fallback = `attachment.${fallbackExt}`;
+
+  if (typeof rawFilename !== "string") return fallback;
+  let cleaned = rawFilename.replace(/[\u0000-\u001f\u007f]/g, "");
+  // Keep only the basename when path separators are supplied.
+  const parts = cleaned.split(/[\\/]+/);
+  cleaned = (parts[parts.length - 1] ?? "").trim();
+  // Strip remaining unsafe filename chars, leading dots, and trailing dots/spaces.
+  cleaned = cleaned.replace(/[<>:"|?*]/g, "").replace(/^\.+/, "").replace(/[. ]+$/, "").trim();
+  if (!cleaned) return fallback;
+  if (cleaned.length > MAX_LIGHTBOX_FILENAME_CHARS) {
+    const dotIdx = cleaned.lastIndexOf(".");
+    if (dotIdx > 0 && cleaned.length - dotIdx <= 10) {
+      const ext = cleaned.slice(dotIdx);
+      cleaned = `${cleaned.slice(0, MAX_LIGHTBOX_FILENAME_CHARS - ext.length)}${ext}`;
+    } else {
+      cleaned = cleaned.slice(0, MAX_LIGHTBOX_FILENAME_CHARS);
+    }
+  }
+  return cleaned || fallback;
+}
 
 export function sanitizeRightPanelLightboxPayload(payload, { expectedOrigin = null } = {}) {
   if (!payload || typeof payload !== "object") return null;
@@ -792,35 +891,65 @@ export function sanitizeRightPanelLightboxPayload(payload, { expectedOrigin = nu
     };
   }
 
+  // Authenticated attachment blob (structured-cloned over postMessage).
+  if (payload.blob !== undefined && payload.blob !== null) {
+    if (!isBlobLike(payload.blob)) return null;
+    const { size } = payload.blob;
+    if (!Number.isFinite(size) || size <= 0 || size > MAX_LIGHTBOX_BLOB_BYTES) return null;
+    const mimeType = payload.blob.type.split(";", 1)[0].trim().toLowerCase();
+    const isImageMime = SAFE_LIGHTBOX_IMAGE_MIMES.has(mimeType);
+    const isVideoMime = SAFE_LIGHTBOX_VIDEO_MIMES.has(mimeType);
+    if (!isImageMime && !isVideoMime) return null;
+    const resolvedKind = isVideoMime ? "video" : "image";
+    if (payload.kind !== undefined && payload.kind !== null && payload.kind !== resolvedKind) {
+      return null;
+    }
+    return {
+      kind: resolvedKind,
+      blob: payload.blob,
+      mimeType,
+      filename: sanitizeLightboxFilename(payload.filename, { kind: resolvedKind, mimeType }),
+      alt,
+      label,
+      caption,
+    };
+  }
+
   const rawUrl = typeof payload.src === "string" && payload.src.trim()
     ? payload.src.trim()
     : (typeof payload.url === "string" ? payload.url.trim() : "");
   if (!rawUrl || /[\u0000-\u001f\u007f\\]/.test(rawUrl)) return null;
-  let safeSrc = sanitizeMediaUrl(rawUrl, {
-    allowedOrigin: expectedOrigin,
-    allowDataImage: true,
-  });
-  if (!safeSrc) {
-    const lower = rawUrl.toLowerCase();
-    if (
-      lower.startsWith("javascript:") ||
-      lower.startsWith("vbscript:") ||
-      lower.startsWith("data:") ||
-      lower.startsWith("blob:") ||
-      rawUrl.startsWith("//")
-    ) {
-      return null;
-    }
-    if (rawUrl.startsWith("/") && expectedOrigin) {
-      if (/\s/.test(rawUrl) || /(?:^|\/)\.\.(?:\/|$)/.test(rawUrl)) return null;
-      try {
-        const resolved = new URL(rawUrl, expectedOrigin);
-        const base = new URL(expectedOrigin);
-        if (resolved.origin !== base.origin || resolved.username || resolved.password) return null;
-        safeSrc = resolved.href;
-      } catch {
-        return null;
+
+  const lower = rawUrl.toLowerCase();
+  if (
+    lower.startsWith("javascript:") ||
+    lower.startsWith("vbscript:") ||
+    lower.startsWith("blob:") ||
+    rawUrl.startsWith("//")
+  ) {
+    return null;
+  }
+
+  let safeSrc = null;
+  if (lower.startsWith("data:")) {
+    if (payload.kind === "video") return null;
+    if (!SAFE_LIGHTBOX_RASTER_DATA_IMAGE_RE.test(rawUrl)) return null;
+    if (estimateLightboxBase64Bytes(rawUrl) > MAX_LIGHTBOX_DATA_URI_BYTES) return null;
+    safeSrc = rawUrl;
+  } else {
+    if (rawUrl.length > MAX_LIGHTBOX_URL_CHARS) return null;
+    const candidate = sanitizeMediaUrl(rawUrl, {
+      allowedOrigin: expectedOrigin,
+      allowDataImage: false,
+    });
+    if (candidate) {
+      if (candidate.startsWith("/")) {
+        safeSrc = resolveLightboxOriginUrl(candidate, expectedOrigin);
+      } else {
+        safeSrc = candidate;
       }
+    } else if (rawUrl.startsWith("/")) {
+      safeSrc = resolveLightboxOriginUrl(rawUrl, expectedOrigin);
     } else if (lower.startsWith("https://")) {
       try {
         const parsed = new URL(rawUrl);
@@ -832,9 +961,12 @@ export function sanitizeRightPanelLightboxPayload(payload, { expectedOrigin = nu
     }
   }
   if (!safeSrc) return null;
+  if (!lower.startsWith("data:") && safeSrc.length > MAX_LIGHTBOX_URL_CHARS) return null;
+  const resolvedKind = payload.kind === "video" ? "video" : "image";
   return {
-    kind: "image",
+    kind: resolvedKind,
     src: safeSrc,
+    filename: sanitizeLightboxFilename(payload.filename, { kind: resolvedKind, src: safeSrc }),
     alt,
     label,
     caption,
@@ -852,6 +984,7 @@ export async function handleRightPanelMessage(event, {
   onError = null,
   onOpenLightbox = null,
   onCloseLightbox = null,
+  visible = true,
   openThreadHandler = undefined,
   resolveThreadId = null,
   voiceDockStore = null,
@@ -1016,6 +1149,15 @@ export async function handleRightPanelMessage(event, {
 
   if (type === "t3:open_lightbox") {
     if (typeof onOpenLightbox !== "function") return false;
+    if (!visible) {
+      postToPanel(sourceWindow, targetOrigin, {
+        protocol: WIDGET_PROTOCOL,
+        type: "t3:lightbox_state",
+        open: false,
+        error: "Panel is hidden",
+      });
+      return false;
+    }
     const sanitized = sanitizeRightPanelLightboxPayload(event.data, { expectedOrigin });
     if (!sanitized) {
       postToPanel(sourceWindow, targetOrigin, {
@@ -1374,10 +1516,15 @@ export function RightPanelSurfaceFrame({
   const [lightbox, setLightbox] = typeof React.useState === "function"
     ? React.useState(null)
     : [null, () => {}];
+  const [lightboxObjectUrl, setLightboxObjectUrl] = typeof React.useState === "function"
+    ? React.useState(null)
+    : [null, () => {}];
   const lightboxDialogRef = React.useRef(null);
   const lightboxCloseBtnRef = React.useRef(null);
   const lightboxPrevFocusRef = React.useRef(null);
   const lightboxOpenRef = React.useRef(false);
+  const visibleRef = React.useRef(visible);
+  visibleRef.current = visible;
   const bootstrapClearTimerRef = React.useRef(null);
   const bootstrapHardTimerRef = React.useRef(null);
   const clearBootstrapTimers = typeof React.useCallback === "function"
@@ -1752,11 +1899,13 @@ export function RightPanelSurfaceFrame({
           finishFrameBootstrap();
         },
         onOpenLightbox: (payload) => {
+          if (!visibleRef.current) return;
           setLightbox(payload);
         },
         onCloseLightbox: () => {
           setLightbox(null);
         },
+        visible: visibleRef.current,
         resolveThreadId: getHostThreadIdResolver(),
         voiceDockStore,
         pinnedStore,
@@ -1917,6 +2066,121 @@ export function RightPanelSurfaceFrame({
       }
     }, [reloadDirectFrame])
     : () => {};
+
+  // All lightbox hooks MUST stay above every early return (React 19 hook-order invariant).
+  const isLightboxOpen = Boolean(lightbox);
+  const activeLightboxBlob = lightbox?.blob ?? null;
+
+  React.useEffect(() => {
+    setLightbox(null);
+  }, [chatKey]);
+
+  React.useEffect(() => {
+    if (!visible || !activePanel || !resolvedPanel || isDirectMode) {
+      setLightbox(null);
+    }
+  }, [visible, chatKey, activePanel?.id, resolvedPanel?.origin, isDirectMode]);
+
+  React.useEffect(() => {
+    if (!activeLightboxBlob) {
+      setLightboxObjectUrl(null);
+      return undefined;
+    }
+    const urlApi = globalThis?.URL;
+    if (!urlApi || typeof urlApi.createObjectURL !== "function") {
+      setLightboxObjectUrl(null);
+      return undefined;
+    }
+    const objectUrl = urlApi.createObjectURL(activeLightboxBlob);
+    setLightboxObjectUrl(objectUrl);
+    return () => {
+      if (typeof urlApi.revokeObjectURL === "function") {
+        try {
+          urlApi.revokeObjectURL(objectUrl);
+        } catch {
+          // Ignore revoke errors during teardown.
+        }
+      }
+    };
+  }, [activeLightboxBlob]);
+
+  React.useEffect(() => {
+    const wasOpen = lightboxOpenRef.current;
+    lightboxOpenRef.current = isLightboxOpen;
+    const dlg = lightboxDialogRef.current;
+    if (isLightboxOpen && !wasOpen) {
+      lightboxPrevFocusRef.current = globalThis?.document?.activeElement ?? null;
+    }
+    if (isLightboxOpen) {
+      if (dlg && !dlg.open && typeof dlg.showModal === "function") {
+        try {
+          dlg.showModal();
+        } catch {
+          // Best-effort top-layer modal promotion.
+        }
+      }
+      if (!wasOpen) {
+        lightboxCloseBtnRef.current?.focus?.();
+      }
+    } else if (!isLightboxOpen && wasOpen) {
+      if (dlg && dlg.open && typeof dlg.close === "function") {
+        try {
+          dlg.close();
+        } catch {
+          // Best-effort modal teardown.
+        }
+      }
+      const prevEl = lightboxPrevFocusRef.current;
+      lightboxPrevFocusRef.current = null;
+      if (prevEl && prevEl.isConnected !== false && typeof prevEl.focus === "function") {
+        try {
+          prevEl.focus();
+        } catch {
+          // Best-effort focus restore.
+        }
+      }
+    }
+    return () => {
+      if (dlg && dlg.open && typeof dlg.close === "function") {
+        try {
+          dlg.close();
+        } catch {
+          // Best-effort modal teardown.
+        }
+      }
+    };
+  }, [isLightboxOpen]);
+
+  React.useEffect(() => {
+    if (!isLightboxOpen) return undefined;
+    const target = globalThis?.window ?? globalThis?.document ?? null;
+    if (!target || typeof target.addEventListener !== "function") return undefined;
+    const onKeyDown = (event) => {
+      const key = event?.key;
+      if (key === "Escape") {
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        setLightbox(null);
+        return;
+      }
+      if (key === "Tab") {
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        lightboxCloseBtnRef.current?.focus?.();
+        return;
+      }
+      if (key === " " || key === "Spacebar" || key === "Enter") {
+        if (event?.target !== lightboxCloseBtnRef.current) {
+          event?.preventDefault?.();
+          event?.stopPropagation?.();
+        }
+      }
+    };
+    target.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      target.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [isLightboxOpen]);
 
   if (!activePanel || !resolvedPanel) {
     const emptyText = panelsLoaded
@@ -2129,90 +2393,64 @@ export function RightPanelSurfaceFrame({
     ]
     : iframeEl;
 
-  const isLightboxOpen = Boolean(lightbox);
-  React.useEffect(() => {
-    if (!visible || !activePanel || isDirectMode) {
-      setLightbox(null);
+  const activeLightboxSrc = lightbox
+    ? (lightbox.blob ? lightboxObjectUrl : (lightbox.src ?? null))
+    : null;
+  const lightboxDownloadName = lightbox && lightbox.kind !== "html"
+    ? sanitizeLightboxFilename(lightbox.filename, {
+      kind: lightbox.kind,
+      mimeType: lightbox.mimeType,
+      src: lightbox.src ?? "",
+    })
+    : "";
+  const lightboxMediaEl = (() => {
+    if (!lightbox) return [];
+    if (lightbox.kind === "html" && lightbox.html) {
+      return [jsx("iframe", {
+        className: "mo-preview-lightbox-iframe",
+        srcDoc: lightbox.html,
+        sandbox: "",
+        title: lightbox.alt || lightbox.label || "Option preview",
+        style: lightbox.aspectRatio ? { aspectRatio: lightbox.aspectRatio } : undefined,
+      }, "lb-iframe")];
     }
-  }, [visible, activePanel?.id, resolvedPanel?.origin, isDirectMode]);
-
-  React.useEffect(() => {
-    const wasOpen = lightboxOpenRef.current;
-    lightboxOpenRef.current = isLightboxOpen;
-    const dlg = lightboxDialogRef.current;
-    if (isLightboxOpen && !wasOpen) {
-      lightboxPrevFocusRef.current = globalThis?.document?.activeElement ?? null;
+    if (!activeLightboxSrc) return [];
+    if (lightbox.kind === "video") {
+      return [jsx("video", {
+        className: "mo-preview-lightbox-video",
+        src: activeLightboxSrc,
+        controls: true,
+        playsInline: true,
+        "aria-label": lightbox.alt || lightbox.label || "Video preview",
+      }, "lb-video")];
     }
-    if (isLightboxOpen) {
-      if (dlg && !dlg.open && typeof dlg.showModal === "function") {
-        try {
-          dlg.showModal();
-        } catch {
-          // Best-effort top-layer modal promotion.
-        }
-      }
-      if (!wasOpen) {
-        lightboxCloseBtnRef.current?.focus?.();
-      }
-    } else if (!isLightboxOpen && wasOpen) {
-      if (dlg && dlg.open && typeof dlg.close === "function") {
-        try {
-          dlg.close();
-        } catch {
-          // Best-effort modal teardown.
-        }
-      }
-      const prevEl = lightboxPrevFocusRef.current;
-      lightboxPrevFocusRef.current = null;
-      if (prevEl && prevEl.isConnected !== false && typeof prevEl.focus === "function") {
-        try {
-          prevEl.focus();
-        } catch {
-          // Best-effort focus restore.
-        }
-      }
-    }
-    return () => {
-      if (dlg && dlg.open && typeof dlg.close === "function") {
-        try {
-          dlg.close();
-        } catch {
-          // Best-effort modal teardown.
-        }
-      }
-    };
-  }, [isLightboxOpen]);
-
-  React.useEffect(() => {
-    if (!isLightboxOpen) return undefined;
-    const target = globalThis?.window ?? globalThis?.document ?? null;
-    if (!target || typeof target.addEventListener !== "function") return undefined;
-    const onKeyDown = (event) => {
-      const key = event?.key;
-      if (key === "Escape") {
-        event?.preventDefault?.();
-        event?.stopPropagation?.();
-        setLightbox(null);
-        return;
-      }
-      if (key === "Tab") {
-        event?.preventDefault?.();
-        event?.stopPropagation?.();
-        lightboxCloseBtnRef.current?.focus?.();
-        return;
-      }
-      if (key === " " || key === "Spacebar" || key === "Enter") {
-        if (event?.target !== lightboxCloseBtnRef.current) {
-          event?.preventDefault?.();
+    return [jsx("img", {
+      className: "mo-preview-lightbox-img",
+      src: activeLightboxSrc,
+      alt: lightbox.alt || lightbox.label || "",
+      referrerPolicy: "no-referrer",
+    }, "lb-img")];
+  })();
+  const lightboxFooterChildren = [
+    ...(lightbox?.caption
+      ? [jsx("div", {
+        className: "mo-preview-lightbox-caption",
+        children: lightbox.caption,
+      }, "lb-cap")]
+      : []),
+    ...(lightbox && lightbox.kind !== "html" && activeLightboxSrc
+      ? [jsx("a", {
+        className: "mo-preview-lightbox-download",
+        href: activeLightboxSrc,
+        download: lightboxDownloadName,
+        rel: "noopener noreferrer",
+        onClick: (event) => {
           event?.stopPropagation?.();
-        }
-      }
-    };
-    target.addEventListener("keydown", onKeyDown, true);
-    return () => {
-      target.removeEventListener("keydown", onKeyDown, true);
-    };
-  }, [isLightboxOpen]);
+        },
+        children: "Download",
+      }, "lb-dl")]
+      : []),
+  ];
 
   const lightboxDialogEl = lightbox
     ? jsx("dialog", {
@@ -2220,7 +2458,7 @@ export function RightPanelSurfaceFrame({
       className: "mo-preview-lightbox",
       role: "dialog",
       "aria-modal": "true",
-      "aria-label": lightbox.alt || lightbox.label || "Image preview",
+      "aria-label": lightbox.alt || lightbox.label || (lightbox.kind === "video" ? "Video preview" : "Image preview"),
       "data-t3-pill-lightbox": "true",
       "data-t3-right-panel-lightbox": "true",
       onCancel: (event) => {
@@ -2250,24 +2488,12 @@ export function RightPanelSurfaceFrame({
             },
             children: "×",
           }, "lb-close"),
-          ...(lightbox.kind === "html" && lightbox.html
-            ? [jsx("iframe", {
-              className: "mo-preview-lightbox-iframe",
-              srcDoc: lightbox.html,
-              sandbox: "",
-              title: lightbox.alt || lightbox.label || "Option preview",
-              style: lightbox.aspectRatio ? { aspectRatio: lightbox.aspectRatio } : undefined,
-            }, "lb-iframe")]
-            : [jsx("img", {
-              className: "mo-preview-lightbox-img",
-              src: lightbox.src,
-              alt: lightbox.alt || lightbox.label || "",
-            }, "lb-img")]),
-          ...(lightbox.caption
+          ...lightboxMediaEl,
+          ...(lightboxFooterChildren.length > 0
             ? [jsx("div", {
-              className: "mo-preview-lightbox-caption",
-              children: lightbox.caption,
-            }, "lb-cap")]
+              className: "mo-preview-lightbox-footer",
+              children: lightboxFooterChildren,
+            }, "lb-footer")]
             : []),
         ],
       }, "lb-card"),
