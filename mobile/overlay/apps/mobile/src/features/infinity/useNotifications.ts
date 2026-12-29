@@ -1,4 +1,5 @@
 import { enabledEnvironmentIds } from "@t3tools/client-runtime/state/connections";
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Notifications from "expo-notifications";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
@@ -120,18 +121,25 @@ export function useNotificationPreferences(): {
   }, []);
 
   const updatePreferences = async (patch: NotificationPreferencesPatch) => {
-    const stored = readStoredInfinityNotifications();
     const next: NotificationPreferences = {
       ...readNotificationPreferences(),
       ...patch,
     };
     setPreferences(next);
-    await saveMobilePreferences.run(appAtomRegistry, {
-      infinityNotifications: {
-        ...next,
-        ...(readAutoPromptAttempted(stored) ? { autoPromptAttempted: true } : {}),
-      },
+    const result = await runAtomCommand(appAtomRegistry, saveMobilePreferences, {
+      transform: (current) => ({
+        infinityNotifications: {
+          ...normalizeNotificationPreferences(current.infinityNotifications),
+          ...patch,
+          ...(readAutoPromptAttempted(current.infinityNotifications)
+            ? { autoPromptAttempted: true }
+            : {}),
+        },
+      }),
     });
+    if (result._tag === "Failure") {
+      setPreferences(readNotificationPreferences());
+    }
   };
 
   return { preferences, ready, updatePreferences };
@@ -367,11 +375,13 @@ export function startInfinityNotifications(): () => void {
         return;
       }
       autoPromptAttemptedInSession = true;
-      await saveMobilePreferences.run(appAtomRegistry, {
-        infinityNotifications: {
-          ...prefs,
-          autoPromptAttempted: true,
-        },
+      await runAtomCommand(appAtomRegistry, saveMobilePreferences, {
+        transform: (current) => ({
+          infinityNotifications: {
+            ...normalizeNotificationPreferences(current.infinityNotifications),
+            autoPromptAttempted: true,
+          },
+        }),
       });
       await requestInfinityNotificationPermission();
     } finally {
