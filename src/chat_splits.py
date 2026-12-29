@@ -1043,5 +1043,6 @@ def apply_splits(dist: Path, write_changed) -> None:
         '    <link rel="stylesheet" href="/assets/transcript-cards.css">\n'
         '    <link rel="stylesheet" href="/assets/status-view-renderer.css">\n'
         '    <link rel="stylesheet" href="/assets/toast-upgrade.css">\n'
+        '    <link rel="stylesheet" href="/assets/popup-visible-items.css">\n'
         '  </head>',
     ))
