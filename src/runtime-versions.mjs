@@ -13,6 +13,8 @@ export const RUNTIME_VERSIONS_POLL_INTERVAL_MS = 60_000;
 export const RUNTIME_VERSIONS_FAILURE_BACKOFF_MS = 15_000;
 export const RUNTIME_VERSIONS_FETCH_TIMEOUT_MS = 20_000;
 export const RUNTIME_VERSIONS_MAX_CONSECUTIVE_FAILURES = 0;
+export const RUNTIME_VERSIONS_THREAD_CACHE_TTL_MS = 120_000;
+export const RUNTIME_VERSIONS_THREAD_CACHE_MAX_ENTRIES = 500;
 export const SHORT_DIGEST_HEX_LEN = 12;
 export const GRANT_TICK_INTERVAL_MS = 15_000;
 
@@ -1190,6 +1192,55 @@ function sourceCacheKey(source) {
   return `${source?.url ?? ""}\0${JSON.stringify(source?.environments ?? [])}`;
 }
 
+function addBucketIndexKey(bucket, rawId, entry) {
+  const indexKeys = new Set();
+  const decoded = safeDecodeURIComponent(rawId);
+  indexKeys.add(decoded);
+  const envPrefix = entry?.thread?.environmentId ? `${entry.thread.environmentId}:` : null;
+  if (envPrefix && decoded.startsWith(envPrefix)) {
+    indexKeys.add(decoded.slice(envPrefix.length));
+  }
+  const colonIdx = decoded.indexOf(":");
+  if (colonIdx > 0) {
+    const afterColon = decoded.slice(colonIdx + 1);
+    if (afterColon) indexKeys.add(afterColon);
+  }
+  for (const idxKey of indexKeys) {
+    let rawSet = bucket.decodedIndex.get(idxKey);
+    if (!rawSet) {
+      rawSet = new Set();
+      bucket.decodedIndex.set(idxKey, rawSet);
+    }
+    rawSet.add(rawId);
+  }
+  bucket.entryIndexKeys.set(rawId, indexKeys);
+}
+
+function deleteCachedEntry(bucket, rawId) {
+  bucket.entries.delete(rawId);
+  const idxKeys = bucket.entryIndexKeys.get(rawId);
+  if (idxKeys) {
+    for (const idxKey of idxKeys) {
+      const rawSet = bucket.decodedIndex.get(idxKey);
+      if (rawSet) {
+        rawSet.delete(rawId);
+        if (rawSet.size === 0) {
+          bucket.decodedIndex.delete(idxKey);
+        }
+      }
+    }
+    bucket.entryIndexKeys.delete(rawId);
+  }
+}
+
+function setCachedEntry(bucket, rawId, entry) {
+  if (bucket.entries.has(rawId)) {
+    deleteCachedEntry(bucket, rawId);
+  }
+  bucket.entries.set(rawId, entry);
+  addBucketIndexKey(bucket, rawId, entry);
+}
+
 function buildCachedSources(cachedThreadsBySource, activeSources = []) {
   if (!(cachedThreadsBySource instanceof Map) || cachedThreadsBySource.size === 0) {
     return [];
@@ -1199,24 +1250,14 @@ function buildCachedSources(cachedThreadsBySource, activeSources = []) {
   for (const [key, bucket] of cachedThreadsBySource) {
     if (!bucket || !(bucket.entries instanceof Map) || bucket.entries.size === 0) continue;
     if (!bucket.primary && !activeKeys.has(key)) continue;
-    const threads = Object.create(null);
-    let latestReceivedAtMs = 0;
-    let latestMeta = null;
-    for (const [id, entry] of bucket.entries) {
-      threads[id] = entry.thread;
-      if ((entry.receivedAtMs ?? 0) >= latestReceivedAtMs) {
-        latestReceivedAtMs = entry.receivedAtMs ?? 0;
-        latestMeta = entry.latest ?? latestMeta;
-      }
-    }
     list.push({
       url: bucket.url,
       environments: bucket.environments,
       primary: Boolean(bucket.primary),
-      receivedAtMs: latestReceivedAtMs || null,
+      bucket,
       payload: {
-        latest: latestMeta,
-        threads,
+        latest: null,
+        threads: null,
         nodes: null,
       },
     });
@@ -1224,7 +1265,14 @@ function buildCachedSources(cachedThreadsBySource, activeSources = []) {
   return list;
 }
 
-function combineSources(sources, remotes, knownEnvironments = [], statusMeta = null, cachedThreadsBySource = null) {
+function combineSources(
+  sources,
+  remotes,
+  knownEnvironments = [],
+  statusMeta = null,
+  cachedThreadsBySource = null,
+  threadCacheTtlMs = RUNTIME_VERSIONS_THREAD_CACHE_TTL_MS,
+) {
   if (!sources.length) return null;
   const threads = Object.create(null);
   const nodes = Object.create(null);
@@ -1250,6 +1298,7 @@ function combineSources(sources, remotes, knownEnvironments = [], statusMeta = n
     nodes,
     sources,
     cachedSources: buildCachedSources(cachedThreadsBySource, sources),
+    threadCacheTtlMs,
     nodeOwners: catalogueNodes(allEnvironments),
     environmentIds: allEnvironments.map(env => env.id),
     environmentNodes,
@@ -1276,6 +1325,15 @@ function safeDecodeURIComponent(value) {
   return current;
 }
 
+function safeEncodeURIComponent(value) {
+  if (typeof value !== "string") return value;
+  try {
+    return encodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 function expandThreadLookupKeys(bare, prefix) {
   const seen = new Set();
   const keys = [];
@@ -1287,14 +1345,14 @@ function expandThreadLookupKeys(bare, prefix) {
   const bareVariants = [bare];
   const decoded = safeDecodeURIComponent(bare);
   if (decoded !== bare) bareVariants.push(decoded);
-  const encodedBare = encodeURIComponent(decoded);
+  const encodedBare = safeEncodeURIComponent(decoded);
   if (encodedBare !== bare && encodedBare !== decoded) bareVariants.push(encodedBare);
   const delegatedPrefix = "thread:delegated-task:";
   if (decoded.startsWith(delegatedPrefix)) {
     const rest = decoded.slice(delegatedPrefix.length);
     const decodedRest = safeDecodeURIComponent(rest);
     if (decodedRest !== rest) bareVariants.push(delegatedPrefix + decodedRest);
-    const encodedRest = encodeURIComponent(decodedRest);
+    const encodedRest = safeEncodeURIComponent(decodedRest);
     if (encodedRest !== rest) bareVariants.push(delegatedPrefix + encodedRest);
   }
   for (const variant of bareVariants) {
@@ -1302,6 +1360,31 @@ function expandThreadLookupKeys(bare, prefix) {
     push(variant);
   }
   return { keys, bareDecoded: decoded };
+}
+
+function findThreadKeyInCachedBucket(bucket, keys, bareDecoded, prefix) {
+  if (!bucket || !(bucket.entries instanceof Map) || bucket.entries.size === 0) return null;
+  for (const key of keys) {
+    const entry = bucket.entries.get(key);
+    if (entry) {
+      return { key, entry };
+    }
+  }
+  const candidates = bucket.decodedIndex?.get(bareDecoded);
+  if (candidates) {
+    for (const rawKey of candidates) {
+      const entry = bucket.entries.get(rawKey);
+      if (!entry) continue;
+      const rawDecoded = safeDecodeURIComponent(rawKey);
+      const stripped = prefix && rawKey.startsWith(prefix)
+        ? rawKey.slice(prefix.length)
+        : (prefix && rawDecoded.startsWith(prefix) ? rawDecoded.slice(prefix.length) : rawKey);
+      if (safeDecodeURIComponent(stripped) === bareDecoded) {
+        return { key: rawKey, entry };
+      }
+    }
+  }
+  return null;
 }
 
 function findThreadKeyInPayload(threadsMap, keys, bareDecoded, prefix) {
@@ -1371,16 +1454,66 @@ function resolveNodeCandidate(nodeMaps, candidates) {
   return resolveNodeCandidateWithKey(nodeMaps, candidates)?.node ?? null;
 }
 
-function findMatchingThreadInSources(sources, snapshot, target, prefix, keys, bareDecoded) {
+function resolveUnambiguousNodeOwner(nodeOwners, nodeKey) {
+  if (!(nodeOwners instanceof Map)) return undefined;
+  const lower = nonEmptyString(nodeKey)?.toLowerCase();
+  if (!lower) return undefined;
+  if (nodeOwners.has(lower)) return nodeOwners.get(lower);
+  if (lower.startsWith("t3-") && lower.length > 3) {
+    const stripped = lower.slice(3);
+    if (nodeOwners.has(stripped)) return nodeOwners.get(stripped);
+  } else if (!lower.includes(".") && !lower.includes(":")) {
+    const prefixed = `t3-${lower}`;
+    if (nodeOwners.has(prefixed)) return nodeOwners.get(prefixed);
+  }
+  return undefined;
+}
+
+function isCachedEntryExpired(entry, nowMs, ttlMs) {
+  if (!entry) return true;
+  if (ttlMs <= 0) return true;
+  const seenAt = typeof entry.lastSeenAtMs === "number" && Number.isFinite(entry.lastSeenAtMs)
+    ? entry.lastSeenAtMs
+    : entry.receivedAtMs;
+  if (typeof seenAt !== "number" || !Number.isFinite(seenAt)) return true;
+  return nowMs - seenAt >= ttlMs;
+}
+
+function findMatchingThreadInSources(
+  sources,
+  snapshot,
+  target,
+  prefix,
+  keys,
+  bareDecoded,
+  { fromCache = false, nowMs = Date.now(), ttlMs = RUNTIME_VERSIONS_THREAD_CACHE_TTL_MS } = {},
+) {
   let match = null;
+  let rejectedCandidate = false;
   for (const source of sources) {
-    const { payload, environments, primary = false } = source;
+    const { payload, environments, primary = false, bucket = null } = source;
     const own = target && environments.some(env => env.id === target);
-    const found = findThreadKeyInPayload(payload.threads, keys, bareDecoded, prefix);
-    if (!found) continue;
-    const { key, thread } = found;
+    let key = null;
+    let thread = null;
+    let entryMeta = null;
+    if (fromCache && bucket) {
+      const found = findThreadKeyInCachedBucket(bucket, keys, bareDecoded, prefix);
+      if (!found) continue;
+      if (isCachedEntryExpired(found.entry, nowMs, ttlMs)) continue;
+      key = found.key;
+      thread = found.entry.thread;
+      entryMeta = found.entry;
+    } else {
+      const found = findThreadKeyInPayload(payload.threads, keys, bareDecoded, prefix);
+      if (!found) continue;
+      key = found.key;
+      thread = found.thread;
+    }
     if (target) {
-      if (thread.environmentId && thread.environmentId !== target) continue;
+      if (thread.environmentId && thread.environmentId !== target) {
+        rejectedCandidate = true;
+        continue;
+      }
       // Primary cluster-wide proxy (/t3-infinity-runtime-versions.json or
       // discovered cluster proxy) aggregates pods across every K8s worker node
       // with `environmentId: null`. An agent pod for a thread owned by `hq0`
@@ -1390,15 +1523,24 @@ function findMatchingThreadInSources(sources, snapshot, target, prefix, keys, ba
         const nodeLower = thread.node?.toLowerCase();
         const hasNodeOwner = Boolean(nodeLower && snapshot.nodeOwners?.has(nodeLower));
         const owner = thread.environmentId ?? (hasNodeOwner ? snapshot.nodeOwners.get(nodeLower) : undefined);
-        if (owner && owner !== target) continue;
+        if (owner && owner !== target) {
+          rejectedCandidate = true;
+          continue;
+        }
         const isPrefixedMatch = Boolean(prefix && (key.startsWith(prefix) || safeDecodeURIComponent(key).startsWith(prefix)));
         if (!owner && !isPrefixedMatch && snapshot.environmentIds?.length) {
           const ambiguousNodeOwner = hasNodeOwner && owner === null;
-          if (ambiguousNodeOwner) continue;
+          if (ambiguousNodeOwner) {
+            rejectedCandidate = true;
+            continue;
+          }
           // For threads without a node field, keep strict origin scoping.
           // When thread.node is present and unowned by any other environment
           // (e.g. worker nodes or cluster-wide fallback payloads), allow it.
-          if (!thread.node && (!own || environments.length > 1)) continue;
+          if (!thread.node && (!own || environments.length > 1)) {
+            rejectedCandidate = true;
+            continue;
+          }
         }
       }
     }
@@ -1406,15 +1548,21 @@ function findMatchingThreadInSources(sources, snapshot, target, prefix, keys, ba
     // own endpoint to a replica with equivalent data.
     if (!match || (hasTelemetry(thread) && !hasTelemetry(match.thread))
         || (own && !match.own && hasTelemetry(thread) === hasTelemetry(match.thread))) {
-      match = { thread, source, own };
+      match = {
+        thread,
+        source,
+        own,
+        latest: entryMeta ? (entryMeta.latest ?? null) : (source.payload?.latest ?? null),
+        receivedAtMs: entryMeta ? (entryMeta.receivedAtMs ?? null) : (source.receivedAtMs ?? null),
+      };
     }
   }
-  return match;
+  return { match, rejectedCandidate };
 }
 
 // Both React and imperative readers use the same immutable poll result. Keep
 // the version info, grants and clock from the source that supplied the thread.
-function resolveThreadEntry(snapshot, threadId, environmentId) {
+function resolveThreadEntry(snapshot, threadId, environmentId, nowMs = Date.now()) {
   const id = nonEmptyString(threadId);
   if (!snapshot || !id) return null;
   const target = nonEmptyString(environmentId);
@@ -1435,10 +1583,23 @@ function resolveThreadEntry(snapshot, threadId, environmentId) {
   }
   const { keys, bareDecoded } = expandThreadLookupKeys(bare, prefix);
   const sources = snapshot.sources ?? [{ payload: snapshot, environments: [] }];
-  let match = findMatchingThreadInSources(sources, snapshot, target, prefix, keys, bareDecoded);
+  const liveResult = findMatchingThreadInSources(sources, snapshot, target, prefix, keys, bareDecoded);
+  let match = liveResult.match;
   let threadStale = false;
+  const ttlMs = typeof snapshot.threadCacheTtlMs === "number" && Number.isFinite(snapshot.threadCacheTtlMs)
+    ? snapshot.threadCacheTtlMs
+    : RUNTIME_VERSIONS_THREAD_CACHE_TTL_MS;
   if (!match && Array.isArray(snapshot.cachedSources) && snapshot.cachedSources.length > 0) {
-    match = findMatchingThreadInSources(snapshot.cachedSources, snapshot, target, prefix, keys, bareDecoded);
+    const cachedResult = findMatchingThreadInSources(
+      snapshot.cachedSources,
+      snapshot,
+      target,
+      prefix,
+      keys,
+      bareDecoded,
+      { fromCache: true, nowMs, ttlMs },
+    );
+    match = cachedResult.match;
     if (match) {
       threadStale = true;
     }
@@ -1448,10 +1609,10 @@ function resolveThreadEntry(snapshot, threadId, environmentId) {
     : [];
   if (match) {
     const { thread, source } = match;
-    const { latest } = source.payload;
+    const latest = match.latest ?? source.payload?.latest ?? null;
     const nodeKey = nonEmptyString(thread.node);
     const envKey = nonEmptyString(thread.environmentId) ?? target;
-    const nodeMaps = [source.payload.nodes, snapshot.nodes].filter(isPlainObject);
+    const nodeMaps = [source.payload?.nodes, snapshot.nodes].filter(isPlainObject);
     const node = resolveNodeCandidate(nodeMaps, [nodeKey, envKey, ...envNodeAliases]);
     const ownerNode = resolveNodeCandidate(nodeMaps, [envKey, ...envNodeAliases, nodeKey]);
     return {
@@ -1461,7 +1622,7 @@ function resolveThreadEntry(snapshot, threadId, environmentId) {
       ownerNode,
       status: getRuntimeStatus(thread, latest),
       idle: false,
-      receivedAtMs: source.receivedAtMs ?? snapshot.receivedAtMs ?? null,
+      receivedAtMs: match.receivedAtMs ?? source.receivedAtMs ?? snapshot.receivedAtMs ?? null,
       stale: Boolean(snapshot.stale || threadStale),
       threadStale,
       staleReason: threadStale ? "missing_from_poll" : null,
@@ -1471,55 +1632,64 @@ function resolveThreadEntry(snapshot, threadId, environmentId) {
     };
   }
   // Idle thread fallback: when a thread has no active pod in payload.threads
-  // (e.g. completed/idle thread), still expose its owning node's T3/Broker
-  // versions and disk telemetry with an explicit idle status instead of null.
-  if (target) {
-    const nodeMaps = [snapshot.nodes].filter(isPlainObject);
-    const ownerMatch = resolveNodeCandidateWithKey(nodeMaps, [target, ...envNodeAliases]);
-    if (ownerMatch) {
-      const ownerNode = ownerMatch.node;
-      const idleThread = {
-        podName: null,
-        node: ownerMatch.key,
-        environmentId: target,
-        provider: null,
-        podStartedAt: null,
-        t3Version: ownerNode.t3Version ?? null,
-        t3Image: ownerNode.t3Image ?? null,
-        brokerVersion: ownerNode.brokerVersion ?? null,
-        brokerImage: ownerNode.brokerImage ?? null,
-        agentRuntimeDigest: null,
-        agentGuard: null,
-        ais: null,
-        cli: null,
-        updateAvailable: false,
-        restartRequired: false,
-        outdatedComponents: [],
-        resources: null,
-        activeGrants: [],
-        idle: true,
-      };
-      return {
-        thread: idleThread,
-        latest: snapshot.latest ?? null,
-        node: ownerNode,
-        ownerNode,
-        status: {
-          state: "idle",
-          label: "Idle (no active pod)",
+  // (e.g. completed/idle thread), expose its owning node's T3/Broker versions
+  // and disk telemetry ONLY when:
+  // (a) an authoritative source for that environment answered in the current (non-stale) snapshot,
+  // (b) no live candidate was rejected on ownership/ambiguity, and
+  // (c) the resolved owner node has a single unambiguous owner in nodeOwners.
+  if (target && !snapshot.stale && !liveResult.rejectedCandidate) {
+    const hasAuthoritativeSource = sources.some(
+      (source) => source.primary === true
+        || (Array.isArray(source.environments) && source.environments.some((env) => env.id === target)),
+    );
+    if (hasAuthoritativeSource) {
+      const nodeMaps = [snapshot.nodes].filter(isPlainObject);
+      const ownerMatch = resolveNodeCandidateWithKey(nodeMaps, [target, ...envNodeAliases]);
+      if (ownerMatch && resolveUnambiguousNodeOwner(snapshot.nodeOwners, ownerMatch.key) === target) {
+        const ownerNode = ownerMatch.node;
+        const idleThread = {
+          podName: null,
+          node: ownerMatch.key,
+          environmentId: target,
+          provider: null,
+          podStartedAt: null,
+          t3Version: ownerNode.t3Version ?? null,
+          t3Image: ownerNode.t3Image ?? null,
+          brokerVersion: ownerNode.brokerVersion ?? null,
+          brokerImage: ownerNode.brokerImage ?? null,
+          agentRuntimeDigest: null,
+          agentGuard: null,
+          ais: null,
+          cli: null,
           updateAvailable: false,
           restartRequired: false,
           outdatedComponents: [],
-        },
-        idle: true,
-        receivedAtMs: snapshot.receivedAtMs ?? null,
-        stale: Boolean(snapshot.stale),
-        threadStale: false,
-        staleReason: null,
-        lastError: snapshot.lastError ?? null,
-        consecutiveFailures: snapshot.consecutiveFailures ?? 0,
-        lastSuccessAt: snapshot.lastSuccessAt ?? 0,
-      };
+          resources: null,
+          activeGrants: [],
+          idle: true,
+        };
+        return {
+          thread: idleThread,
+          latest: snapshot.latest ?? null,
+          node: ownerNode,
+          ownerNode,
+          status: {
+            state: "idle",
+            label: "Idle (no active pod)",
+            updateAvailable: false,
+            restartRequired: false,
+            outdatedComponents: [],
+          },
+          idle: true,
+          receivedAtMs: snapshot.receivedAtMs ?? null,
+          stale: false,
+          threadStale: false,
+          staleReason: null,
+          lastError: snapshot.lastError ?? null,
+          consecutiveFailures: snapshot.consecutiveFailures ?? 0,
+          lastSuccessAt: snapshot.lastSuccessAt ?? 0,
+        };
+      }
     }
   }
   return null;
@@ -1536,6 +1706,8 @@ export function createRuntimeVersionsStore({
   failureBackoffMs = RUNTIME_VERSIONS_FAILURE_BACKOFF_MS,
   fetchTimeoutMs = RUNTIME_VERSIONS_FETCH_TIMEOUT_MS,
   maxConsecutiveFailures = RUNTIME_VERSIONS_MAX_CONSECUTIVE_FAILURES,
+  threadCacheTtlMs = RUNTIME_VERSIONS_THREAD_CACHE_TTL_MS,
+  threadCacheMaxEntries = RUNTIME_VERSIONS_THREAD_CACHE_MAX_ENTRIES,
   sameOriginRetryCooldownMs = 60_000,
   nowImpl = () => Date.now(),
   setIntervalImpl = globalThis.setInterval,
@@ -1551,7 +1723,14 @@ export function createRuntimeVersionsStore({
   let lastError = null;
   let origins = [];
   let knownEnvironments = [];
+  let hasConfiguredEnvironments = false;
   let discoveredPrimaryUrl = parseRuntimeVersionsFallbackUrl(win?.__T3_INFINITY_RUNTIME_VERSIONS_URL__) ?? null;
+  const effectiveCacheTtlMs = typeof threadCacheTtlMs === "number" && Number.isFinite(threadCacheTtlMs) && threadCacheTtlMs >= 0
+    ? threadCacheTtlMs
+    : RUNTIME_VERSIONS_THREAD_CACHE_TTL_MS;
+  const effectiveCacheMaxEntries = typeof threadCacheMaxEntries === "number" && Number.isFinite(threadCacheMaxEntries) && threadCacheMaxEntries >= 0
+    ? Math.floor(threadCacheMaxEntries)
+    : RUNTIME_VERSIONS_THREAD_CACHE_MAX_ENTRIES;
   let discoveredPrimaryToken = nonEmptyString(win?.__T3_INFINITY_RUNTIME_VERSIONS_TOKEN__) ?? null;
   let configLookupDone = Boolean(discoveredPrimaryUrl);
   let sameOriginBackoffUntil = 0;
@@ -1609,7 +1788,64 @@ export function createRuntimeVersionsStore({
     };
   }
 
+  function evictThreadCache(nowMs = nowImpl()) {
+    const allowedEnvIds = new Set();
+    if (hasConfiguredEnvironments) {
+      for (const env of mergeKnownEnvironments(origins, knownEnvironments)) {
+        if (env?.id) allowedEnvIds.add(env.id);
+      }
+    }
+    let totalEntries = 0;
+    for (const [key, bucket] of cachedThreadsBySource) {
+      if (!bucket || !(bucket.entries instanceof Map)) {
+        cachedThreadsBySource.delete(key);
+        continue;
+      }
+      for (const [id, entry] of bucket.entries) {
+        if (isCachedEntryExpired(entry, nowMs, effectiveCacheTtlMs)) {
+          deleteCachedEntry(bucket, id);
+          continue;
+        }
+        if (
+          bucket.primary
+          && hasConfiguredEnvironments
+          && entry.thread?.environmentId
+          && !allowedEnvIds.has(entry.thread.environmentId)
+        ) {
+          deleteCachedEntry(bucket, id);
+          continue;
+        }
+      }
+      if (bucket.entries.size === 0) {
+        cachedThreadsBySource.delete(key);
+      } else {
+        totalEntries += bucket.entries.size;
+      }
+    }
+    if (totalEntries > effectiveCacheMaxEntries) {
+      const all = [];
+      for (const [bucketKey, bucket] of cachedThreadsBySource) {
+        for (const [id, entry] of bucket.entries) {
+          const seenAt = typeof entry.lastSeenAtMs === "number" && Number.isFinite(entry.lastSeenAtMs)
+            ? entry.lastSeenAtMs
+            : (entry.receivedAtMs ?? 0);
+          all.push({ bucketKey, bucket, id, seenAt });
+        }
+      }
+      all.sort((a, b) => a.seenAt - b.seenAt);
+      const excess = all.length - effectiveCacheMaxEntries;
+      for (let i = 0; i < excess; i += 1) {
+        const item = all[i];
+        deleteCachedEntry(item.bucket, item.id);
+        if (item.bucket.entries.size === 0) {
+          cachedThreadsBySource.delete(item.bucketKey);
+        }
+      }
+    }
+  }
+
   function updateThreadCache(sources) {
+    const nowMs = nowImpl();
     for (const source of sources) {
       const key = sourceCacheKey(source);
       let bucket = cachedThreadsBySource.get(key);
@@ -1619,12 +1855,15 @@ export function createRuntimeVersionsStore({
           environments: source.environments,
           primary: Boolean(source.primary),
           entries: new Map(),
+          decodedIndex: new Map(),
+          entryIndexKeys: new Map(),
         };
         cachedThreadsBySource.set(key, bucket);
       } else {
         bucket.environments = source.environments;
         bucket.primary = Boolean(source.primary);
       }
+      const receivedAtMs = source.receivedAtMs ?? nowMs;
       for (const [id, thread] of Object.entries(source.payload?.threads ?? {})) {
         const existing = bucket.entries.get(id);
         const mergedThread = existing
@@ -1633,13 +1872,15 @@ export function createRuntimeVersionsStore({
           && (!thread.podName || !existing.thread.podName || thread.podName === existing.thread.podName)
           ? { ...thread, resources: existing.thread.resources }
           : thread;
-        bucket.entries.set(id, {
+        setCachedEntry(bucket, id, {
           thread: mergedThread,
           latest: source.payload?.latest ?? existing?.latest ?? null,
-          receivedAtMs: source.receivedAtMs ?? nowImpl(),
+          receivedAtMs,
+          lastSeenAtMs: receivedAtMs,
         });
       }
     }
+    evictThreadCache(nowMs);
   }
 
   function pruneThreadCache(validCandidates) {
@@ -1649,6 +1890,7 @@ export function createRuntimeVersionsStore({
         cachedThreadsBySource.delete(key);
       }
     }
+    evictThreadCache(nowImpl());
   }
 
   function recordSuccess(sources) {
@@ -1656,7 +1898,7 @@ export function createRuntimeVersionsStore({
     lastError = null;
     lastSuccessAt = nowImpl();
     updateThreadCache(sources);
-    snapshot = combineSources(sources, origins, knownEnvironments, getStatus(), cachedThreadsBySource);
+    snapshot = combineSources(sources, origins, knownEnvironments, getStatus(), cachedThreadsBySource, effectiveCacheTtlMs);
     notify();
     return snapshot;
   }
@@ -1900,10 +2142,12 @@ export function createRuntimeVersionsStore({
 
   function setKnownEnvironments(values) {
     const nextKnown = extractKnownEnvironments(values);
+    if (nextKnown.length > 0) hasConfiguredEnvironments = true;
     if (JSON.stringify(nextKnown) === JSON.stringify(knownEnvironments)) return;
     knownEnvironments = nextKnown;
+    evictThreadCache(nowImpl());
     if (snapshot) {
-      snapshot = combineSources(snapshot.sources, origins, knownEnvironments, getStatus(), cachedThreadsBySource);
+      snapshot = combineSources(snapshot.sources, origins, knownEnvironments, getStatus(), cachedThreadsBySource, effectiveCacheTtlMs);
       notify();
     }
   }
@@ -1912,14 +2156,18 @@ export function createRuntimeVersionsStore({
     if (explicitCandidates.length) return;
     const next = remoteCandidates(values);
     const nextKnown = extractKnownEnvironments(values);
+    if (nextKnown.length > 0 || next.some(c => c.environments?.length > 0)) {
+      hasConfiguredEnvironments = true;
+    }
     const originsChanged = JSON.stringify(next) !== JSON.stringify(origins);
     const knownChanged = JSON.stringify(nextKnown) !== JSON.stringify(knownEnvironments);
     if (!originsChanged && !knownChanged) return;
     origins = next;
     knownEnvironments = nextKnown;
     if (!originsChanged) {
+      evictThreadCache(nowImpl());
       if (snapshot) {
-        snapshot = combineSources(snapshot.sources, origins, knownEnvironments, getStatus(), cachedThreadsBySource);
+        snapshot = combineSources(snapshot.sources, origins, knownEnvironments, getStatus(), cachedThreadsBySource, effectiveCacheTtlMs);
         notify();
       }
       return;
@@ -1933,7 +2181,7 @@ export function createRuntimeVersionsStore({
       const retained = snapshot.sources.filter(source => source.primary || next.some(candidate =>
         candidate.url === source.url
         && JSON.stringify(candidate.environments) === JSON.stringify(source.environments)));
-      snapshot = combineSources(retained, origins, knownEnvironments, getStatus(), cachedThreadsBySource);
+      snapshot = combineSources(retained, origins, knownEnvironments, getStatus(), cachedThreadsBySource, effectiveCacheTtlMs);
       notify();
     }
     lastSuccessAt = 0;
@@ -1998,7 +2246,9 @@ export function createRuntimeVersionsStore({
   }
 
   function getThreadEntry(threadId, environmentId = null) {
-    return resolveThreadEntry(snapshot, threadId, environmentId);
+    const nowMs = nowImpl();
+    evictThreadCache(nowMs);
+    return resolveThreadEntry(snapshot, threadId, environmentId, nowMs);
   }
 
   return {

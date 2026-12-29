@@ -5,6 +5,8 @@ import { createRuntimeVersionsTelemetryAdapter, createEnvironmentTelemetryStore 
 import {
   RUNTIME_VERSIONS_PATH,
   RUNTIME_VERSIONS_SAME_ORIGIN_PATH,
+  RUNTIME_VERSIONS_THREAD_CACHE_MAX_ENTRIES,
+  RUNTIME_VERSIONS_THREAD_CACHE_TTL_MS,
   createRuntimeDetailsComponent,
   createRuntimeTooltipComponent,
   createRuntimeVersionsStore,
@@ -2926,6 +2928,330 @@ describe("mo-kaj2gq live thread keys, cross-node K8s scheduling, stale retention
       assert.equal(entry.thread.podName, expectedPod);
       assert.equal(entry.thread.resources.cpuPercent, expectedCpu);
     }
+    store.stop();
+  });
+
+  test("mo-d2owg4 R1 (F1): enforces TTL expiry and max entry cap eviction including primary bucket", async () => {
+    let nowMs = 1_000_000;
+    let payloadThreads = {};
+    const store = createRuntimeVersionsStore({
+      win: { location: { origin: "https://t3-infinity.dynacom.dev", protocol: "https:" } },
+      pollIntervalMs: 0,
+      nowImpl: () => nowMs,
+      threadCacheTtlMs: 30_000,
+      threadCacheMaxEntries: 2,
+      fetchImpl: async (url) => {
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH) {
+          return Response.json({
+            nodes: { hq0: { t3Version: "0.1.19", brokerVersion: "2.4.1" } },
+            threads: payloadThreads,
+          });
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+    assert.equal(RUNTIME_VERSIONS_THREAD_CACHE_TTL_MS, 120_000);
+    assert.equal(RUNTIME_VERSIONS_THREAD_CACHE_MAX_ENTRIES, 500);
+
+    // Poll 1: t1 seen at t=1_000_000
+    payloadThreads = {
+      "mcp:t1": { podName: "pod-t1", node: "hq0", resources: { cpuPercent: 10, cpuLimitMillicores: 1000, cpuUsedMillicores: 100 } },
+    };
+    await store.refresh();
+
+    // Poll 2: t2 seen at t=1_005_000
+    nowMs = 1_005_000;
+    payloadThreads = {
+      "mcp:t2": { podName: "pod-t2", node: "hq0", resources: { cpuPercent: 20, cpuLimitMillicores: 1000, cpuUsedMillicores: 200 } },
+    };
+    await store.refresh();
+
+    // Poll 3: t3 seen at t=1_010_000 -> cap=2 evicts oldest (t1), keeps t2 (stale) and t3 (live)
+    nowMs = 1_010_000;
+    payloadThreads = {
+      "mcp:t3": { podName: "pod-t3", node: "hq0", resources: { cpuPercent: 30, cpuLimitMillicores: 1000, cpuUsedMillicores: 300 } },
+    };
+    await store.refresh();
+
+    assert.equal(store.getThreadEntry("mcp:t1"), null, "Oldest entry t1 must be evicted by max entries cap");
+    const t2Retained = store.getThreadEntry("mcp:t2");
+    assert.ok(t2Retained, "Newer dropped entry t2 must remain within cap and TTL");
+    assert.equal(t2Retained.threadStale, true);
+    const t3Live = store.getThreadEntry("mcp:t3");
+    assert.ok(t3Live);
+    assert.equal(t3Live.threadStale, false);
+
+    // Advance past t2's TTL (1_005_000 + 30_000 = 1_035_000) while t3 stays live in poll
+    nowMs = 1_035_000;
+    await store.refresh();
+    assert.equal(store.getThreadEntry("mcp:t2"), null, "t2 must be evicted once TTL expires");
+    assert.ok(store.getThreadEntry("mcp:t3"), "t3 refreshed in current poll must stay live");
+    store.stop();
+  });
+
+  test("mo-d2owg4 R1 (F2): transitions from stale during grace window to Idle (no active pod) after TTL expiry", async () => {
+    let nowMs = 5_000_000;
+    let includeThread = true;
+    const envId = "f3837a5f-1d84-4e86-83e2-67f505c42446";
+    const threadId = "mcp:grace-to-idle";
+    const store = createRuntimeVersionsStore({
+      win: { location: { origin: "https://t3-infinity.dynacom.dev", protocol: "https:" } },
+      pollIntervalMs: 0,
+      nowImpl: () => nowMs,
+      threadCacheTtlMs: 60_000,
+      fetchImpl: async (url) => {
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH) {
+          return Response.json({
+            latest: { t3Version: "0.1.19", brokerVersion: "2.4.1" },
+            nodes: { hq0: { t3Version: "0.1.19", brokerVersion: "2.4.1" } },
+            threads: includeThread
+              ? {
+                  [threadId]: {
+                    podName: "pod-grace",
+                    node: "hq0",
+                    resources: { cpuUsedMillicores: 250, cpuLimitMillicores: 1000, cpuPercent: 25 },
+                  },
+                }
+              : {},
+          });
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+    store.setRemoteOrigins([
+      { origin: "https://t3.hq0.dynacom.dev", environmentId: envId, nodes: ["hq0"] },
+    ]);
+
+    // Poll 1: live pod
+    await store.refresh();
+    const live = store.getThreadEntry(threadId, envId);
+    assert.equal(live.idle, false);
+    assert.equal(live.stale, false);
+
+    // Poll 2 (+15s): thread dropped -> stale within grace window
+    nowMs += 15_000;
+    includeThread = false;
+    await store.refresh();
+    const stale = store.getThreadEntry(threadId, envId);
+    assert.ok(stale);
+    assert.equal(stale.idle, false);
+    assert.equal(stale.threadStale, true);
+    assert.equal(stale.staleReason, "missing_from_poll");
+
+    // Advance past grace window (total elapsed 61s from last seen) -> transitions to Idle
+    nowMs += 46_000;
+    await store.refresh();
+    const idle = store.getThreadEntry(threadId, envId);
+    assert.ok(idle);
+    assert.equal(idle.idle, true);
+    assert.equal(idle.stale, false);
+    assert.equal(idle.threadStale, false);
+    assert.equal(idle.status.state, "idle");
+    assert.equal(idle.status.label, "Idle (no active pod)");
+    store.stop();
+  });
+
+  test("mo-d2owg4 R1 (F3): preserves per-thread receivedAtMs so remainingSeconds-only grant expires accurately", async () => {
+    let nowMs = 10_000_000;
+    let includeTarget = true;
+    const targetId = "mcp:grant-dropped";
+    const otherId = "mcp:grant-active";
+    const store = createRuntimeVersionsStore({
+      win: { location: { origin: "https://t3-infinity.dynacom.dev", protocol: "https:" } },
+      pollIntervalMs: 0,
+      nowImpl: () => nowMs,
+      threadCacheTtlMs: 300_000,
+      fetchImpl: async (url) => {
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH) {
+          const threads = {
+            [otherId]: { podName: "pod-other", node: "hq0" },
+          };
+          if (includeTarget) {
+            threads[targetId] = {
+              podName: "pod-target",
+              node: "hq0",
+              activeGrants: [
+                { id: "g-1", kind: "ssh", target: "hq0", remainingSeconds: 60 },
+              ],
+            };
+          }
+          return Response.json({
+            latest: { t3Version: "0.1.19" },
+            nodes: { hq0: { t3Version: "0.1.19" } },
+            threads,
+          });
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+
+    // Poll 1: target seen at t=10_000_000 with remainingSeconds=60
+    await store.refresh();
+    const firstSeenAt = nowMs;
+
+    // Poll 2 (+65s): target dropped, other thread refreshed at t=10_065_000
+    includeTarget = false;
+    nowMs = firstSeenAt + 65_000;
+    await store.refresh();
+
+    const retained = store.getThreadEntry(targetId);
+    assert.ok(retained);
+    assert.equal(retained.threadStale, true);
+    assert.equal(retained.receivedAtMs, firstSeenAt, "Dropped thread must keep its own receivedAtMs, not the bucket newest timestamp");
+
+    const remaining = getGrantRemaining(retained.thread.activeGrants[0], nowMs, retained.receivedAtMs);
+    assert.equal(remaining.expired, true, "remainingSeconds-only grant must expire based on thread's own receivedAtMs");
+    assert.equal(remaining.remainingSeconds, 0);
+    store.stop();
+  });
+
+  test("mo-d2owg4 R1 (F4): does NOT show Idle for ambiguous node, rejected live pod, or offline origin", async () => {
+    // 1. Ambiguous node (shared by env-a and env-b -> nodeOwners.get("hq0") === null)
+    const ambStore = createRuntimeVersionsStore({
+      win: { location: { origin: "https://t3-infinity.dynacom.dev", protocol: "https:" } },
+      pollIntervalMs: 0,
+      fetchImpl: async (url) => {
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH) {
+          return Response.json({
+            nodes: { hq0: { t3Version: "0.1.19" } },
+            threads: {},
+          });
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+    ambStore.setRemoteOrigins([
+      { origin: "https://a.dynacom.dev", environmentId: "env-a", nodes: ["hq0"] },
+      { origin: "https://b.dynacom.dev", environmentId: "env-b", nodes: ["hq0"] },
+    ]);
+    await ambStore.refresh();
+    assert.equal(ambStore.getThreadEntry("mcp:missing", "env-a"), null, "Ambiguous node must not show Idle");
+    ambStore.stop();
+
+    // 2. Rejected live pod (live candidate exists for env-b, queried under env-a)
+    const rejStore = createRuntimeVersionsStore({
+      win: { location: { origin: "https://t3-infinity.dynacom.dev", protocol: "https:" } },
+      pollIntervalMs: 0,
+      fetchImpl: async (url) => {
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH) {
+          return Response.json({
+            nodes: {
+              hq0: { t3Version: "0.1.19" },
+              hq1: { t3Version: "0.1.19" },
+            },
+            threads: {
+              "mcp:owned-by-b": { podName: "pod-b", environmentId: "env-b", node: "hq1" },
+            },
+          });
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+    rejStore.setRemoteOrigins([
+      { origin: "https://a.dynacom.dev", environmentId: "env-a", nodes: ["hq0"] },
+      { origin: "https://b.dynacom.dev", environmentId: "env-b", nodes: ["hq1"] },
+    ]);
+    await rejStore.refresh();
+    assert.equal(rejStore.getThreadEntry("mcp:owned-by-b", "env-a"), null, "Rejected live pod must not show Idle");
+    rejStore.stop();
+
+    // 3. Offline origin (snapshot stale after failure, AND origin missing from non-primary sources)
+    let failPrimary = false;
+    const offlinePrimaryStore = createRuntimeVersionsStore({
+      win: { location: { origin: "https://t3-infinity.dynacom.dev", protocol: "https:" } },
+      pollIntervalMs: 0,
+      fetchImpl: async (url) => {
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH) {
+          return failPrimary
+            ? new Response(null, { status: 503 })
+            : Response.json({ nodes: { hq0: { t3Version: "0.1.19" } }, threads: {} });
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+    offlinePrimaryStore.setRemoteOrigins([
+      { origin: "https://a.dynacom.dev", environmentId: "env-a", nodes: ["hq0"] },
+    ]);
+    await offlinePrimaryStore.refresh();
+    assert.equal(offlinePrimaryStore.getThreadEntry("mcp:idle-when-online", "env-a")?.idle, true);
+    failPrimary = true;
+    await offlinePrimaryStore.refresh();
+    assert.equal(offlinePrimaryStore.getThreadEntry("mcp:idle-when-online", "env-a"), null, "Stale/offline primary snapshot must not show Idle");
+    offlinePrimaryStore.stop();
+
+    // 3b. Non-primary: env-b answers with hq0 node metadata, env-a is offline -> no Idle for env-a
+    const offlineOriginStore = createRuntimeVersionsStore({
+      win: { location: { origin: "https://t3-infinity.dynacom.dev", protocol: "https:" } },
+      pollIntervalMs: 0,
+      fetchImpl: async (url) => {
+        if (url.startsWith("https://b.dynacom.dev")) {
+          return Response.json({ nodes: { hq0: { t3Version: "0.1.19" } }, threads: {} });
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+    offlineOriginStore.setRemoteOrigins([
+      { origin: "https://a.dynacom.dev", environmentId: "env-a", nodes: ["hq0"] },
+      { origin: "https://b.dynacom.dev", environmentId: "env-b", nodes: ["hq1"] },
+    ]);
+    await offlineOriginStore.refresh();
+    assert.equal(offlineOriginStore.getThreadEntry("mcp:missing", "env-a"), null, "Offline origin with no authoritative source must not show Idle");
+    offlineOriginStore.stop();
+  });
+
+  test("mo-d2owg4 R1 (F5): lone-surrogate thread ID does not throw URIError", async () => {
+    const store = createRuntimeVersionsStore({
+      win: { location: { origin: "https://t3-infinity.dynacom.dev", protocol: "https:" } },
+      pollIntervalMs: 0,
+      fetchImpl: async (url) => {
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH) {
+          return Response.json({
+            nodes: { hq0: { t3Version: "0.1.19" } },
+            threads: { "mcp:valid": { podName: "pod-valid", node: "hq0" } },
+          });
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+    await store.refresh();
+    assert.doesNotThrow(() => {
+      assert.equal(store.getThreadEntry("mcp:\ud800"), null);
+      assert.equal(store.getThreadEntry("thread:delegated-task:bad\udc00id"), null);
+    });
+    store.stop();
+  });
+
+  test("mo-d2owg4 R1 (F6): prunes primary cache entries tagged with removed environmentId", async () => {
+    let includeThread = true;
+    const store = createRuntimeVersionsStore({
+      win: { location: { origin: "https://t3-infinity.dynacom.dev", protocol: "https:" } },
+      pollIntervalMs: 0,
+      fetchImpl: async (url) => {
+        if (url === RUNTIME_VERSIONS_SAME_ORIGIN_PATH) {
+          return Response.json({
+            nodes: { hq0: { t3Version: "0.1.19" } },
+            threads: includeThread
+              ? { "mcp:env-a-thread": { podName: "pod-a", environmentId: "env-a", node: "hq0" } }
+              : {},
+          });
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+    store.setRemoteOrigins([
+      { origin: "https://a.dynacom.dev", environmentId: "env-a", nodes: ["hq0"] },
+      { origin: "https://b.dynacom.dev", environmentId: "env-b", nodes: ["hq1"] },
+    ]);
+    await store.refresh();
+    includeThread = false;
+    await store.refresh();
+    assert.equal(store.getThreadEntry("mcp:env-a-thread", "env-a")?.threadStale, true);
+
+    // Remove env-a from known origins -> cached entry tagged with env-a must be pruned
+    store.setRemoteOrigins([
+      { origin: "https://b.dynacom.dev", environmentId: "env-b", nodes: ["hq1"] },
+    ]);
+    assert.equal(store.getThreadEntry("mcp:env-a-thread", "env-a"), null);
     store.stop();
   });
 });
