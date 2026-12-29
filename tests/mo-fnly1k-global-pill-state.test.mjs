@@ -755,3 +755,58 @@ test("R2 F3: single-question upsert does not advance inbox snapshot time or ques
   const entryA = storeB.get(keyA, { scope: "thread", chatKey: "hq0:A", threadId: "A", environmentId: "hq0", projectKey: "acme/repo" });
   assert.deepEqual(entryA.rawQuestions, []);
 });
+
+test("R3 L1: SSE question.opened and question.answered while Inbox pill is open do not advance inbox snapshot time or questionsLoaded", async () => {
+  const state = makeClientState();
+  // Keep initial fetches hanging so the inbox entry is never marked loaded by a full snapshot.
+  state.hang = true;
+  const h = makeHarness(state);
+  const keyA = makeGlobalPillStoreKey({ scope: "thread", chatKey: "hq0:A" });
+  // Seed thread A with a clean empty snapshot at t=200.
+  state.store.setQuestions(
+    keyA,
+    [],
+    { nowMs: 200, meta: { scope: "thread", chatKey: "hq0:A", threadId: "A", environmentId: "hq0", projectKey: "acme/repo" } },
+  );
+
+  // Mount the Inbox pill.
+  h.renderOnce({ scope: "inbox" });
+  h.React.flushEffects();
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(state.store.getInbox(), null);
+
+  // 1) question.opened arrives while Inbox is mounted.
+  const qA = mkQuestion("q-inbox-a", "A");
+  const qB = mkQuestion("q-inbox-b", "B");
+  for (const listener of [...state.subs]) {
+    listener.onEvent({ kind: "question.opened", question: qB }, "1", "question.opened");
+  }
+  await new Promise((r) => setTimeout(r, 15));
+  const inboxAfterOpen = state.store.getInbox();
+  assert.ok(inboxAfterOpen, "upsertQuestion should create the inbox entry");
+  assert.equal(inboxAfterOpen.questionsLoaded, false, "question.opened must not flip inbox questionsLoaded to true");
+  assert.equal(inboxAfterOpen.questionsUpdatedAt, 0, "question.opened must not advance inbox questionsUpdatedAt");
+
+  // 2) Pre-seed a stale inbox snapshot at t=100 (older than thread A's t=200),
+  //    then emit question.answered for qB while Inbox is mounted.
+  state.store.setInboxQuestions([qA, qB], { nowMs: 100 });
+  assert.equal(state.store.getInbox().questionsUpdatedAt, 100);
+  for (const listener of [...state.subs]) {
+    listener.onEvent({ kind: "question.answered", question: qB, id: qB.id }, "2", "question.answered");
+  }
+  await new Promise((r) => setTimeout(r, 15));
+  const inboxAfterAnswer = state.store.getInbox();
+  assert.equal(inboxAfterAnswer.questionsUpdatedAt, 100, "question.answered must not advance inbox questionsUpdatedAt");
+  assert.equal(
+    inboxAfterAnswer.rawQuestions.some((q) => q.id === qB.id),
+    false,
+    "pruneQuestion must still remove the answered question from inbox",
+  );
+
+  // 3) Switching to thread A must not flash a stale count from the older inbox snapshot.
+  const firstCommitA = h.renderOnce(mkCtx("A"));
+  assert.doesNotMatch(firstCommitA, /\b1\b/, "switching to thread A must not flash stale inbox count");
+  assert.deepEqual(state.store.get(keyA).rawQuestions, []);
+  h.done();
+});

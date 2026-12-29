@@ -9787,7 +9787,9 @@ export function NativeBottomPill({
             const nextList = prevList.filter((item) => item?.id !== qId);
             rawQuestionsRef.current = nextList;
             setRawQuestions(nextList);
-            effectivePillStore?.setQuestions?.(pillStoreKey, nextList, { meta: pillStoreMetaRef.current });
+            if (pillStoreKey !== GLOBAL_PILL_INBOX_KEY) {
+              effectivePillStore?.setQuestions?.(pillStoreKey, nextList, { meta: pillStoreMetaRef.current });
+            }
             setExpandedInputId((cur) => (cur === qId ? null : cur));
             setDraftsByQuestionId((prev) => {
               if (!(qId in prev)) return prev;
@@ -9863,7 +9865,9 @@ export function NativeBottomPill({
             if (nextList !== prevList) {
               rawQuestionsRef.current = nextList;
               setRawQuestions(nextList);
-              effectivePillStore?.setQuestions?.(pillStoreKey, nextList, { meta: pillStoreMetaRef.current });
+              if (pillStoreKey !== GLOBAL_PILL_INBOX_KEY) {
+                effectivePillStore?.setQuestions?.(pillStoreKey, nextList, { meta: pillStoreMetaRef.current });
+              }
             }
             // Keep the shared global store updated for ALL threads (not just the active one)
             // so revisiting another thread immediately shows the newly opened question.
