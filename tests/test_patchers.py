@@ -246,7 +246,7 @@ class PatcherTests(unittest.TestCase):
         self.assertNotIn("orchestrator-shelf-header", build_assets)
         self.assertNotIn("trialExpanded", build_assets)
         self.assertIn(
-            "trialCustomVisible=trialSections.customGroups.groups.flatMap(g=>{const entries=trialCustomGroupThreads.get(g.id)??[];return getVisibleCustomGroupEntries(entries,g,{routeKey:trialRouteKey,orchestratorGroupsByKey:trialOrchestratorGroupsByKey,pendingKeys:trialPendingThreadKeys(trialPendingRequests),draftKeys:trialDraftKeys}).flatMap(({thread})=>trialExpandOrch(thread));})",
+            "trialCustomVisible=trialSections.customGroups.groups.flatMap(g=>{const entries=trialCustomGroupThreads.get(g.id)??[];return getVisibleCustomGroupEntries(entries,g,{routeKey:trialRouteKey,orchestratorGroupsByKey:trialOrchestratorGroupsByKey,pendingKeys:trialPendingKeys,draftKeys:trialDraftKeys}).flatMap(({thread})=>trialExpandOrch(thread));})",
             build_assets,
         )
         self.assertIn("routeRowThreadKey:nn,trialRouteThreadKey:Vt,", build_assets)
@@ -1678,8 +1678,11 @@ assert.equal(toggles, 2);
         self.assertIn("q.add(C_(", patch_pending_src)
 
         build_assets_src = (SRC / "build-assets.py").read_text()
-        self.assertIn("trialSections.multiSelectMode", build_assets_src)
-        self.assertIn("trialSections.selectedThreadKeys", build_assets_src)
+        sidebar_sections_src = (SRC / "sidebar-sections.js").read_text()
+        self.assertIn("getTrialLayoutSignature(trialSections,trialDraftKeys,trialOrchestratorGroupsByKey)", build_assets_src)
+        self.assertIn("getTrialLayoutAnimateSignature(trialSections,trialDraftKeys)", build_assets_src)
+        self.assertIn("trialSections.multiSelectMode", sidebar_sections_src)
+        self.assertIn("trialSections.selectedThreadKeys", sidebar_sections_src)
         self.assertIn('inTrialShelf!=="inbox"&&isMultiSelectMode()', build_assets_src)
         self.assertIn("pruneSelectedThreadKeys(trialRenderedThreadKeys)", build_assets_src)
 
@@ -1971,8 +1974,10 @@ store.reset();
         self.assertIn("getVisibleCustomGroupEntries", patch_pending)
 
         build_assets = (SRC / "build-assets.py").read_text()
+        sidebar_sections = (SRC / "sidebar-sections.js").read_text()
         self.assertIn("getVisibleCustomGroupEntries(entries,customGroup,{", build_assets)
-        self.assertIn("JSON.stringify(trialSections.hideWhenEmpty)", build_assets)
+        self.assertIn("getTrialLayoutAnimateSignature(trialSections,trialDraftKeys)", build_assets)
+        self.assertIn("JSON.stringify(trialSections.hideWhenEmpty)", sidebar_sections)
         self.assertIn("trialSections.pinnedThreads,trialSections.hideWhenEmpty", build_assets)
         self.assertIn('"data-t3-section-count":count', build_assets)
         self.assertIn("customGroup.keepPendingInGroup", build_assets)

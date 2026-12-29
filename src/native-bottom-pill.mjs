@@ -3190,9 +3190,30 @@ function bindPausedTooltip(button, tip) {
     tip.style.top = `${above >= margin ? above : Math.max(margin, below)}px`;
     tip.dataset.side = above >= margin ? "above" : "below";
   };
-  const observer = new view.ResizeObserver(position);
+  let positionFrame = null;
+  const cancelPositionFrame = () => {
+    if (positionFrame !== null) {
+      view.cancelAnimationFrame?.(positionFrame);
+      positionFrame = null;
+    }
+  };
+  const schedulePosition = () => {
+    if (typeof view.requestAnimationFrame !== "function") {
+      position();
+      return;
+    }
+    if (positionFrame !== null) return;
+    positionFrame = view.requestAnimationFrame(() => {
+      positionFrame = null;
+      if (!tip.hidden) position();
+    });
+  };
+  const observer = typeof view.ResizeObserver === "function"
+    ? new view.ResizeObserver(schedulePosition)
+    : null;
   const hide = () => {
-    observer.disconnect();
+    cancelPositionFrame();
+    observer?.disconnect();
     openPausedTooltips.delete(hide);
     view.removeEventListener("scroll", position, true);
     view.removeEventListener("resize", position);
@@ -3204,8 +3225,11 @@ function bindPausedTooltip(button, tip) {
     tip.hidden = false;
     tip.showPopover?.();
     position();
-    observer.observe(tip);
-    observer.observe(button.closest(".ast-tabs"));
+    if (observer) {
+      observer.observe(tip);
+      const tabs = button.closest?.(".ast-tabs");
+      if (tabs) observer.observe(tabs);
+    }
     openPausedTooltips.add(hide);
     view.addEventListener("scroll", position, true);
     view.addEventListener("resize", position);
@@ -7843,14 +7867,27 @@ export function NativeBottomPill({
     () => enrichHostApprovalsForPill(hostApprovals, contextRef.current ?? EMPTY_CONTEXT, allowedIconOrigins),
     [hostApprovals, context, allowedIconOrigins],
   );
-  const enrichedHostApprovals = useMemoHook(
-    () => allEnrichedHostApprovals.filter((item) => !isApprovalExpired(item, effectiveNowMs)),
-    [allEnrichedHostApprovals, effectiveNowMs],
-  );
-  const expiredHostApprovals = useMemoHook(
-    () => allEnrichedHostApprovals.filter((item) => isApprovalExpired(item, effectiveNowMs)),
-    [allEnrichedHostApprovals, effectiveNowMs],
-  );
+  // Keep expiry-filtered lists referentially stable across 1s `nowMs` ticks so
+  // live elapsed-clock updates do not churn memoized callbacks, subscriptions,
+  // or transcript-card notifications until an approval actually expires.
+  const enrichedHostApprovalsRef = useRef(EMPTY_LIST);
+  const enrichedHostApprovals = useMemoHook(() => {
+    const next = allEnrichedHostApprovals.filter((item) => !isApprovalExpired(item, effectiveNowMs));
+    if (shallowEqualArray(enrichedHostApprovalsRef.current, next)) {
+      return enrichedHostApprovalsRef.current;
+    }
+    enrichedHostApprovalsRef.current = next;
+    return next;
+  }, [allEnrichedHostApprovals, effectiveNowMs]);
+  const expiredHostApprovalsRef = useRef(EMPTY_LIST);
+  const expiredHostApprovals = useMemoHook(() => {
+    const next = allEnrichedHostApprovals.filter((item) => isApprovalExpired(item, effectiveNowMs));
+    if (shallowEqualArray(expiredHostApprovalsRef.current, next)) {
+      return expiredHostApprovalsRef.current;
+    }
+    expiredHostApprovalsRef.current = next;
+    return next;
+  }, [allEnrichedHostApprovals, effectiveNowMs]);
 
   // Collect all thread-chain keys supplied by the host context (ancestors, siblings,
   // descendants, child/subtask keys) and stabilize by content signature so refreshes
@@ -9464,30 +9501,47 @@ export function NativeBottomPill({
     [scopedQuestionsAll],
   );
 
-  const momentoApprovals = useMemoHook(
-    () => scopedQuestionsAll.filter((q) => isApprovalQuestion(q) && !isApprovalExpired(q, effectiveNowMs)),
-    [scopedQuestionsAll, effectiveNowMs],
-  );
+  const momentoApprovalsRef = useRef(EMPTY_LIST);
+  const momentoApprovals = useMemoHook(() => {
+    const next = scopedQuestionsAll.filter((q) => isApprovalQuestion(q) && !isApprovalExpired(q, effectiveNowMs));
+    if (shallowEqualArray(momentoApprovalsRef.current, next)) {
+      return momentoApprovalsRef.current;
+    }
+    momentoApprovalsRef.current = next;
+    return next;
+  }, [scopedQuestionsAll, effectiveNowMs]);
+
+  const scopedExpiredMomentoApprovalsRef = useRef(EMPTY_LIST);
+  const scopedExpiredMomentoApprovals = useMemoHook(() => {
+    const next = scopedQuestionsAll.filter((q) => q?.id && isApprovalQuestion(q) && isApprovalExpired(q, effectiveNowMs));
+    if (shallowEqualArray(scopedExpiredMomentoApprovalsRef.current, next)) {
+      return scopedExpiredMomentoApprovalsRef.current;
+    }
+    scopedExpiredMomentoApprovalsRef.current = next;
+    return next;
+  }, [scopedQuestionsAll, effectiveNowMs]);
 
   // When an open approval crosses its expires_at boundary while the pill is open,
   // immediately clear any corresponding sidebar attention entry so no ghost badge lingers.
   const clearedExpiredApprovalIdsRef = useRef(new Set());
   useEffect(() => {
-    if (disableLiveUpdates) return;
-    const expiredNow = scopedQuestionsAll.filter(
-      (q) => q?.id && isApprovalQuestion(q) && isApprovalExpired(q, effectiveNowMs) && !clearedExpiredApprovalIdsRef.current.has(q.id),
-    );
-    if (expiredNow.length === 0) return;
-    for (const expired of expiredNow) {
+    if (disableLiveUpdates || scopedExpiredMomentoApprovals.length === 0) return;
+    for (const expired of scopedExpiredMomentoApprovals) {
+      if (!expired?.id || clearedExpiredApprovalIdsRef.current.has(expired.id)) continue;
       clearedExpiredApprovalIdsRef.current.add(expired.id);
       syncQuestionRemovalToAttention(expired);
     }
-  }, [disableLiveUpdates, scopedQuestionsAll, effectiveNowMs, syncQuestionRemovalToAttention]);
+  }, [disableLiveUpdates, scopedExpiredMomentoApprovals, syncQuestionRemovalToAttention]);
 
-  const expiredMomentoApprovals = useMemoHook(
-    () => visibleRawQuestions.filter((q) => isApprovalQuestion(q) && isApprovalExpired(q, effectiveNowMs)),
-    [visibleRawQuestions, effectiveNowMs],
-  );
+  const expiredMomentoApprovalsRef = useRef(EMPTY_LIST);
+  const expiredMomentoApprovals = useMemoHook(() => {
+    const next = visibleRawQuestions.filter((q) => isApprovalQuestion(q) && isApprovalExpired(q, effectiveNowMs));
+    if (shallowEqualArray(expiredMomentoApprovalsRef.current, next)) {
+      return expiredMomentoApprovalsRef.current;
+    }
+    expiredMomentoApprovalsRef.current = next;
+    return next;
+  }, [visibleRawQuestions, effectiveNowMs]);
 
   const expiredApprovalIds = useMemoHook(() => {
     const ids = new Set();
@@ -10275,13 +10329,32 @@ export function NativeBottomPill({
     resize();
     if (typeof ResizeObserver !== "function") return;
     let width = el.clientWidth;
+    let rafId = null;
+    const view = el.ownerDocument?.defaultView ?? globalThis;
+    const scheduleResize = () => {
+      if (typeof view.requestAnimationFrame !== "function") {
+        resize();
+        return;
+      }
+      if (rafId !== null) return;
+      rafId = view.requestAnimationFrame(() => {
+        rafId = null;
+        resize();
+      });
+    };
     const observer = new ResizeObserver(() => {
       if (width === el.clientWidth) return;
       width = el.clientWidth;
-      resize();
+      scheduleResize();
     });
     observer.observe(el);
-    return () => observer.disconnect();
+    return () => {
+      if (rafId !== null) {
+        view.cancelAnimationFrame?.(rafId);
+        rafId = null;
+      }
+      observer.disconnect();
+    };
   }, [effectiveExpanded, expandedInputId, activeStep, draftsByQuestionId]);
 
   // The panel alone animates. Never translate, fade or resize the bottom controls.

@@ -1722,11 +1722,25 @@ export function startTranscriptCardObserver({
   const runScan = () => {
     enhanceTranscriptContainer(root, { doc, liveState: getLiveState(), onOpenItem, chatKey });
   };
+  const emptyDirtyRows = new Set();
+  const refreshLiveState = () => {
+    // Live-state changes only affect already-mounted card statuses and stale host
+    // reconciliation. Passing an empty dirtyRows set skips full-pane CANDIDATE_SELECTOR
+    // Fiber and legacy-text scans while still retiring any stale host (which triggers a
+    // full rescan automatically if a host is retired).
+    enhanceTranscriptContainer(root, {
+      doc,
+      liveState: getLiveState(),
+      onOpenItem,
+      chatKey,
+      dirtyRows: emptyDirtyRows,
+    });
+  };
 
   runScan();
 
   const unsubLive = subscribeTranscriptCardsLiveState((changedChatKey) => {
-    if (!changedChatKey || !chatKey || changedChatKey === chatKey) runScan();
+    if (!changedChatKey || !chatKey || changedChatKey === chatKey) refreshLiveState();
   });
 
   const interactionEvents = ["pointerdown", "focusin", "click"];
