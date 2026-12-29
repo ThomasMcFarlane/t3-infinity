@@ -490,20 +490,6 @@ object T3BgMomentoClient {
     }
   }
 
-  fun isReadyForTestQuestion(question: JSONObject): Boolean {
-    val hostContext = question.optJSONObject("host_context")
-    val kind = nonEmpty(question.optString("kind", ""))?.lowercase(Locale.ROOT)
-      ?: nonEmpty(hostContext?.optString("kind", ""))?.lowercase(Locale.ROOT)
-      ?: nonEmpty(hostContext?.optString("type", ""))?.lowercase(Locale.ROOT)
-      ?: nonEmpty(question.optString("category", ""))?.lowercase(Locale.ROOT)
-      ?: ""
-    if (kind == "sign_off" || kind == "sign-off" || kind == "ready_for_test") {
-      return true
-    }
-    return question.optBoolean("ready_for_test", false) ||
-      hostContext?.optBoolean("ready_for_test", false) == true
-  }
-
   /**
    * Mirrors `isReadyForTestQuestion` in `src/momento-api-client.mjs` so sign-off /
    * Ready-for-test items stay out of approval heuristics unless they carry a real
@@ -520,10 +506,13 @@ object T3BgMomentoClient {
     return matches(question, "kind") ||
       matches(question, "type") ||
       matches(question, "question_kind") ||
+      matches(question, "category") ||
       matches(hostCtx, "kind") ||
       matches(hostCtx, "type") ||
       matches(metadata, "kind") ||
-      matches(metadata, "type")
+      matches(metadata, "type") ||
+      question.optBoolean("ready_for_test", false) ||
+      hostCtx?.optBoolean("ready_for_test", false) == true
   }
 
   /**
