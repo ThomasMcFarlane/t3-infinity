@@ -143,6 +143,11 @@ const OPAQUE_DASH_HEX_RE = /^[a-z0-9]+-[0-9a-f]{12,}$/i;
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
+function normalizeApprovalToken(value) {
+  if (typeof value !== "string") return "";
+  return value.trim().toLowerCase().replace(/-/g, "_");
+}
+
 const APPROVAL_HOST_CONTEXT_KINDS = new Set([
   "approval",
   "approval_request",
@@ -160,42 +165,94 @@ const APPROVAL_HOST_CONTEXT_KINDS = new Set([
   "host_raise",
   "mcp_approval",
   "mcp_permission",
+  "pod_exec",
   "pod_raise",
+  "lan_egress",
   "resource",
   "resource_raise",
+  "db_read",
+  "ssh",
   "ssh_approval",
+  "ssh_extend",
   "ssh_lease",
   "ssh_request",
   "keywarden",
   "keywarden_approval",
+  "gws_token",
+]);
+
+const EXPLICIT_APPROVAL_KINDS = new Set([
+  "ssh",
+  "host_ssh",
+  "host_ssh_approval",
+  "ssh_approval",
+  "ssh_extend",
+  "ssh_lease",
+  "ssh_request",
+  "pod_exec",
+  "pod_raise",
+  "host_raise",
+  "lan_egress",
+  "resource_raise",
+  "db_read",
+  "secret_request",
+  "access_approval",
+  "command_approval",
+  "host_approval",
+  "keywarden_approval",
+  "gws_token",
+]);
+
+const SCOPED_DURATION_APPROVAL_KINDS = new Set([
+  "ssh",
+  "host_ssh",
+  "host_ssh_approval",
+  "ssh_approval",
+  "ssh_extend",
+  "ssh_lease",
+  "ssh_request",
+  "pod_exec",
+  "pod_raise",
+  "host_raise",
+  "lan_egress",
+  "resource_raise",
+  "db_read",
+  "secret_request",
 ]);
 
 const APPROVAL_SOURCES = new Set([
   "cloudwarden",
   "keywarden",
-  "keywarden-ssh",
   "keywarden_ssh",
-  "agent-resource",
+  "keywarden_approval",
   "agent_resource",
-  "agent-resource-broker",
   "agent_resource_broker",
-  "agent-ssh",
   "agent_ssh",
-  "agent-access",
   "agent_access",
-  "host-ssh",
   "host_ssh",
-  "ssh_approval",
   "host_ssh_approval",
+  "ssh",
+  "ssh_approval",
+  "ssh_extend",
+  "ssh_lease",
+  "ssh_request",
   "access_approval",
+  "command_approval",
+  "secret_request",
+  "pod_exec",
   "pod_raise",
+  "host_raise",
+  "lan_egress",
+  "resource_raise",
+  "db_read",
+  "gws_token",
 ]);
 
 const APPROVAL_TITLE_SIGNAL_RE =
-  /^\s*(?!.*\?\s*$)(?:(?:keywarden(?:\s+t3)?[_\s-]+ssh|keywarden|cloudwarden|agent[-_]resource|host[_\s-]?ssh|ssh|command|host|access|pod[_\s-]?raise|host[_\s-]?raise)[_\s-]+(?:approval|lease|request|grant)|cloudwarden[_\s-]+secret[_\s-]?request|secret[_\s-]?request|allow[_\s-]+access|permission[_\s-]+(?:request|prompt|approval)|approval[_\s-]+request)(?:\s+v\d+)?(?:\s*[:—–-].*|\s+(?:for|to|on)\b.*)?\s*$/i;
+  /^\s*(?!.*\?\s*$)(?:(?:keywarden(?:\s+t3)?[_\s-]+ssh|keywarden|cloudwarden|agent[-_]resource|host[_\s-]?ssh|ssh|command|host|access|pod[_\s-]?raise|host[_\s-]?raise|resource[_\s-]?raise|db[_\s-]?read)[_\s-]+(?:approval|lease|request|grant)|cloudwarden[_\s-]+secret[_\s-]?request|secret[_\s-]?request|db[_\s-]?read|allow[_\s-]+access|permission[_\s-]+(?:request|prompt|approval)|approval[_\s-]+request)(?:\s+v\d+)?(?:\s*[:—–-].*|\s+(?:for|to|on)\b.*)?\s*$/i;
 
 const APPROVAL_PROMPT_ID_RE =
-  /^(?:ssh[_\s-]?(?:approval|lease|request)|host[_\s-]?ssh(?:[_\s-]?(?:approval|lease|request))?|keywarden[_\s-]?(?:approval|lease|request)|cloudwarden[_\s-]?(?:approval|request)|agent[-_]resource(?:[_\s-]?(?:approval|raise|request))?|command[_\s-]?approval|host[_\s-]?approval|access[_\s-]?(?:approval|request|grant)|secret[_\s-]?request|pod[_\s-]?raise|host[_\s-]?raise|permission[_\s-]?(?:request|approval)|approval[_\s-]?request)$/i;
+  /^(?:ssh[_\s-]?(?:approval|lease|request)|host[_\s-]?ssh(?:[_\s-]?(?:approval|lease|request))?|keywarden[_\s-]?(?:approval|lease|request)|cloudwarden[_\s-]?(?:approval|request)|agent[-_]resource(?:[_\s-]?(?:approval|raise|request))?|command[_\s-]?approval|host[_\s-]?approval|access[_\s-]?(?:approval|request|grant)|secret[_\s-]?request|pod[_\s-]?raise|host[_\s-]?raise|resource[_\s-]?raise|db[_\s-]?read|gws[_\s-]?token|permission[_\s-]?(?:request|approval)|approval[_\s-]?request)$/i;
 
 const APPROVE_LABEL_RE = /^\s*(?:always\s+)?(?:approve|allow|grant|permit|accept|yes)\b/i;
 const DENY_LABEL_RE = /^\s*(?:deny|refuse|decline|reject|block|cancel)\b|^\s*no(?:\s*$|[.,!?:;]|(?:\s+(?:thanks|way|don'?t|do\s+not|cancel|deny|refuse|reject|block|stop|keep|abort|skip))\b)/i;
@@ -377,46 +434,92 @@ export function resolveApprovalOptions(question, { requireExplicitVerbs = false 
   };
 }
 
-function hasApprovalHostContext(question) {
-  const ctx = question?.host_context;
-  if (!ctx || typeof ctx !== "object" || Array.isArray(ctx)) return false;
-  if (ctx.approval === true || ctx.permission === true) return true;
-  const kind = typeof ctx.kind === "string" ? ctx.kind.trim().toLowerCase() : "";
-  const type = typeof ctx.type === "string" ? ctx.type.trim().toLowerCase() : "";
-  const action = typeof ctx.action === "string" ? ctx.action.trim().toLowerCase() : "";
-  if (
-    APPROVAL_HOST_CONTEXT_KINDS.has(kind)
-    || APPROVAL_HOST_CONTEXT_KINDS.has(type)
-    || APPROVAL_HOST_CONTEXT_KINDS.has(action)
-  ) {
-    return true;
-  }
-  const source = typeof ctx.source === "string" ? ctx.source.trim().toLowerCase() : "";
-  const tool = typeof ctx.tool === "string" ? ctx.tool.trim().toLowerCase() : "";
-  const provider = typeof ctx.provider === "string" ? ctx.provider.trim().toLowerCase() : "";
-  if (
-    APPROVAL_SOURCES.has(source)
-    || APPROVAL_SOURCES.has(tool)
-    || APPROVAL_SOURCES.has(provider)
-    || source === "secret_request"
-    || tool === "secret_request"
-  ) {
-    return true;
-  }
-  if (
-    isTruthyFlagOrPayload(ctx.secret_request)
-    || isTruthyFlagOrPayload(ctx.access_request)
+function collectApprovalTokenCandidates(question) {
+  const ctx = question?.host_context && typeof question.host_context === "object" && !Array.isArray(question.host_context)
+    ? question.host_context
+    : null;
+  const meta = question?.metadata && typeof question.metadata === "object" && !Array.isArray(question.metadata)
+    ? question.metadata
+    : null;
+  const approvalObj = question?.approval && typeof question.approval === "object" && !Array.isArray(question.approval)
+    ? question.approval
+    : null;
+  return {
+    kinds: [
+      question?.kind,
+      question?.type,
+      question?.question_kind,
+      question?.approval_kind,
+      question?.approvalKind,
+      ctx?.kind,
+      ctx?.type,
+      ctx?.action,
+      ctx?.approval_kind,
+      ctx?.approvalKind,
+      ctx?.request_kind,
+      ctx?.requestKind,
+      ctx?.approval_action,
+      ctx?.approvalAction,
+      ctx?.category,
+      meta?.kind,
+      meta?.type,
+      meta?.approval_kind,
+      meta?.approvalKind,
+      approvalObj?.action,
+      approvalObj?.kind,
+    ].map(normalizeApprovalToken).filter(Boolean),
+    sources: [
+      question?.asked_by,
+      question?.source,
+      ctx?.source,
+      ctx?.tool,
+      ctx?.provider,
+      meta?.source,
+      meta?.tool,
+      meta?.provider,
+    ].map(normalizeApprovalToken).filter(Boolean),
+    ctx,
+    meta,
+  };
+}
+
+function hasExplicitApprovalFlags(ctx) {
+  if (!ctx) return false;
+  return (
+    ctx.approval === true
+    || isTruthyFlagOrPayload(ctx.secret_request)
     || isTruthyFlagOrPayload(ctx.access_approval)
     || isTruthyFlagOrPayload(ctx.ssh_approval)
     || isTruthyFlagOrPayload(ctx.host_ssh_approval)
     || isTruthyFlagOrPayload(ctx.ssh_lease)
     || isTruthyFlagOrPayload(ctx.ssh_request)
     || isTruthyFlagOrPayload(ctx.keywarden_approval)
+    || isTruthyFlagOrPayload(ctx.command_approval)
     || isTruthyFlagOrPayload(ctx.pod_raise)
-  ) {
-    return true;
-  }
-  if (ctx.mcp_approval === true || ctx.mcp_permission === true) return true;
+    || isTruthyFlagOrPayload(ctx.host_raise)
+    || isTruthyFlagOrPayload(ctx.resource_raise)
+    || isTruthyFlagOrPayload(ctx.db_read)
+    || ctx.mcp_approval === true
+  );
+}
+
+function hasExplicitStructuredApprovalKind(question) {
+  const { kinds, sources, ctx } = collectApprovalTokenCandidates(question);
+  if (kinds.some((k) => EXPLICIT_APPROVAL_KINDS.has(k))) return true;
+  if (sources.some((s) => EXPLICIT_APPROVAL_KINDS.has(s))) return true;
+  if (hasExplicitApprovalFlags(ctx)) return true;
+  return false;
+}
+
+function hasApprovalHostContext(question) {
+  const { kinds, sources, ctx } = collectApprovalTokenCandidates(question);
+  if (kinds.some((k) => APPROVAL_HOST_CONTEXT_KINDS.has(k))) return true;
+  if (sources.some((s) => APPROVAL_SOURCES.has(s))) return true;
+  if (!ctx) return false;
+  if (ctx.approval === true || ctx.permission === true) return true;
+  if (hasExplicitApprovalFlags(ctx)) return true;
+  if (isTruthyFlagOrPayload(ctx.access_request)) return true;
+  if (ctx.mcp_permission === true) return true;
   return false;
 }
 
@@ -436,19 +539,21 @@ function hasApprovalPromptSignal(question) {
 }
 
 /**
- * Whether a Momento question should be rendered as a binary Approve/Deny approval card.
- * Structured approvals (`question.approval != null`) always render as approval cards.
- * Host-marked or approval-`kind` option-based questions render as binary approval cards
- * when `resolveApprovalOptions(question)` finds an unambiguous single positive and single
- * negative option. Unstructured title/`prompt.id` approval signals require explicit
- * approval verbs (`approve`/`allow`/`grant`/`permit`/`accept` vs `deny`/`refuse`/`decline`/`reject`/`block`),
- * not generic `Yes`/`No`, so ordinary product questions stay in Questions.
+ * Whether a Momento question should be routed to the Approvals tab (and never Questions).
+ * Structured approvals (`question.approval != null`) and explicitly typed approval records
+ * (`ssh`, `host_ssh`, `pod_raise`, `host_raise`, `resource_raise`, `db_read`, `secret_request`,
+ * `access_approval`, `command_approval`, `keywarden_approval`, `gws_token`, or matching
+ * `host_context.approval_kind` / flags) always route to Approvals.
+ * Generic `permission` / `access` / `resource` host-context markers require an unambiguous
+ * binary Approve/Deny option pair so multi-scope option prompts remain explicit in Questions.
+ * Unstructured title/`prompt.id` approval signals require explicit approval verbs.
  */
 export function isApprovalQuestion(question) {
   if (!question || typeof question !== "object") return false;
   if (question.approval != null) return true;
   if (isReadyForTestQuestion(question)) return false;
-  const kind = typeof question.kind === "string" ? question.kind.trim().toLowerCase() : "";
+  if (hasExplicitStructuredApprovalKind(question)) return true;
+  const kind = normalizeApprovalToken(question.kind);
   const hasStructuredMark =
     APPROVAL_HOST_CONTEXT_KINDS.has(kind)
     || hasApprovalHostContext(question);
@@ -457,6 +562,31 @@ export function isApprovalQuestion(question) {
   }
   if (hasApprovalPromptSignal(question)) {
     return resolveApprovalOptions(question, { requireExplicitVerbs: true }) !== null;
+  }
+  return false;
+}
+
+/**
+ * Returns true when a question represents an SSH or resource-increase (`pod_raise` /
+ * `host_raise` / `resource_raise`) approval that requires both Time limit and Scope controls.
+ */
+export function isScopedDurationApproval(question) {
+  if (!question || typeof question !== "object") return false;
+  const { kinds, sources, ctx } = collectApprovalTokenCandidates(question);
+  if (kinds.some((k) => SCOPED_DURATION_APPROVAL_KINDS.has(k))) return true;
+  if (sources.some((s) => SCOPED_DURATION_APPROVAL_KINDS.has(s))) return true;
+  if (ctx) {
+    if (
+      isTruthyFlagOrPayload(ctx.ssh_approval)
+      || isTruthyFlagOrPayload(ctx.host_ssh_approval)
+      || isTruthyFlagOrPayload(ctx.ssh_lease)
+      || isTruthyFlagOrPayload(ctx.ssh_request)
+      || isTruthyFlagOrPayload(ctx.pod_raise)
+      || isTruthyFlagOrPayload(ctx.host_raise)
+      || isTruthyFlagOrPayload(ctx.resource_raise)
+    ) {
+      return true;
+    }
   }
   return false;
 }
@@ -1221,7 +1351,9 @@ function validQuestionRow(row) {
     && validExpiryFields(row)
     && optionalList(row.prompts, validQuestionPrompt)
     && (row.host_context == null || (isRecord(row.host_context)
-      && optionalText(row.host_context.chat_key) && optionalText(row.host_context.kind)))
+      && optionalText(row.host_context.chat_key) && optionalText(row.host_context.kind)
+      && optionalText(row.host_context.approval_kind) && optionalText(row.host_context.source)))
+    && optionalText(row.approval_kind)
     && (row.approval == null || validQuestionApproval(row.approval));
 }
 
@@ -4102,6 +4234,10 @@ export const APPROVAL_GRANT_SCOPES = Object.freeze([
   "one_shot",
   "same_thread",
   "thread_tree",
+  "thread_and_children",
+  "this_thread_and_children",
+  "thread_lineage",
+  "permanent",
 ]);
 
 const APPROVAL_GRANT_SCOPE_SET = new Set(APPROVAL_GRANT_SCOPES);
@@ -4125,6 +4261,26 @@ const GRANT_SCOPE_COPY = Object.freeze({
         helperTitle: "Thread & children (permanent)",
         helperDesc: "allows access in this thread and child threads until revoked.",
       }),
+      thread_and_children: Object.freeze({
+        label: "This thread & children",
+        helperTitle: "This thread & children",
+        helperDesc: "allows access in this thread and child threads for the selected time limit.",
+      }),
+      this_thread_and_children: Object.freeze({
+        label: "This thread & children",
+        helperTitle: "This thread & children",
+        helperDesc: "allows access in this thread and child threads for the selected time limit.",
+      }),
+      thread_lineage: Object.freeze({
+        label: "This thread & children",
+        helperTitle: "This thread & children",
+        helperDesc: "allows access in this thread and child threads for the selected time limit.",
+      }),
+      permanent: Object.freeze({
+        label: "Permanent",
+        helperTitle: "Permanent",
+        helperDesc: "allows access until explicitly revoked.",
+      }),
     }),
   }),
   th: Object.freeze({
@@ -4144,6 +4300,26 @@ const GRANT_SCOPE_COPY = Object.freeze({
         label: "เธรดนี้และเธรดลูก",
         helperTitle: "เธรดนี้และเธรดลูก (ถาวร)",
         helperDesc: "อนุญาตในเธรดนี้และเธรดลูกจนกว่าจะเพิกถอน",
+      }),
+      thread_and_children: Object.freeze({
+        label: "เธรดนี้และเธรดลูก",
+        helperTitle: "เธรดนี้และเธรดลูก",
+        helperDesc: "อนุญาตในเธรดนี้และเธรดลูกตามระยะเวลาที่เลือก",
+      }),
+      this_thread_and_children: Object.freeze({
+        label: "เธรดนี้และเธรดลูก",
+        helperTitle: "เธรดนี้และเธรดลูก",
+        helperDesc: "อนุญาตในเธรดนี้และเธรดลูกตามระยะเวลาที่เลือก",
+      }),
+      thread_lineage: Object.freeze({
+        label: "เธรดนี้และเธรดลูก",
+        helperTitle: "เธรดนี้และเธรดลูก",
+        helperDesc: "อนุญาตในเธรดนี้และเธรดลูกตามระยะเวลาที่เลือก",
+      }),
+      permanent: Object.freeze({
+        label: "ถาวร",
+        helperTitle: "ถาวร",
+        helperDesc: "อนุญาตจนกว่าจะมีการเพิกถอนสิทธิ์",
       }),
     }),
   }),
@@ -4222,6 +4398,22 @@ export function resolveGrantScopeControlSpec(control) {
 }
 
 /**
+ * Resolve effective approval controls for a structured approval question.
+ *
+ * ADR 0031 (Momento strict contract): Momento rejects any `approval_decision.granted.*`
+ * field whose corresponding control (`duration_select`, `grant_scope_select`,
+ * `memory_slider`, `cpu_slider`) was NOT present on `question.approval.controls`.
+ * Therefore this helper returns ONLY the server-declared controls verbatim and never
+ * synthesizes unrequested controls.
+ */
+export function resolveEffectiveApprovalControls(question) {
+  if (!question || typeof question !== "object" || question.approval == null) return [];
+  return Array.isArray(question.approval.controls)
+    ? question.approval.controls.filter(Boolean)
+    : [];
+}
+
+/**
  * True when an approval question is eligible for server-side draft sync via
  * `PUT /api/v1/questions/{id}/draft`. Momento rejects drafts (HTTP 400
  * `invalid_argument`) for structured approvals (`question.approval != null`)
@@ -4253,7 +4445,8 @@ export function buildApprovalAnswerBody(question, { decision = "approved", reaso
     }
     const granted = {};
     if (normDecision === "approved") {
-      for (const control of question.approval.controls ?? []) {
+      const effectiveControls = resolveEffectiveApprovalControls(question);
+      for (const control of effectiveControls) {
         if (control.type === "duration_select") {
           const spec = resolveDurationControlSpec(control);
           if (spec) {

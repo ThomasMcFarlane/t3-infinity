@@ -20,9 +20,11 @@ import {
   isAllowedAttachmentMimeType,
   isApprovalQuestion,
   isQuestionDetail,
+  isScopedDurationApproval,
   sanitizeAudioUrl,
   resolveCpuControlSpec,
   resolveDurationControlSpec,
+  resolveEffectiveApprovalControls,
   resolveGrantScopeControlSpec,
   resolveGrantScopeLocale,
   resolveMemoryControlSpec,
@@ -2303,4 +2305,137 @@ test("mo-2lajwd: sign_off items never leak into Approvals via title or host_cont
   assert.equal(isApprovalQuestion(signOffWithApprovalTitle), false);
   assert.equal(isApprovalQuestion(signOffWithAgentAccessContext), false);
   assert.equal(isApprovalQuestion(structuredApproval), true);
+});
+
+test("mo-htrf4r: ADR 0031 routing keeps all structured approvals in Approvals, never Questions", () => {
+  const multiOpts = [{
+    id: "p1",
+    allow_free_text: false,
+    options: [
+      { id: "once", label: "Allow once" },
+      { id: "thread", label: "Allow this thread" },
+      { id: "deny", label: "Deny" },
+    ],
+  }];
+
+  const alwaysApprovalPayloads = [
+    { id: "q-ssh-bare", kind: "ssh", prompts: [] },
+    { id: "q-ssh-extend", kind: "ssh_extend", prompts: multiOpts },
+    { id: "q-ssh-lease", kind: "ssh_lease", prompts: [] },
+    { id: "q-pod-exec", kind: "pod_exec", prompts: multiOpts },
+    { id: "q-lan-egress", kind: "lan_egress", prompts: [] },
+    { id: "q-db-read-underscore", kind: "db_read", prompts: [] },
+    { id: "q-db-read-hyphen", kind: "db-read", prompts: multiOpts },
+    { id: "q-pod-raise-hyphen", kind: "pod-raise", prompts: multiOpts },
+    { id: "q-resource-raise", kind: "resource_raise", prompts: [] },
+    { id: "q-secret-request-empty", kind: "secret_request", prompts: [] },
+    { id: "q-ctx-approval-kind-ssh", host_context: { approval_kind: "ssh" }, prompts: [] },
+    { id: "q-ctx-approval-kind-pod-raise", host_context: { approval_kind: "pod_raise" }, prompts: multiOpts },
+    { id: "q-ctx-approval-kind-db-read", host_context: { approval_kind: "db-read" }, prompts: [] },
+    { id: "q-meta-approval-kind", metadata: { approval_kind: "ssh_extend" }, prompts: [] },
+    { id: "q-top-approval-kind", approval_kind: "command_approval", prompts: [] },
+    { id: "q-ctx-flag-db-read", host_context: { db_read: true }, prompts: [] },
+    { id: "q-ctx-flag-resource-raise", host_context: { resource_raise: { cpu: 4 } }, prompts: [] },
+    { id: "q-product-decision-with-approval", kind: "product_decision", approval: { action: "pod_raise", controls: [] }, prompts: [] },
+  ];
+
+  for (const payload of alwaysApprovalPayloads) {
+    assert.equal(isApprovalQuestion(payload), true, `Expected ${payload.id} to route to Approvals`);
+  }
+
+  // sign_off without structured approval remains Ready for test, never Approvals.
+  assert.equal(isApprovalQuestion({ id: "q-signoff-db-read", kind: "sign_off", host_context: { approval_kind: "db_read" }, prompts: [] }), false);
+
+  // Scoped duration approval detection covers ADR 0031 kinds.
+  for (const kind of ["ssh", "ssh_lease", "ssh_extend", "host_ssh", "pod_exec", "pod_raise", "host_raise", "lan_egress", "db_read", "secret_request"]) {
+    assert.equal(isScopedDurationApproval({ id: `q-${kind}`, kind }), true, `Expected ${kind} to match isScopedDurationApproval`);
+  }
+  assert.equal(isScopedDurationApproval({ id: "q-normal", kind: "product_decision" }), false);
+});
+
+test("mo-htrf4r: ADR 0031 strict granted.* rule never synthesizes absent controls and supports permanent scope", () => {
+  // When approval.controls is empty, resolveEffectiveApprovalControls returns []
+  // and buildApprovalAnswerBody NEVER synthesizes duration_seconds or grant_scope.
+  const noControlsQ = {
+    id: "q-pod-raise-no-controls",
+    kind: "product_decision",
+    approval: {
+      action: "pod_raise",
+      title: "Raise pod CPU limit",
+      controls: [],
+    },
+  };
+  assert.deepEqual(resolveEffectiveApprovalControls(noControlsQ), []);
+  assert.deepEqual(
+    buildApprovalAnswerBody(noControlsQ, {
+      decision: "approved",
+      grantedOverrides: { duration_seconds: 3600, grant_scope: "permanent" },
+    }).approval_decision.granted,
+    {},
+    "must NOT synthesize granted.duration_seconds or granted.grant_scope when controls are absent",
+  );
+
+  // When both duration_select and grant_scope_select are declared (including "permanent"),
+  // both selected values are bound into approval_decision.granted.
+  const fullSshQ = {
+    id: "q-ssh-full",
+    kind: "product_decision",
+    approval: {
+      action: "ssh_lease",
+      title: "SSH access to hq0",
+      controls: [
+        {
+          id: "duration_seconds",
+          type: "duration_select",
+          label: "Time limit",
+          options_secs: [300, 900, 3600, 14400],
+          requested_secs: 900,
+          allow_custom: true,
+        },
+        {
+          id: "grant_scope",
+          type: "grant_scope_select",
+          label: "Scope",
+          options: ["one_shot", "same_thread", "thread_tree", "permanent"],
+          default_scope: "one_shot",
+        },
+      ],
+    },
+  };
+  assert.equal(isQuestionDetail(fullSshQ, "q-ssh-full"), true);
+  assert.equal(resolveEffectiveApprovalControls(fullSshQ).length, 2);
+  assert.deepEqual(
+    buildApprovalAnswerBody(fullSshQ, {
+      decision: "approved",
+      grantedOverrides: { duration_seconds: 3600, grant_scope: "permanent" },
+    }).approval_decision.granted,
+    { duration_seconds: 3600, grant_scope: "permanent" },
+  );
+  assert.deepEqual(
+    buildApprovalAnswerBody(fullSshQ, {
+      decision: "declined",
+      grantedOverrides: { duration_seconds: 3600, grant_scope: "permanent" },
+    }).approval_decision.granted,
+    {},
+  );
+
+  // en-GB and th i18n parity for permanent & thread_and_children aliases.
+  assert.equal(getGrantScopeOptionLabel("permanent", "en-GB"), "Permanent");
+  assert.equal(getGrantScopeOptionLabel("permanent", "th"), "ถาวร");
+  assert.equal(getGrantScopeOptionLabel("thread_and_children", "en-GB"), "This thread & children");
+  assert.equal(getGrantScopeOptionLabel("thread_and_children", "th"), "เธรดนี้และเธรดลูก");
+  assert.equal(getGrantScopeOptionLabel("this_thread_and_children", "en-GB"), "This thread & children");
+  assert.equal(getGrantScopeOptionLabel("thread_lineage", "en-GB"), "This thread & children");
+  assert.match(getGrantScopeHelper("permanent", "en-GB").title, /Permanent/);
+  assert.match(getGrantScopeHelper("permanent", "th").title, /ถาวร/);
+
+  // Unknown scope values are still rejected.
+  assert.equal(
+    resolveGrantScopeControlSpec({
+      type: "grant_scope_select",
+      id: "grant_scope",
+      options: ["one_shot", "global_admin"],
+    }),
+    null,
+  );
 });

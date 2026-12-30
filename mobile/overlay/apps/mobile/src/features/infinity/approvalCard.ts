@@ -23,9 +23,22 @@ export type ParsedApprovalCard = {
 const ACTION_LABELS = new Map<string, string>([
   ["pod_raise", "Pod raise"],
   ["host_raise", "Host raise"],
+  ["resource_raise", "Resource raise"],
+  ["ssh", "SSH"],
+  ["host_ssh", "Host SSH"],
+  ["host_ssh_approval", "Host SSH approval"],
+  ["ssh_approval", "SSH approval"],
   ["ssh_lease", "SSH lease"],
+  ["ssh_extend", "SSH extend"],
+  ["ssh_request", "SSH request"],
+  ["pod_exec", "Pod exec"],
+  ["lan_egress", "LAN egress"],
+  ["db_read", "DB read"],
+  ["command_approval", "Command approval"],
+  ["access_approval", "Access approval"],
   ["access_grant", "Access grant"],
   ["secret_request", "Secret request"],
+  ["keywarden_approval", "Keywarden approval"],
   ["gws_token", "Google Workspace"],
 ]);
 
@@ -33,6 +46,10 @@ const GRANT_SCOPE_LABELS = new Map<string, string>([
   ["one_shot", "One-shot"],
   ["same_thread", "Same thread"],
   ["thread_tree", "Thread tree"],
+  ["thread_and_children", "This thread & children"],
+  ["this_thread_and_children", "This thread & children"],
+  ["thread_lineage", "This thread & children"],
+  ["permanent", "Permanent"],
 ]);
 
 const APPROVAL_EXPLICIT_TARGET_PROJECT_KEYS = [

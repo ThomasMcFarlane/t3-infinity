@@ -11,6 +11,8 @@ export type PillCopy = {
   durationMaxError: (formatted: string) => string;
   durationAllowedError: string;
   grantScopeLabel: string;
+  timeLimitLabel: string;
+  scopeLabel: string;
   readyForTestLabel: string;
   approve: string;
   requestChanges: string;
@@ -84,6 +86,8 @@ const COPY: Record<PillLocale, PillCopy> = {
     durationMaxError: (formatted) => `Maximum duration is ${formatted}.`,
     durationAllowedError: "Select one of the allowed duration options.",
     grantScopeLabel: "Grant scope",
+    timeLimitLabel: "Time limit",
+    scopeLabel: "Scope",
     readyForTestLabel: "Ready for test",
     approve: "Approve",
     requestChanges: "Request changes",
@@ -156,6 +160,8 @@ const COPY: Record<PillLocale, PillCopy> = {
     durationMaxError: (formatted) => `ระยะเวลาสูงสุดคือ ${formatted}`,
     durationAllowedError: "กรุณาเลือกตัวเลือกระยะเวลาที่อนุญาต",
     grantScopeLabel: "ขอบเขตสิทธิ์",
+    timeLimitLabel: "จำกัดเวลา",
+    scopeLabel: "ขอบเขตสิทธิ์",
     readyForTestLabel: "พร้อมทดสอบ",
     approve: "อนุมัติ",
     requestChanges: "ขอแก้ไข",
