@@ -320,7 +320,7 @@
   min-width: 0;
   flex: 1 1 auto;
   min-height: 0;
-  padding: 10px;
+  padding: 10px 10px 0;
   border-bottom: 1px solid var(--hairline);
   display: flex;
   flex-direction: column;
@@ -3627,7 +3627,7 @@
     --t3-np-pad-bottom: 6px;
   }
   .t3-native-bottom-pill .ast-panel {
-    padding: 8px;
+    padding: 8px 8px 0;
   }
   .t3-native-bottom-pill .ast-panel.is-qview {
     padding: 0;

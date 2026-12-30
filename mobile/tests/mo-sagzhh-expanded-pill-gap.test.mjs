@@ -18,10 +18,14 @@ test("mo-sagzhh: PillOverlay enforces inline zero gap and flat bottom seam betwe
     /<View className="min-h-0 min-w-0 shrink" style=\{\{ marginBottom: 0, zIndex: 0 \}\}>/,
   );
 
-  // Panel Animated.View must enforce inline flat borderless bottom edge so Android
-  // Fabric/ViewBackgroundDrawable never draws a double border or rounded-corner notch.
+  // Panel Animated.View must enforce zero bottom padding and inline flat borderless bottom
+  // edge so Android Fabric/ViewBackgroundDrawable never draws a dead gap, double border,
+  // or rounded-corner notch above the bottom pill bar.
+  assert.match(overlay, /px-3 pt-3 pb-0/);
+  assert.doesNotMatch(overlay, /\bpy-(?!0\b)\d+\b/);
+  assert.doesNotMatch(overlay, /\bpb-(?!0\b)\d+\b/);
   assert.match(overlay, /transformOrigin:\s*"bottom center"/);
-  assert.match(overlay, /marginBottom:\s*0,\s*borderBottomWidth:\s*0,\s*borderBottomLeftRadius:\s*0,\s*borderBottomRightRadius:\s*0/);
+  assert.match(overlay, /paddingBottom:\s*0,\s*marginBottom:\s*0,\s*borderBottomWidth:\s*0,\s*borderBottomLeftRadius:\s*0,\s*borderBottomRightRadius:\s*0/);
 });
 
 test("mo-sagzhh: PillBar closes Android subpixel rounding gap with hairline negative margin when joined", () => {
@@ -43,6 +47,9 @@ test("mo-sagzhh: all expanded pill tabs and detail views share the joined PillOv
   assert.equal((pill.match(/<PillBar\b/g) ?? []).length, 1);
   assert.match(pill, /joined=\{Boolean\(current && closingStage !== "closing-x"\)\}/);
 
+  // ScrollView sits flush against the bottom pill bar for lists while keeping breathing room for detail views.
+  assert.match(pill, /contentContainerStyle=\{\{\s*gap:\s*2,\s*paddingTop:\s*4,\s*paddingBottom:\s*selected \? 12 : 0\s*\}\}/);
+
   // WatchedTasksPanel renders inside ThreadAgentsSheet rather than inside the bottom pill.
   assert.match(patch, /a\/apps\/mobile\/src\/features\/threads\/ThreadAgentsSheet\.tsx/);
   assert.match(patch, /<WatchedTasksPanel\b/);
@@ -63,6 +70,13 @@ test("mo-sagzhh: Desktop .ast-shell keeps zero gap between .ast-panel and .ast-t
 
   const panelRule = css.match(/\.t3-native-bottom-pill \.ast-panel\s*\{([^}]*)\}/s);
   assert.ok(panelRule, "expected .ast-panel rule");
+  assert.match(panelRule[1], /padding:\s*10px 10px 0;/);
   assert.match(panelRule[1], /border-bottom:\s*1px solid var\(--hairline\);/);
   assert.doesNotMatch(panelRule[1], /\bmargin-bottom\s*:/);
+
+  const mobileMediaRule = css.match(/@media \(max-width: 400px\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(mobileMediaRule, "expected @media (max-width: 400px) block");
+  const mobilePanelRule = mobileMediaRule[1].match(/\.t3-native-bottom-pill \.ast-panel\s*\{([^}]*)\}/s);
+  assert.ok(mobilePanelRule, "expected mobile .ast-panel rule");
+  assert.match(mobilePanelRule[1], /padding:\s*8px 8px 0;/);
 });

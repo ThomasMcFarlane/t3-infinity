@@ -853,7 +853,7 @@ export function InfinityPill(props: Props) {
               <ScrollView
                 key={selected?.id ?? current.tab}
                 keyboardShouldPersistTaps="handled"
-                contentContainerStyle={{ gap: 2, paddingTop: 4, paddingBottom: 2 }}
+                contentContainerStyle={{ gap: 2, paddingTop: 4, paddingBottom: selected ? 12 : 0 }}
                 style={{ flexGrow: 0, flexShrink: 1, minWidth: 0 }}
               >
                 {selected ? (
