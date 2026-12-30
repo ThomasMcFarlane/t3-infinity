@@ -688,10 +688,16 @@ test("mo-yer7x7 R1: WakeLock handoff, 0ms watchdog delay, goAsync, RETRY WorkMan
   assert.match(worker, /fun enqueueExpeditedPoll\(/);
   assert.match(scheduleBody, /if \(immediate\)[\s\S]*T3BgRestartWorker\.enqueueExpeditedPoll\(this\)/);
 
-  // 5. disconnectPoll() restored on ACTION_REFRESH_CONFIG and stale in-flight polls (>20s).
-  assert.match(service, /activePollStartedAtElapsedMs/);
+  // 5. disconnectPoll() restored on ACTION_REFRESH_CONFIG and per-poll stale tracking (>20s).
+  assert.match(service, /activePollConnections = ConcurrentHashMap<HttpURLConnection, Long>\(\)/);
   assert.match(service, /STALE_POLL_THRESHOLD_MS = 20_000L/);
-  assert.match(wakeBody, /SystemClock\.elapsedRealtime\(\) - pollStarted > STALE_POLL_THRESHOLD_MS[\s\S]*disconnectPoll\(\)/);
+  assert.match(wakeBody, /disconnectStalePolls\(\)/);
+  const staleBody = service.slice(
+    service.indexOf("private fun disconnectStalePolls("),
+    service.indexOf("private fun disconnectPoll()"),
+  );
+  assert.match(staleBody, /nowElapsedMs - entry\.value > STALE_POLL_THRESHOLD_MS/);
+  assert.match(staleBody, /conn\.disconnect\(\)/);
   const onStartBody = service.slice(
     service.indexOf("override fun onStartCommand("),
     service.indexOf("override fun onTimeout("),
@@ -711,4 +717,56 @@ test("mo-yer7x7 R1: WakeLock handoff, 0ms watchdog delay, goAsync, RETRY WorkMan
   assert.match(service, /backoffLock\.notifyAll\(\)/);
   assert.match(wakeBody, /signalBackoffWake\(\)/);
   assert.doesNotMatch(service, /Thread\.sleep\(/);
+});
+
+test("mo-yer7x7 R2: immediate watchdog tick preempts pending debounced poll without WakeLock leak and per-poll connection map disconnects stale/all polls cleanly", () => {
+  const service = readFileSync(join(SRC_DIR, "T3BgSyncService.kt"), "utf8");
+  const client = readFileSync(join(SRC_DIR, "T3BgMomentoClient.kt"), "utf8");
+
+  // R1-1: scheduleDebouncedPoll synchronizes pendingDebounceTask, ssePollPending, and pendingWakeLock
+  // under debounceLock, and immediate == true preempts a pending debounced task instead of bailing out.
+  assert.match(service, /private val debounceLock = Any\(\)/);
+  assert.match(service, /private var debounceGeneration: Long = 0L/);
+  const scheduleBody = service.slice(
+    service.indexOf("private fun scheduleDebouncedPoll("),
+    service.indexOf("private fun scheduleSsePollRetry("),
+  );
+  assert.match(scheduleBody, /if \(ssePollPending && !immediate\)/);
+  assert.match(scheduleBody, /if \(ssePollPending && immediate\)[\s\S]*cancelledTask = pendingDebounceTask[\s\S]*pendingDebounceTask = null[\s\S]*prevWakeLock = pendingWakeLock[\s\S]*pendingWakeLock = null/);
+  assert.match(scheduleBody, /val taskGeneration = \+\+debounceGeneration/);
+  assert.match(scheduleBody, /if \(taskGeneration != debounceGeneration\)[\s\S]*return@schedule/);
+  assert.match(scheduleBody, /val effectiveDelayMs = if \(immediate\) 0L else delayMs\.coerceAtLeast\(0L\)/);
+  assert.match(scheduleBody, /cancelledTask\?\.cancel\(false\)/);
+  assert.match(scheduleBody, /if \(prevWakeLock != null && prevWakeLock !== wakeLock\)[\s\S]*releaseWakeLock\(prevWakeLock\)/);
+  assert.match(scheduleBody, /if \(immediate\)[\s\S]*T3BgRestartWorker\.enqueueExpeditedPoll\(this\)/);
+
+  // R1-2: Per-poll connection tracking replaces shared activePollConnection/activePollStartedAtElapsedMs.
+  assert.doesNotMatch(service, /activePollStartedAtElapsedMs/);
+  assert.doesNotMatch(service, /activePollConnection\.getAndSet/);
+  assert.match(service, /private val activePollConnections = ConcurrentHashMap<HttpURLConnection, Long>\(\)/);
+  assert.match(service, /private fun registerPollConnection\(connection: HttpURLConnection\)/);
+  assert.match(service, /private fun unregisterPollConnection\(connection: HttpURLConnection\)/);
+  assert.match(client, /onConnectionOpened: \(\(HttpURLConnection\) -> Unit\)\? = null/);
+  assert.match(client, /onConnectionClosed: \(\(HttpURLConnection\) -> Unit\)\? = null/);
+  assert.match(client, /onConnectionOpened\?\.invoke\(connection\)/);
+  assert.match(client, /onConnectionClosed\?\.invoke\(connection\)/);
+
+  const wakeBody = service.slice(
+    service.indexOf("private fun wakeAndReconnect("),
+    service.indexOf("private fun promoteToForeground("),
+  );
+  assert.match(wakeBody, /disconnectStalePolls\(\)/);
+  const onDestroyBody = service.slice(
+    service.indexOf("override fun onDestroy()"),
+    service.indexOf("private fun registerDozeAndNetworkHooks()"),
+  );
+  assert.match(onDestroyBody, /disconnectPoll\(\)/);
+  const disconnectPollBody = service.slice(
+    service.indexOf("private fun disconnectPoll()"),
+    service.indexOf("private fun releasePendingWakeLock()"),
+  );
+  assert.match(disconnectPollBody, /activePollConnections\.entries\.iterator\(\)/);
+  assert.match(disconnectPollBody, /activePollConnections\.remove\(entry\.key, entry\.value\)/);
+  assert.match(disconnectPollBody, /toDisconnect\.add\(entry\.key\)/);
+  assert.match(disconnectPollBody, /conn\.disconnect\(\)/);
 });

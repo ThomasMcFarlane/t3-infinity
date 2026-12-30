@@ -20,6 +20,7 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
@@ -48,18 +49,18 @@ class T3BgSyncService : Service() {
   private val stopped = AtomicBoolean(false)
   private val workerStarted = AtomicBoolean(false)
   private val activeStreamConnection = AtomicReference<HttpURLConnection?>(null)
-  private val activePollConnection = AtomicReference<HttpURLConnection?>(null)
+  private val activePollConnections = ConcurrentHashMap<HttpURLConnection, Long>()
   private val executor = Executors.newSingleThreadExecutor()
   private val debounceExecutor = Executors.newSingleThreadScheduledExecutor()
-  private val pendingDebounceTask = AtomicReference<ScheduledFuture<*>?>(null)
+  private val debounceLock = Any()
+  private var pendingDebounceTask: ScheduledFuture<*>? = null
   private val retryPollTask = AtomicReference<ScheduledFuture<*>?>(null)
-  private val pendingWakeLock = AtomicReference<PowerManager.WakeLock?>(null)
+  private var pendingWakeLock: PowerManager.WakeLock? = null
+  private var debounceGeneration: Long = 0L
   private val backoffLock = Object()
   @Volatile
   private var backoffWakeRequested = false
-  @Volatile
-  private var activePollStartedAtElapsedMs: Long = 0L
-  private val ssePollPending = AtomicBoolean(false)
+  private var ssePollPending: Boolean = false
   private val sseRetryPending = AtomicBoolean(false)
   private val forceReconnectPending = AtomicBoolean(false)
   private val receiversRegistered = AtomicBoolean(false)
@@ -306,11 +307,8 @@ class T3BgSyncService : Service() {
     // Tear down stale/half-open SSE socket so runSyncLoop immediately wakes,
     // executes a catch-up poll, and opens a fresh stream.
     disconnectStream()
-    // Break a frozen in-flight poll socket so debounceExecutor is not blocked.
-    val pollStarted = activePollStartedAtElapsedMs
-    if (pollStarted > 0L && SystemClock.elapsedRealtime() - pollStarted > STALE_POLL_THRESHOLD_MS) {
-      disconnectPoll()
-    }
+    // Break any frozen in-flight poll socket whose elapsed age exceeds STALE_POLL_THRESHOLD_MS.
+    disconnectStalePolls()
     if (forcePoll) {
       val config = T3BgConfigStore.readConfig(this)
       val baseUrl = config.baseUrl
@@ -396,8 +394,44 @@ class T3BgSyncService : Service() {
     }
   }
 
+  private fun registerPollConnection(connection: HttpURLConnection) {
+    activePollConnections[connection] = SystemClock.elapsedRealtime()
+  }
+
+  private fun unregisterPollConnection(connection: HttpURLConnection) {
+    activePollConnections.remove(connection)
+  }
+
+  private fun disconnectStalePolls(nowElapsedMs: Long = SystemClock.elapsedRealtime()) {
+    val stale = ArrayList<HttpURLConnection>()
+    val iterator = activePollConnections.entries.iterator()
+    while (iterator.hasNext()) {
+      val entry = iterator.next()
+      if (nowElapsedMs - entry.value > STALE_POLL_THRESHOLD_MS) {
+        if (activePollConnections.remove(entry.key, entry.value)) {
+          stale.add(entry.key)
+        }
+      }
+    }
+    for (conn in stale) {
+      try {
+        conn.disconnect()
+      } catch (_: Exception) {
+        // Ignore disconnect errors.
+      }
+    }
+  }
+
   private fun disconnectPoll() {
-    activePollConnection.getAndSet(null)?.let { conn ->
+    val toDisconnect = ArrayList<HttpURLConnection>()
+    val iterator = activePollConnections.entries.iterator()
+    while (iterator.hasNext()) {
+      val entry = iterator.next()
+      if (activePollConnections.remove(entry.key, entry.value)) {
+        toDisconnect.add(entry.key)
+      }
+    }
+    for (conn in toDisconnect) {
       try {
         conn.disconnect()
       } catch (_: Exception) {
@@ -407,7 +441,12 @@ class T3BgSyncService : Service() {
   }
 
   private fun releasePendingWakeLock() {
-    T3BgWatchdogReceiver.releaseWakeLock(pendingWakeLock.getAndSet(null))
+    val lockToRelease = synchronized(debounceLock) {
+      val lock = pendingWakeLock
+      pendingWakeLock = null
+      lock
+    }
+    T3BgWatchdogReceiver.releaseWakeLock(lockToRelease)
   }
 
   private fun signalBackoffWake() {
@@ -430,9 +469,18 @@ class T3BgSyncService : Service() {
   }
 
   private fun cancelPendingDebounce() {
-    ssePollPending.set(false)
-    pendingDebounceTask.getAndSet(null)?.cancel(false)
-    releasePendingWakeLock()
+    val toCancel: ScheduledFuture<*>?
+    val lockToRelease: PowerManager.WakeLock?
+    synchronized(debounceLock) {
+      ssePollPending = false
+      debounceGeneration++
+      toCancel = pendingDebounceTask
+      pendingDebounceTask = null
+      lockToRelease = pendingWakeLock
+      pendingWakeLock = null
+    }
+    toCancel?.cancel(false)
+    T3BgWatchdogReceiver.releaseWakeLock(lockToRelease)
     cancelPendingRetryPoll()
   }
 
@@ -466,7 +514,6 @@ class T3BgSyncService : Service() {
   ): T3BgMomentoClient.PollResult {
     val latch = CountDownLatch(1)
     inFlightPollLatch = latch
-    activePollStartedAtElapsedMs = SystemClock.elapsedRealtime()
     val wakeLock = T3BgWatchdogReceiver.acquireBoundedWakeLock(this)
     return try {
       T3BgMomentoClient.pollQuestions(
@@ -474,11 +521,11 @@ class T3BgSyncService : Service() {
         baseUrl = baseUrl,
         config = config,
         stopped = stopped,
-        connectionRef = activePollConnection,
+        onConnectionOpened = { conn -> registerPollConnection(conn) },
+        onConnectionClosed = { conn -> unregisterPollConnection(conn) },
         onAuthFailure = { msg -> onAuthFailure(msg) },
       )
     } finally {
-      activePollStartedAtElapsedMs = 0L
       T3BgWatchdogReceiver.releaseWakeLock(wakeLock)
       latch.countDown()
       if (inFlightPollLatch === latch) {
@@ -589,63 +636,102 @@ class T3BgSyncService : Service() {
       T3BgWatchdogReceiver.releaseWakeLock(wakeLock)
       return false
     }
-    if (!ssePollPending.compareAndSet(false, true)) {
-      T3BgWatchdogReceiver.releaseWakeLock(wakeLock)
-      return false
-    }
-    if (wakeLock != null) {
-      val prev = pendingWakeLock.getAndSet(wakeLock)
-      if (prev != null && prev !== wakeLock) {
-        T3BgWatchdogReceiver.releaseWakeLock(prev)
+    var cancelledTask: ScheduledFuture<*>? = null
+    var prevWakeLock: PowerManager.WakeLock? = null
+    val scheduled: Boolean
+    synchronized(debounceLock) {
+      if (stopped.get()) {
+        T3BgWatchdogReceiver.releaseWakeLock(wakeLock)
+        return false
       }
-    }
-    val future = try {
-      debounceExecutor.schedule(
-        {
-          ssePollPending.set(false)
-          val taskWakeLock = pendingWakeLock.getAndSet(null)
-          try {
-            if (stopped.get()) return@schedule
-            val latestConfig = T3BgConfigStore.readConfig(this)
-            if (!shouldKeepRunning(latestConfig)) {
-              stopSelfCleanly()
-              return@schedule
+      if (ssePollPending && !immediate) {
+        T3BgWatchdogReceiver.releaseWakeLock(wakeLock)
+        return false
+      }
+      // If an immediate watchdog tick arrives while a debounced poll is pending,
+      // preempt the pending task and hand ownership of the new WakeLock to the
+      // immediate poll without releasing the newly passed WakeLock.
+      if (ssePollPending && immediate) {
+        cancelledTask = pendingDebounceTask
+        pendingDebounceTask = null
+        prevWakeLock = pendingWakeLock
+        pendingWakeLock = null
+      }
+      ssePollPending = true
+      val taskGeneration = ++debounceGeneration
+      if (wakeLock != null) {
+        val existing = pendingWakeLock
+        pendingWakeLock = wakeLock
+        if (existing != null && existing !== wakeLock) {
+          prevWakeLock = existing
+        }
+      }
+      val effectiveDelayMs = if (immediate) 0L else delayMs.coerceAtLeast(0L)
+      val future = try {
+        debounceExecutor.schedule(
+          {
+            val taskWakeLock = synchronized(debounceLock) {
+              if (taskGeneration != debounceGeneration) {
+                return@schedule
+              }
+              ssePollPending = false
+              pendingDebounceTask = null
+              val lock = pendingWakeLock
+              pendingWakeLock = null
+              lock
             }
-            when (executePollWithLatch(baseUrl, latestConfig)) {
-              T3BgMomentoClient.PollResult.OK -> {
-                lastPollAtMs = System.currentTimeMillis()
-                cancelPendingRetryPoll()
-              }
-              T3BgMomentoClient.PollResult.AUTH_PAUSED,
-              T3BgMomentoClient.PollResult.STOPPED -> {
+            try {
+              if (stopped.get()) return@schedule
+              val latestConfig = T3BgConfigStore.readConfig(this)
+              if (!shouldKeepRunning(latestConfig)) {
                 stopSelfCleanly()
+                return@schedule
               }
-              T3BgMomentoClient.PollResult.RETRY -> {
-                if (immediate) {
-                  T3BgRestartWorker.enqueueExpeditedPoll(this)
-                } else {
-                  scheduleSsePollRetry(baseUrl, 0)
+              when (executePollWithLatch(baseUrl, latestConfig)) {
+                T3BgMomentoClient.PollResult.OK -> {
+                  lastPollAtMs = System.currentTimeMillis()
+                  cancelPendingRetryPoll()
+                }
+                T3BgMomentoClient.PollResult.AUTH_PAUSED,
+                T3BgMomentoClient.PollResult.STOPPED -> {
+                  stopSelfCleanly()
+                }
+                T3BgMomentoClient.PollResult.RETRY -> {
+                  if (immediate) {
+                    T3BgRestartWorker.enqueueExpeditedPoll(this)
+                  } else {
+                    scheduleSsePollRetry(baseUrl, 0)
+                  }
                 }
               }
+            } finally {
+              T3BgWatchdogReceiver.releaseWakeLock(taskWakeLock)
             }
-          } finally {
-            T3BgWatchdogReceiver.releaseWakeLock(taskWakeLock)
-          }
-        },
-        delayMs.coerceAtLeast(0L),
-        TimeUnit.MILLISECONDS,
-      )
-    } catch (_: Exception) {
-      ssePollPending.set(false)
-      releasePendingWakeLock()
-      T3BgWatchdogReceiver.releaseWakeLock(wakeLock)
-      null
+          },
+          effectiveDelayMs,
+          TimeUnit.MILLISECONDS,
+        )
+      } catch (_: Exception) {
+        if (taskGeneration == debounceGeneration) {
+          ssePollPending = false
+          pendingDebounceTask = null
+        }
+        releasePendingWakeLock()
+        T3BgWatchdogReceiver.releaseWakeLock(wakeLock)
+        null
+      }
+      if (future != null) {
+        pendingDebounceTask = future
+        scheduled = true
+      } else {
+        scheduled = false
+      }
     }
-    if (future != null) {
-      pendingDebounceTask.set(future)
-      return true
+    cancelledTask?.cancel(false)
+    if (prevWakeLock != null && prevWakeLock !== wakeLock) {
+      T3BgWatchdogReceiver.releaseWakeLock(prevWakeLock)
     }
-    return false
+    return scheduled
   }
 
   private fun scheduleSsePollRetry(baseUrl: String, attempt: Int) {
@@ -694,7 +780,8 @@ class T3BgSyncService : Service() {
       baseUrl = baseUrl,
       forceRefresh = false,
       stopped = stopped,
-      connectionRef = activePollConnection,
+      onConnectionOpened = { conn -> registerPollConnection(conn) },
+      onConnectionClosed = { conn -> unregisterPollConnection(conn) },
       onAuthFailure = { msg -> onAuthFailure(msg) },
     )
     if (stopped.get()) return StreamResult.STOPPED
@@ -734,7 +821,8 @@ class T3BgSyncService : Service() {
           baseUrl = baseUrl,
           forceRefresh = true,
           stopped = stopped,
-          connectionRef = activePollConnection,
+          onConnectionOpened = { conn -> registerPollConnection(conn) },
+          onConnectionClosed = { conn -> unregisterPollConnection(conn) },
           onAuthFailure = { msg -> onAuthFailure(msg) },
         )
         if (refreshed == null && T3BgConfigStore.isAuthPausedActive(this)) {
