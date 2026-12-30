@@ -3,8 +3,14 @@ import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import {
   formatWatchedTaskBadge,
+  formatWatchedTaskEta,
+  formatWatchedTaskPriority,
+  getWatchedIssueLeaseSummary,
   getWatchedTaskBadgeTone,
+  getWatchedTaskPriorityTone,
+  getWatchedTaskProgressRing,
   getWatchedTasksCopy,
+  isWatchedIssueLeaseExpired,
   partitionWatchedIssues,
   resolveWatchedTasksLocale,
   safeWatchedTaskUrl,
@@ -109,13 +115,51 @@ describe("Android Watched Tasks helpers and parity (mo-aenf56)", () => {
     const panel = readOverlay("WatchedTasksPanel.tsx");
     assert.match(panel, /item\.issue_id \|\| item\.id/);
     assert.match(panel, /setCompletedExpanded\(false\)/);
-    assert.match(panel, /formatWatchedTaskBadge/);
+    assert.match(panel, /setSelectedItem\(null\)/);
+    assert.match(panel, /ProgressRing/);
+    assert.match(panel, /formatWatchedTaskStatus/);
+    assert.match(panel, /formatWatchedTaskPriority/);
+    assert.match(panel, /copy\.leaseExpired/);
+    assert.match(panel, /Modal/);
     assert.match(panel, /safeWatchedTaskUrl/);
     assert.match(panel, /Linking\.openURL/);
     assert.match(panel, /minWidth:\s*0/);
     assert.match(panel, /flexShrink:\s*1/);
+    assert.match(panel, /numberOfLines=\{1\}/);
+    assert.match(panel, /ellipsizeMode="tail"/);
+    assert.doesNotMatch(panel, /borderLeftWidth:\s*[34]/);
     assert.match(panel, /accessibilityState=\{\{\s*expanded:\s*completedExpanded\s*\}\}/);
     assert.match(panel, /copy\.completedToggle/);
     assert.match(panel, /copy\.truncated/);
+  });
+
+  it("supports progress ring, ETA, lease expiry detection, and en-GB/th copy parity (mo-7gxpyg, mo-ln1rgf)", () => {
+    const nowMs = Date.parse("2026-12-31T00:00:00Z");
+
+    assert.equal(isWatchedIssueLeaseExpired({ status: "todo", lease_expired: true }, nowMs), true);
+    assert.equal(isWatchedIssueLeaseExpired({ status: "todo", last_lease_outcome: "expired" }, nowMs), true);
+    assert.equal(isWatchedIssueLeaseExpired({ status: "done", lease_expired: true }, nowMs), false);
+    assert.equal(isWatchedIssueLeaseExpired({ status: "in_progress", lease_expires_at: "2026-12-31T02:00:00Z" }, nowMs), false);
+
+    assert.deepEqual(getWatchedTaskProgressRing({ status: "todo", lease_expired: true, progress: 30 }, nowMs), {
+      percent: 30,
+      explicit: true,
+      tone: "expired",
+      leaseExpired: true,
+    });
+    assert.equal(formatWatchedTaskPriority("p1"), "P1");
+    assert.equal(getWatchedTaskPriorityTone("P0"), "p0");
+    assert.equal(formatWatchedTaskEta("2026-12-31T03:00:00Z", "en-GB", nowMs), "in 3h");
+    assert.equal(formatWatchedTaskEta("2026-12-31T03:00:00Z", "th", nowMs), "อีก 3 ชม.");
+
+    const summary = getWatchedIssueLeaseSummary(
+      { status: "todo", lease_expired: true, last_lease_ended_at: "2026-12-30T21:00:00Z" },
+      "en-GB",
+      nowMs,
+    );
+    assert.equal(summary.expired, true);
+    assert.equal(summary.stateLabel, "Lease expired");
+    assert.match(summary.detailText, /Expired .*ICT/);
+    assert.equal(getWatchedTasksCopy("th").leaseExpired, "สิทธิ์การจองหมดอายุ");
   });
 });

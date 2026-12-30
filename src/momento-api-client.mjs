@@ -4441,6 +4441,34 @@ export function sanitizeWatchedIssueUrl(rawUrl, allowedOrigin = null) {
   }
 }
 
+function normalizeWatchedIssueLease(rawLease) {
+  if (!rawLease || typeof rawLease !== "object" || Array.isArray(rawLease)) return null;
+  const outcome = typeof rawLease.outcome === "string" && rawLease.outcome.trim() ? rawLease.outcome.trim() : null;
+  const state = typeof rawLease.state === "string" && rawLease.state.trim() ? rawLease.state.trim() : null;
+  const expiresAt = typeof rawLease.expires_at === "string" && rawLease.expires_at.trim() ? rawLease.expires_at.trim() : null;
+  const holder = typeof rawLease.holder === "string" && rawLease.holder.trim() ? rawLease.holder.trim() : null;
+  const agent = typeof rawLease.agent === "string" && rawLease.agent.trim() ? rawLease.agent.trim() : null;
+  const threadLink = typeof rawLease.t3_thread_link === "string" && rawLease.t3_thread_link.trim()
+    ? rawLease.t3_thread_link.trim()
+    : null;
+  if (!outcome && !state && !expiresAt && !holder && !agent && !threadLink) return null;
+  return {
+    outcome,
+    state,
+    expires_at: expiresAt,
+    holder,
+    agent,
+    t3_thread_link: threadLink,
+  };
+}
+
+function normalizeWatchedIssueProgress(rawProgress) {
+  if (rawProgress === null || rawProgress === undefined || rawProgress === "") return null;
+  const num = Number(rawProgress);
+  if (!Number.isFinite(num)) return null;
+  return Math.max(0, Math.min(100, Math.round(num)));
+}
+
 function normalizeWatchedIssueItem(raw, allowedOrigin) {
   if (!raw || typeof raw !== "object") return null;
   const issueId = typeof raw.issue_id === "string" && raw.issue_id.trim()
@@ -4466,6 +4494,20 @@ function normalizeWatchedIssueItem(raw, allowedOrigin) {
     watched_at: typeof raw.watched_at === "string" ? raw.watched_at : null,
     note: typeof raw.note === "string" && raw.note.trim() ? raw.note.trim() : null,
     open_question_count: Number.isFinite(openCount) && openCount > 0 ? Math.floor(openCount) : 0,
+    progress: normalizeWatchedIssueProgress(raw.progress),
+    eta: typeof raw.eta === "string" && raw.eta.trim() ? raw.eta.trim() : null,
+    lease_expired: raw.lease_expired === true ? true : (raw.lease_expired === false ? false : null),
+    lease_expires_at: typeof raw.lease_expires_at === "string" && raw.lease_expires_at.trim()
+      ? raw.lease_expires_at.trim()
+      : null,
+    lease_state: typeof raw.lease_state === "string" && raw.lease_state.trim() ? raw.lease_state.trim() : null,
+    last_lease_outcome: typeof raw.last_lease_outcome === "string" && raw.last_lease_outcome.trim()
+      ? raw.last_lease_outcome.trim()
+      : null,
+    last_lease_ended_at: typeof raw.last_lease_ended_at === "string" && raw.last_lease_ended_at.trim()
+      ? raw.last_lease_ended_at.trim()
+      : null,
+    lease: normalizeWatchedIssueLease(raw.lease),
     url: sanitizeWatchedIssueUrl(raw.url, allowedOrigin),
   };
 }

@@ -1,6 +1,9 @@
-/* Live Watched Tasks card directly below Thread Info (mo-aenf56).
- * Matches native Thread Info dark rounded glass card typography and spacing.
- * Enforces strict overflow protection app-wide (min-width: 0, clip-x, wrap).
+/* Live Watched Tasks card directly below Thread Info (mo-aenf56, mo-7gxpyg, mo-ln1rgf).
+ * Compact PRs-section / lineage row density with circular SVG progress ring,
+ * separate Status & Priority pills, explicit Lease expired warning state,
+ * and hover/click detail popover.
+ * Enforces strict overflow protection (min-width: 0, clip-x, ellipsis, wrap).
+ * Zero one-sided thick left accent borders.
  */
 
 .t3-wt-card {
@@ -62,52 +65,184 @@
 .t3-wt-list {
   display: flex;
   flex-direction: column;
-  gap: 0.25rem;
-  min-width: 0;
-  max-width: 100%;
-  overflow-x: clip;
-}
-
-.t3-wt-row {
-  display: flex;
-  flex-direction: column;
   gap: 0.1875rem;
   min-width: 0;
   max-width: 100%;
+}
+
+.t3-wt-row-wrap {
+  position: relative;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.t3-wt-row {
+  appearance: none;
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 0.5rem;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
   overflow-x: clip;
-  padding: 0.375rem 0.5rem;
+  padding: 0.3125rem 0.4375rem;
+  border: 1px solid transparent;
   border-radius: 0.5rem;
-  background: color-mix(in srgb, var(--foreground, currentColor) 3%, transparent);
+  background: color-mix(in srgb, var(--foreground, currentColor) 2.5%, transparent);
   color: inherit;
+  font: inherit;
+  text-align: left;
   text-decoration: none;
-  transition: background-color 120ms ease;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
 }
 
-.t3-wt-row--link:hover {
-  background: color-mix(in srgb, var(--foreground, currentColor) 7%, transparent);
+.t3-wt-row:hover,
+.t3-wt-row--active {
+  background: color-mix(in srgb, var(--foreground, currentColor) 6.5%, transparent);
 }
 
-.dark .t3-wt-row--link:hover {
+.dark .t3-wt-row:hover,
+.dark .t3-wt-row--active {
   background: color-mix(in srgb, var(--foreground, currentColor) 10%, transparent);
 }
 
-.t3-wt-row--link:focus-visible {
+.t3-wt-row--expired {
+  border-color: color-mix(in srgb, #d97706 36%, transparent);
+  background: color-mix(in srgb, #d97706 7%, transparent);
+}
+
+.dark .t3-wt-row--expired {
+  border-color: color-mix(in srgb, #f59e0b 38%, transparent);
+  background: color-mix(in srgb, #f59e0b 9%, transparent);
+}
+
+.t3-wt-row:focus-visible {
   outline: 2px solid var(--ring, #3b82f6);
   outline-offset: -1px;
 }
 
-.t3-wt-row-top {
-  display: flex;
+.t3-wt-ring-wrap {
+  display: inline-flex;
   align-items: center;
+  justify-content: center;
+  width: 1.25rem;
+  height: 1.25rem;
+  flex-shrink: 0;
+  margin-top: 0.0625rem;
+}
+
+.t3-wt-ring-svg {
+  display: block;
+  width: 1.25rem;
+  height: 1.25rem;
+}
+
+.t3-wt-ring-track {
+  stroke: color-mix(in srgb, var(--foreground, currentColor) 16%, transparent);
+}
+
+.t3-wt-ring-arc {
+  stroke: currentColor;
+}
+
+.t3-wt-ring--active {
+  color: #0284c7;
+}
+.dark .t3-wt-ring--active {
+  color: #38bdf8;
+}
+
+.t3-wt-ring--ready {
+  color: #6d28d9;
+}
+.dark .t3-wt-ring--ready {
+  color: #a78bfa;
+}
+
+.t3-wt-ring--blocked {
+  color: #b91c1c;
+}
+.dark .t3-wt-ring--blocked {
+  color: #f87171;
+}
+
+.t3-wt-ring--waiting {
+  color: #a16207;
+}
+.dark .t3-wt-ring--waiting {
+  color: #fbbf24;
+}
+
+.t3-wt-ring--expired {
+  color: #c2410c;
+}
+.dark .t3-wt-ring--expired {
+  color: #fb923c;
+}
+
+.t3-wt-ring--done {
+  color: #047857;
+}
+.dark .t3-wt-ring--done {
+  color: #34d399;
+}
+
+.t3-wt-ring--neutral {
+  color: var(--muted-foreground, color-mix(in srgb, currentColor 65%, transparent));
+}
+
+.t3-wt-row-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1875rem;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.t3-wt-row-title-line {
+  display: flex;
+  align-items: baseline;
   justify-content: space-between;
   gap: 0.375rem;
   min-width: 0;
   max-width: 100%;
 }
 
+.t3-wt-row-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1.3;
+}
+
+.t3-wt-row-time {
+  flex-shrink: 0;
+  font-size: 0.625rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted-foreground, color-mix(in srgb, currentColor 60%, transparent));
+  white-space: nowrap;
+}
+
+.t3-wt-row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
 .t3-wt-row-ref {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 0.6875rem;
+  font-size: 0.625rem;
   font-weight: 500;
   min-width: 0;
   flex-shrink: 1;
@@ -117,24 +252,22 @@
   color: var(--muted-foreground, color-mix(in srgb, currentColor 70%, transparent));
 }
 
-.t3-wt-row-badges {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.25rem;
-  flex-shrink: 0;
-  min-width: 0;
-  max-width: 100%;
+.t3-wt-row-eta {
+  font-size: 0.625rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted-foreground, color-mix(in srgb, currentColor 72%, transparent));
+  white-space: nowrap;
 }
 
 .t3-wt-badge {
   display: inline-flex;
   align-items: center;
-  padding: 0.0625rem 0.375rem;
+  padding: 0.03125rem 0.3125rem;
   border-radius: 9999px;
   border: 1px solid transparent;
-  font-size: 0.625rem;
+  font-size: 0.59375rem;
   font-weight: 600;
-  line-height: 1.4;
+  line-height: 1.35;
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -175,6 +308,18 @@
   border-color: color-mix(in srgb, #ef4444 32%, transparent);
 }
 
+.t3-wt-badge--expired {
+  color: #c2410c;
+  background: color-mix(in srgb, #ea580c 12%, transparent);
+  border-color: color-mix(in srgb, #ea580c 36%, transparent);
+}
+
+.dark .t3-wt-badge--expired {
+  color: #fdba74;
+  background: color-mix(in srgb, #f97316 18%, transparent);
+  border-color: color-mix(in srgb, #fb923c 42%, transparent);
+}
+
 .t3-wt-badge--waiting {
   color: #a16207;
   background: color-mix(in srgb, #a16207 10%, transparent);
@@ -205,14 +350,164 @@
   border-color: color-mix(in srgb, currentColor 18%, transparent);
 }
 
-.t3-wt-row-title {
+.t3-wt-badge--priority {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.t3-wt-badge--priority-p0 {
+  color: #b91c1c;
+  background: color-mix(in srgb, #b91c1c 10%, transparent);
+  border-color: color-mix(in srgb, #b91c1c 30%, transparent);
+}
+.dark .t3-wt-badge--priority-p0 {
+  color: #fca5a5;
+  background: color-mix(in srgb, #ef4444 16%, transparent);
+  border-color: color-mix(in srgb, #f87171 36%, transparent);
+}
+
+.t3-wt-badge--priority-p1 {
+  color: #c2410c;
+  background: color-mix(in srgb, #ea580c 10%, transparent);
+  border-color: color-mix(in srgb, #ea580c 28%, transparent);
+}
+.dark .t3-wt-badge--priority-p1 {
+  color: #fdba74;
+  background: color-mix(in srgb, #f97316 14%, transparent);
+  border-color: color-mix(in srgb, #fb923c 34%, transparent);
+}
+
+.t3-wt-badge--priority-p2 {
+  color: #0369a1;
+  background: color-mix(in srgb, #0284c7 10%, transparent);
+  border-color: color-mix(in srgb, #0284c7 26%, transparent);
+}
+.dark .t3-wt-badge--priority-p2 {
+  color: #7dd3fc;
+  background: color-mix(in srgb, #38bdf8 12%, transparent);
+  border-color: color-mix(in srgb, #38bdf8 30%, transparent);
+}
+
+.t3-wt-badge--priority-p3,
+.t3-wt-badge--priority-neutral {
+  color: var(--muted-foreground, currentColor);
+  background: color-mix(in srgb, currentColor 7%, transparent);
+  border-color: color-mix(in srgb, currentColor 18%, transparent);
+}
+
+.t3-wt-popover {
+  position: absolute;
+  top: calc(100% + 0.25rem);
+  left: 0;
+  right: 0;
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4375rem;
   min-width: 0;
-  max-width: 100%;
-  font-size: 0.75rem;
-  font-weight: 500;
-  line-height: 1.4;
+  max-width: min(320px, calc(100vw - 24px));
+  padding: 0.625rem 0.75rem;
+  border-radius: 0.625rem;
+  border: 1px solid var(--border, color-mix(in srgb, var(--foreground, currentColor) 16%, transparent));
+  background: var(--popover, #18181b);
+  color: var(--popover-foreground, var(--foreground, #f4f4f5));
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
   overflow-wrap: anywhere;
   word-break: break-word;
+}
+
+.t3-wt-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.t3-wt-popover-ref {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  color: var(--muted-foreground, color-mix(in srgb, currentColor 72%, transparent));
+}
+
+.t3-wt-popover-close {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted-foreground, currentColor);
+  font-size: 1rem;
+  line-height: 1;
+  padding: 0 0.25rem;
+  cursor: pointer;
+  border-radius: 0.25rem;
+}
+
+.t3-wt-popover-close:hover {
+  background: color-mix(in srgb, var(--foreground, currentColor) 10%, transparent);
+}
+
+.t3-wt-popover-title {
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.t3-wt-popover-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.t3-wt-popover-grid {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 0.625rem;
+  row-gap: 0.25rem;
+  margin: 0;
+  font-size: 0.6875rem;
+}
+
+.t3-wt-popover-dt {
+  color: var(--muted-foreground, color-mix(in srgb, currentColor 65%, transparent));
+  white-space: nowrap;
+}
+
+.t3-wt-popover-dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.t3-wt-popover-dd--expired {
+  color: #c2410c;
+  font-weight: 600;
+}
+
+.dark .t3-wt-popover-dd--expired {
+  color: #fdba74;
+}
+
+.t3-wt-popover-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.3125rem 0.5rem;
+  border-radius: 0.4375rem;
+  border: 1px solid color-mix(in srgb, var(--foreground, currentColor) 16%, transparent);
+  background: color-mix(in srgb, var(--foreground, currentColor) 5%, transparent);
+  color: inherit;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.t3-wt-popover-link:hover {
+  background: color-mix(in srgb, var(--foreground, currentColor) 10%, transparent);
 }
 
 .t3-wt-completed {

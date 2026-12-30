@@ -4,6 +4,8 @@ const WATCHED_ISSUE_COMPLETED_STATUSES = new Set(["done", "closed", "cancelled",
 
 export type WatchedTasksLocale = "en-GB" | "th";
 export type WatchedTaskBadgeTone = "active" | "ready" | "blocked" | "waiting" | "done" | "neutral";
+export type WatchedTaskRingTone = WatchedTaskBadgeTone | "expired";
+export type WatchedTaskPriorityTone = "p0" | "p1" | "p2" | "p3" | "neutral";
 
 const STATUS_LABELS: Record<WatchedTasksLocale, Record<string, string>> = {
   "en-GB": {
@@ -67,6 +69,20 @@ const COPY = {
     truncated: (limit: number) => `Showing first ${limit}`,
     tasksPillLabel: "Tasks",
     tasksPillAccessibilityLabel: "watched tasks",
+    leaseExpired: "Lease expired",
+    leaseActive: "Active",
+    leaseNone: "No active lease",
+    leaseExpiredAt: (formatted: string) => `Expired ${formatted}`,
+    leaseExpiresAt: (formatted: string) => `Expires ${formatted}`,
+    progressLabel: "Progress",
+    etaLabel: "ETA",
+    leaseLabel: "Claim lease",
+    questionsLabel: "Open questions",
+    openInMomento: "Open in Momento",
+    close: "Close",
+    overdue: (rel: string) => `Overdue ${rel}`,
+    inRelative: (rel: string) => `in ${rel}`,
+    now: "now",
   },
   th: {
     title: "งานที่ติดตาม",
@@ -78,6 +94,20 @@ const COPY = {
     truncated: (limit: number) => `แสดง ${limit} รายการแรก`,
     tasksPillLabel: "งาน",
     tasksPillAccessibilityLabel: "งานที่ติดตาม",
+    leaseExpired: "สิทธิ์การจองหมดอายุ",
+    leaseActive: "ใช้งานอยู่",
+    leaseNone: "ไม่มีสิทธิ์การจอง",
+    leaseExpiredAt: (formatted: string) => `หมดอายุเมื่อ ${formatted}`,
+    leaseExpiresAt: (formatted: string) => `หมดอายุ ${formatted}`,
+    progressLabel: "ความคืบหน้า",
+    etaLabel: "เวลาคาดว่าเสร็จ",
+    leaseLabel: "สิทธิ์การจอง",
+    questionsLabel: "คำถามที่เปิดอยู่",
+    openInMomento: "เปิดใน Momento",
+    close: "ปิด",
+    overdue: (rel: string) => `เลยกำหนด ${rel}`,
+    inRelative: (rel: string) => `อีก ${rel}`,
+    now: "ตอนนี้",
   },
 } as const;
 
@@ -108,15 +138,28 @@ export function formatWatchedTaskStatus(status?: string | null, locale: WatchedT
   return Object.hasOwn(dict, key) ? (dict[key] ?? titleCaseStatus(key)) : titleCaseStatus(key);
 }
 
+export function formatWatchedTaskPriority(priority?: string | number | null): string {
+  if (typeof priority === "string") return priority.trim().toUpperCase();
+  if (typeof priority === "number" && Number.isFinite(priority)) return `P${priority}`;
+  return "";
+}
+
+export function getWatchedTaskPriorityTone(priority?: string | number | null): WatchedTaskPriorityTone {
+  const clean = formatWatchedTaskPriority(priority);
+  if (clean === "P0") return "p0";
+  if (clean === "P1") return "p1";
+  if (clean === "P2") return "p2";
+  if (clean === "P3") return "p3";
+  return "neutral";
+}
+
 export function formatWatchedTaskBadge(
   status?: string | null,
   priority?: string | number | null,
   locale: WatchedTasksLocale = "en-GB",
 ): string {
   const statusLabel = formatWatchedTaskStatus(status, locale);
-  const cleanPriority = typeof priority === "string"
-    ? priority.trim().toUpperCase()
-    : (typeof priority === "number" && Number.isFinite(priority) ? `P${priority}` : "");
+  const cleanPriority = formatWatchedTaskPriority(priority);
   return cleanPriority ? `${statusLabel} · ${cleanPriority}` : statusLabel;
 }
 
@@ -134,6 +177,227 @@ export function isWatchedIssueCompleted(item: { status?: string | null } | null 
   if (!item || typeof item !== "object") return false;
   const status = String(item.status ?? "").trim().toLowerCase();
   return WATCHED_ISSUE_COMPLETED_STATUSES.has(status);
+}
+
+export function getWatchedIssueLeaseExpiresAt(
+  item: Pick<WatchedIssue, "lease" | "lease_expires_at"> | null | undefined,
+): string | null {
+  if (!item || typeof item !== "object") return null;
+  const fromNested = typeof item.lease?.expires_at === "string" && item.lease.expires_at.trim()
+    ? item.lease.expires_at.trim()
+    : null;
+  if (fromNested) return fromNested;
+  const fromFlat = typeof item.lease_expires_at === "string" && item.lease_expires_at.trim()
+    ? item.lease_expires_at.trim()
+    : null;
+  return fromFlat;
+}
+
+export function isWatchedIssueLeaseExpired(
+  item: Partial<WatchedIssue> | null | undefined,
+  nowMs: number = Date.now(),
+): boolean {
+  if (!item || typeof item !== "object") return false;
+  if (isWatchedIssueCompleted(item)) return false;
+  if (item.lease_expired === true) return true;
+  const statusKey = String(item.status ?? "").trim().toLowerCase();
+  const lastOutcome = String(item.last_lease_outcome ?? "").trim().toLowerCase();
+  if (statusKey === "todo" && lastOutcome === "expired") return true;
+  if (String(item.lease_state ?? "").trim().toLowerCase() === "expired") return true;
+  if (lastOutcome === "expired") return true;
+  if (String(item.lease?.outcome ?? "").trim().toLowerCase() === "expired") return true;
+  const expiresAt = getWatchedIssueLeaseExpiresAt(item);
+  if (expiresAt) {
+    const parsed = Date.parse(expiresAt);
+    if (Number.isFinite(parsed) && parsed < nowMs) return true;
+  }
+  return false;
+}
+
+export function getWatchedTaskProgressRing(
+  item: Partial<WatchedIssue> | null | undefined,
+  nowMs: number = Date.now(),
+): {
+  percent: number;
+  explicit: boolean;
+  tone: WatchedTaskRingTone;
+  leaseExpired: boolean;
+} {
+  const leaseExpired = isWatchedIssueLeaseExpired(item, nowMs);
+  const rawProgress = item?.progress;
+  const num = rawProgress === null || rawProgress === undefined ? NaN : Number(rawProgress);
+  const explicit = Number.isFinite(num);
+  let percent: number;
+  if (explicit) {
+    percent = Math.max(0, Math.min(100, Math.round(num)));
+  } else if (isWatchedIssueCompleted(item)) {
+    percent = 100;
+  } else {
+    const key = String(item?.status ?? "").trim().toLowerCase();
+    if (key === "ready_for_test") percent = 85;
+    else if (key === "in_review" || key === "review") percent = 75;
+    else if (key === "in_progress" || key === "running" || key === "working") percent = 50;
+    else if (
+      key === "blocked"
+      || key === "blocked_on_owner"
+      || key === "waiting"
+      || key === "needs_input"
+      || key === "parked"
+    ) {
+      percent = 35;
+    } else {
+      percent = 0;
+    }
+  }
+  const tone: WatchedTaskRingTone = leaseExpired ? "expired" : getWatchedTaskBadgeTone(item?.status);
+  return { percent, explicit, tone, leaseExpired };
+}
+
+function formatShortDuration(absMs: number, locale: WatchedTasksLocale = "en-GB"): string {
+  const mins = Math.max(1, Math.round(absMs / 60_000));
+  if (mins < 60) return locale === "th" ? `${mins} น.` : `${mins}m`;
+  const hours = Math.round(mins / 60);
+  if (hours < 24) return locale === "th" ? `${hours} ชม.` : `${hours}h`;
+  const days = Math.round(hours / 24);
+  return locale === "th" ? `${days} วัน` : `${days}d`;
+}
+
+export function formatWatchedTaskShortTime(
+  rawTimestamp?: string | null,
+  locale: WatchedTasksLocale = "en-GB",
+  nowMs: number = Date.now(),
+): string {
+  if (typeof rawTimestamp !== "string" || !rawTimestamp.trim()) return "";
+  const parsed = Date.parse(rawTimestamp);
+  if (!Number.isFinite(parsed)) return "";
+  const diffMs = nowMs - parsed;
+  if (diffMs < 60_000) return locale === "th" ? "ตอนนี้" : "now";
+  return formatShortDuration(diffMs, locale);
+}
+
+function formatDualTime(ms: number, locale: WatchedTasksLocale = "en-GB"): string {
+  try {
+    const date = new Date(ms);
+    const intlLocale = locale === "th" ? "th-TH" : "en-GB";
+    const ict = new Intl.DateTimeFormat(intlLocale, {
+      timeZone: "Asia/Bangkok",
+      day: "2-digit",
+      month: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).format(date);
+    const uk = new Intl.DateTimeFormat(intlLocale, {
+      timeZone: "Europe/London",
+      day: "2-digit",
+      month: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+      timeZoneName: "short",
+    }).format(date);
+    return `${ict} ICT / ${uk}`;
+  } catch {
+    return new Date(ms).toISOString();
+  }
+}
+
+export function formatWatchedTaskEta(
+  eta?: string | null,
+  locale: WatchedTasksLocale = "en-GB",
+  nowMs: number = Date.now(),
+): string {
+  if (typeof eta !== "string") return "";
+  const trimmed = eta.trim();
+  if (!trimmed) return "";
+  const parsed = Date.parse(trimmed);
+  if (!Number.isFinite(parsed)) return trimmed;
+  const copy = getWatchedTasksCopy(locale);
+  const diff = parsed - nowMs;
+  if (Math.abs(diff) < 60_000) return copy.now;
+  const rel = formatShortDuration(Math.abs(diff), locale);
+  return diff >= 0 ? copy.inRelative(rel) : copy.overdue(rel);
+}
+
+export function formatWatchedTaskEtaDetail(
+  eta?: string | null,
+  locale: WatchedTasksLocale = "en-GB",
+  nowMs: number = Date.now(),
+): string {
+  if (typeof eta !== "string") return "";
+  const trimmed = eta.trim();
+  if (!trimmed) return "";
+  const parsed = Date.parse(trimmed);
+  if (!Number.isFinite(parsed)) return trimmed;
+  const rel = formatWatchedTaskEta(trimmed, locale, nowMs);
+  return `${rel} (${formatDualTime(parsed, locale)})`;
+}
+
+export function getWatchedIssueLeaseSummary(
+  item: Partial<WatchedIssue> | null | undefined,
+  locale: WatchedTasksLocale = "en-GB",
+  nowMs: number = Date.now(),
+): {
+  expired: boolean;
+  hasInfo: boolean;
+  stateLabel: string;
+  detailText: string;
+  expiresAt: string | null;
+  lastLeaseEndedAt: string | null;
+  expiresFormatted: string | null;
+} {
+  const copy = getWatchedTasksCopy(locale);
+  const expired = isWatchedIssueLeaseExpired(item, nowMs);
+  const lastEndedAt = typeof item?.last_lease_ended_at === "string" && item.last_lease_ended_at.trim()
+    ? item.last_lease_ended_at.trim()
+    : null;
+  const expiresAt = getWatchedIssueLeaseExpiresAt(item);
+  const relevantTimestamp = expired ? (lastEndedAt || expiresAt) : expiresAt;
+  const parsed = relevantTimestamp ? Date.parse(relevantTimestamp) : NaN;
+  const formattedTs = Number.isFinite(parsed)
+    ? formatDualTime(parsed, locale)
+    : (relevantTimestamp || null);
+  const hasAnyLeaseInfo = Boolean(
+    expired
+    || item?.lease_state
+    || item?.last_lease_outcome
+    || lastEndedAt
+    || item?.lease
+    || expiresAt,
+  );
+  if (expired) {
+    return {
+      expired: true,
+      hasInfo: true,
+      stateLabel: copy.leaseExpired,
+      detailText: formattedTs ? copy.leaseExpiredAt(formattedTs) : copy.leaseExpired,
+      expiresAt,
+      lastLeaseEndedAt: lastEndedAt,
+      expiresFormatted: formattedTs,
+    };
+  }
+  if (!hasAnyLeaseInfo) {
+    return {
+      expired: false,
+      hasInfo: false,
+      stateLabel: copy.leaseNone,
+      detailText: copy.leaseNone,
+      expiresAt: null,
+      lastLeaseEndedAt: null,
+      expiresFormatted: null,
+    };
+  }
+  const rawState = String(item?.lease_state ?? item?.lease?.state ?? "").trim();
+  const stateLabel = rawState ? titleCaseStatus(rawState) : copy.leaseActive;
+  return {
+    expired: false,
+    hasInfo: true,
+    stateLabel,
+    detailText: formattedTs ? `${stateLabel} · ${copy.leaseExpiresAt(formattedTs)}` : stateLabel,
+    expiresAt,
+    lastLeaseEndedAt: lastEndedAt,
+    expiresFormatted: formattedTs,
+  };
 }
 
 export function partitionWatchedIssues<T extends { status?: string | null }>(items: T[]): {

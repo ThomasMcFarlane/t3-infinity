@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import {
   MAX_WATCHED_ISSUES_CACHE_ENTRIES,
@@ -13,9 +14,16 @@ import {
 import {
   createWatchedTasksComponent,
   formatWatchedTaskBadge,
+  formatWatchedTaskEta,
+  formatWatchedTaskEtaDetail,
+  formatWatchedTaskPriority,
   formatWatchedTaskStatus,
+  getWatchedIssueLeaseSummary,
   getWatchedTaskBadgeTone,
+  getWatchedTaskPriorityTone,
+  getWatchedTaskProgressRing,
   getWatchedTasksCopy,
+  isWatchedIssueLeaseExpired,
   resolveWatchedTasksLocale,
 } from "../src/watched-tasks.mjs";
 
@@ -395,7 +403,10 @@ describe("Desktop WatchedTasksSection helpers and rendering (mo-aenf56)", () => 
     toggle.props.onClick();
     const expandedTree = h.render(Comp, { threadId: "inbox-thread-1", locale: "en-GB" });
     const completedBadges = findNodes(expandedTree, (n) => n.props?.["data-t3-wt-status-badge"]).map(textOf);
-    assert.equal(completedBadges.includes("Superseded · P2"), true);
+    const completedPriorities = findNodes(expandedTree, (n) => n.props?.["data-t3-wt-priority-badge"]).map(textOf);
+    assert.equal(completedBadges.includes("Superseded"), true);
+    assert.equal(completedPriorities.includes("P2"), true);
+    assert.equal(completedBadges.some((label) => label.includes("·")), false);
 
     assert.equal(typeof liveOpts?.onEvent, "function");
     assert.equal(liveOpts.onEvent({ type: "transitioned" }), true);
@@ -679,5 +690,174 @@ describe("Desktop WatchedTasksSection helpers and rendering (mo-aenf56)", () => 
     const recoveredTree = h.render(Comp, { threadId: "t-recover", locale: "en-GB" });
     assert.equal(findNodes(recoveredTree, (n) => n.props?.["data-t3-wt-sync-paused"]).length, 0);
     h.reset();
+  });
+});
+
+describe("Watched tasks redesign and lease expiry (mo-7gxpyg, mo-ln1rgf)", () => {
+  it("normalises progress, eta, and exact Momento lease expiry fields in API client", async () => {
+    const client = createMomentoApiClient({
+      origin: ORIGIN,
+      tokenExchangeImpl: async () => ({ token: "tok", expiresIn: 600 }),
+      fetchImpl: async () => makeJsonResponse({
+        items: [
+          {
+            issue_id: "mo-ln1rgf",
+            ref: "mo-ln1rgf",
+            title: "Expired lease task",
+            status: "todo",
+            priority: "P1",
+            progress: 42.6,
+            eta: "2026-12-31T08:00:00Z",
+            lease_expired: true,
+            lease_expires_at: "2026-12-30T20:00:00Z",
+            last_lease_outcome: "expired",
+            last_lease_ended_at: "2026-12-30T20:05:00Z",
+            url: `${ORIGIN}/issues/mo-ln1rgf`,
+          },
+          {
+            issue_id: "mo-clamp",
+            title: "Clamped progress",
+            status: "in_progress",
+            progress: 140,
+            lease_expired: false,
+            last_lease_outcome: "completed",
+            lease: { outcome: "active", state: "held", expires_at: "2027-01-01T00:00:00Z" },
+          },
+        ],
+      }),
+    });
+
+    const items = await client.fetchWatchedIssues({ threadKey: "t-lease" });
+    assert.equal(items[0].progress, 43);
+    assert.equal(items[0].eta, "2026-12-31T08:00:00Z");
+    assert.equal(items[0].lease_expired, true);
+    assert.equal(items[0].lease_expires_at, "2026-12-30T20:00:00Z");
+    assert.equal(items[0].last_lease_outcome, "expired");
+    assert.equal(items[0].last_lease_ended_at, "2026-12-30T20:05:00Z");
+
+    assert.equal(items[1].progress, 100);
+    assert.equal(items[1].lease_expired, false);
+    assert.equal(items[1].last_lease_outcome, "completed");
+    assert.equal(items[1].lease?.state, "held");
+    assert.equal(items[1].lease?.expires_at, "2027-01-01T00:00:00Z");
+  });
+
+  it("detects lease expiry, computes progress rings, formats ETA, and supports en-GB/th copy", () => {
+    const nowMs = Date.parse("2026-12-31T00:00:00Z");
+
+    assert.equal(isWatchedIssueLeaseExpired({ status: "todo", lease_expired: true }, nowMs), true);
+    assert.equal(isWatchedIssueLeaseExpired({ status: "todo", last_lease_outcome: "expired" }, nowMs), true);
+    assert.equal(isWatchedIssueLeaseExpired({ status: "in_progress", lease_state: "expired" }, nowMs), true);
+    assert.equal(isWatchedIssueLeaseExpired({ status: "in_progress", lease: { outcome: "expired" } }, nowMs), true);
+    assert.equal(isWatchedIssueLeaseExpired({ status: "in_progress", lease_expires_at: "2026-12-30T23:00:00Z" }, nowMs), true);
+    assert.equal(isWatchedIssueLeaseExpired({ status: "in_progress", lease_expires_at: "2026-12-31T02:00:00Z" }, nowMs), false);
+    assert.equal(isWatchedIssueLeaseExpired({ status: "done", lease_expired: true }, nowMs), false);
+
+    assert.deepEqual(getWatchedTaskProgressRing({ status: "todo", progress: 65 }, nowMs), {
+      percent: 65,
+      explicit: true,
+      tone: "neutral",
+      leaseExpired: false,
+    });
+    assert.deepEqual(getWatchedTaskProgressRing({ status: "todo", lease_expired: true }, nowMs), {
+      percent: 0,
+      explicit: false,
+      tone: "expired",
+      leaseExpired: true,
+    });
+    assert.equal(getWatchedTaskProgressRing({ status: "in_progress" }, nowMs).percent, 50);
+    assert.equal(getWatchedTaskProgressRing({ status: "ready_for_test" }, nowMs).percent, 85);
+    assert.equal(getWatchedTaskProgressRing({ status: "done" }, nowMs).percent, 100);
+
+    assert.equal(formatWatchedTaskPriority("p0"), "P0");
+    assert.equal(getWatchedTaskPriorityTone("P0"), "p0");
+    assert.equal(getWatchedTaskPriorityTone("P1"), "p1");
+    assert.equal(formatWatchedTaskEta("2026-12-31T02:00:00Z", "en-GB", nowMs), "in 2h");
+    assert.equal(formatWatchedTaskEta("2026-12-31T02:00:00Z", "th", nowMs), "อีก 2 ชม.");
+    assert.match(formatWatchedTaskEtaDetail("2026-12-31T02:00:00Z", "en-GB", nowMs), /ICT/);
+
+    const leaseSummary = getWatchedIssueLeaseSummary(
+      {
+        status: "todo",
+        lease_expired: true,
+        last_lease_outcome: "expired",
+        last_lease_ended_at: "2026-12-30T21:00:00Z",
+      },
+      "en-GB",
+      nowMs,
+    );
+    assert.equal(leaseSummary.expired, true);
+    assert.equal(leaseSummary.stateLabel, "Lease expired");
+    assert.match(leaseSummary.detailText, /Expired .*ICT/);
+
+    const thCopy = getWatchedTasksCopy("th");
+    assert.equal(thCopy.leaseExpired, "สิทธิ์การจองหมดอายุ");
+    assert.equal(thCopy.openInMomento, "เปิดใน Momento");
+  });
+
+  it("renders separate status/priority pills, lease expired badge, progress ring, and opens detail popover on click", async () => {
+    const sample = [
+      {
+        issue_id: "mo-ln1rgf",
+        ref: "mo-ln1rgf",
+        title: "A very long watched task title that must ellipsise in the row and unwrap inside the popover",
+        status: "todo",
+        priority: "P1",
+        progress: 25,
+        eta: "2026-12-31T08:00:00Z",
+        lease_expired: true,
+        last_lease_outcome: "expired",
+        last_lease_ended_at: "2026-12-30T20:05:00Z",
+        open_question_count: 2,
+        url: `${ORIGIN}/issues/mo-ln1rgf`,
+      },
+    ];
+
+    const mockClient = {
+      origin: ORIGIN,
+      getCachedWatchedIssues: () => sample,
+      fetchWatchedIssues: async () => sample,
+      startLiveUpdates: () => () => {},
+    };
+
+    const h = makeMiniReact();
+    const Comp = createWatchedTasksComponent(h.React, h.jsx, h.jsxs, {
+      client: mockClient,
+      locale: "en-GB",
+    });
+
+    const tree = h.render(Comp, { threadId: "t-redesign", locale: "en-GB" });
+    await Promise.resolve();
+
+    const statusBadge = findNodes(tree, (n) => n.props?.["data-t3-wt-status-badge"])[0];
+    const priorityBadge = findNodes(tree, (n) => n.props?.["data-t3-wt-priority-badge"])[0];
+    const expiredBadge = findNodes(tree, (n) => n.props?.["data-t3-wt-lease-expired"])[0];
+    const ring = findNodes(tree, (n) => n.props?.["data-t3-wt-ring"])[0];
+
+    assert.equal(textOf(statusBadge), "To Do");
+    assert.equal(textOf(priorityBadge), "P1");
+    assert.equal(textOf(expiredBadge), "Lease expired");
+    assert.equal(ring.props["data-t3-wt-ring"], "expired");
+    assert.equal(ring.props["data-t3-wt-progress"], "25");
+
+    const row = findNodes(tree, (n) => n.props?.["data-t3-wt-item"] === "mo-ln1rgf")[0];
+    row.props.onClick({ preventDefault() {} });
+
+    const openedTree = h.render(Comp, { threadId: "t-redesign", locale: "en-GB" });
+    const popover = findNodes(openedTree, (n) => n.props?.["data-t3-wt-popover"] === "mo-ln1rgf")[0];
+    assert.ok(popover, "clicking a row should open the detail popover");
+    assert.match(textOf(popover), /25%/);
+    assert.match(textOf(popover), /Lease expired/);
+    assert.match(textOf(popover), /Expired /);
+    assert.match(textOf(popover), /Open in Momento/);
+    h.reset();
+  });
+
+  it("enforces overflow protection and bans thick one-sided left borders in CSS", () => {
+    const css = readFileSync(new URL("../src/watched-tasks.css", import.meta.url), "utf8");
+    assert.doesNotMatch(css, /border-left\s*:\s*[34]px\s+solid/i);
+    assert.match(css, /\.t3-wt-row-title[\s\S]*text-overflow:\s*ellipsis/);
+    assert.match(css, /\.t3-wt-row-title[\s\S]*white-space:\s*nowrap/);
+    assert.match(css, /\.t3-wt-row[\s\S]*min-width:\s*0/);
   });
 });
