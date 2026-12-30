@@ -145,3 +145,20 @@ export function dragRatio(divider: Divider, dx: number, dy: number) {
   const { min, max, offset, axis, span } = divider;
   return span ? Math.max(min, Math.min(max, offset + (axis === "x" ? dx : dy))) / span : 0.5;
 }
+
+export function paneBottomGap(
+  windowHeight: number,
+  originY: number,
+  box: Box,
+  expanded: boolean,
+  fits: boolean,
+): number {
+  if (!expanded || !fits || !(windowHeight > 0)) return 0;
+  const paneBottom = originY + box.top + box.height;
+  return Math.max(0, windowHeight - paneBottom);
+}
+
+export function effectiveKeyboardHeight(keyboardHeight: number, bottomGap: number): number {
+  if (!(keyboardHeight > 0)) return 0;
+  return Math.max(0, keyboardHeight - Math.max(0, bottomGap));
+}

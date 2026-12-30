@@ -7,6 +7,7 @@ import * as Atom from "effect/reactivity/Atom";
 import { createContext, use, useLayoutEffect, useState } from "react";
 
 export const PaneVisibleContext = createContext<boolean | null>(null);
+export const PaneBottomGapContext = createContext<number>(0);
 
 export function createPaneVisits(options: ThreadVisitTrackerOptions) {
   const shared = createThreadVisitTracker(options);

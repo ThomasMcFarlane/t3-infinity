@@ -5,6 +5,7 @@ import { deriveLayout } from "../../lib/layout";
 import { MobileSplitWorkspace } from "./MobileSplitWorkspace";
 import type { Thread } from "./splitTree";
 
+const backListeners: (() => boolean)[] = [];
 vi.mock("react-native", () => ({
   View: ({
     children,
@@ -41,6 +42,19 @@ vi.mock("react-native", () => ({
   ),
   StyleSheet: { create: (styles: object) => styles, absoluteFill: {}, hairlineWidth: 1 },
   PanResponder: { create: () => ({ panHandlers: {} }) },
+  useWindowDimensions: () => ({ width: 840, height: 900 }),
+  Platform: { OS: "android" },
+  BackHandler: {
+    addEventListener: (_event: string, listener: () => boolean) => {
+      backListeners.push(listener);
+      return {
+        remove: () => {
+          const idx = backListeners.indexOf(listener);
+          if (idx >= 0) backListeners.splice(idx, 1);
+        },
+      };
+    },
+  },
 }));
 
 const threads = [
@@ -53,7 +67,7 @@ function Editor({ id }: { id: string }) {
   return <textarea aria-label={id} data-dirty={dirty} onInput={() => setDirty(true)} />;
 }
 
-function Screen({ width }: { width: number }) {
+function Screen({ width, onBack }: { width: number; onBack?: () => void }) {
   const [active, select] = useState<Thread>(first);
   return (
     <MobileSplitWorkspace
@@ -68,6 +82,7 @@ function Screen({ width }: { width: number }) {
       }}
       active={active}
       onSelect={select}
+      onBack={onBack}
       renderThread={(thread) => <Editor id={thread.environmentId} />}
     />
   );
@@ -142,3 +157,36 @@ it.each(["Left", "Right", "Top", "Bottom"])(
     expect(container.querySelector('[aria-label="Resize panes"]')).toBeNull();
   },
 );
+
+it("closes the split picker on Android back and shows a working compact back button when folded", () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  using _globals = { [Symbol.dispose]: () => vi.unstubAllGlobals() };
+  backListeners.length = 0;
+  const onBack = vi.fn();
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
+  const press = (name: string) =>
+    act(() => {
+      const button = [...container.querySelectorAll("button")].find(
+        (b) => b.ariaLabel === name || b.firstElementChild?.textContent === name,
+      );
+      expect(button, name).toBeDefined();
+      button!.click();
+    });
+  act(() => root.render(<Screen width={840} onBack={onBack} />));
+  press("Split thread");
+  expect(backListeners.length).toBe(1);
+  act(() => {
+    expect(backListeners.at(-1)!()).toBe(true);
+  });
+  expect(backListeners.length).toBe(0);
+  expect(onBack).not.toHaveBeenCalled();
+  // Split and then fold: compact header must render a working back button.
+  press("Split thread");
+  press("Second");
+  press("Open in Right");
+  act(() => root.render(<Screen width={390} onBack={onBack} />));
+  press("Back to threads");
+  expect(onBack).toHaveBeenCalledTimes(1);
+});

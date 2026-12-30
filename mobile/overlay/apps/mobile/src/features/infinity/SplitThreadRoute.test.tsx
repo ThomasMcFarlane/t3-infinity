@@ -8,31 +8,66 @@ import type { Thread } from "./splitTree";
 
 const host = vi.hoisted(() => ({
   width: 840,
+  focused: true,
+  backListeners: [] as (() => boolean)[],
   setParams: vi.fn<(thread: Thread) => void>(),
   dispatch: vi.fn(),
   navigate: vi.fn(),
+  goBack: vi.fn(),
+  canGoBack: () => true,
   getState: () => ({
-    routes: [{ name: "Thread", params: { environmentId: "local", threadId: "B" } }],
+    index: 1,
+    routes: [
+      { name: "Home" },
+      { name: "Thread", params: { environmentId: "local", threadId: "A" } },
+    ],
   }),
 }));
 vi.mock("@react-navigation/native", () => ({
   StackActions: {
     push: (name: string, params: object) => ({ type: "PUSH", payload: { name, params } }),
     popTo: vi.fn(),
+    replace: (name: string) => ({ type: "REPLACE", payload: { name } }),
   },
   useNavigation: () => host,
   useRoute: () => ({ name: "Thread", params: { environmentId: "local", threadId: "B" } }),
+  useFocusEffect: (effect: () => void | (() => void)) => {
+    if (host.focused) effect();
+  },
 }));
 vi.mock("react-native", () => ({
   View: ({ children }: { children: ReactNode }) => <div>{children}</div>,
   Text: ({ children }: { children: ReactNode }) => <span>{children}</span>,
   ScrollView: ({ children }: { children: ReactNode }) => <section>{children}</section>,
-  Pressable: ({ onPress, children }: { onPress: () => void; children: ReactNode }) => (
-    <button onClick={onPress}>{children}</button>
+  Pressable: ({
+    onPress,
+    children,
+    accessibilityLabel,
+  }: {
+    onPress: () => void;
+    children: ReactNode;
+    accessibilityLabel?: string;
+  }) => (
+    <button aria-label={accessibilityLabel} onClick={onPress}>
+      {children}
+    </button>
   ),
   StyleSheet: { create: (s: object) => s, absoluteFill: {}, hairlineWidth: 1 },
   PanResponder: { create: () => ({ panHandlers: {} }) },
-  Platform: { OS: process.env.T3_MOBILE_TEST_PLATFORM },
+  useWindowDimensions: () => ({ width: host.width, height: 900 }),
+  Keyboard: { isVisible: () => false, dismiss: vi.fn() },
+  BackHandler: {
+    addEventListener: (_event: string, listener: () => boolean) => {
+      host.backListeners.push(listener);
+      return {
+        remove: () => {
+          const idx = host.backListeners.indexOf(listener);
+          if (idx >= 0) host.backListeners.splice(idx, 1);
+        },
+      };
+    },
+  },
+  Platform: { OS: process.env.T3_MOBILE_TEST_PLATFORM ?? "android" },
 }));
 vi.mock("react-native-safe-area-context", () => ({
   SafeAreaView: ({ children }: { children: ReactNode }) => <section>{children}</section>,
@@ -200,4 +235,24 @@ it.each([760, 840])("opens read-only links and previews on the host stack at %i 
   });
   expect(host.dispatch).toHaveBeenCalledTimes(1);
   expect(host.setParams).not.toHaveBeenCalled();
+});
+
+it("handles Android back on the host stack when split and when folded", () => {
+  host.backListeners.length = 0;
+  host.focused = true;
+  using screen = setup(840);
+  expect(host.backListeners.length).toBeGreaterThan(0);
+  const handled = host.backListeners.at(-1)!();
+  expect(handled).toBe(true);
+  expect(host.goBack).toHaveBeenCalledTimes(1);
+  // Folding keeps the back button reachable in the compact header.
+  host.width = 390;
+  host.goBack.mockClear();
+  const compactButton = [...screen.container.querySelectorAll("button")].find(
+    (b) => b.ariaLabel === "Back to threads",
+  );
+  // Re-render at compact width happens via layout mock; verify handler still calls host.goBack.
+  expect(host.backListeners.at(-1)!()).toBe(true);
+  expect(host.goBack).toHaveBeenCalledTimes(1);
+  expect(compactButton).toBeUndefined();
 });

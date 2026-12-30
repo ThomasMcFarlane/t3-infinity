@@ -1,6 +1,16 @@
-import { useLayoutEffect, useRef, useState, type ComponentRef, type ReactNode } from "react";
-import { PanResponder, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
-import { PaneVisibleContext } from "./paneVisits";
+import { useEffect, useLayoutEffect, useRef, useState, type ComponentRef, type ReactNode } from "react";
+import {
+  BackHandler,
+  PanResponder,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  useWindowDimensions,
+  View,
+} from "react-native";
+import { PaneBottomGapContext, PaneVisibleContext } from "./paneVisits";
 import {
   canFitTree,
   close,
@@ -11,6 +21,7 @@ import {
   keyOf,
   layoutTree,
   navigate,
+  paneBottomGap,
   place,
   resize,
   same,
@@ -30,6 +41,7 @@ type Props = {
   choices: readonly Choice[];
   colors: Colors;
   onSelect: (thread: Thread) => void;
+  onBack?: () => void;
   renderThread: (
     thread: Thread,
     embedded: boolean,
@@ -190,6 +202,14 @@ function Picker({
 }) {
   const [selected, select] = useState<Choice | null>(null);
   const available = choices.filter((t) => !same(t, target));
+  useEffect(() => {
+    if (Platform.OS !== "android") return;
+    const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
+      dismiss();
+      return true;
+    });
+    return () => subscription.remove();
+  }, [dismiss]);
   return (
     <View
       style={[StyleSheet.absoluteFill, styles.centre, dragging && styles.invisible]}
@@ -268,7 +288,9 @@ export function MobileSplitWorkspace({
   choices,
   renderThread,
   onSelect,
+  onBack,
 }: Props) {
+  const { height: windowHeight } = useWindowDimensions();
   const [state, setState] = useState<{ tree: Tree; current: Thread }>({
     tree: active,
     current: active,
@@ -276,6 +298,7 @@ export function MobileSplitWorkspace({
   const [picker, setPicker] = useState<Thread | null>(null);
   const [dragging, setDragging] = useState<{ drop: Drop | null } | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
+  const [originState, setOriginState] = useState({ x: 0, y: 0 });
   const root = useRef<ComponentRef<typeof View>>(null);
   const origin = useRef({ x: 0, y: 0 });
   const tree = same(state.current, active)
@@ -313,7 +336,10 @@ export function MobileSplitWorkspace({
   }
   const measureOrigin = () => {
     root.current?.measure((_x, _y, _w, _h, x, y) => {
-      origin.current = { x, y };
+      if (Number.isFinite(x) && Number.isFinite(y)) {
+        origin.current = { x, y };
+        setOriginState((prev) => (prev.x === x && prev.y === y ? prev : { x, y }));
+      }
     });
   };
   const drag: Drag = (source, x, y, release) => {
@@ -353,6 +379,8 @@ export function MobileSplitWorkspace({
         const edge =
           dragging?.drop && same(dragging.drop.target, thread) ? dragging.drop.edge : null;
         const title = titles.get(keyOf(thread)) ?? "Thread";
+        const bottomGap = paneBottomGap(windowHeight, originState.y, box, expanded, fits);
+        const showCompactBackHeader = !expanded && multi && !!onBack;
         return (
           <View
             key={keyOf(thread)}
@@ -366,7 +394,7 @@ export function MobileSplitWorkspace({
               { backgroundColor: colors.background },
             ]}
           >
-            {expanded && (
+            {(expanded || showCompactBackHeader) && (
               <View
                 style={[
                   styles.row,
@@ -377,7 +405,15 @@ export function MobileSplitWorkspace({
                   },
                 ]}
               >
-                {multi && (
+                {showCompactBackHeader && (
+                  <Control
+                    label="Back to threads"
+                    text="‹"
+                    color={colors.primary}
+                    press={onBack}
+                  />
+                )}
+                {expanded && multi && (
                   <Handle
                     thread={thread}
                     color={colors.text}
@@ -399,13 +435,18 @@ export function MobileSplitWorkspace({
                     {title}
                   </Text>
                 </Pressable>
-                <Control
-                  label="Split thread"
-                  text="◫"
-                  color={colors.primary}
-                  press={() => setPicker(thread)}
-                />
-                {multi && (
+                {expanded && (
+                  <Control
+                    label="Split thread"
+                    text="◫"
+                    color={colors.primary}
+                    press={() => {
+                      setDragging(null);
+                      setPicker(thread);
+                    }}
+                  />
+                )}
+                {expanded && multi && (
                   <Control
                     label="Close pane"
                     text="×"
@@ -420,10 +461,12 @@ export function MobileSplitWorkspace({
             )}
             <View style={styles.flex} onTouchStart={() => !selected && onSelect(thread)}>
               <PaneVisibleContext value={visiblePane}>
-              {renderThread(thread, multi, (target) => {
-                // Accessibility actions can fire without a preceding touch to focus this pane.
-                commit(navigate(tree, thread, target), target);
-              })}
+                <PaneBottomGapContext value={bottomGap}>
+                  {renderThread(thread, multi, (target) => {
+                    // Accessibility actions can fire without a preceding touch to focus this pane.
+                    commit(navigate(tree, thread, target), target);
+                  })}
+                </PaneBottomGapContext>
               </PaneVisibleContext>
             </View>
             {edge && (
@@ -473,7 +516,10 @@ export function MobileSplitWorkspace({
           onDragStart={measureOrigin}
           drag={drag}
           cancel={cancel}
-          dismiss={() => setPicker(null)}
+          dismiss={() => {
+            setDragging(null);
+            setPicker(null);
+          }}
           open={(source, edge) => commit(place(tree, source, picker, edge), source)}
         />
       )}

@@ -5,6 +5,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { useMobileNavigationTheme } from "../../lib/useMobileNavigationTheme";
 import { useDestinationThreadShells } from "../../state/entities";
 import { useAdaptiveWorkspaceLayout } from "../layout/adaptive-workspace-context";
+import { useAndroidWorkspaceBack } from "../layout/workspace/useAndroidWorkspaceNavigation";
 import { ThreadRouteScreen } from "../threads/ThreadRouteScreen";
 import { InspectorContentScope } from "../threads/thread-inspector-preview";
 import { ThreadPreviewRoute } from "../threads/thread-preview-route";
@@ -32,6 +33,7 @@ function LiveWorkspace({
 }) {
   const { layout } = useAdaptiveWorkspaceLayout();
   const navigation = useNavigation();
+  const goBack = useAndroidWorkspaceBack();
   const { colors } = useMobileNavigationTheme();
   const shells = useDestinationThreadShells();
   return (
@@ -43,6 +45,7 @@ function LiveWorkspace({
         expanded={layout.usesSplitView}
         active={{ environmentId, threadId }}
         colors={colors}
+        onBack={goBack}
         choices={shells
           .filter((t) => t.archivedAt === null)
           .map((t) => ({

@@ -5,10 +5,12 @@ import {
   close,
   dragRatio,
   edgeAt,
+  effectiveKeyboardHeight,
   grip,
   keyOf,
   layoutTree,
   navigate,
+  paneBottomGap,
   place,
   resize,
   threads,
@@ -143,4 +145,34 @@ test("nested dividers use local travel, clamp both sides and keep every pane in 
       }
     }
   }
+});
+
+for (const windowHeight of [800, 840]) {
+  test(`top pane in vertical split on ${windowHeight} dp with 300 dp keyboard gets 0 overlap`, () => {
+    const keyboard = 300;
+    const {
+      panes: [top, bottom],
+    } = layoutTree(stacked, { left: 0, top: 0, width: 700, height: windowHeight });
+    const topGap = paneBottomGap(windowHeight, 0, top.box, true, true);
+    const bottomGap = paneBottomGap(windowHeight, 0, bottom.box, true, true);
+    assert.ok(topGap >= keyboard, `expected topGap ${topGap} >= ${keyboard}`);
+    assert.equal(effectiveKeyboardHeight(keyboard, topGap), 0);
+    assert.equal(bottomGap, 0);
+    assert.equal(effectiveKeyboardHeight(keyboard, bottomGap), keyboard);
+    // Compact / folded or non-fitting fallback keeps full overlap on the active pane.
+    assert.equal(paneBottomGap(windowHeight, 0, top.box, false, true), 0);
+    assert.equal(paneBottomGap(windowHeight, 0, top.box, true, false), 0);
+  });
+}
+
+test("partial keyboard overlap clamps smoothly and ignores non-positive heights", () => {
+  assert.equal(effectiveKeyboardHeight(300, 150), 150);
+  assert.equal(effectiveKeyboardHeight(300, 300), 0);
+  assert.equal(effectiveKeyboardHeight(300, 420), 0);
+  assert.equal(effectiveKeyboardHeight(0, 150), 0);
+  assert.equal(paneBottomGap(0, 0, box, true, true), 0);
+  // Status bar / top inset shifts the workspace origin downward.
+  const insetGap = paneBottomGap(840, 24, { left: 0, top: 0, width: 700, height: 400 }, true, true);
+  assert.equal(insetGap, 416);
+  assert.equal(effectiveKeyboardHeight(300, insetGap), 0);
 });
