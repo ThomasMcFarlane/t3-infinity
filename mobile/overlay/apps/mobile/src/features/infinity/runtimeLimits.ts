@@ -22,7 +22,7 @@ function isAllowedCleartextHost(hostname: string): boolean {
   if (!match) return false;
   const octets = match.slice(1).map(Number);
   if (octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) return false;
-  const [a, b] = octets;
+  const [a = -1, b = -1] = octets;
   return a === 100 && b >= 64 && b <= 127;
 }
 

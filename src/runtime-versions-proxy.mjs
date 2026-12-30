@@ -1007,6 +1007,19 @@ export function createRuntimeLimitsProxyHandler({
         ? upstreamRes.status
         : 502;
       if (upstreamRes.ok) {
+        if (!isPlainObject(payload)) {
+          writeProxyJson(
+            response,
+            502,
+            {
+              ok: false,
+              error: "bad_gateway",
+              message: "Resource broker returned an invalid response.",
+            },
+            { countStatus, isDraining },
+          );
+          return true;
+        }
         if (request.method === "PATCH") {
           try {
             onSuccess?.();
@@ -1014,9 +1027,9 @@ export function createRuntimeLimitsProxyHandler({
             // Never fail the request because refresh hook threw.
           }
         }
-        const responsePayload = request.method === "GET" && isPlainObject(payload)
+        const responsePayload = request.method === "GET"
           ? { ...payload, writable: true }
-          : (payload ?? { ok: true, ...(request.method === "GET" ? { writable: true } : {}) });
+          : payload;
         writeProxyJson(response, status, responsePayload, { countStatus, isDraining });
         return true;
       }

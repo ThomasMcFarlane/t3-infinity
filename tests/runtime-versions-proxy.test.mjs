@@ -908,4 +908,117 @@ describe("runtime-limits-proxy (mo-a7rhhb / mo-3lortc)", () => {
     assert.strictEqual(JSON.parse(uncfgRes.body).error, "broker_unconfigured");
     assert.strictEqual(JSON.parse(uncfgRes.body).writable, false);
   });
+
+  test("returns 502 bad_gateway when upstream broker returns 2xx non-object body for GET and PATCH", async () => {
+    const cases = [
+      {
+        label: "200 text/html",
+        makeResponse: () => ({
+          ok: true,
+          status: 200,
+          headers: { get: (k) => (k.toLowerCase() === "content-type" ? "text/html" : null) },
+          json: async () => {
+            throw new SyntaxError("Unexpected token '<'");
+          },
+        }),
+      },
+      {
+        label: "200 empty body",
+        makeResponse: () => ({
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          json: async () => {
+            throw new SyntaxError("Unexpected end of JSON input");
+          },
+        }),
+      },
+      {
+        label: "200 null",
+        makeResponse: () => ({
+          ok: true,
+          status: 200,
+          headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json" : null) },
+          json: async () => null,
+        }),
+      },
+      {
+        label: "200 array",
+        makeResponse: () => ({
+          ok: true,
+          status: 200,
+          headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json" : null) },
+          json: async () => [],
+        }),
+      },
+    ];
+
+    const makePatchReq = (url, headers, bodyObj) => {
+      const payload = Buffer.from(JSON.stringify(bodyObj), "utf8");
+      const handlers = {};
+      return {
+        method: "PATCH",
+        url,
+        headers: {
+          "content-type": "application/json",
+          "x-t3-infinity-client": "desktop",
+          ...headers,
+        },
+        on(ev, fn) {
+          handlers[ev] = fn;
+          if (ev === "end") {
+            queueMicrotask(() => {
+              handlers.data?.(payload);
+              handlers.end?.();
+            });
+          }
+        },
+        resume() {},
+      };
+    };
+
+    for (const testCase of cases) {
+      let refreshed = 0;
+      const handler = createRuntimeLimitsProxyHandler({
+        brokerUrl: "http://agent-resource-broker.t3-cluster.svc.cluster.local:8080",
+        brokerToken: "broker-sa-token",
+        authToken: "proxy-client-token",
+        writeAuthToken: "owner-limits-token",
+        onSuccess: () => { refreshed += 1; },
+        fetchImpl: async () => testCase.makeResponse(),
+      });
+
+      const getRes = makeRes();
+      await handler(
+        makeReq("GET", `${RUNTIME_LIMITS_PROXY_ENDPOINT}?threadId=mcp%3Alaunch%3At1`, {
+          origin: "t3code://app",
+          authorization: "Bearer proxy-client-token",
+        }),
+        getRes,
+      );
+      assert.strictEqual(getRes.status, 502, `GET ${testCase.label} must return 502`);
+      assert.deepStrictEqual(JSON.parse(getRes.body), {
+        ok: false,
+        error: "bad_gateway",
+        message: "Resource broker returned an invalid response.",
+      });
+
+      const patchRes = makeRes();
+      await handler(
+        makePatchReq(
+          `${RUNTIME_LIMITS_PROXY_ENDPOINT}?threadId=mcp%3Alaunch%3At1`,
+          { origin: "t3code://app", authorization: "Bearer owner-limits-token" },
+          { cpuMilli: 2500 },
+        ),
+        patchRes,
+      );
+      assert.strictEqual(patchRes.status, 502, `PATCH ${testCase.label} must return 502`);
+      assert.deepStrictEqual(JSON.parse(patchRes.body), {
+        ok: false,
+        error: "bad_gateway",
+        message: "Resource broker returned an invalid response.",
+      });
+      assert.strictEqual(refreshed, 0, `PATCH ${testCase.label} must not trigger onSuccess`);
+    }
+  });
 });
