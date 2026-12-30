@@ -6,9 +6,10 @@ import { execFileSync } from "node:child_process";
 
 import {
   DEFAULT_COLD_MIC_TIMEOUT_MS,
-  createCachedMicrophoneIdResolver,
-  prewarmMicrophoneId,
-  resolveCachedMicrophoneId,
+  cachedEnumerateDevices,
+  createCachedDeviceList,
+  prewarmAudioDeviceList,
+  resolveMicrophoneIdWithDeviceCache,
 } from "../src/voice-fast-start.mjs";
 import { createVoiceDockStore } from "../src/voice-dock.mjs";
 
@@ -35,10 +36,30 @@ function makeFakeWindow() {
   };
 }
 
-function makeFakeEventTarget() {
+function makeFakeMediaDevices(initialDevices = []) {
   const listeners = new Map();
+  let devices = initialDevices;
+  let enumerateCalls = 0;
+  let getUserMediaCalls = 0;
   return {
     listeners,
+    get enumerateCalls() {
+      return enumerateCalls;
+    },
+    get getUserMediaCalls() {
+      return getUserMediaCalls;
+    },
+    setDevices(next) {
+      devices = next;
+    },
+    enumerateDevices() {
+      enumerateCalls += 1;
+      return Promise.resolve(devices);
+    },
+    getUserMedia() {
+      getUserMediaCalls += 1;
+      throw new Error("getUserMedia must never be called during idle prewarm");
+    },
     addEventListener(type, fn) {
       listeners.set(type, fn);
     },
@@ -51,91 +72,119 @@ function makeFakeEventTarget() {
   };
 }
 
-test("mo-qmixj4: createCachedMicrophoneIdResolver pre-warms, waits bounded timeout when cold, and returns sync when warm", async () => {
+test("mo-qmixj4: createCachedDeviceList pre-warms passively, caches only audioinput list, and invalidates on devicechange", async () => {
   const initialLookup = deferred();
-  let calls = 0;
-  const fakeMediaDevices = makeFakeEventTarget();
-  const fakeWindow = makeFakeEventTarget();
+  const fakeMediaDevices = makeFakeMediaDevices([
+    { kind: "audioinput", deviceId: "mic-a", label: "Mic A" },
+    { kind: "videoinput", deviceId: "cam-1", label: "Cam 1" },
+  ]);
+  let callIndex = 0;
+  const origEnumerate = fakeMediaDevices.enumerateDevices.bind(fakeMediaDevices);
+  fakeMediaDevices.enumerateDevices = () => {
+    callIndex += 1;
+    if (callIndex === 1) return initialLookup.promise;
+    return origEnumerate();
+  };
 
-  const resolver = createCachedMicrophoneIdResolver({
-    resolvePreferred: () => {
-      calls += 1;
-      if (calls === 1) return initialLookup.promise;
-      return Promise.resolve(`usb-mic-${calls}`);
-    },
+  const cache = createCachedDeviceList({
     mediaDevices: fakeMediaDevices,
-    eventTarget: fakeWindow,
     coldTimeoutMs: 250,
     prewarm: true,
   });
 
-  // Pre-warm kicked off immediately at construction without opening the mic.
-  assert.equal(calls, 1);
+  // Pre-warm kicked off immediately at construction without calling getUserMedia.
+  assert.equal(callIndex, 1);
+  assert.equal(fakeMediaDevices.getUserMediaCalls, 0);
   assert.equal(fakeMediaDevices.listeners.has("devicechange"), true);
-  assert.equal(fakeWindow.listeners.has("storage"), true);
 
-  // Cold cache waits for the in-flight lookup (bounded) so the saved mic is used on first dictation.
-  const firstPromise = resolver.getMicrophoneId();
-  assert.equal(typeof firstPromise?.then, "function");
-  initialLookup.resolve("usb-mic-1");
-  const firstResult = await firstPromise;
-  assert.equal(firstResult, "usb-mic-1");
-  assert.equal(resolver.hasCachedValue(), true);
-  assert.equal(resolver.getCachedId(), "usb-mic-1");
+  // Cold cache waits for the in-flight lookup (bounded).
+  const firstPromise = cache.getDevices();
+  initialLookup.resolve([
+    { kind: "audioinput", deviceId: "mic-a", label: "Mic A" },
+    { kind: "videoinput", deviceId: "cam-1", label: "Cam 1" },
+  ]);
+  const firstList = await firstPromise;
+  assert.deepEqual(firstList, [{ kind: "audioinput", deviceId: "mic-a", label: "Mic A" }]);
+  assert.equal(cache.hasCachedValue(), true);
 
-  // Once warm, returns synchronously (0 ms) and refreshes in the background.
-  const secondResult = resolver.getMicrophoneId();
-  assert.equal(secondResult, "usb-mic-1");
-  await new Promise((r) => setTimeout(r, 0));
-  assert.equal(resolver.getCachedId(), "usb-mic-2");
+  // Warm call reuses cached list without re-calling enumerateDevices().
+  const secondList = await cache.getDevices();
+  assert.deepEqual(secondList, [{ kind: "audioinput", deviceId: "mic-a", label: "Mic A" }]);
+  assert.equal(callIndex, 1);
 
-  // devicechange and storage events trigger background refresh.
-  const beforeDevice = calls;
+  // devicechange invalidates cache and refreshes in background.
+  fakeMediaDevices.setDevices([
+    { kind: "audioinput", deviceId: "mic-b", label: "Mic B" },
+  ]);
   fakeMediaDevices.dispatch("devicechange");
   await new Promise((r) => setTimeout(r, 0));
-  assert.equal(calls > beforeDevice, true);
+  assert.equal(callIndex, 2);
+  assert.deepEqual(await cache.getDevices(), [
+    { kind: "audioinput", deviceId: "mic-b", label: "Mic B" },
+  ]);
 
-  const beforeStorage = calls;
-  fakeWindow.dispatch("storage");
-  await new Promise((r) => setTimeout(r, 0));
-  assert.equal(calls > beforeStorage, true);
-
-  resolver.dispose();
+  cache.dispose();
   assert.equal(fakeMediaDevices.listeners.has("devicechange"), false);
-  assert.equal(fakeWindow.listeners.has("storage"), false);
 });
 
-test("mo-qmixj4: createCachedMicrophoneIdResolver bounds cold lookup timeout and never blocks indefinitely", async () => {
-  const neverResolves = new Promise(() => {});
-  const resolver = createCachedMicrophoneIdResolver({
-    resolvePreferred: () => neverResolves,
-    mediaDevices: null,
-    eventTarget: null,
+test("mo-qmixj4: switching saved mic preference in the same window takes effect immediately using cached device list", async () => {
+  const fakeMediaDevices = makeFakeMediaDevices([
+    { kind: "audioinput", deviceId: "mic-a", label: "Mic A" },
+    { kind: "audioinput", deviceId: "mic-b", label: "Mic B" },
+  ]);
+  let savedMic = "mic-a";
+
+  // Pre-warm passively at page load.
+  const cache = prewarmAudioDeviceList(fakeMediaDevices);
+  assert.ok(cache);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(fakeMediaDevices.enumerateCalls, 1);
+  assert.equal(fakeMediaDevices.getUserMediaCalls, 0);
+
+  // First click resolves mic-a from the cached device list without enumerating again.
+  const first = await resolveMicrophoneIdWithDeviceCache({
+    readPreference: () => savedMic,
+    mediaDevices: fakeMediaDevices,
+  });
+  assert.equal(first, "mic-a");
+  assert.equal(fakeMediaDevices.enumerateCalls, 1);
+
+  // Same-window preference change (no storage event fired).
+  savedMic = "mic-b";
+  const second = await resolveMicrophoneIdWithDeviceCache({
+    readPreference: () => savedMic,
+    mediaDevices: fakeMediaDevices,
+  });
+  assert.equal(second, "mic-b");
+  assert.equal(fakeMediaDevices.enumerateCalls, 1);
+
+  // Direct cachedEnumerateDevices also reuses the same pre-warmed cache.
+  const direct = await cachedEnumerateDevices(fakeMediaDevices);
+  assert.equal(direct.length, 2);
+  assert.equal(fakeMediaDevices.enumerateCalls, 1);
+
+  cache.dispose();
+});
+
+test("mo-qmixj4: createCachedDeviceList bounds cold lookup timeout and never blocks indefinitely", async () => {
+  const fakeMediaDevices = {
+    enumerateDevices: () => new Promise(() => {}),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const cache = createCachedDeviceList({
+    mediaDevices: fakeMediaDevices,
     coldTimeoutMs: 25,
     prewarm: true,
   });
 
   const startedAt = Date.now();
-  const result = await resolver.getMicrophoneId();
+  const result = await cache.getDevices();
   const elapsed = Date.now() - startedAt;
-  assert.equal(result, undefined);
+  assert.deepEqual(result, []);
   assert.equal(elapsed < 200, true);
   assert.equal(DEFAULT_COLD_MIC_TIMEOUT_MS >= 250 && DEFAULT_COLD_MIC_TIMEOUT_MS <= 300, true);
-  resolver.dispose();
-});
-
-test("mo-qmixj4: resolveCachedMicrophoneId and prewarmMicrophoneId cache per resolver function", async () => {
-  let count = 0;
-  const fn = async () => {
-    count += 1;
-    return `mic-${count}`;
-  };
-  const resolver = prewarmMicrophoneId(fn, null, { eventTarget: null });
-  assert.ok(resolver);
-  assert.equal(await resolveCachedMicrophoneId(fn, null, { eventTarget: null }), "mic-1");
-  // Warm call returns synchronously.
-  assert.equal(resolveCachedMicrophoneId(fn, null, { eventTarget: null }), "mic-1");
-  resolver.dispose();
+  cache.dispose();
 });
 
 test("mo-qmixj4: voice dock publishes optimistic preparing state synchronously on click and cancels cleanly", async () => {
@@ -189,6 +238,104 @@ test("mo-qmixj4: voice dock publishes optimistic preparing state synchronously o
   await slowStart.promise;
   await Promise.resolve();
   assert.equal(store.getVoiceStatus("chat-1").phase, "idle");
+});
+
+test("mo-qmixj4: voice dock preserves error / settings when start() resolves after a permission error", async () => {
+  const store = createVoiceDockStore({ documentImpl: null });
+  const chatKey = "chat-perm-error";
+  let phase = "idle";
+
+  store.registerVoiceController(chatKey, {
+    ownerKey: "owner-perm-error",
+    getPhase: () => phase,
+    start: async () => {
+      phase = "error";
+      store.setVoiceStatus(chatKey, {
+        active: true,
+        phase: "error",
+        error: "Microphone access is required for voice input.",
+        errorAction: "settings",
+      });
+    },
+  });
+
+  const res = store.requestNativeVoice({
+    targetId: "native-question:q-perm",
+    action: "start",
+    chatKey,
+    onTranscript: () => {},
+    onState: () => {},
+  });
+  assert.equal(res.ok, true);
+  await new Promise((r) => setTimeout(r, 10));
+
+  const status = store.getVoiceStatus(chatKey);
+  assert.equal(status.phase, "error");
+  assert.equal(status.errorAction, "settings");
+  assert.equal(status.active, true);
+});
+
+test("mo-qmixj4: late rejection from an earlier start token does not roll back a newer active session", async () => {
+  const store = createVoiceDockStore({ documentImpl: null });
+  const chatKey = "chat-token-race";
+  const firstStart = deferred();
+  const secondStart = deferred();
+  let startCount = 0;
+  let phase = "idle";
+
+  store.registerVoiceController(chatKey, {
+    ownerKey: "owner-token-race",
+    getPhase: () => phase,
+    start: () => {
+      startCount += 1;
+      phase = "preparing";
+      return startCount === 1 ? firstStart.promise : secondStart.promise;
+    },
+    cancel: () => {
+      phase = "idle";
+      store.setVoiceStatus(chatKey, { active: false, phase: "idle" });
+    },
+  });
+
+  // Start #1
+  store.requestNativeVoice({
+    targetId: "native-question:q-1",
+    action: "start",
+    chatKey,
+    onTranscript: () => {},
+    onState: () => {},
+  });
+  // Cancel #1
+  store.requestNativeVoice({
+    targetId: "native-question:q-1",
+    action: "stop",
+    chatKey,
+    onTranscript: () => {},
+    onState: () => {},
+  });
+  assert.equal(store.getVoiceStatus(chatKey).phase, "idle");
+
+  // Start #2 (new active session)
+  store.requestNativeVoice({
+    targetId: "native-question:q-2",
+    action: "start",
+    chatKey,
+    onTranscript: () => {},
+    onState: () => {},
+  });
+  phase = "recording";
+  store.setVoiceStatus(chatKey, { active: true, phase: "recording", chatKey });
+
+  // Late rejection from Start #1 must NOT roll back or clear Start #2.
+  firstStart.reject(new Error("late failure from superseded start"));
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(store.getVoiceStatus(chatKey).phase, "recording");
+  assert.equal(store.getVoiceStatus(chatKey).active, true);
+
+  secondStart.resolve();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(store.getVoiceStatus(chatKey).phase, "recording");
 });
 
 test("mo-qmixj4: voice dock deduplicates double-click start when controller phase is still idle synchronously", async () => {
@@ -296,7 +443,7 @@ for (const surface of ["iframe", "native"]) {
         assert.equal(publishedStates[0]?.phase, "preparing");
         assert.equal(publishedStates.at(-1)?.phase, "idle");
 
-        // inFlightStartByChat must be cleared so a retry is not deduplicated.
+        // activeStartTokenByChat must be cleared so a retry is not deduplicated.
         invoke();
         assert.equal(startCalls, 2);
       } finally {
@@ -306,7 +453,7 @@ for (const surface of ["iframe", "native"]) {
   }
 }
 
-test("mo-qmixj4: patch-voice-fast-start replaces blocking getMicrophoneId and registers in build-assets.py", () => {
+test("mo-qmixj4: patch-voice-fast-start caches only enumerateDevices(), keeps getMicrophoneId fresh, and registers in build-assets.py", () => {
   const buildAssets = readFileSync(join(REPO_ROOT, "src/build-assets.py"), "utf8");
   assert.match(buildAssets, /"voice-fast-start"/);
 
@@ -317,10 +464,12 @@ test("mo-qmixj4: patch-voice-fast-start replaces blocking getMicrophoneId and re
       `
 import runpy
 ns = runpy.run_path("src/patch-voice-fast-start.py")
-sample = "async function rU(){return navigator.mediaDevices.enumerateDevices()} const cfg={getMicrophoneId:rU,onLevel:()=>{}};"
+sample = "async function rU(){const p=readPref();return navigator.mediaDevices.enumerateDevices().then(d=>pick(d,p))} const cfg={getMicrophoneId:rU,onLevel:()=>{}};"
 assert ns["is_voice_fast_start_bundle"](sample)
-patched = ns["patch_cached_microphone_id"](sample)
-assert "resolveCachedMicrophoneId(rU,globalThis.navigator?.mediaDevices??null)" in patched
+patched = ns["patch_cached_enumerate_devices"](sample)
+assert "cachedEnumerateDevices(globalThis.navigator?.mediaDevices??null)" in patched
+assert "getMicrophoneId:rU," in patched
+assert "prewarmAudioDeviceList(" in ns["PREWARM_STMT"]
 print("OK")
 `,
     ],

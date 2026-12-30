@@ -12,13 +12,25 @@ test("mo-qmixj4: mobile patch does not add redundant preparing publish in voiceI
   assert.doesNotMatch(patch, /Publish optimistic preparing state synchronously on tap/);
 });
 
-test("mo-qmixj4: mobile patch runs transcriber.prepare in parallel with recorder setup and handles late errors", () => {
+test("mo-qmixj4: mobile patch checks permission and awaits unready prepare() before capture to preserve actionable errors", () => {
   const patch = readFileSync(PATCH_PATH, "utf8");
   assert.match(patch, /a\/packages\/client-runtime\/src\/voice-input\/controller\.ts/);
+  assert.match(patch, /const transcriberIsWarm =/);
+  assert.match(patch, /if \(transcriber && transcriberIsWarm\)/);
+  assert.match(patch, /await runTranscriptionOperation\(\(\) =>\s*\+\s*transcriber\.prepare\(\{ signal: abortController\.signal \}\),?\s*\+\s*\)/);
+  // configureRecording must stay AFTER the else-branch prepare() await.
+  const elseIdx = patch.indexOf("Model is unready or transcriber gates capture on consent/preparation");
+  const configureIdx = patch.indexOf("await this.dependencies.configureRecording();");
+  assert.ok(elseIdx !== -1 && configureIdx > elseIdx, "configureRecording must follow unready prepare() await");
+  // requestPermission stays before prepare/configureRecording (not removed or moved after).
+  assert.doesNotMatch(patch, /-\s*const permission = await this\.dependencies\.requestPermission\(\)/);
+});
+
+test("mo-qmixj4: mobile patch overlaps prepare() only when transcriber reports warm/prepared state", () => {
+  const patch = readFileSync(PATCH_PATH, "utf8");
   assert.match(patch, /private pendingPrepare: Promise<PreparedVoiceTranscription \| null> \| null = null;/);
   assert.match(patch, /private pendingPrepareError: unknown = null;/);
   assert.match(patch, /private liveTranscriptionStarted = false;/);
-  assert.match(patch, /Start transcriber preparation in parallel with audio session setup/);
   assert.match(patch, /if \(!this\.transcription && this\.pendingPrepare && !this\.recordingHandler\)/);
   assert.match(patch, /if \(!this\.transcription && this\.pendingPrepareError !== null\)/);
 });
