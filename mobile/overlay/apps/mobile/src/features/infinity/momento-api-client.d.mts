@@ -147,6 +147,7 @@ export function collectOptionImagePreviewEntries(
 export function collectOptionImagePreviewCanonicalKeys(
   prompt: Prompt | null | undefined,
   allowedOrigin?: string | string[] | Set<string> | null,
+  options?: { allowExternalImages?: boolean },
 ): Set<string>;
 export function collectOrderedPromptMediaItems(
   q: Question,

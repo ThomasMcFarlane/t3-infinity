@@ -26,6 +26,7 @@ import { getPillCopy } from "./pillI18n";
 import { client } from "./useMomento";
 
 export type ImageMeta = {
+  itemKey?: string;
   url: string;
   label: string;
   caption: string;
@@ -47,8 +48,13 @@ function Clip({ uri }: { uri: string }) {
 }
 
 export function useCachedAttachmentUri(url: string, kind: Media["kind"], retryKey: number) {
-  const [uri, setUri] = useState<string | null | undefined>(undefined);
+  const isDirectDataImage = kind === "image" && /^data:image\//i.test(url);
+  const [uri, setUri] = useState<string | null | undefined>(isDirectDataImage ? url : undefined);
   useEffect(() => {
+    if (isDirectDataImage) {
+      setUri(url);
+      return;
+    }
     const controller = new AbortController();
     let file: File | undefined;
     const reader = new FileReader();
@@ -81,7 +87,7 @@ export function useCachedAttachmentUri(url: string, kind: Media["kind"], retryKe
       reader.abort();
       if (file?.exists) file.delete();
     };
-  }, [kind, url, retryKey]);
+  }, [isDirectDataImage, kind, url, retryKey]);
   return uri;
 }
 
@@ -139,9 +145,10 @@ function ImageGalleryItem({
   const uri = useCachedAttachmentUri(meta.url, "image", retryKey);
   const retry = useCallback(() => setRetryKey((k) => k + 1), []);
 
+  const itemKey = meta.itemKey ?? meta.url;
   useEffect(() => {
-    onRegisterResolved(meta.url, { ...meta, uri, retry });
-  }, [meta, uri, retry, onRegisterResolved]);
+    onRegisterResolved(itemKey, { ...meta, itemKey, uri, retry });
+  }, [itemKey, meta, uri, retry, onRegisterResolved]);
 
   useEffect(() => {
     if (!uri || isStrip) return;
@@ -201,7 +208,7 @@ function ImageGalleryItem({
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={pillCopy.galleryOpenAria(index + 1, total, displayCaption || meta.alt)}
-      onPress={() => onOpenLightbox(meta.url)}
+      onPress={() => onOpenLightbox(itemKey)}
       className={`min-w-0 overflow-hidden rounded-xl border border-input-border/60 bg-subtle/40 active:opacity-80 ${
         isStrip ? "w-[132px] shrink-0" : "w-full"
       }`}
@@ -237,14 +244,20 @@ function ImageGalleryItem({
   );
 }
 
+function getLightboxItemKey(item: ResolvedImageItem): string {
+  return item.itemKey ?? item.url;
+}
+
 export function ImageGalleryLightbox({
   items,
   initialUrl,
+  initialKey,
   pillCopy,
   onClose,
 }: {
   items: ResolvedImageItem[];
-  initialUrl: string;
+  initialUrl?: string;
+  initialKey?: string;
   pillCopy: ReturnType<typeof getPillCopy>;
   onClose: () => void;
 }) {
@@ -256,12 +269,13 @@ export function ImageGalleryLightbox({
   const bottomInset = insets.bottom;
   const { width, height } = useWindowDimensions();
   const scrollRef = useRef<ComponentRef<typeof ScrollView> | null>(null);
-  const [activeUrl, setActiveUrl] = useState(initialUrl);
+  const resolvedInitialKey = initialKey ?? initialUrl ?? "";
+  const [activeKey, setActiveKey] = useState(resolvedInitialKey);
   const [fallbackIndex, setFallbackIndex] = useState(() => {
-    const idx = items.findIndex((it) => it.url === initialUrl);
+    const idx = items.findIndex((it) => getLightboxItemKey(it) === resolvedInitialKey);
     return idx >= 0 ? idx : 0;
   });
-  const matchedIndex = activeUrl ? items.findIndex((it) => it.url === activeUrl) : -1;
+  const matchedIndex = activeKey ? items.findIndex((it) => getLightboxItemKey(it) === activeKey) : -1;
   const safeIndex = matchedIndex >= 0
     ? matchedIndex
     : Math.max(0, Math.min(items.length - 1, fallbackIndex));
@@ -273,7 +287,7 @@ export function ImageGalleryLightbox({
     (nextIdx: number) => {
       const wrapped = (nextIdx + items.length) % items.length;
       const targetItem = items[wrapped];
-      if (targetItem) setActiveUrl(targetItem.url);
+      if (targetItem) setActiveKey(getLightboxItemKey(targetItem));
       setFallbackIndex(wrapped);
       lastScrolledIndexRef.current = wrapped;
       scrollRef.current?.scrollTo({ x: wrapped * width, animated: true });
@@ -349,7 +363,7 @@ export function ImageGalleryLightbox({
               const page = Math.round(event.nativeEvent.contentOffset.x / width);
               if (Number.isFinite(page) && page >= 0 && page < items.length) {
                 const targetItem = items[page];
-                if (targetItem) setActiveUrl(targetItem.url);
+                if (targetItem) setActiveKey(getLightboxItemKey(targetItem));
                 setFallbackIndex(page);
                 lastScrolledIndexRef.current = page;
               }
@@ -358,7 +372,7 @@ export function ImageGalleryLightbox({
           >
             {items.map((item, idx) => (
               <View
-                key={`${item.url}-${idx}`}
+                key={`${getLightboxItemKey(item)}-${idx}`}
                 style={{ width, height: stageHeight }}
                 className="items-center justify-center px-3"
               >
@@ -442,10 +456,11 @@ export function OptionImagePreviewThumb({
   const [retryKey, setRetryKey] = useState(0);
   const uri = useCachedAttachmentUri(meta.url, "image", retryKey);
   const retry = useCallback(() => setRetryKey((k) => k + 1), []);
+  const itemKey = meta.itemKey ?? meta.url;
 
   useEffect(() => {
-    onRegisterResolved(meta.url, { ...meta, uri, retry });
-  }, [meta, uri, retry, onRegisterResolved]);
+    onRegisterResolved(itemKey, { ...meta, itemKey, uri, retry });
+  }, [itemKey, meta, uri, retry, onRegisterResolved]);
 
   const displayCaption = meta.caption || meta.label;
 
@@ -487,7 +502,7 @@ export function OptionImagePreviewThumb({
       accessibilityLabel={pillCopy.galleryOpenAria(index + 1, total, meta.label || meta.caption || meta.alt)}
       onPress={(event) => {
         event.stopPropagation();
-        onOpenLightbox(meta.url);
+        onOpenLightbox(itemKey);
       }}
       className="mt-2 min-w-0 overflow-hidden rounded-lg border border-input-border/60 bg-subtle/40 active:opacity-80"
     >
@@ -509,26 +524,38 @@ export function QuestionMedia({
   question,
   index,
   locale,
+  dedupOptionPreviews = true,
 }: {
   question: Question;
   index: number;
   locale?: string | null;
+  dedupOptionPreviews?: boolean;
 }) {
   const pillCopy = getPillCopy(locale);
   const [resolvedMap, setResolvedMap] = useState<Record<string, ResolvedImageItem>>({});
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
 
-  const onRegisterResolved = useCallback((url: string, item: ResolvedImageItem) => {
+  const onRegisterResolved = useCallback((itemKey: string, item: ResolvedImageItem) => {
     setResolvedMap((prev) => {
-      const existing = prev[url];
-      if (existing && existing.uri === item.uri && existing.label === item.label && existing.caption === item.caption) {
+      const existing = prev[itemKey];
+      if (
+        existing
+        && existing.uri === item.uri
+        && existing.url === item.url
+        && existing.label === item.label
+        && existing.caption === item.caption
+        && existing.alt === item.alt
+      ) {
         return prev;
       }
-      return { ...prev, [url]: item };
+      return { ...prev, [itemKey]: item };
     });
   }, []);
 
-  const orderedItems = collectOrderedPromptMediaItems(question, client.origin, { promptIndex: index });
+  const orderedItems = collectOrderedPromptMediaItems(question, client.origin, {
+    promptIndex: index,
+    dedupOptionPreviews,
+  });
   const prompt = question.prompts?.[index];
 
   const imageMetas = useMemo<ImageMeta[]>(() => {

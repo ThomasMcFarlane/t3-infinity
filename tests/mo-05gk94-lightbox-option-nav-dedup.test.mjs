@@ -167,6 +167,100 @@ test("mo-05gk94: prompt with NO option previews keeps all 5 screenshots in inlin
   assert.equal(items.length, 5);
 });
 
+test("mo-05gk94: collectOptionImagePreviewEntries keeps valid image_url when video_url is rejected and skips when video_url is valid", () => {
+  const prompt = {
+    id: "p-vid-fallback",
+    options: [
+      {
+        id: "opt-valid-video",
+        label: "Valid video",
+        preview: { video_url: attPath(UUID_4), image_url: attPath(UUID_5) },
+      },
+      {
+        id: "opt-bad-video-js",
+        label: "Rejected JS video",
+        preview: { video_url: "javascript:alert(1)", image_url: attPath(UUID_1) },
+      },
+      {
+        id: "opt-bad-video-cross",
+        label: "Rejected cross-origin video",
+        preview: { video_url: "https://evil.example/video.mp4", image_url: attPath(UUID_2) },
+      },
+      {
+        id: "opt-img-only",
+        label: "Plain image",
+        preview: { image_url: attPath(UUID_3) },
+      },
+    ],
+  };
+
+  const entries = collectOptionImagePreviewEntries(prompt, ORIGIN);
+  assert.deepEqual(
+    entries.map((e) => ({ optionId: e.optionId, optionIndex: e.optionIndex, url: e.url })),
+    [
+      { optionId: "opt-bad-video-js", optionIndex: 1, url: attPath(UUID_1) },
+      { optionId: "opt-bad-video-cross", optionIndex: 2, url: attPath(UUID_2) },
+      { optionId: "opt-img-only", optionIndex: 3, url: attPath(UUID_3) },
+    ],
+  );
+});
+
+test("mo-05gk94: external https option previews only enter dedup keys when allowExternalImages is true", () => {
+  const extUrl = "https://cdn.example.com/mock-a.png";
+  const prompt = {
+    id: "p-ext",
+    media: [
+      { kind: "image", url: extUrl, caption: "External mock" },
+      { kind: "image", url: attPath(UUID_1), caption: "Internal mock" },
+    ],
+    options: [
+      { id: "o-ext", label: "External option", preview: { image_url: extUrl } },
+      { id: "o-int", label: "Internal option", preview: { image_url: attPath(UUID_1) } },
+    ],
+  };
+  const question = { id: "q-ext", prompts: [prompt] };
+
+  // Default (Android): external https option previews are NOT rendered, so NOT stripped
+  const defaultKeys = collectOptionImagePreviewCanonicalKeys(prompt, ORIGIN);
+  assert.equal(defaultKeys.has(`url:${extUrl}`), false);
+  assert.equal(defaultKeys.has(`attachment:${attPath(UUID_1).toLowerCase()}`), true);
+
+  // Desktop (allowExternalImages: true): external https option previews ARE rendered, so stripped
+  const desktopKeys = collectOptionImagePreviewCanonicalKeys(prompt, ORIGIN, { allowExternalImages: true });
+  assert.equal(desktopKeys.has(`url:${extUrl}`), true);
+  assert.equal(desktopKeys.has(`attachment:${attPath(UUID_1).toLowerCase()}`), true);
+
+  const desktopMedia = collectOrderedPromptMediaItems(question, ORIGIN, {
+    promptIndex: 0,
+    allowExternalImages: true,
+    dedupOptionPreviews: true,
+  });
+  assert.deepEqual(desktopMedia, []);
+});
+
+test("mo-05gk94: two options sharing the same image URL keep distinct optionIndex entries and labels", () => {
+  const sharedUrl = attPath(UUID_1);
+  const prompt = {
+    id: "p-dup",
+    options: [
+      { id: "opt-a", label: "Variant A", preview: { image_url: sharedUrl, caption: "Cap A" } },
+      { id: "opt-b", label: "Variant B", preview: { image_url: sharedUrl, caption: "Cap B" } },
+      { id: "opt-c", label: "Variant C", preview: { image_url: attPath(UUID_2), caption: "Cap C" } },
+    ],
+  };
+
+  const entries = collectOptionImagePreviewEntries(prompt, ORIGIN);
+  assert.equal(entries.length, 3);
+  assert.deepEqual(
+    entries.map((e) => ({ key: `${e.optionIndex}:${e.optionId}`, label: e.label, caption: e.caption, url: e.url })),
+    [
+      { key: "0:opt-a", label: "Variant A", caption: "Cap A", url: sharedUrl },
+      { key: "1:opt-b", label: "Variant B", caption: "Cap B", url: sharedUrl },
+      { key: "2:opt-c", label: "Variant C", caption: "Cap C", url: attPath(UUID_2) },
+    ],
+  );
+});
+
 test("mo-05gk94: Desktop native-bottom-pill wires option lightbox array navigation, stopPropagation, and markdown image dedup", () => {
   const src = readFileSync(join(repoRoot, "src/native-bottom-pill.mjs"), "utf8");
   assert.match(src, /collectOptionImagePreviewEntries/);
@@ -174,8 +268,11 @@ test("mo-05gk94: Desktop native-bottom-pill wires option lightbox array navigati
   assert.match(src, /shouldSuppressExcludedMarkdownImage/);
   assert.match(src, /excludeImageKeys:\s*activeOptionImageKeys/);
   assert.match(src, /dedupOptionPreviews:\s*true/);
-  assert.match(src, /items:\s*optionLightboxItems\.length > 1 \? optionLightboxItems : undefined/);
-  assert.match(src, /index:\s*optionLightboxItems\.length > 1 \? optionImageIdx : undefined/);
+  assert.match(src, /optionLightboxIndexByOptionIndex\.set\(entry\.optionIndex,\s*optionLightboxItems\.length\)/);
+  assert.match(src, /const optionImageIdx = optionLightboxIndexByOptionIndex\.get\(optIndex\)/);
+  assert.match(src, /const hasOptionLightboxNav = optionLightboxItems\.length > 1 && typeof optionImageIdx === "number"/);
+  assert.match(src, /items:\s*hasOptionLightboxNav \? optionLightboxItems : undefined/);
+  assert.match(src, /index:\s*hasOptionLightboxNav \? optionImageIdx : undefined/);
   // Clicking thumbnail image stops propagation so it does not toggle radio/checkbox
   assert.match(src, /className:\s*"ast-qopt-preview-img"[\s\S]*?event\?\.stopPropagation\?\.\(\);[\s\S]*?setLightbox\(optionZoomPayload\)/);
   // Lightbox keyboard and button navigation remain wired

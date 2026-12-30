@@ -375,22 +375,33 @@ function PromptEditor({
   const options = prompt.options ?? [];
   const selected = draft.selectedOptionIds;
   const [resolvedOptionImages, setResolvedOptionImages] = useState<Record<string, ResolvedImageItem>>({});
-  const [optionLightboxUrl, setOptionLightboxUrl] = useState<string | null>(null);
-  const onRegisterOptionImage = useCallback((url: string, item: ResolvedImageItem) => {
+  const [optionLightboxKey, setOptionLightboxKey] = useState<string | null>(null);
+  const onRegisterOptionImage = useCallback((entryKey: string, item: ResolvedImageItem) => {
     setResolvedOptionImages((prev) => {
-      const existing = prev[url];
-      if (existing && existing.uri === item.uri && existing.label === item.label && existing.caption === item.caption) {
+      const existing = prev[entryKey];
+      if (
+        existing
+        && existing.uri === item.uri
+        && existing.url === item.url
+        && existing.label === item.label
+        && existing.caption === item.caption
+        && existing.alt === item.alt
+      ) {
         return prev;
       }
-      return { ...prev, [url]: item };
+      return { ...prev, [entryKey]: item };
     });
   }, []);
   const optionImageEntries = collectOptionImagePreviewEntries(prompt, client.origin);
-  const optionImageKeys = collectOptionImagePreviewCanonicalKeys(prompt, client.origin);
-  const optionImageMetaByOptionId = new Map<string, { meta: ImageMeta; index: number }>();
+  const optionImageKeys = new Set(
+    optionImageEntries.map((entry) => entry.canonicalKey).filter(Boolean),
+  );
+  const optionImageMetaByOptionIndex = new Map<number, { meta: ImageMeta; index: number }>();
   optionImageEntries.forEach((entry, idx) => {
-    optionImageMetaByOptionId.set(entry.optionId, {
+    const itemKey = `${entry.optionIndex}:${entry.optionId}`;
+    optionImageMetaByOptionIndex.set(entry.optionIndex, {
       meta: {
+        itemKey,
         url: entry.url,
         label: entry.label,
         caption: entry.caption,
@@ -400,13 +411,17 @@ function PromptEditor({
     });
   });
   const readyOptionLightboxItems = optionImageEntries
-    .map((entry) => resolvedOptionImages[entry.url] ?? {
-      url: entry.url,
-      label: entry.label,
-      caption: entry.caption,
-      alt: entry.alt,
-      uri: undefined,
-      retry: () => {},
+    .map((entry) => {
+      const itemKey = `${entry.optionIndex}:${entry.optionId}`;
+      return resolvedOptionImages[itemKey] ?? {
+        itemKey,
+        url: entry.url,
+        label: entry.label,
+        caption: entry.caption,
+        alt: entry.alt,
+        uri: undefined,
+        retry: () => {},
+      };
     })
     .filter((item) => Boolean(item.uri));
   const headerText =
@@ -602,10 +617,10 @@ function PromptEditor({
       )}
       {options.length > 0 && (
         <View className="min-w-0 gap-1.5">
-          {options.map((option) => {
+          {options.map((option, optionIndex) => {
             const isSelected = selected.includes(option.id);
             const audioPreview = extractOptionAudioPreview(option, client.origin);
-            const imagePreviewEntry = optionImageMetaByOptionId.get(option.id) ?? null;
+            const imagePreviewEntry = optionImageMetaByOptionIndex.get(optionIndex) ?? null;
             const optionCard = (
               <Pressable
                 key={option.id}
@@ -657,7 +672,7 @@ function PromptEditor({
                     total={optionImageEntries.length}
                     pillCopy={pillCopy}
                     onRegisterResolved={onRegisterOptionImage}
-                    onOpenLightbox={setOptionLightboxUrl}
+                    onOpenLightbox={setOptionLightboxKey}
                   />
                 )}
                 {option.description && (
@@ -698,12 +713,12 @@ function PromptEditor({
           onChangeText={(freeText) => update({ ...draft, freeText })}
         />
       )}
-      {optionLightboxUrl && readyOptionLightboxItems.length > 0 && (
+      {optionLightboxKey && readyOptionLightboxItems.length > 0 && (
         <ImageGalleryLightbox
           items={readyOptionLightboxItems}
-          initialUrl={optionLightboxUrl}
+          initialKey={optionLightboxKey}
           pillCopy={pillCopy}
-          onClose={() => setOptionLightboxUrl(null)}
+          onClose={() => setOptionLightboxKey(null)}
         />
       )}
     </View>
@@ -1375,7 +1390,13 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
             </QuestionText>
           )}
           {q.prompts?.map((p, index) => (
-            <QuestionMedia key={p.id} question={q} index={index} locale={uiLocale} />
+            <QuestionMedia
+              key={p.id}
+              question={q}
+              index={index}
+              locale={uiLocale}
+              dedupOptionPreviews={false}
+            />
           ))}
 
           {parsedApproval.metadataRows.length > 0 && (

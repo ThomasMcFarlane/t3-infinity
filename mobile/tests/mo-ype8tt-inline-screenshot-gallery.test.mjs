@@ -54,7 +54,7 @@ test("mo-ype8tt: Android QuestionMedia renders horizontal thumbnail strip, safe-
   assert.doesNotMatch(src, /accessibilityLabel="Retry"/);
   assert.match(src, /collectOrderedPromptMediaItems/);
   assert.match(src, /initialUrl=\{lightboxUrl\}/);
-  assert.match(src, /const \[activeUrl,\s*setActiveUrl\] = useState\(initialUrl\)/);
+  assert.match(src, /const \[activeKey,\s*setActiveKey\] = useState\(resolvedInitialKey\)/);
   assert.match(src, /<InlineAudioPlayer\b/);
   assert.match(src, /extractPromptAudioMedia/);
   assert.match(src, /fetchAttachmentBlob\(url,\s*\{\s*kind,\s*signal:\s*controller\.signal\s*\}\)/);

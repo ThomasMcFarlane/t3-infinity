@@ -2082,7 +2082,10 @@ export function collectOptionImagePreviewEntries(prompt, allowedOrigin = null, {
     const opt = options[optionIndex];
     if (!opt || typeof opt !== "object") continue;
     const preview = opt.preview && typeof opt.preview === "object" ? opt.preview : null;
-    if (typeof preview?.video_url === "string" && preview.video_url.trim()) continue;
+    if (typeof preview?.video_url === "string" && preview.video_url.trim()) {
+      const safeVideoUrl = sanitizeMediaUrl(preview.video_url, { allowedOrigin, allowDataImage: false });
+      if (safeVideoUrl) continue;
+    }
     const rawImageUrl = (typeof preview?.image_url === "string" && preview.image_url.trim())
       || (typeof opt.image_url === "string" && opt.image_url.trim())
       || null;
@@ -2131,9 +2134,13 @@ export function collectOptionImagePreviewEntries(prompt, allowedOrigin = null, {
 /**
  * Build a Set of canonical image comparison keys present in `prompt.options[].preview`.
  */
-export function collectOptionImagePreviewCanonicalKeys(prompt, allowedOrigin = null) {
+export function collectOptionImagePreviewCanonicalKeys(
+  prompt,
+  allowedOrigin = null,
+  { allowExternalImages = false } = {},
+) {
   const keys = new Set();
-  const entries = collectOptionImagePreviewEntries(prompt, allowedOrigin, { allowExternalImages: true });
+  const entries = collectOptionImagePreviewEntries(prompt, allowedOrigin, { allowExternalImages });
   for (const entry of entries) {
     if (entry.canonicalKey) keys.add(entry.canonicalKey);
   }
@@ -2181,7 +2188,7 @@ export function collectOrderedPromptMediaItems(
     for (let pIdx = startIdx; pIdx < endIdx; pIdx += 1) {
       const targetPrompt = prompts[pIdx];
       if (!targetPrompt || typeof targetPrompt !== "object") continue;
-      for (const k of collectOptionImagePreviewCanonicalKeys(targetPrompt, allowedOrigin)) {
+      for (const k of collectOptionImagePreviewCanonicalKeys(targetPrompt, allowedOrigin, { allowExternalImages })) {
         excludedKeys.add(k);
       }
     }

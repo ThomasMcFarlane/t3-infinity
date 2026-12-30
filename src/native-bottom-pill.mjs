@@ -15439,7 +15439,9 @@ export function NativeBottomPill({
                         resolveImageSrc: resolveQuestionImageSrc,
                         onZoomImage: setLightbox,
                         onOpenThread: handleOpenThread,
-                        excludeImageKeys: activePrompt ? collectOptionImagePreviewCanonicalKeys(activePrompt, momentoOrigin) : null,
+                        excludeImageKeys: activePrompt
+                          ? collectOptionImagePreviewCanonicalKeys(activePrompt, momentoOrigin, { allowExternalImages: true })
+                          : null,
                       }, "ctx-md"),
                     }, "ctx")]
                     : []),
@@ -15448,13 +15450,15 @@ export function NativeBottomPill({
                       const activeOptionImageEntries = collectOptionImagePreviewEntries(activePrompt, momentoOrigin, {
                         allowExternalImages: true,
                       });
-                      const activeOptionImageKeys = collectOptionImagePreviewCanonicalKeys(activePrompt, momentoOrigin);
+                      const activeOptionImageKeys = collectOptionImagePreviewCanonicalKeys(activePrompt, momentoOrigin, {
+                        allowExternalImages: true,
+                      });
                       const optionLightboxItems = [];
-                      const optionLightboxIndexByOptionId = new Map();
+                      const optionLightboxIndexByOptionIndex = new Map();
                       for (const entry of activeOptionImageEntries) {
                         const resolvedOptSrc = resolveQuestionImageSrc(entry.url);
                         if (!resolvedOptSrc) continue;
-                        optionLightboxIndexByOptionId.set(entry.optionId, optionLightboxItems.length);
+                        optionLightboxIndexByOptionIndex.set(entry.optionIndex, optionLightboxItems.length);
                         optionLightboxItems.push({
                           kind: "image",
                           src: resolvedOptSrc,
@@ -15779,7 +15783,7 @@ export function NativeBottomPill({
                             "data-t3-pill-options-layout": promptLayout,
                             role: activePrompt.multi_select ? "group" : "radiogroup",
                             "aria-label": activePrompt.prompt || undefined,
-                            children: options.map((opt) => {
+                            children: options.map((opt, optIndex) => {
                               const picked = promptDraft.selectedOptionIds.includes(opt.id);
                               const rawPreview = opt?.preview && typeof opt.preview === "object" ? opt.preview : null;
                               const previewVideoSafe = rawPreview?.video_url
@@ -15819,9 +15823,8 @@ export function NativeBottomPill({
                                 onZoomImage: setLightbox,
                                 onOpenThread: handleOpenThread,
                               };
-                              const optionImageIdx = optionLightboxIndexByOptionId.has(opt.id)
-                                ? optionLightboxIndexByOptionId.get(opt.id)
-                                : 0;
+                              const optionImageIdx = optionLightboxIndexByOptionIndex.get(optIndex);
+                              const hasOptionLightboxNav = optionLightboxItems.length > 1 && typeof optionImageIdx === "number";
                               const optionZoomPayload = preview && previewSrc
                                 ? {
                                   kind: "image",
@@ -15829,8 +15832,8 @@ export function NativeBottomPill({
                                   alt: preview.alt || opt.label || "",
                                   caption: preview.caption || "",
                                   label: opt.label || "",
-                                  items: optionLightboxItems.length > 1 ? optionLightboxItems : undefined,
-                                  index: optionLightboxItems.length > 1 ? optionImageIdx : undefined,
+                                  items: hasOptionLightboxNav ? optionLightboxItems : undefined,
+                                  index: hasOptionLightboxNav ? optionImageIdx : undefined,
                                 }
                                 : null;
                               const optionBtn = jsx("button", {
