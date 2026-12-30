@@ -5486,10 +5486,15 @@ function endThreadDrag() {
   dispatchSidebarThreadDrag("end");
 }
 
+function isInboxDrag() {
+  if (!draggedThread) return false;
+  return draggedThread.sectionId === "inbox" || (Boolean(lastInboxKey) && draggedThread.key === lastInboxKey);
+}
+
 function performThreadDropIntoSection(threadKey, targetSectionId, sourceSectionId = null) {
   const targetSec = normaliseCompactSectionId(targetSectionId);
   const sourceSec = normaliseCompactSectionId(sourceSectionId);
-  if (!threadKey || !targetSec) return false;
+  if (!threadKey || !targetSec || sourceSec === "inbox" || (lastInboxKey && threadKey === lastInboxKey)) return false;
   const targetCustomId = parseCustomGroupId(targetSec);
   if (targetCustomId) {
     if (sourceSec && sourceSec !== targetSec && isThreadPinnedInGroup(sourceSec, threadKey)) {
@@ -5699,7 +5704,7 @@ function makeThreadDropHandlers(groupId) {
   const targetSectionId = groupId ? customSectionId(groupId) : "everything";
   return {
     onDragOver: (event) => {
-      if (!isThreadDrag(event)) return;
+      if (!isThreadDrag(event) || isInboxDrag()) return;
       event.preventDefault();
       event.stopPropagation?.();
       if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
@@ -5720,7 +5725,7 @@ function makeThreadDropHandlers(groupId) {
       }
     },
     onDrop: (event) => {
-      if (!isThreadDrag(event)) return;
+      if (!isThreadDrag(event) || isInboxDrag()) return;
       const keys = getDraggedThreadKeys(event);
       const sourceSec = getDraggedThreadSection();
       if (keys.length > 0) {
@@ -5738,7 +5743,7 @@ function makeRowThreadDropHandlers({ sectionId, rowKey, sectionRowKeys = null })
   if (!targetSec || targetSec === "pending") return {};
   return {
     onDragOver: (event) => {
-      if (!isThreadDrag(event)) return;
+      if (!isThreadDrag(event) || isInboxDrag()) return;
       if (draggedThread?.key === rowKey || draggedThread?.keys?.includes?.(rowKey)) return;
       const isBulkDrag = (draggedThread?.keys?.length ?? 0) > 1;
       if (!isBulkDrag && draggedThread?.sectionId === targetSec) {
@@ -5767,7 +5772,7 @@ function makeRowThreadDropHandlers({ sectionId, rowKey, sectionRowKeys = null })
       }
     },
     onDrop: (event) => {
-      if (!isThreadDrag(event)) return;
+      if (!isThreadDrag(event) || isInboxDrag()) return;
       const keys = getDraggedThreadKeys(event);
       const sourceSec = getDraggedThreadSection();
       if (keys.length > 1) {
@@ -5905,8 +5910,16 @@ export function inboxTopRow(jsx, thread, {
     "data-t3-inbox-needs-approval": hasApproval ? "true" : undefined,
     "data-t3-inbox-attention-kind": attentionKind !== "none" ? attentionKind : undefined,
     "data-t3-thread-key": key,
+    "data-t3-thread-section": "inbox",
     "data-t3-compact": "true",
     "data-thread-selection-safe": true,
+    draggable: Boolean(key),
+    onDragStart: key ? (event) => {
+      startThreadDrag(event, key, "inbox");
+    } : undefined,
+    onDragEnd: key ? () => {
+      endThreadDrag();
+    } : undefined,
     children: jsx("div", {
       className: "t3-inbox-main",
       children: row,
@@ -7472,6 +7485,7 @@ export function sectionDragWrap(jsx, id, child) {
       if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
     },
     onDragOver: (event) => {
+      if (isInboxDrag()) return;
       if (canAcceptThreadDrop && isThreadDrag(event)) {
         event.preventDefault();
         event.stopPropagation?.();
@@ -7506,6 +7520,7 @@ export function sectionDragWrap(jsx, id, child) {
       }
     },
     onDrop: (event) => {
+      if (isInboxDrag()) return;
       if (canAcceptThreadDrop && isThreadDrag(event)) {
         const keys = getDraggedThreadKeys(event);
         const sourceSec = getDraggedThreadSection();
