@@ -124,10 +124,40 @@ export type OrderedPromptMediaItem = {
   duration_seconds?: number;
   raw: Record<string, unknown>;
 };
+export type OptionImagePreviewEntry = {
+  optionId: string;
+  optionIndex: number;
+  url: string;
+  needsAuth: boolean;
+  canonicalKey: string;
+  label: string;
+  caption: string;
+  alt: string;
+  aspectRatio: string | null;
+};
+export function canonicalizeMediaComparisonKey(
+  rawUrl: string,
+  allowedOrigin?: string | string[] | Set<string> | null,
+): string | null;
+export function collectOptionImagePreviewEntries(
+  prompt: Prompt | null | undefined,
+  allowedOrigin?: string | string[] | Set<string> | null,
+  options?: { allowExternalImages?: boolean },
+): OptionImagePreviewEntry[];
+export function collectOptionImagePreviewCanonicalKeys(
+  prompt: Prompt | null | undefined,
+  allowedOrigin?: string | string[] | Set<string> | null,
+  options?: { allowExternalImages?: boolean },
+): Set<string>;
 export function collectOrderedPromptMediaItems(
   q: Question,
   origin: string,
-  options?: { promptIndex?: number | null },
+  options?: {
+    promptIndex?: number | null;
+    allowExternalImages?: boolean;
+    excludeCanonicalKeys?: Set<string> | string[] | null;
+    dedupOptionPreviews?: boolean;
+  },
 ): OrderedPromptMediaItem[];
 interface Expiry {
   expiresAt?: string | number;

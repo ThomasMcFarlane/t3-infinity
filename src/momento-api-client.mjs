@@ -2015,6 +2015,139 @@ export function createAudioPlaybackCoordinator() {
 }
 
 /**
+ * Canonicalise an image URL or attachment reference strictly for deduplication comparison.
+ * Does NOT replace `sanitizeMediaUrl` / `resolveValidatedAttachmentUrl` for rendering or fetching.
+ *
+ * - Relative `/api/v1/projects/{org}/{repo}/attachments/{id}` (ignoring trailing query/hash)
+ *   and matching same-origin absolute URLs collapse to `attachment:/api/v1/projects/{org}/{repo}/attachments/{id}` (lowercased).
+ * - Safe raster `data:image/...` URIs compare by exact trimmed URI.
+ * - Safe external `https:` URLs collapse by lowercased origin + pathname + search (fragment stripped).
+ * - Unsafe, credentialed, malformed, or cross-origin attachment URLs return `null` (or non-colliding origin-scoped key).
+ */
+export function canonicalizeMediaComparisonKey(rawUrl, allowedOrigin = null) {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || hasControlOrBackslash(trimmed)) return null;
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("javascript:") || lower.startsWith("vbscript:") || lower.startsWith("blob:")) {
+    return null;
+  }
+  if (lower.startsWith("data:")) {
+    if (!SAFE_RASTER_DATA_IMAGE_RE.test(trimmed)) return null;
+    if (estimateBase64DecodedBytes(trimmed) > MAX_MEDIA_DATA_URI_BYTES) return null;
+    return `data:${trimmed}`;
+  }
+  if (trimmed.startsWith("/")) {
+    if (trimmed.startsWith("//") || /\s/.test(trimmed)) return null;
+    const pathOnly = trimmed.split("?")[0].split("#")[0];
+    if (hasDotOrEncodedTraversalSegment(pathOnly)) return null;
+    const baseOrigin = firstAllowedOrigin(allowedOrigin) ?? "https://momento.invalid";
+    let resolved;
+    try {
+      resolved = new URL(pathOnly, baseOrigin);
+    } catch {
+      return null;
+    }
+    if (hasDotOrEncodedTraversalSegment(resolved.pathname)) return null;
+    if (!isProjectAttachmentPath(resolved.pathname)) return null;
+    return `attachment:${resolved.pathname.toLowerCase()}`;
+  }
+  if (!lower.startsWith("https://") && !lower.startsWith("http://")) return null;
+  const rawPathOnly = extractRawUrlPath(trimmed);
+  if (hasDotOrEncodedTraversalSegment(rawPathOnly)) return null;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.username || parsed.password) return null;
+  if (hasDotOrEncodedTraversalSegment(parsed.pathname)) return null;
+  if (isProjectAttachmentPath(parsed.pathname) && allowedOrigin && matchesAllowedOrigin(parsed.origin, allowedOrigin)) {
+    return `attachment:${parsed.pathname.toLowerCase()}`;
+  }
+  if (parsed.protocol !== "https:") return null;
+  return `url:${parsed.origin.toLowerCase()}${parsed.pathname}${parsed.search}`;
+}
+
+/**
+ * Collect ordered image preview descriptors across `prompt.options[]`.
+ * Skips options without a valid image preview (or where `preview.video_url` takes precedence).
+ */
+export function collectOptionImagePreviewEntries(prompt, allowedOrigin = null, { allowExternalImages = false } = {}) {
+  if (!prompt || typeof prompt !== "object") return [];
+  const options = Array.isArray(prompt.options) ? prompt.options : [];
+  const entries = [];
+  for (let optionIndex = 0; optionIndex < options.length; optionIndex += 1) {
+    const opt = options[optionIndex];
+    if (!opt || typeof opt !== "object") continue;
+    const preview = opt.preview && typeof opt.preview === "object" ? opt.preview : null;
+    if (typeof preview?.video_url === "string" && preview.video_url.trim()) {
+      const safeVideoUrl = sanitizeMediaUrl(preview.video_url, { allowedOrigin, allowDataImage: false });
+      if (safeVideoUrl) continue;
+    }
+    const rawImageUrl = (typeof preview?.image_url === "string" && preview.image_url.trim())
+      || (typeof opt.image_url === "string" && opt.image_url.trim())
+      || null;
+    if (!rawImageUrl) continue;
+    let url = sanitizeMediaUrl(rawImageUrl, { allowedOrigin, allowDataImage: true });
+    let needsAuth = Boolean(url && !url.toLowerCase().startsWith("data:"));
+    if (!url && allowExternalImages) {
+      const trimmed = rawImageUrl.trim();
+      if (trimmed && !trimmed.startsWith("//") && !hasControlOrBackslash(trimmed) && /^https:\/\//i.test(trimmed)) {
+        try {
+          const parsed = new URL(trimmed);
+          if (parsed.protocol === "https:" && !parsed.username && !parsed.password) {
+            url = parsed.toString();
+            needsAuth = false;
+          }
+        } catch {
+          url = null;
+        }
+      }
+    }
+    if (!url) continue;
+    const label = typeof opt.label === "string" && opt.label.trim() ? opt.label.trim() : "";
+    const caption = (typeof preview?.caption === "string" && preview.caption.trim())
+      || (typeof opt.caption === "string" && opt.caption.trim())
+      || "";
+    const alt = (typeof preview?.alt === "string" && preview.alt.trim())
+      || (typeof opt.alt === "string" && opt.alt.trim())
+      || label;
+    const aspectRatio = sanitizeAspectRatio(preview?.aspect_ratio) ?? null;
+    const canonicalKey = canonicalizeMediaComparisonKey(url, allowedOrigin) ?? url;
+    entries.push({
+      optionId: typeof opt.id === "string" ? opt.id : String(optionIndex),
+      optionIndex,
+      url,
+      needsAuth,
+      canonicalKey,
+      label,
+      caption,
+      alt,
+      aspectRatio,
+    });
+  }
+  return entries;
+}
+
+/**
+ * Build a Set of canonical image comparison keys present in `prompt.options[].preview`.
+ */
+export function collectOptionImagePreviewCanonicalKeys(
+  prompt,
+  allowedOrigin = null,
+  { allowExternalImages = false } = {},
+) {
+  const keys = new Set();
+  const entries = collectOptionImagePreviewEntries(prompt, allowedOrigin, { allowExternalImages });
+  for (const entry of entries) {
+    if (entry.canonicalKey) keys.add(entry.canonicalKey);
+  }
+  return keys;
+}
+
+/**
  * Collect ordered media items for a prompt (active prompt `media[]` first, then
  * question-level `media[]`, then question-level image `attachments[]` when
  * `promptIndex` is `null` or `0`), capped consistently at `MAX_PROMPT_MEDIA_ITEMS`
@@ -2023,12 +2156,43 @@ export function createAudioPlaybackCoordinator() {
  * When `allowExternalImages` is `true`, safe external `https:` image URLs are also
  * preserved with `needsAuth: false` (so Desktop renders external HTTPS prompt media
  * without attaching Bearer auth).
+ *
+ * When `dedupOptionPreviews` is `true` (default), images whose canonical key matches
+ * an option preview image in the active prompt are suppressed so they only render once
+ * on the selectable option. Duplicate URLs (including relative vs absolute attachment
+ * forms) within prompt/question media are also deduplicated.
  */
-export function collectOrderedPromptMediaItems(question, allowedOrigin = null, { promptIndex = 0, allowExternalImages = false } = {}) {
+export function collectOrderedPromptMediaItems(
+  question,
+  allowedOrigin = null,
+  {
+    promptIndex = 0,
+    allowExternalImages = false,
+    excludeCanonicalKeys = null,
+    dedupOptionPreviews = true,
+  } = {},
+) {
   if (!question || typeof question !== "object") return [];
   const prompts = Array.isArray(question.prompts) ? question.prompts : [];
   const items = [];
   const seen = new Set();
+  const excludedKeys = new Set();
+  if (excludeCanonicalKeys instanceof Set || Array.isArray(excludeCanonicalKeys)) {
+    for (const k of excludeCanonicalKeys) {
+      if (typeof k === "string" && k) excludedKeys.add(k);
+    }
+  }
+  if (dedupOptionPreviews) {
+    const startIdx = promptIndex === null ? 0 : promptIndex;
+    const endIdx = promptIndex === null ? prompts.length : promptIndex + 1;
+    for (let pIdx = startIdx; pIdx < endIdx; pIdx += 1) {
+      const targetPrompt = prompts[pIdx];
+      if (!targetPrompt || typeof targetPrompt !== "object") continue;
+      for (const k of collectOptionImagePreviewCanonicalKeys(targetPrompt, allowedOrigin, { allowExternalImages })) {
+        excludedKeys.add(k);
+      }
+    }
+  }
 
   const resolveItemUrl = (rawUrl, itemKind) => {
     const allowDataImage = itemKind === "image";
@@ -2067,7 +2231,9 @@ export function collectOrderedPromptMediaItems(question, allowedOrigin = null, {
         usedInPrompt += 1;
         promptMediaCount += 1;
         if (!isTarget || !resolved) continue;
-        const key = `${itemKind}:${resolved.url}`;
+        const canonicalKey = canonicalizeMediaComparisonKey(resolved.url, allowedOrigin) ?? resolved.url;
+        if (itemKind === "image" && excludedKeys.has(canonicalKey)) continue;
+        const key = `${itemKind}:${canonicalKey}`;
         if (seen.has(key)) continue;
         seen.add(key);
         const caption = typeof item.caption === "string" && item.caption.trim() ? item.caption.trim() : "";
@@ -2109,7 +2275,9 @@ export function collectOrderedPromptMediaItems(question, allowedOrigin = null, {
       const resolved = resolveItemUrl(item.url, itemKind);
       promptMediaCount += 1;
       if (!resolved) continue;
-      const key = `${itemKind}:${resolved.url}`;
+      const canonicalKey = canonicalizeMediaComparisonKey(resolved.url, allowedOrigin) ?? resolved.url;
+      if (itemKind === "image" && excludedKeys.has(canonicalKey)) continue;
+      const key = `${itemKind}:${canonicalKey}`;
       if (seen.has(key)) continue;
       seen.add(key);
       const caption = typeof item.caption === "string" && item.caption.trim() ? item.caption.trim() : "";

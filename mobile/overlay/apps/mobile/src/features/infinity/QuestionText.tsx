@@ -75,17 +75,175 @@ function renderInlineNodes(
   });
 }
 
+import { canonicalizeMediaComparisonKey } from "./momento-api-client.mjs";
+
+function stripMarkdownImageTitle(rawTarget: string): string {
+  const trimmed = rawTarget.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("<")) {
+    const closeAngle = trimmed.indexOf(">", 1);
+    if (closeAngle !== -1) return trimmed.slice(1, closeAngle).trim();
+  }
+  const titleMatch = trimmed.match(/^(\S+)\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^)\\])*\))$/);
+  return titleMatch ? titleMatch[1] ?? trimmed : trimmed;
+}
+
+const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})/;
+
+function isClosingFenceLine(line: string, fenceChar: string, fenceLen: number): boolean {
+  let pos = 0;
+  while (pos < line.length && pos < 3 && line[pos] === " ") pos += 1;
+  let count = 0;
+  while (pos + count < line.length && line[pos + count] === fenceChar) count += 1;
+  if (count < fenceLen) return false;
+  for (let i = pos + count; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch !== " " && ch !== "\t" && ch !== "\r") return false;
+  }
+  return true;
+}
+
+function stripInlineExcludedImages(
+  line: string,
+  excludeImageKeys: ReadonlySet<string>,
+  allowedOrigin?: string | null,
+): { text: string; stripped: boolean } {
+  if (!line.includes("![")) return { text: line, stripped: false };
+  const chunks: string[] = [];
+  let cursor = 0;
+  let i = 0;
+  let stripped = false;
+  let cachedCloseBracket = -1;
+  let cachedCloseParen = -1;
+  let cachedOpenImg = -1;
+
+  while (i < line.length) {
+    if (cachedOpenImg < i) {
+      cachedOpenImg = line.indexOf("![", i);
+      if (cachedOpenImg === -1) break;
+    }
+    const imgStart = cachedOpenImg;
+    const altStart = imgStart + 2;
+
+    if (cachedCloseBracket < altStart) {
+      cachedCloseBracket = line.indexOf("]", altStart);
+      if (cachedCloseBracket === -1) break;
+    }
+    const closeBracket = cachedCloseBracket;
+
+    // Advance past earlier unclosed `![` if another `![` appears before `]` (strictly O(N)).
+    const nextOpenBeforeClose = line.indexOf("![", altStart);
+    if (nextOpenBeforeClose !== -1 && nextOpenBeforeClose < closeBracket) {
+      cachedOpenImg = nextOpenBeforeClose;
+      i = nextOpenBeforeClose;
+      continue;
+    }
+
+    if (line[closeBracket + 1] !== "(") {
+      i = closeBracket + 1;
+      continue;
+    }
+
+    const targetStart = closeBracket + 2;
+    if (cachedCloseParen < targetStart) {
+      cachedCloseParen = line.indexOf(")", targetStart);
+      if (cachedCloseParen === -1) break;
+    }
+    const closeParen = cachedCloseParen;
+    const imgEnd = closeParen + 1;
+
+    // Preserve linked images: `[![alt](img)](href)`.
+    const isLinkedImage = imgStart > 0 && line[imgStart - 1] === "[" && line[imgEnd] === "]" && line[imgEnd + 1] === "(";
+    if (isLinkedImage) {
+      i = imgEnd;
+      continue;
+    }
+
+    const rawTarget = line.slice(targetStart, closeParen);
+    const target = stripMarkdownImageTitle(rawTarget);
+    const key = canonicalizeMediaComparisonKey(target, allowedOrigin ?? null);
+    if (key && excludeImageKeys.has(key)) {
+      chunks.push(line.slice(cursor, imgStart));
+      cursor = imgEnd;
+      stripped = true;
+    }
+    i = imgEnd;
+  }
+
+  if (!stripped) return { text: line, stripped: false };
+  chunks.push(line.slice(cursor));
+  return { text: chunks.join(""), stripped: true };
+}
+
+export function stripExcludedMarkdownImages(
+  source: string,
+  excludeImageKeys?: ReadonlySet<string> | null,
+  allowedOrigin?: string | null,
+): string {
+  if (!source || !excludeImageKeys || excludeImageKeys.size === 0 || !source.includes("![")) {
+    return source;
+  }
+
+  const lines = source.split("\n");
+  const out: string[] = [];
+  let fenceChar: string | null = null;
+  let fenceLen = 0;
+  let strippedAny = false;
+  let consecutiveBlankOutside = 0;
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const line = lines[idx] ?? "";
+    if (fenceChar !== null) {
+      out.push(line);
+      if (isClosingFenceLine(line, fenceChar, fenceLen)) {
+        fenceChar = null;
+        fenceLen = 0;
+        consecutiveBlankOutside = 0;
+      }
+      continue;
+    }
+
+    const openMatch = FENCE_OPEN_RE.exec(line);
+    if (openMatch && openMatch[1]) {
+      fenceChar = openMatch[1][0] ?? null;
+      fenceLen = openMatch[1].length;
+      consecutiveBlankOutside = 0;
+      out.push(line);
+      continue;
+    }
+
+    const result = stripInlineExcludedImages(line, excludeImageKeys, allowedOrigin);
+    if (result.stripped) strippedAny = true;
+
+    const isBlank = result.text.trim() === "";
+    if (strippedAny && isBlank) {
+      consecutiveBlankOutside += 1;
+      if (consecutiveBlankOutside > 1) continue;
+    } else {
+      consecutiveBlankOutside = isBlank ? consecutiveBlankOutside + 1 : 0;
+    }
+    out.push(result.text);
+  }
+
+  return strippedAny ? out.join("\n") : source;
+}
+
 export function QuestionText({
   children,
   className,
   inline = false,
+  excludeImageKeys = null,
+  allowedOrigin = null,
 }: {
   children?: string;
   className?: string;
   inline?: boolean;
+  excludeImageKeys?: ReadonlySet<string> | null;
+  allowedOrigin?: string | null;
 }) {
   const navigate = useContext(ThreadLink);
-  const raw = typeof children === "string" ? children : "";
+  const rawInput = typeof children === "string" ? children : "";
+  const raw = stripExcludedMarkdownImages(rawInput, excludeImageKeys, allowedOrigin);
   if (!raw.trim()) return null;
 
   if (inline) {

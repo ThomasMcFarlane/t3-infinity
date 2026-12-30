@@ -20,7 +20,13 @@ import Storage from "expo-sqlite/kv-store";
 import { removeDocumentPickerCacheFiles } from "../../lib/composerImages";
 import { QuestionText } from "./QuestionText";
 import { InlineAudioPlayer } from "./InlineAudioPlayer";
-import { QuestionMedia } from "./QuestionMedia";
+import {
+  ImageGalleryLightbox,
+  OptionImagePreviewThumb,
+  QuestionMedia,
+  type ImageMeta,
+  type ResolvedImageItem,
+} from "./QuestionMedia";
 import {
   formatBytes,
   formatDurationShort,
@@ -54,6 +60,8 @@ import {
   buildPromptDraftPayload,
   buildStructuredAnswers,
   canSyncApprovalReasonDraftToServer,
+  collectOptionImagePreviewCanonicalKeys,
+  collectOptionImagePreviewEntries,
   extractOptionAudioPreview,
   groupReadyForTestPrompts,
   getGrantScopeHeading,
@@ -366,6 +374,56 @@ function PromptEditor({
   const comments = draft.markdownReview?.comments ?? [];
   const options = prompt.options ?? [];
   const selected = draft.selectedOptionIds;
+  const [resolvedOptionImages, setResolvedOptionImages] = useState<Record<string, ResolvedImageItem>>({});
+  const [optionLightboxKey, setOptionLightboxKey] = useState<string | null>(null);
+  const onRegisterOptionImage = useCallback((entryKey: string, item: ResolvedImageItem) => {
+    setResolvedOptionImages((prev) => {
+      const existing = prev[entryKey];
+      if (
+        existing
+        && existing.uri === item.uri
+        && existing.url === item.url
+        && existing.label === item.label
+        && existing.caption === item.caption
+        && existing.alt === item.alt
+      ) {
+        return prev;
+      }
+      return { ...prev, [entryKey]: item };
+    });
+  }, []);
+  const optionImageEntries = collectOptionImagePreviewEntries(prompt, client.origin);
+  const optionImageKeys = new Set(
+    optionImageEntries.map((entry) => entry.canonicalKey).filter(Boolean),
+  );
+  const optionImageMetaByOptionIndex = new Map<number, { meta: ImageMeta; index: number }>();
+  optionImageEntries.forEach((entry, idx) => {
+    const itemKey = `${entry.optionIndex}:${entry.optionId}`;
+    optionImageMetaByOptionIndex.set(entry.optionIndex, {
+      meta: {
+        itemKey,
+        url: entry.url,
+        label: entry.label,
+        caption: entry.caption,
+        alt: entry.alt,
+      },
+      index: idx,
+    });
+  });
+  const readyOptionLightboxItems = optionImageEntries
+    .map((entry) => {
+      const itemKey = `${entry.optionIndex}:${entry.optionId}`;
+      return resolvedOptionImages[itemKey] ?? {
+        itemKey,
+        url: entry.url,
+        label: entry.label,
+        caption: entry.caption,
+        alt: entry.alt,
+        uri: undefined,
+        retry: () => {},
+      };
+    })
+    .filter((item) => Boolean(item.uri));
   const headerText =
     prompt.header && prompt.header.trim() && prompt.header.trim() !== prompt.prompt?.trim()
       ? prompt.header.trim()
@@ -379,7 +437,13 @@ function PromptEditor({
         </Text>
       )}
       {prompt.prompt && (
-        <QuestionText className="text-sm leading-5 text-foreground">{prompt.prompt}</QuestionText>
+        <QuestionText
+          className="text-sm leading-5 text-foreground"
+          excludeImageKeys={optionImageKeys}
+          allowedOrigin={client.origin}
+        >
+          {prompt.prompt}
+        </QuestionText>
       )}
       {review && (
         <View className="min-w-0 overflow-hidden rounded-xl border border-input-border/60 bg-subtle/40">
@@ -553,9 +617,10 @@ function PromptEditor({
       )}
       {options.length > 0 && (
         <View className="min-w-0 gap-1.5">
-          {options.map((option) => {
+          {options.map((option, optionIndex) => {
             const isSelected = selected.includes(option.id);
             const audioPreview = extractOptionAudioPreview(option, client.origin);
+            const imagePreviewEntry = optionImageMetaByOptionIndex.get(optionIndex) ?? null;
             const optionCard = (
               <Pressable
                 key={option.id}
@@ -600,6 +665,16 @@ function PromptEditor({
                     </View>
                   )}
                 </View>
+                {imagePreviewEntry && (
+                  <OptionImagePreviewThumb
+                    meta={imagePreviewEntry.meta}
+                    index={imagePreviewEntry.index}
+                    total={optionImageEntries.length}
+                    pillCopy={pillCopy}
+                    onRegisterResolved={onRegisterOptionImage}
+                    onOpenLightbox={setOptionLightboxKey}
+                  />
+                )}
                 {option.description && (
                   <View className="mt-1 pl-6">
                     <QuestionText inline className="text-xs leading-4 text-foreground-muted">
@@ -636,6 +711,14 @@ function PromptEditor({
           placeholder={options.length ? "Add a note" : "Your reply"}
           value={draft.freeText}
           onChangeText={(freeText) => update({ ...draft, freeText })}
+        />
+      )}
+      {optionLightboxKey && readyOptionLightboxItems.length > 0 && (
+        <ImageGalleryLightbox
+          items={readyOptionLightboxItems}
+          initialKey={optionLightboxKey}
+          pillCopy={pillCopy}
+          onClose={() => setOptionLightboxKey(null)}
         />
       )}
     </View>
@@ -1307,7 +1390,13 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
             </QuestionText>
           )}
           {q.prompts?.map((p, index) => (
-            <QuestionMedia key={p.id} question={q} index={index} locale={uiLocale} />
+            <QuestionMedia
+              key={p.id}
+              question={q}
+              index={index}
+              locale={uiLocale}
+              dedupOptionPreviews={false}
+            />
           ))}
 
           {parsedApproval.metadataRows.length > 0 && (
@@ -1819,7 +1908,18 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
               </Text>
             </View>
           )}
-          {q.context && <QuestionText>{q.context}</QuestionText>}
+          {q.context && (
+            <QuestionText
+              excludeImageKeys={
+                pagination?.currentPrompt
+                  ? collectOptionImagePreviewCanonicalKeys(pagination.currentPrompt, client.origin)
+                  : null
+              }
+              allowedOrigin={client.origin}
+            >
+              {q.context}
+            </QuestionText>
+          )}
           {pagination?.isMulti && (
             <View className="min-w-0 flex-row items-center justify-between gap-2 border-b border-input-border/60 pb-2">
               <Text className="text-xs font-t3-medium text-foreground-muted">

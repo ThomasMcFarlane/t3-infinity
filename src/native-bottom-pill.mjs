@@ -34,7 +34,10 @@ import {
   buildPromptDraftPayload,
   buildStructuredAnswers,
   canSyncApprovalReasonDraftToServer,
+  canonicalizeMediaComparisonKey,
   collectAuthorizedMediaEntries,
+  collectOptionImagePreviewCanonicalKeys,
+  collectOptionImagePreviewEntries,
   collectOrderedPromptMediaItems,
   collectParsedThreadRefs,
   collectThreadIdentifiers,
@@ -2326,15 +2329,27 @@ function renderZoomIcon(jsx, key = "zoom-ico") {
   }, key);
 }
 
+function shouldSuppressExcludedMarkdownImage(rawUrl, momentoOrigin, excludeImageKeys) {
+  if (!excludeImageKeys || typeof excludeImageKeys.has !== "function" || excludeImageKeys.size === 0) {
+    return false;
+  }
+  const key = canonicalizeMediaComparisonKey(rawUrl, momentoOrigin);
+  return Boolean(key && excludeImageKeys.has(key));
+}
+
 function renderMarkdownImageNode(jsx, {
   alt,
   rawUrl,
   momentoOrigin = null,
   resolveImageSrc = null,
   onZoomImage = null,
+  excludeImageKeys = null,
   block = false,
   key = "img",
 }) {
+  if (shouldSuppressExcludedMarkdownImage(rawUrl, momentoOrigin, excludeImageKeys)) {
+    return null;
+  }
   const info = safeQuestionImageUrl(rawUrl, momentoOrigin);
   if (!info) return null;
   const resolvedSrc = typeof resolveImageSrc === "function"
@@ -2379,7 +2394,7 @@ function renderMarkdownImageNode(jsx, {
 function renderInlineMarkdown(jsx, source, options = {}) {
   const {
     stopLinkPropagation, keyPrefix = "in", momentoOrigin, resolveImageSrc,
-    onZoomImage, onOpenThread, allowLinks = true,
+    onZoomImage, onOpenThread, allowLinks = true, excludeImageKeys = null,
   } = options;
   const text = typeof source === "string" ? source : "";
   if (!text) return null;
@@ -2459,12 +2474,17 @@ function renderInlineMarkdown(jsx, source, options = {}) {
         if (closeParen !== -1) {
           const alt = text.slice(cursor + 2, closeBracket);
           const rawUrl = stripMarkdownImageTitle(text.slice(closeBracket + 2, closeParen));
+          if (shouldSuppressExcludedMarkdownImage(rawUrl, momentoOrigin, excludeImageKeys)) {
+            cursor = closeParen + 1;
+            continue;
+          }
           const imgNode = renderMarkdownImageNode(jsx, {
             alt,
             rawUrl,
             momentoOrigin,
             resolveImageSrc,
             onZoomImage,
+            excludeImageKeys,
             block: false,
             key: `${keyPrefix}-img-${tokIdx++}`,
           });
@@ -2637,6 +2657,7 @@ export function renderQuestionMarkdown(jsx, text, {
   resolveImageSrc = null,
   onZoomImage = null,
   onOpenThread = null,
+  excludeImageKeys = null,
 } = {}, key = "md") {
   const raw = typeof text === "string" ? text.replace(/\r\n?/g, "\n") : "";
   if (!raw) return null;
@@ -2647,6 +2668,7 @@ export function renderQuestionMarkdown(jsx, text, {
     resolveImageSrc,
     onZoomImage,
     onOpenThread,
+    excludeImageKeys,
   };
 
   if (inline) {
@@ -2804,12 +2826,17 @@ export function renderQuestionMarkdown(jsx, text, {
     if (imgMatch) {
       const alt = imgMatch[1];
       const rawUrl = stripMarkdownImageTitle(imgMatch[2]);
+      if (shouldSuppressExcludedMarkdownImage(rawUrl, momentoOrigin, excludeImageKeys)) {
+        i += 1;
+        continue;
+      }
       const imgNode = renderMarkdownImageNode(jsx, {
         alt,
         rawUrl,
         momentoOrigin,
         resolveImageSrc,
         onZoomImage,
+        excludeImageKeys,
         block: true,
         key: `${key}-img-${bIdx++}`,
       });
@@ -15412,11 +15439,35 @@ export function NativeBottomPill({
                         resolveImageSrc: resolveQuestionImageSrc,
                         onZoomImage: setLightbox,
                         onOpenThread: handleOpenThread,
+                        excludeImageKeys: activePrompt
+                          ? collectOptionImagePreviewCanonicalKeys(activePrompt, momentoOrigin, { allowExternalImages: true })
+                          : null,
                       }, "ctx-md"),
                     }, "ctx")]
                     : []),
                   ...(activePrompt
-                    ? [jsx("div", {
+                    ? (() => {
+                      const activeOptionImageEntries = collectOptionImagePreviewEntries(activePrompt, momentoOrigin, {
+                        allowExternalImages: true,
+                      });
+                      const activeOptionImageKeys = collectOptionImagePreviewCanonicalKeys(activePrompt, momentoOrigin, {
+                        allowExternalImages: true,
+                      });
+                      const optionLightboxItems = [];
+                      const optionLightboxIndexByOptionIndex = new Map();
+                      for (const entry of activeOptionImageEntries) {
+                        const resolvedOptSrc = resolveQuestionImageSrc(entry.url);
+                        if (!resolvedOptSrc) continue;
+                        optionLightboxIndexByOptionIndex.set(entry.optionIndex, optionLightboxItems.length);
+                        optionLightboxItems.push({
+                          kind: "image",
+                          src: resolvedOptSrc,
+                          alt: entry.alt || entry.label || pillCopy.galleryImagePreview,
+                          caption: entry.caption || "",
+                          label: entry.label || entry.alt || "",
+                        });
+                      }
+                      return [jsx("div", {
                       className: "ast-qprompt",
                       "data-t3-pill-prompt-id": activePrompt.id,
                       children: [
@@ -15428,12 +15479,15 @@ export function NativeBottomPill({
                             resolveImageSrc: resolveQuestionImageSrc,
                             onZoomImage: setLightbox,
                             onOpenThread: handleOpenThread,
+                            excludeImageKeys: activeOptionImageKeys,
                           }, "pt-md"),
                         }, "pt"),
                         ...(() => {
                           const orderedMediaItems = collectOrderedPromptMediaItems(question, momentoOrigin, {
                             promptIndex: stepIndex,
                             allowExternalImages: true,
+                            excludeCanonicalKeys: activeOptionImageKeys,
+                            dedupOptionPreviews: true,
                           });
                           if (orderedMediaItems.length === 0) return [];
                           const imageGalleryItems = [];
@@ -15729,7 +15783,7 @@ export function NativeBottomPill({
                             "data-t3-pill-options-layout": promptLayout,
                             role: activePrompt.multi_select ? "group" : "radiogroup",
                             "aria-label": activePrompt.prompt || undefined,
-                            children: options.map((opt) => {
+                            children: options.map((opt, optIndex) => {
                               const picked = promptDraft.selectedOptionIds.includes(opt.id);
                               const rawPreview = opt?.preview && typeof opt.preview === "object" ? opt.preview : null;
                               const previewVideoSafe = rawPreview?.video_url
@@ -15769,6 +15823,19 @@ export function NativeBottomPill({
                                 onZoomImage: setLightbox,
                                 onOpenThread: handleOpenThread,
                               };
+                              const optionImageIdx = optionLightboxIndexByOptionIndex.get(optIndex);
+                              const hasOptionLightboxNav = optionLightboxItems.length > 1 && typeof optionImageIdx === "number";
+                              const optionZoomPayload = preview && previewSrc
+                                ? {
+                                  kind: "image",
+                                  src: previewSrc,
+                                  alt: preview.alt || opt.label || "",
+                                  caption: preview.caption || "",
+                                  label: opt.label || "",
+                                  items: hasOptionLightboxNav ? optionLightboxItems : undefined,
+                                  index: hasOptionLightboxNav ? optionImageIdx : undefined,
+                                }
+                                : null;
                               const optionBtn = jsx("button", {
                                 type: "button",
                                 role: activePrompt.multi_select ? "checkbox" : "radio",
@@ -15790,6 +15857,13 @@ export function NativeBottomPill({
                                             loading: "lazy",
                                             style: sanitizeAspectRatio(preview.aspectRatio)
                                               ? { aspectRatio: sanitizeAspectRatio(preview.aspectRatio) }
+                                              : undefined,
+                                            onClick: optionZoomPayload
+                                              ? (event) => {
+                                                event?.stopPropagation?.();
+                                                event?.preventDefault?.();
+                                                setLightbox(optionZoomPayload);
+                                              }
                                               : undefined,
                                           }, "pimg")]
                                           : [jsx("span", {
@@ -15937,15 +16011,8 @@ export function NativeBottomPill({
                                 }, opt.id);
                               }
                               if (!hasInlineVisualPreview) return optionBtn;
-                              const zoomPayload = preview && previewSrc
-                                ? {
-                                  kind: "image",
-                                  src: previewSrc,
-                                  alt: preview.alt || opt.label || "",
-                                  caption: preview.caption || "",
-                                  label: opt.label || "",
-                                }
-                                : (previewHtml
+                              const zoomPayload = optionZoomPayload
+                                ?? (previewHtml
                                   ? {
                                     kind: "html",
                                     html: previewHtml,
@@ -15980,7 +16047,8 @@ export function NativeBottomPill({
                           }, "opts")]
                           : []),
                       ],
-                    }, activePrompt.id)]
+                    }, activePrompt.id)];
+                    })()
                     : [jsx("div", {
                       className: "ast-qbody-status",
                       role: "status",

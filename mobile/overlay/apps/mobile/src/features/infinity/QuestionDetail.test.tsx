@@ -75,7 +75,11 @@ vi.mock("expo-document-picker", () => ({}));
 vi.mock("expo-file-system", () => ({}));
 const mockLocale = vi.hoisted(() => ({ value: "en-GB" }));
 vi.mock("../../i18n/formattingLocale", () => ({ useFormattingLocale: () => mockLocale.value }));
-vi.mock("./QuestionMedia", () => ({ QuestionMedia: () => null }));
+vi.mock("./QuestionMedia", () => ({
+  QuestionMedia: () => null,
+  ImageGalleryLightbox: () => null,
+  OptionImagePreviewThumb: () => null,
+}));
 vi.mock("./QuestionText", () => ({ QuestionText: "span" }));
 
 const summary = { id: "one", title: "Choose" };
