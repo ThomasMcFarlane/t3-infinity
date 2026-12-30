@@ -1,0 +1,220 @@
+diff --git a/apps/mobile/src/features/layout/workspace/useAndroidWorkspaceNavigation.ts b/apps/mobile/src/features/layout/workspace/useAndroidWorkspaceNavigation.ts
+--- a/apps/mobile/src/features/layout/workspace/useAndroidWorkspaceNavigation.ts
++++ b/apps/mobile/src/features/layout/workspace/useAndroidWorkspaceNavigation.ts
+@@ -1,29 +1,35 @@
+ import { StackActions, useFocusEffect, useNavigation } from "@react-navigation/native";
+-import { useCallback } from "react";
++import { use, useCallback } from "react";
+ import { BackHandler, Keyboard, Platform } from "react-native";
+ import { returnToAndroidWorkspaceList } from "../../../lib/android-workspace-navigation";
++import { PaneBackActionContext } from "../../infinity/paneVisits";
+ 
+ export function useWorkspaceBackNavigation() {
+   const navigation = useNavigation();
++  const paneBackAction = use(PaneBackActionContext);
+   return () => {
++    if (paneBackAction) {
++      paneBackAction();
++      return;
++    }
+     if (Platform.OS === "android") returnToAndroidWorkspaceList(navigation);
+     else if (navigation.canGoBack()) navigation.goBack();
+     else navigation.dispatch(StackActions.replace("Home"));
+   };
+ }
+ 
+-export function useAndroidWorkspaceBack() {
++export function useAndroidWorkspaceBack(enabled = true) {
+   const goBack = useWorkspaceBackNavigation();
+   useFocusEffect(
+     useCallback(() => {
+-      if (Platform.OS !== "android") return;
++      if (Platform.OS !== "android" || !enabled) return;
+       const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
+         if (Keyboard.isVisible()) Keyboard.dismiss();
+         else goBack();
+         return true;
+       });
+       return () => subscription.remove();
+-    }, [goBack]),
++    }, [enabled, goBack]),
+   );
+   return goBack;
+ }
+diff --git a/apps/mobile/src/features/threads/ThreadRouteScreen.tsx b/apps/mobile/src/features/threads/ThreadRouteScreen.tsx
+--- a/apps/mobile/src/features/threads/ThreadRouteScreen.tsx
++++ b/apps/mobile/src/features/threads/ThreadRouteScreen.tsx
+@@ -162,6 +162,7 @@
+ } from "./thread-route-hydration";
+ import { ThreadHeader } from "./ThreadHeader";
+ import { resumeThread } from "@t3tools/client-runtime/state/resume-thread";
++import { PaneVisibleContext } from "../infinity/paneVisits";
+ import {
+   useAndroidWorkspaceBack,
+   useWorkspaceBackNavigation,
+@@ -500,7 +501,7 @@
+ 
+ function LiveThreadRouteController(props: ThreadRouteScreenProps) {
+   const gt = useGT();
+-  useAndroidWorkspaceBack();
++  useAndroidWorkspaceBack(use(PaneVisibleContext) === null);
+   const connectionsReady = useConnectionsReady();
+   const { selectedThread, selectedThreadListed } = useThreadSelection();
+   const params = props.route.params ?? {};
+diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
+--- a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
++++ b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
+@@ -21,7 +21,7 @@
+ import { useAtomMount, useAtomValue } from "@effect/atom-react";
+ import { mobilePreferencesAtom } from "../../state/preferences";
+ import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
+-import { createPaneVisits } from "../infinity/paneVisits";
++import { createPaneVisits, PaneBottomGapContext, PaneVisibleContext } from "../infinity/paneVisits";
+ import {
+   useChildThreadInputs,
+   useEnvironmentServerConfig,
+@@ -113,6 +113,7 @@
+ import type { ActiveTurnComposerAction } from "@t3tools/client-runtime/state/composer-dispatch";
+ import * as Haptics from "expo-haptics";
+ import {
++  use,
+   useCallback,
+   useEffect,
+   useEffectEvent,
+@@ -404,8 +405,10 @@
+ // The native stack keeps covered screens mounted, so gate on focus too.
+ function ThreadViewEffects(props: { readonly threadRef: ScopedThreadRef | null }) {
+   const screenIsFocused = useIsFocused();
++  const paneVisible = use(PaneVisibleContext);
+   const appIsActive = useAppActive();
+-  const threadRef = screenIsFocused && appIsActive ? props.threadRef : null;
++  const threadRef =
++    screenIsFocused && paneVisible !== false && appIsActive ? props.threadRef : null;
+   const config = useEnvironmentServerConfig(threadRef?.environmentId ?? null);
+   const theme = useHtmlRenderTheme();
+   useAtomMount(threadStreamHaptics(threadRef));
+@@ -742,8 +745,10 @@
+   const [sendingWithKeyboard, setSendingWithKeyboard] = useState(false);
+   if (sendingWithKeyboard && !isKeyboardVisible) setSendingWithKeyboard(false);
+   const hasSidebarTabBar = useSidebarWorkspaceTabs() === "picker";
++  const paneBottomGap = use(PaneBottomGapContext);
+   const composerBottomInset = useComposerBottomInset();
+   const composerKeyboardOffset = composerBottomInset;
++  const effectiveLiveKeyboardHeight = Math.max(0, liveKeyboardHeight - paneBottomGap);
+   const contentPresentationKind = props.contentPresentation.kind;
+   const interruptThreadTurn = useAtomCommand(threadEnvironment.interruptTurn, {
+     reportFailure: false,
+@@ -1318,8 +1323,8 @@
+   // A height React sets from keyboard state lags the sticky translation by a Yoga pass and
+   // flashes over the nav header on the way up, so the usage panel reserves the keyboard instead.
+   const [lastKnownKeyboardHeight, setLastKnownKeyboardHeight] = useState(0);
+-  if (liveKeyboardHeight > 0 && liveKeyboardHeight !== lastKnownKeyboardHeight) {
+-    setLastKnownKeyboardHeight(liveKeyboardHeight);
++  if (effectiveLiveKeyboardHeight > 0 && effectiveLiveKeyboardHeight !== lastKnownKeyboardHeight) {
++    setLastKnownKeyboardHeight(effectiveLiveKeyboardHeight);
+   }
+   const reservedKeyboardHeight =
+     lastKnownKeyboardHeight > 0 ? lastKnownKeyboardHeight : ESTIMATED_KEYBOARD_HEIGHT;
+@@ -1346,18 +1351,25 @@
+     );
+   };
+   const screenAreaHeight = screenHeight ?? windowHeight;
+-  const draftViewportHeight = screenAreaHeight - navigationHeaderHeight - liveKeyboardHeight;
++  const draftViewportHeight =
++    screenAreaHeight - navigationHeaderHeight - effectiveLiveKeyboardHeight;
+   const { height: keyboardTranslation, progress: keyboardProgress } =
+     useReanimatedKeyboardAnimation();
+   // Match KeyboardStickyView's translation so the menu stays below the header as the keyboard moves.
+   const commandMenuStyle = useAnimatedStyle(() => {
+-    const keyboardOffset = keyboardStickyEnabled
+-      ? keyboardTranslation.value + keyboardProgress.value * composerKeyboardOffset
+-      : 0;
++    const overlap = Math.max(0, -keyboardTranslation.value - paneBottomGap);
++    const insetOffset = Math.min(overlap, keyboardProgress.value * composerKeyboardOffset);
++    const keyboardOffset = keyboardStickyEnabled ? -(overlap - insetOffset) : 0;
+     const composerTop =
+       screenAreaHeight + keyboardOffset - controlInsets.bottom - liveComposerHeight.value;
+     return { maxHeight: Math.max(0, composerTop - navigationHeaderHeight - 12) };
+   });
++  const paneKeyboardStickyStyle = useAnimatedStyle(() => {
++    if (!keyboardStickyEnabled || paneBottomGap <= 0) return { transform: [{ translateY: 0 }] };
++    const overlap = Math.max(0, -keyboardTranslation.value - paneBottomGap);
++    const insetOffset = Math.min(overlap, keyboardProgress.value * composerKeyboardOffset);
++    return { transform: [{ translateY: -(overlap - insetOffset) }] };
++  });
+   // A send keeps the JS thread busy, so the composer's layout events arrive late, and the feed
+   // caught up on its collapse in one jump after the keyboard had closed. Follow the editor row's
+   // animated height on the UI thread instead; it leads the measured layout by a frame.
+@@ -1384,7 +1396,9 @@
+   const pendingUserInputMaxHeight = useDerivedValue(() =>
+     derivePendingUserInputMaxHeight({
+       windowHeight: screenAreaHeight,
+-      keyboardHeight: keyboardStickyEnabled ? -keyboardTranslation.value : 0,
++      keyboardHeight: keyboardStickyEnabled
++        ? Math.max(0, -keyboardTranslation.value - paneBottomGap)
++        : 0,
+       navigationHeaderHeight,
+       // An in-flow question shares the room above it with the floating control.
+       composerOverlapHeight:
+@@ -1883,7 +1897,7 @@
+     jumpToMessageId: jumpMessageLoaded ? jumpMessageId : null,
+     onJumpedToMessage: () => finishThreadMessageJump(selectedThreadKey),
+     contentInsetEndAdjustment: combinedContentInsetEndAdjustment,
+-    keyboardOffset: composerKeyboardOffset,
++    keyboardOffset: composerKeyboardOffset + paneBottomGap,
+     sendingWithKeyboard,
+     fitShortFeedToViewport: questionInFlow && !isKeyboardVisible,
+     contentBottomInset: questionInFlow
+@@ -1918,7 +1932,7 @@
+       {props.draftMode ? (
+         props.draftMode.content(
+           navigationHeaderHeight,
+-          liveKeyboardHeight + estimatedOverlayHeight + 24,
++          effectiveLiveKeyboardHeight + estimatedOverlayHeight + 24,
+           draftViewportHeight,
+         )
+       ) : showContent ? (
+@@ -1980,20 +1994,29 @@
+       ) : null}
+ 
+       {showContent ? (
+-        <KeyboardStickyView
+-          enabled={keyboardStickyEnabled}
++        <Animated.View
+           pointerEvents="box-none"
+-          style={
++          style={[
+             questionInFlow
+               ? {
+                   marginLeft: controlInsets.left,
+                   marginRight: controlInsets.right,
+                   marginBottom: controlInsets.bottom,
+                 }
+-              : { position: "absolute", bottom: 0, left: 0, right: 0, top: 0 }
+-          }
+-          offset={{ closed: 0, opened: composerKeyboardOffset }}
++              : { position: "absolute", bottom: 0, left: 0, right: 0, top: 0 },
++            paneKeyboardStickyStyle,
++          ]}
+         >
++          <KeyboardStickyView
++            enabled={keyboardStickyEnabled && paneBottomGap <= 0}
++            pointerEvents="box-none"
++            style={
++              questionInFlow
++                ? undefined
++                : { position: "absolute", bottom: 0, left: 0, right: 0, top: 0 }
++            }
++            offset={{ closed: 0, opened: composerKeyboardOffset }}
++          >
+           <ComposerPopoverHost
+             hidden={composerSlotHidden}
+             popoverHeight={composerPopoverHeight}
+@@ -2414,6 +2437,7 @@
+             </Animated.View>
+           </ComposerPopoverHost>
+         </KeyboardStickyView>
++        </Animated.View>
+       ) : null}
+       {goalSheetOpen ? (
+         <ThreadGoalSheet

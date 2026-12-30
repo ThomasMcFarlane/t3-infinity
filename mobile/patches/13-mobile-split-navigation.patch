@@ -1,0 +1,55 @@
+diff --git a/apps/mobile/src/features/threads/thread-inspector-navigation.ts b/apps/mobile/src/features/threads/thread-inspector-navigation.ts
+index db8da28..46abccc 100644
+--- a/apps/mobile/src/features/threads/thread-inspector-navigation.ts
++++ b/apps/mobile/src/features/threads/thread-inspector-navigation.ts
+@@ -3,6 +3,7 @@ import { createContext, use } from "react";
+
+ import { resolveMobileSideThreadPresentation } from "@t3tools/client-runtime/side-thread";
+
++import { WorkspaceThreadSelectionContext } from "../infinity/workspace-thread-selection";
+ import { useWorkspacePaneState } from "../layout/AdaptiveWorkspaceLayout";
+
+ export type ThreadInspectorMode = "route" | "git" | "files" | "agents" | "preview";
+@@ -31,11 +32,19 @@ export const ThreadInspectorNavigationContext = createContext<
+ export function useOpenThreadInspector() {
+   const navigation = useNavigation();
+   const { fileInspector } = useWorkspacePaneState();
++  const selectInWorkspace = use(WorkspaceThreadSelectionContext);
+   const openInInspector = use(ThreadInspectorNavigationContext);
+   return (
+     source: { readonly environmentId: string; readonly threadId: string },
+     target: ThreadInspectorTarget,
+   ) => {
++    if (selectInWorkspace) {
++      // Embedded routes have no inspector, even on tablets. Let callers open the
++      // native read-only or preview screen with the original route parameters.
++      if (target.type !== "thread") return false;
++      selectInWorkspace({ environmentId: target.environmentId, threadId: target.threadId });
++      return true;
++    }
+     const presentation = resolveMobileSideThreadPresentation({
+       inspectorAvailable: fileInspector.supported,
+     });
+diff --git a/apps/mobile/src/features/threads/useOpenLinkedThread.ts b/apps/mobile/src/features/threads/useOpenLinkedThread.ts
+index 2737766..7dc959f 100644
+--- a/apps/mobile/src/features/threads/useOpenLinkedThread.ts
++++ b/apps/mobile/src/features/threads/useOpenLinkedThread.ts
+@@ -3,6 +3,7 @@ import { use } from "react";
+ import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+
+ import { linkedThreadStep } from "../../lib/android-workspace-navigation";
++import { WorkspaceThreadSelectionContext } from "../infinity/workspace-thread-selection";
+ import { linkedThreadRouteParams } from "./linkedThreadRoute";
+ import {
+   ThreadInspectorNavigationContext,
+@@ -14,8 +15,10 @@ export function useOpenLinkedThread() {
+   const navigation = useNavigation();
+   const route = useRoute<Route<string, { environmentId?: string; threadId?: string }>>();
+   const openInspector = useOpenThreadInspector();
++  const selectInWorkspace = use(WorkspaceThreadSelectionContext);
+   const openInInspector = use(ThreadInspectorNavigationContext);
+   return (target: { readonly environmentId: string; readonly threadId: string }) => {
++    if (selectInWorkspace) return selectInWorkspace(target);
+     if (openInInspector) {
+       openInInspector({ type: "thread", ...target });
+       return;
