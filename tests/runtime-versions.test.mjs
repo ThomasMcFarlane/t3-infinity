@@ -3,10 +3,13 @@ import { describe, test } from "node:test";
 import { createRuntimeVersionsTelemetryAdapter, createEnvironmentTelemetryStore } from "../src/environments-drawer.mjs";
 
 import {
+  RUNTIME_LIMITS_PROXY_ENDPOINT,
   RUNTIME_VERSIONS_PATH,
   RUNTIME_VERSIONS_SAME_ORIGIN_PATH,
   RUNTIME_VERSIONS_THREAD_CACHE_MAX_ENTRIES,
   RUNTIME_VERSIONS_THREAD_CACHE_TTL_MS,
+  computeNextCpuLimit,
+  computeNextMemoryLimit,
   createRuntimeDetailsComponent,
   createRuntimeTooltipComponent,
   createRuntimeVersionsStore,
@@ -27,6 +30,8 @@ import {
   httpOrigin,
   isCliComponentKey,
   normalizeRuntimeVersionsPayload,
+  renderRuntimeLogo,
+  resolveRuntimeBrand,
   resolveRuntimeVersionsUrl,
 } from "../src/runtime-versions.mjs";
 
@@ -2042,7 +2047,12 @@ describe("node disk usage, multi-disk array, and t3Version (mo-p9c4y9)", () => {
       const tipText = collectAllText(tip);
       assert.match(tipText, /T3 0\.1\.19/);
       assert.match(tipText, /img 91b04a167bee/);
-      assert.match(tipText, /agy/);
+      // mo-a7rhhb: runtime/provider is rendered as logo only with accessible aria-label/title
+      const tipLogos = collectNodes(tip, (n) => n.props?.["data-t3-runtime-brand"]);
+      assert.ok(tipLogos.length > 0, "expected runtime logo in tooltip");
+      assert.equal(tipLogos[0].props["data-t3-runtime-brand"], "gemini");
+      assert.match(tipLogos[0].props["aria-label"], /agy/);
+      assert.match(tipLogos[0].props.title, /agy/);
       assert.match(tipText, /Agent Disk/);
       assert.match(tipText, /180 GiB · 320 GiB free/);
       assert.match(tipText, /91 GiB · 9 GiB free/);
@@ -3539,6 +3549,132 @@ describe("mo-kaj2gq live thread keys, cross-node K8s scheduling, stale retention
       store.setRemoteOrigins([]);
       globalThis.fetch = origFetch;
       globalThis.window = origWindow;
+    }
+  });
+});
+
+describe("mo-a7rhhb runtime logo-only & manual CPU/Memory limit controls", () => {
+  test("resolveRuntimeBrand and renderRuntimeLogo handle all providers with accessible labels", () => {
+    const brands = [
+      [{ provider: "codex", cli: { name: "codex", version: "1.0.0" } }, "codex", /Codex \(codex 1\.0\.0\)/],
+      [{ provider: "claude" }, "claude", /Claude/],
+      [{ provider: "gemini" }, "gemini", /Gemini/],
+      [{ cli: { name: "agy", version: "2.3.4" } }, "antigravity", /Antigravity \(agy 2\.3\.4\)/],
+      [{ provider: "opencode" }, "opencode", /OpenCode/],
+      [{ provider: "cursor" }, "cursor", /Cursor/],
+      [{ provider: "grok" }, "grok", /Grok/],
+      [{ provider: "custom-runtime" }, "unknown", /custom-runtime/],
+    ];
+    for (const [thread, expectedBrand, expectedLabel] of brands) {
+      const info = resolveRuntimeBrand(thread);
+      assert.ok(info);
+      assert.equal(info.brand, expectedBrand);
+      assert.match(info.tooltip, expectedLabel);
+      const node = renderRuntimeLogo(fakeJsx, thread);
+      assert.equal(node.props.role, "img");
+      assert.equal(node.props["data-t3-runtime-brand"], expectedBrand);
+      assert.match(node.props["aria-label"], expectedLabel);
+      assert.match(node.props.title, expectedLabel);
+    }
+  });
+
+  test("computeNextCpuLimit and computeNextMemoryLimit clamp to broker bounds", () => {
+    const bounds = {
+      minCpuMilli: 1000,
+      maxCpuMilli: 4000,
+      cpuStepMilli: 500,
+      minMemoryBytes: 1024 ** 3,
+      maxMemoryBytes: 8 * 1024 ** 3,
+    };
+    assert.equal(computeNextCpuLimit(2000, 1, bounds), 2500);
+    assert.equal(computeNextCpuLimit(4000, 1, bounds), 4000);
+    assert.equal(computeNextCpuLimit(1000, -1, bounds), 1000);
+    assert.equal(computeNextMemoryLimit(2 * 1024 ** 3, -1, bounds), 1.5 * 1024 ** 3);
+    assert.equal(computeNextMemoryLimit(1024 ** 3, -1, bounds), 1024 ** 3);
+    assert.equal(computeNextMemoryLimit(8 * 1024 ** 3, 1, bounds), 8 * 1024 ** 3);
+  });
+
+  test("store fetchLimits and updateLimits use GET/PATCH broker proxy contract", async () => {
+    const calls = [];
+    const store = createRuntimeVersionsStore({
+      win: {
+        location: { protocol: "https:", origin: "https://t3-infinity.dynacom.dev" },
+        __T3_INFINITY_RUNTIME_LIMITS_URL__: `https://t3-infinity.dynacom.dev${RUNTIME_LIMITS_PROXY_ENDPOINT}`,
+        __T3_INFINITY_RUNTIME_VERSIONS_TOKEN__: "test-tok",
+      },
+      fetchImpl: async (url, init) => {
+        calls.push({ url, init });
+        if (init.method === "GET") {
+          return Response.json({
+            cpuLimitMilli: 2000,
+            memoryLimitBytes: 4 * 1024 ** 3,
+            bounds: { minCpuMilli: 500, maxCpuMilli: 8000, cpuStepMilli: 500 },
+          });
+        }
+        return Response.json({ ok: true, applied: { cpuLimitMilli: 2500, memoryLimitBytes: 4 * 1024 ** 3 } });
+      },
+    });
+    const got = await store.fetchLimits("mcp:launch:123");
+    assert.equal(got.ok, true);
+    assert.equal(calls[0].init.method, "GET");
+    assert.equal(
+      calls[0].url,
+      `https://t3-infinity.dynacom.dev${RUNTIME_LIMITS_PROXY_ENDPOINT}?threadId=mcp%3Alaunch%3A123`,
+    );
+
+    const patched = await store.updateLimits({ threadId: "mcp:launch:123", cpuMilli: 2500 });
+    assert.equal(patched.ok, true);
+    assert.equal(calls[1].init.method, "PATCH");
+    assert.deepEqual(JSON.parse(calls[1].init.body), { cpuMilli: 2500 });
+    store.stop();
+  });
+
+  test("Runtime Details renders logo-only in header and +/- steppers on CPU and Memory rows", async () => {
+    const payload = {
+      nodes: { hq0: { t3Version: "0.2.0" } },
+      threads: {
+        "t-ctrl": {
+          podName: "agent-run-ctrl",
+          node: "hq0",
+          provider: "codex",
+          cli: { name: "codex", version: "1.4.0" },
+          resources: {
+            cpuUsedMillicores: 1000,
+            cpuLimitMillicores: 4000,
+            cpuPercent: 25,
+            memoryUsedBytes: 2 * 1024 ** 3,
+            memoryLimitBytes: 8 * 1024 ** 3,
+            memoryPercent: 25,
+          },
+        },
+      },
+    };
+    const store = getRuntimeVersionsStore();
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async () => Response.json(payload);
+    try {
+      store.setRemoteOrigins(["https://t3.hq0.dynacom.dev"]);
+      await store.refresh();
+      const fakeReact = {
+        useSyncExternalStore: (_sub, getSnap) => getSnap(),
+        useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+        useEffect: () => {},
+      };
+      const Details = createRuntimeDetailsComponent(fakeReact, fakeJsx, fakeJsx, null);
+      const tree = Details({ threadId: "t-ctrl" });
+      assert.ok(tree);
+      const logos = collectNodes(tree, (n) => n.props?.["data-t3-runtime-brand"] === "codex");
+      assert.ok(logos.length > 0, "expected codex logo in Runtime card header");
+      const buttons = collectNodes(tree, (n) => n.props?.["data-t3-limit-action"]);
+      assert.equal(buttons.length, 4, "expected − and + buttons on both CPU and Memory rows");
+      assert.ok(buttons.some((b) => b.props["aria-label"] === "Decrease CPU limit"));
+      assert.ok(buttons.some((b) => b.props["aria-label"] === "Increase CPU limit"));
+      assert.ok(buttons.some((b) => b.props["aria-label"] === "Decrease Memory limit"));
+      assert.ok(buttons.some((b) => b.props["aria-label"] === "Increase Memory limit"));
+    } finally {
+      store.stop();
+      store.setRemoteOrigins([]);
+      globalThis.fetch = origFetch;
     }
   });
 });

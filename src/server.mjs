@@ -30,8 +30,11 @@ import {
   createRendererTelemetryHandler,
 } from "./renderer-telemetry-server.mjs";
 import {
+  RUNTIME_LIMITS_PROXY_ENDPOINT,
   RUNTIME_VERSIONS_PROXY_ENDPOINT,
+  createRuntimeLimitsProxyHandler,
   createRuntimeVersionsProxyHandler,
+  deriveRuntimeLimitsUrl,
   deriveRuntimeVersionsUrl,
   parseUpstreamUrls,
 } from "./runtime-versions-proxy.mjs";
@@ -44,7 +47,8 @@ const {
   T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM, T3_INFINITY_RUNTIME_VERSIONS_TOKEN,
   T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM_TOKEN, T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM_TIMEOUT_MS,
   T3_INFINITY_RUNTIME_VERSIONS_STALE_MS, T3_INFINITY_RUNTIME_VERSIONS_CACHE_TTL_MS,
-  T3_INFINITY_RUNTIME_VERSIONS_REFRESH_INTERVAL_MS, TELEMETRY_ORIGIN,
+  T3_INFINITY_RUNTIME_VERSIONS_REFRESH_INTERVAL_MS, T3_INFINITY_RESOURCE_BROKER_URL,
+  T3_INFINITY_RESOURCE_BROKER_TOKEN_PATH, TELEMETRY_ORIGIN,
 } = process.env;
 function parseOptionalPositiveMs(raw) {
   if (typeof raw !== "string" || !raw.trim()) return undefined;
@@ -158,8 +162,10 @@ const handleRendererTelemetryRequest = createRendererTelemetryHandler(rendererTe
 const runtimeVersionsAuthToken = typeof T3_INFINITY_RUNTIME_VERSIONS_TOKEN === "string"
   ? T3_INFINITY_RUNTIME_VERSIONS_TOKEN.trim()
   : "";
+const runtimeVersionsUpstreams = parseUpstreamUrls(T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM);
+const runtimeVersionsAllowedOrigins = [TELEMETRY_ORIGIN, PERF_REPORT_ORIGIN].filter(Boolean);
 const handleRuntimeVersionsProxyRequest = createRuntimeVersionsProxyHandler({
-  upstreams: parseUpstreamUrls(T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM),
+  upstreams: runtimeVersionsUpstreams,
   cacheTtlMs: parseOptionalPositiveMs(T3_INFINITY_RUNTIME_VERSIONS_CACHE_TTL_MS),
   staleWhileRevalidateMs: parseOptionalPositiveMs(T3_INFINITY_RUNTIME_VERSIONS_STALE_MS),
   upstreamTimeoutMs: parseOptionalPositiveMs(T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM_TIMEOUT_MS),
@@ -168,7 +174,19 @@ const handleRuntimeVersionsProxyRequest = createRuntimeVersionsProxyHandler({
   upstreamToken: T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM_TOKEN ?? "",
   countStatus: count,
   isDraining: () => draining,
-  allowedOrigins: [TELEMETRY_ORIGIN, PERF_REPORT_ORIGIN].filter(Boolean),
+  allowedOrigins: runtimeVersionsAllowedOrigins,
+});
+const handleRuntimeLimitsProxyRequest = createRuntimeLimitsProxyHandler({
+  brokerUrl: T3_INFINITY_RESOURCE_BROKER_URL ?? "",
+  brokerTokenPath: T3_INFINITY_RESOURCE_BROKER_TOKEN_PATH ?? "",
+  authToken: runtimeVersionsAuthToken,
+  upstreamTimeoutMs: parseOptionalPositiveMs(T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM_TIMEOUT_MS),
+  countStatus: count,
+  isDraining: () => draining,
+  allowedOrigins: runtimeVersionsAllowedOrigins,
+  onSuccess: () => {
+    void handleRuntimeVersionsProxyRequest.refreshFromUpstreams?.().catch(() => {});
+  },
 });
 if (runtimeVersionsAuthToken) {
   handleRuntimeVersionsProxyRequest.startBackgroundRefresh?.();
@@ -360,7 +378,21 @@ function loadRuntimeConfig() {
         telemetryUrl,
       })
     : undefined;
-  return { defaultWidgets, rightPanels, perfReportUrl, telemetryUrl, runtimeVersionsUrl, runtimeVersionsToken };
+  const runtimeLimitsUrl = runtimeVersionsToken
+    ? deriveRuntimeLimitsUrl({
+        runtimeVersionsUrl,
+        telemetryUrl,
+      })
+    : undefined;
+  return {
+    defaultWidgets,
+    rightPanels,
+    perfReportUrl,
+    telemetryUrl,
+    runtimeVersionsUrl,
+    runtimeLimitsUrl,
+    runtimeVersionsToken,
+  };
 }
 
 function sendRuntimeConfig(response, challenge, target) {
@@ -489,6 +521,17 @@ const frontend = createServer({ headersTimeout: 5_000, requestTimeout: 10_000 },
     void handleRuntimeVersionsProxyRequest(request, response);
     return;
   }
+  if (
+    (rawPath === RUNTIME_LIMITS_PROXY_ENDPOINT || rawPath?.startsWith(`${RUNTIME_LIMITS_PROXY_ENDPOINT}/`))
+    && (request.method === "GET" || request.method === "PATCH" || request.method === "OPTIONS")
+  ) {
+    if (request.headers.host && request.headers.host !== FRONTEND_HOST) {
+      writeError(response, 404);
+      return;
+    }
+    void handleRuntimeLimitsProxyRequest(request, response);
+    return;
+  }
   if (request.headers.host !== FRONTEND_HOST || !target?.startsWith("/") || target.startsWith("//")) {
     writeError(response, 404);
     return;
@@ -506,7 +549,8 @@ const frontend = createServer({ headersTimeout: 5_000, requestTimeout: 10_000 },
   }
   if (path.includes("\\") || path.includes("\0") || /(?:^|\/)\.{1,2}(?:\/|$)/.test(path) ||
       isBackendPath(path) || path === PERF_REPORT_PATH || path === PERF_REPORTS_PATH ||
-      path === TELEMETRY_ENDPOINT || path === RUNTIME_VERSIONS_PROXY_ENDPOINT) {
+      path === TELEMETRY_ENDPOINT || path === RUNTIME_VERSIONS_PROXY_ENDPOINT ||
+      path === RUNTIME_LIMITS_PROXY_ENDPOINT || path.startsWith(`${RUNTIME_LIMITS_PROXY_ENDPOINT}/`)) {
     writeError(response, 404);
     return;
   }
@@ -537,6 +581,11 @@ const metrics = createServer((request, response) => {
   if (handleRendererTelemetryRequest(request, response)) return;
   if (request.url?.split("?", 1)[0] === RUNTIME_VERSIONS_PROXY_ENDPOINT) {
     void handleRuntimeVersionsProxyRequest(request, response);
+    return;
+  }
+  const metricsPath = request.url?.split("?", 1)[0];
+  if (metricsPath === RUNTIME_LIMITS_PROXY_ENDPOINT || metricsPath?.startsWith(`${RUNTIME_LIMITS_PROXY_ENDPOINT}/`)) {
+    void handleRuntimeLimitsProxyRequest(request, response);
     return;
   }
   if (request.method === "GET" && request.url === "/healthz") {

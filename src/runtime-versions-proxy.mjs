@@ -1,8 +1,10 @@
+import { readFileSync } from "node:fs";
 import { timingSafeEqual } from "node:crypto";
 import { resolveCorsOrigin, parseTelemetryOrigin } from "./renderer-telemetry-server.mjs";
 import { parsePerfReportUrl } from "./perf-schema.mjs";
 
 export const RUNTIME_VERSIONS_PROXY_ENDPOINT = "/@t3code/desktop-frontend-runtime-versions";
+export const RUNTIME_LIMITS_PROXY_ENDPOINT = "/@t3code/desktop-frontend-runtime-limits";
 export const DEFAULT_RUNTIME_VERSIONS_UPSTREAMS = Object.freeze([
   "https://t3.hq0.dynacom.dev/api/runtime-versions",
   "https://t3.hq1.dynacom.dev/api/runtime-versions",
@@ -12,6 +14,21 @@ export const RUNTIME_VERSIONS_STALE_WHILE_REVALIDATE_MS = 180_000;
 export const RUNTIME_VERSIONS_UPSTREAM_TIMEOUT_MS = 15_000;
 export const RUNTIME_VERSIONS_BACKGROUND_REFRESH_INTERVAL_MS = 10_000;
 export const RUNTIME_VERSIONS_ERROR_LOG_INTERVAL_MS = 30_000;
+export const MAX_RUNTIME_LIMITS_BODY_BYTES = 4_096;
+export const RUNTIME_LIMITS_CPU_MIN_MILLICORES = 100;
+export const RUNTIME_LIMITS_CPU_MAX_MILLICORES = 128_000;
+export const RUNTIME_LIMITS_MEMORY_MIN_BYTES = 128 * 1024 * 1024;
+export const RUNTIME_LIMITS_MEMORY_MAX_BYTES = 256 * 1024 * 1024 * 1024;
+const VALID_THREAD_ID_RE = /^[A-Za-z0-9._:@-]+$/;
+
+const RUNTIME_LIMITS_ERROR_MESSAGES = Object.freeze({
+  thread_pod_not_found: "No running pod found for this thread.",
+  resize_conflict: "A resource resize is already in progress for this pod.",
+  limit_below_usage: "Limit cannot be lowered below current usage.",
+  out_of_bounds: "Requested limit is outside the allowed bounds.",
+  kube_resize_failed: "Cluster failed to resize pod resources.",
+  broker_unconfigured: "Resource broker URL is not configured.",
+});
 
 const DYNACOM_DEV_ORIGIN_RE = /^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.dynacom\.dev(?::\d{1,5})?$/i;
 
@@ -74,6 +91,186 @@ export function deriveRuntimeVersionsUrl({ explicitUrl, fileUrl, telemetryUrl } 
     }
   }
   return undefined;
+}
+
+export function deriveRuntimeLimitsUrl({ explicitUrl, runtimeVersionsUrl, telemetryUrl } = {}) {
+  const configured = parsePerfReportUrl(explicitUrl);
+  if (configured) return configured;
+  for (const candidate of [runtimeVersionsUrl, telemetryUrl]) {
+    if (typeof candidate !== "string" || !candidate.trim()) continue;
+    try {
+      const parsed = new URL(candidate.trim());
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return `${parsed.origin}${RUNTIME_LIMITS_PROXY_ENDPOINT}`;
+      }
+    } catch {
+      // Ignore invalid URL candidate.
+    }
+  }
+  return undefined;
+}
+
+function hasControlChars(str) {
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+export function validateRuntimeLimitsThreadId(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 256) return null;
+  if (hasControlChars(trimmed)) return null;
+  if (trimmed.includes("..") || trimmed.includes("/") || trimmed.includes("\\")) return null;
+  if (!VALID_THREAD_ID_RE.test(trimmed)) return null;
+  return trimmed;
+}
+
+/**
+ * Extract and strictly validate threadId from either `?threadId=...` query param
+ * or `/@t3code/desktop-frontend-runtime-limits/{threadId}` path suffix.
+ */
+export function extractRuntimeLimitsThreadId(rawUrl) {
+  if (typeof rawUrl !== "string") return null;
+  const [rawPath, rawQuery = ""] = rawUrl.split("?", 2);
+  if (rawPath === RUNTIME_LIMITS_PROXY_ENDPOINT) {
+    if (!rawQuery) return null;
+    const params = new URLSearchParams(rawQuery);
+    return validateRuntimeLimitsThreadId(params.get("threadId") ?? "");
+  }
+  const prefix = `${RUNTIME_LIMITS_PROXY_ENDPOINT}/`;
+  if (rawPath.startsWith(prefix)) {
+    const suffix = rawPath.slice(prefix.length);
+    if (!suffix || suffix.includes("/")) return null;
+    try {
+      return validateRuntimeLimitsThreadId(decodeURIComponent(suffix));
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Strictly validate a PATCH runtime-limits request body matching the
+ * agent-resource-broker contract (`mo-3lortc`).
+ * Returns { ok: true, value } or { ok: false, error }.
+ */
+export function validateRuntimeLimitsPayload(raw) {
+  if (!isPlainObject(raw)) {
+    return { ok: false, error: "Request body must be a JSON object." };
+  }
+
+  let cpuMilli = undefined;
+  const rawCpu = raw.cpuMilli;
+  if (rawCpu !== undefined && rawCpu !== null) {
+    if (typeof rawCpu !== "number" || !Number.isInteger(rawCpu)) {
+      return { ok: false, error: "cpuMilli must be an integer." };
+    }
+    if (rawCpu < RUNTIME_LIMITS_CPU_MIN_MILLICORES || rawCpu > RUNTIME_LIMITS_CPU_MAX_MILLICORES) {
+      return {
+        ok: false,
+        error: `cpuMilli must be between ${RUNTIME_LIMITS_CPU_MIN_MILLICORES} and ${RUNTIME_LIMITS_CPU_MAX_MILLICORES}.`,
+      };
+    }
+    cpuMilli = rawCpu;
+  }
+
+  let memoryBytes = undefined;
+  const rawMem = raw.memoryBytes;
+  if (rawMem !== undefined && rawMem !== null) {
+    if (typeof rawMem !== "number" || !Number.isInteger(rawMem)) {
+      return { ok: false, error: "memoryBytes must be an integer." };
+    }
+    if (rawMem < RUNTIME_LIMITS_MEMORY_MIN_BYTES || rawMem > RUNTIME_LIMITS_MEMORY_MAX_BYTES) {
+      return {
+        ok: false,
+        error: `memoryBytes must be between ${RUNTIME_LIMITS_MEMORY_MIN_BYTES} and ${RUNTIME_LIMITS_MEMORY_MAX_BYTES}.`,
+      };
+    }
+    memoryBytes = rawMem;
+  }
+
+  if (cpuMilli === undefined && memoryBytes === undefined) {
+    return { ok: false, error: "Provide cpuMilli or memoryBytes." };
+  }
+
+  const value = {};
+  if (cpuMilli !== undefined) value.cpuMilli = cpuMilli;
+  if (memoryBytes !== undefined) value.memoryBytes = memoryBytes;
+
+  for (const field of ["reason", "actor", "requestId"]) {
+    if (raw[field] === undefined || raw[field] === null) continue;
+    if (typeof raw[field] !== "string") {
+      return { ok: false, error: `${field} must be a string.` };
+    }
+    const trimmed = raw[field].trim();
+    if (trimmed.length > 256 || hasControlChars(trimmed)) {
+      return { ok: false, error: `${field} is invalid.` };
+    }
+    if (trimmed) value[field] = trimmed;
+  }
+
+  return { ok: true, value };
+}
+
+export function normalizeBrokerBaseUrl(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (parsed.username || parsed.password) return null;
+    return parsed.href.replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
+}
+
+export function buildBrokerResourcesUrl(brokerBaseUrl, threadId) {
+  const base = normalizeBrokerBaseUrl(brokerBaseUrl);
+  const validThreadId = validateRuntimeLimitsThreadId(threadId);
+  if (!base || !validThreadId) return null;
+  return `${base}/v1/pods/by-thread/${encodeURIComponent(validThreadId)}/resources`;
+}
+
+function readProjectedToken(tokenPath, fallbackToken = "") {
+  if (typeof tokenPath === "string" && tokenPath.trim()) {
+    try {
+      const content = readFileSync(tokenPath.trim(), "utf8").trim();
+      if (content) return content;
+    } catch {
+      // Fall back to explicit token when token file is unreadable.
+    }
+  }
+  return typeof fallbackToken === "string" ? fallbackToken.trim() : "";
+}
+
+function mapBrokerErrorPayload(status, rawPayload) {
+  const code = isPlainObject(rawPayload) && typeof rawPayload.error === "string"
+    ? rawPayload.error.trim()
+    : null;
+  const fallbackCode = status === 404
+    ? "thread_pod_not_found"
+    : status === 409
+      ? "resize_conflict"
+      : status === 422
+        ? "out_of_bounds"
+        : status === 502
+          ? "kube_resize_failed"
+          : "upstream_error";
+  const resolvedCode = code || fallbackCode;
+  const message = (isPlainObject(rawPayload) && typeof rawPayload.message === "string" && rawPayload.message.trim())
+    ? rawPayload.message.trim()
+    : (Object.hasOwn(RUNTIME_LIMITS_ERROR_MESSAGES, resolvedCode)
+      ? RUNTIME_LIMITS_ERROR_MESSAGES[resolvedCode]
+      : `Request failed (HTTP ${status}).`);
+  return {
+    ...(isPlainObject(rawPayload) ? rawPayload : {}),
+    error: resolvedCode,
+    message,
+  };
 }
 
 function constantTimeBearerMatch(authHeader, expectedToken) {
@@ -496,4 +693,245 @@ export function createRuntimeVersionsProxyHandler({
   handleRuntimeVersionsProxyRequest.startBackgroundRefresh = fetcher.startBackgroundRefresh;
   handleRuntimeVersionsProxyRequest.stopBackgroundRefresh = fetcher.stopBackgroundRefresh;
   return handleRuntimeVersionsProxyRequest;
+}
+
+function readBoundedJsonBody(request, maxBytes = MAX_RUNTIME_LIMITS_BODY_BYTES) {
+  return new Promise((resolve) => {
+    const declaredLength = Number(request.headers?.["content-length"] ?? 0);
+    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+      request.resume?.();
+      resolve({ ok: false, status: 413, error: "payload_too_large" });
+      return;
+    }
+    const chunks = [];
+    let size = 0;
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    request.on?.("data", (chunk) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += buf.byteLength;
+      if (size > maxBytes) {
+        request.resume?.();
+        finish({ ok: false, status: 413, error: "payload_too_large" });
+        return;
+      }
+      chunks.push(buf);
+    });
+    request.on?.("end", () => {
+      if (settled) return;
+      try {
+        const text = Buffer.concat(chunks).toString("utf8");
+        finish({ ok: true, value: JSON.parse(text) });
+      } catch {
+        finish({ ok: false, status: 400, error: "invalid_json" });
+      }
+    });
+    request.on?.("error", () => finish({ ok: false, status: 400, error: "read_error" }));
+  });
+}
+
+function writeProxyJson(response, status, payload, { countStatus, isDraining }) {
+  const body = Buffer.from(JSON.stringify(payload), "utf8");
+  countStatus?.(status);
+  response.writeHead(status, {
+    "Cache-Control": "no-store",
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": body.byteLength,
+    ...(isDraining?.() ? { Connection: "close" } : {}),
+  }).end(body);
+}
+
+/**
+ * Proxy GET & PATCH /@t3code/desktop-frontend-runtime-limits?threadId=... (or /{threadId})
+ * to agent-resource-broker `/v1/pods/by-thread/{thread_id}/resources` (`mo-3lortc`).
+ */
+export function createRuntimeLimitsProxyHandler({
+  brokerUrl = "",
+  brokerToken = "",
+  brokerTokenPath = "",
+  authToken = "",
+  upstreamTimeoutMs = RUNTIME_VERSIONS_UPSTREAM_TIMEOUT_MS,
+  fetchImpl = globalThis.fetch,
+  countStatus = () => {},
+  isDraining = () => false,
+  allowedOrigins = [],
+  onSuccess = null,
+} = {}) {
+  const normalizedBrokerUrl = normalizeBrokerBaseUrl(brokerUrl);
+  const expectedAuthToken = typeof authToken === "string" ? authToken.trim() : "";
+  const effectiveTimeoutMs = Number.isFinite(upstreamTimeoutMs) && upstreamTimeoutMs > 0
+    ? upstreamTimeoutMs
+    : RUNTIME_VERSIONS_UPSTREAM_TIMEOUT_MS;
+
+  const normalizedAllowedOrigins = new Set();
+  for (const value of allowedOrigins) {
+    const parsed = parseTelemetryOrigin(value);
+    if (parsed) normalizedAllowedOrigins.add(parsed);
+    else if (typeof value === "string" && value.trim() === "t3code://app") {
+      normalizedAllowedOrigins.add(value.trim());
+    }
+  }
+
+  return async function handleRuntimeLimitsProxyRequest(request, response) {
+    const rawPath = request.url?.split("?", 1)[0] ?? "";
+    if (rawPath !== RUNTIME_LIMITS_PROXY_ENDPOINT && !rawPath.startsWith(`${RUNTIME_LIMITS_PROXY_ENDPOINT}/`)) {
+      return false;
+    }
+
+    const requestPna = request.headers?.["access-control-request-private-network"] === "true";
+    const varyHeader = "Origin, Access-Control-Request-Private-Network";
+    const rawOrigin = request.headers?.origin;
+    const corsOrigin = resolveRuntimeVersionsCorsOrigin(rawOrigin, normalizedAllowedOrigins);
+    if (corsOrigin) {
+      response.setHeader("Access-Control-Allow-Origin", corsOrigin);
+      response.setHeader("Vary", varyHeader);
+    } else if (requestPna) {
+      response.setHeader("Vary", varyHeader);
+    }
+
+    if (request.method === "OPTIONS") {
+      response.writeHead(204, {
+        "Access-Control-Allow-Headers": "Authorization, Content-Type",
+        "Access-Control-Allow-Methods": "GET, PATCH, OPTIONS",
+        "Cache-Control": "no-store",
+        ...(requestPna && corsOrigin ? { "Access-Control-Allow-Private-Network": "true" } : {}),
+        ...(isDraining() ? { Connection: "close" } : {}),
+      }).end();
+      return true;
+    }
+
+    if (typeof rawOrigin === "string" && rawOrigin.trim() && !corsOrigin) {
+      writeProxyJson(response, 403, { error: "forbidden_origin" }, { countStatus, isDraining });
+      return true;
+    }
+
+    if (request.method !== "GET" && request.method !== "PATCH") {
+      countStatus(405);
+      response.writeHead(405, {
+        Allow: "GET, PATCH, OPTIONS",
+        ...(isDraining() ? { Connection: "close" } : {}),
+      }).end();
+      return true;
+    }
+
+    if (!expectedAuthToken) {
+      writeProxyJson(response, 503, { error: "unconfigured" }, { countStatus, isDraining });
+      return true;
+    }
+
+    if (!constantTimeBearerMatch(request.headers?.authorization, expectedAuthToken)) {
+      writeProxyJson(response, 401, { error: "unauthorized" }, { countStatus, isDraining });
+      return true;
+    }
+
+    const threadId = extractRuntimeLimitsThreadId(request.url);
+    if (!threadId) {
+      writeProxyJson(response, 400, { error: "invalid_thread_id", message: "Missing or invalid threadId." }, { countStatus, isDraining });
+      return true;
+    }
+
+    if (!normalizedBrokerUrl) {
+      writeProxyJson(response, 503, {
+        error: "broker_unconfigured",
+        message: RUNTIME_LIMITS_ERROR_MESSAGES.broker_unconfigured,
+      }, { countStatus, isDraining });
+      return true;
+    }
+
+    let requestBody = undefined;
+    if (request.method === "PATCH") {
+      const contentType = String(request.headers?.["content-type"] ?? "").split(";", 1)[0].trim().toLowerCase();
+      if (contentType && contentType !== "application/json") {
+        writeProxyJson(response, 415, { error: "unsupported_media_type" }, { countStatus, isDraining });
+        return true;
+      }
+      const parsedBody = await readBoundedJsonBody(request, MAX_RUNTIME_LIMITS_BODY_BYTES);
+      if (!parsedBody.ok) {
+        writeProxyJson(response, parsedBody.status, { error: parsedBody.error }, { countStatus, isDraining });
+        return true;
+      }
+      const validation = validateRuntimeLimitsPayload(parsedBody.value);
+      if (!validation.ok) {
+        writeProxyJson(response, 400, { error: "invalid_payload", message: validation.error }, { countStatus, isDraining });
+        return true;
+      }
+      requestBody = JSON.stringify(validation.value);
+    }
+
+    const upstreamUrl = buildBrokerResourcesUrl(normalizedBrokerUrl, threadId);
+    if (!upstreamUrl || typeof fetchImpl !== "function") {
+      writeProxyJson(response, 502, { error: "upstream_unavailable" }, { countStatus, isDraining });
+      return true;
+    }
+
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    let timeoutId = null;
+    try {
+      if (controller && effectiveTimeoutMs > 0) {
+        timeoutId = setTimeout(() => controller.abort(), effectiveTimeoutMs);
+        timeoutId?.unref?.();
+      }
+      const headers = { Accept: "application/json" };
+      if (request.method === "PATCH") {
+        headers["Content-Type"] = "application/json";
+      }
+      const resolvedToken = readProjectedToken(brokerTokenPath, brokerToken);
+      if (resolvedToken) {
+        headers.Authorization = `Bearer ${resolvedToken}`;
+      }
+      const upstreamRes = await fetchImpl(upstreamUrl, {
+        method: request.method,
+        headers,
+        ...(requestBody !== undefined ? { body: requestBody } : {}),
+        signal: controller?.signal,
+      });
+      if (!upstreamRes) {
+        writeProxyJson(response, 502, { error: "upstream_unavailable" }, { countStatus, isDraining });
+        return true;
+      }
+      let payload = null;
+      try {
+        payload = await upstreamRes.json();
+      } catch {
+        payload = null;
+      }
+      const status = Number.isInteger(upstreamRes.status) && upstreamRes.status >= 200 && upstreamRes.status <= 599
+        ? upstreamRes.status
+        : 502;
+      if (upstreamRes.ok) {
+        if (request.method === "PATCH") {
+          try {
+            onSuccess?.();
+          } catch {
+            // Never fail the request because refresh hook threw.
+          }
+        }
+        writeProxyJson(response, status, payload ?? { ok: true }, { countStatus, isDraining });
+        return true;
+      }
+      writeProxyJson(
+        response,
+        status,
+        mapBrokerErrorPayload(status, payload),
+        { countStatus, isDraining },
+      );
+      return true;
+    } catch (err) {
+      const code = err?.name === "AbortError" ? "upstream_timeout" : "kube_resize_failed";
+      writeProxyJson(
+        response,
+        502,
+        { error: code, message: RUNTIME_LIMITS_ERROR_MESSAGES.kube_resize_failed },
+        { countStatus, isDraining },
+      );
+      return true;
+    } finally {
+      if (timeoutId !== null) clearTimeout(timeoutId);
+    }
+  };
 }

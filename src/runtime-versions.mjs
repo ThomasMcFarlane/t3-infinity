@@ -8,7 +8,16 @@
 
 export const RUNTIME_VERSIONS_PATH = "/api/runtime-versions";
 export const RUNTIME_VERSIONS_SAME_ORIGIN_PATH = "/t3-infinity-runtime-versions.json";
+export const RUNTIME_LIMITS_PROXY_ENDPOINT = "/@t3code/desktop-frontend-runtime-limits";
 const RUNTIME_CONFIG_PATH = "/t3-infinity-config.json";
+export const RUNTIME_CPU_LIMIT_MIN_MILLICORES = 500;
+export const RUNTIME_CPU_LIMIT_MAX_MILLICORES = 32_000;
+export const RUNTIME_CPU_LIMIT_STEP_SMALL_MILLICORES = 500;
+export const RUNTIME_CPU_LIMIT_STEP_LARGE_MILLICORES = 1_000;
+export const RUNTIME_MEMORY_LIMIT_MIN_BYTES = 512 * 1024 * 1024;
+export const RUNTIME_MEMORY_LIMIT_MAX_BYTES = 64 * 1024 * 1024 * 1024;
+export const RUNTIME_MEMORY_LIMIT_STEP_SMALL_BYTES = 512 * 1024 * 1024;
+export const RUNTIME_MEMORY_LIMIT_STEP_LARGE_BYTES = 1024 * 1024 * 1024;
 export const RUNTIME_VERSIONS_POLL_INTERVAL_MS = 60_000;
 export const RUNTIME_VERSIONS_FAILURE_BACKOFF_MS = 15_000;
 export const RUNTIME_VERSIONS_FETCH_TIMEOUT_MS = 20_000;
@@ -407,6 +416,204 @@ function runtimeCandidates(win, remotes, discoveredFallbackUrl = null) {
 
 export function resolveRuntimeVersionsUrl(win = globalThis.window, origins = []) {
   return runtimeCandidates(win, remoteCandidates(origins))[0]?.url ?? null;
+}
+
+/**
+ * Compute next manual CPU limit (millicores) when stepping down (-1) or up (+1),
+ * respecting optional broker-supplied `bounds` (`minCpuMilli`, `maxCpuMilli`, `cpuStepMilli`).
+ */
+export function computeNextCpuLimit(currentMillicores, direction, bounds = null) {
+  const current = toNonNegativeNumber(currentMillicores);
+  if (current === null || current <= 0) return null;
+  const dir = direction < 0 ? -1 : 1;
+  const minVal = toNonNegativeNumber(bounds?.minCpuMilli) ?? RUNTIME_CPU_LIMIT_MIN_MILLICORES;
+  const maxVal = toNonNegativeNumber(bounds?.maxCpuMilli) ?? RUNTIME_CPU_LIMIT_MAX_MILLICORES;
+  const explicitStep = toNonNegativeNumber(bounds?.cpuStepMilli);
+  const step = explicitStep && explicitStep > 0
+    ? explicitStep
+    : (dir < 0
+      ? (current <= 2_000 ? RUNTIME_CPU_LIMIT_STEP_SMALL_MILLICORES : RUNTIME_CPU_LIMIT_STEP_LARGE_MILLICORES)
+      : (current < 2_000 ? RUNTIME_CPU_LIMIT_STEP_SMALL_MILLICORES : RUNTIME_CPU_LIMIT_STEP_LARGE_MILLICORES));
+  const next = Math.round(current + dir * step);
+  return Math.max(minVal, Math.min(maxVal, next));
+}
+
+/**
+ * Compute next manual Memory limit (bytes) when stepping down (-1) or up (+1),
+ * respecting optional broker-supplied `bounds` (`minMemoryBytes`, `maxMemoryBytes`).
+ */
+export function computeNextMemoryLimit(currentBytes, direction, bounds = null) {
+  const current = toNonNegativeNumber(currentBytes);
+  if (current === null || current <= 0) return null;
+  const dir = direction < 0 ? -1 : 1;
+  const twoGib = 2 * BYTES_PER_GIB;
+  const minVal = toNonNegativeNumber(bounds?.minMemoryBytes) ?? RUNTIME_MEMORY_LIMIT_MIN_BYTES;
+  const maxVal = toNonNegativeNumber(bounds?.maxMemoryBytes) ?? RUNTIME_MEMORY_LIMIT_MAX_BYTES;
+  const step = dir < 0
+    ? (current <= twoGib ? RUNTIME_MEMORY_LIMIT_STEP_SMALL_BYTES : RUNTIME_MEMORY_LIMIT_STEP_LARGE_BYTES)
+    : (current < twoGib ? RUNTIME_MEMORY_LIMIT_STEP_SMALL_BYTES : RUNTIME_MEMORY_LIMIT_STEP_LARGE_BYTES);
+  const next = Math.round(current + dir * step);
+  return Math.max(minVal, Math.min(maxVal, next));
+}
+
+function mapBrokerErrorMessage(status, payload) {
+  const code = nonEmptyString(payload?.error);
+  const explicitMsg = nonEmptyString(payload?.message);
+  if (explicitMsg) return explicitMsg;
+  if (code === "limit_below_usage") return "Limit cannot be lowered below current usage.";
+  if (code === "resize_conflict") return "A resource resize is already in progress for this pod.";
+  if (code === "thread_pod_not_found") return "No running pod found for this thread.";
+  if (code === "out_of_bounds") return "Requested limit is outside the allowed bounds.";
+  if (code === "kube_resize_failed") return "Cluster failed to resize pod resources.";
+  if (code === "broker_unconfigured") return "Resource broker URL is not configured.";
+  if (status === 409) return "Limit cannot be lowered below current usage or a resize is in progress.";
+  if (status === 422) return "Requested limit is outside the allowed bounds.";
+  if (status === 404) return "No running pod found for this thread.";
+  if (status === 502) return "Cluster failed to resize pod resources.";
+  if (status === 503) return "Resource broker is not configured on this server.";
+  return code ?? `Failed to update limits (HTTP ${status}).`;
+}
+
+const RUNTIME_BRAND_META = Object.freeze({
+  codex: { brand: "codex", label: "Codex" },
+  openai: { brand: "codex", label: "Codex" },
+  gpt: { brand: "codex", label: "Codex" },
+  claude: { brand: "claude", label: "Claude" },
+  anthropic: { brand: "claude", label: "Claude" },
+  "claude-code": { brand: "claude", label: "Claude" },
+  gemini: { brand: "gemini", label: "Gemini" },
+  google: { brand: "gemini", label: "Gemini" },
+  antigravity: { brand: "antigravity", label: "Antigravity" },
+  agy: { brand: "antigravity", label: "Antigravity" },
+  opencode: { brand: "opencode", label: "OpenCode" },
+  cursor: { brand: "cursor", label: "Cursor" },
+  grok: { brand: "grok", label: "Grok" },
+  xai: { brand: "grok", label: "Grok" },
+});
+
+/**
+ * Resolve normalized runtime brand key, display label, and accessible tooltip
+ * from a thread's CLI name and/or provider field.
+ */
+export function resolveRuntimeBrand(thread) {
+  if (!isPlainObject(thread)) return null;
+  const cliName = isPlainObject(thread.cli) ? nonEmptyString(thread.cli.name) : null;
+  const cliVersion = isPlainObject(thread.cli) ? nonEmptyString(thread.cli.version) : null;
+  const providerName = nonEmptyString(thread.provider);
+  const primary = cliName ?? providerName;
+  if (!primary) return null;
+
+  const lookup = (value) => {
+    if (!value) return null;
+    const lower = value.toLowerCase();
+    if (Object.hasOwn(RUNTIME_BRAND_META, lower)) return RUNTIME_BRAND_META[lower];
+    for (const key of Object.keys(RUNTIME_BRAND_META)) {
+      if (lower.includes(key)) return RUNTIME_BRAND_META[key];
+    }
+    return null;
+  };
+
+  const matched = lookup(providerName) ?? lookup(cliName);
+  const brand = matched?.brand ?? "unknown";
+  const label = matched?.label ?? primary;
+  const cliText = formatCliVersion(thread.cli);
+  const detailParts = [];
+  if (cliText) {
+    detailParts.push(cliText);
+  } else if (providerName && providerName.toLowerCase() !== label.toLowerCase()) {
+    detailParts.push(providerName);
+  }
+  const tooltip = detailParts.length > 0
+    ? `${label} (${detailParts.join(" · ")})`
+    : label;
+
+  return {
+    brand,
+    label,
+    rawName: primary,
+    cliName,
+    cliVersion,
+    tooltip,
+  };
+}
+
+function runtimeLogoPaths(brand) {
+  switch (brand) {
+    case "codex":
+      // OpenAI rosette knot
+      return [
+        { d: "M22.28 9.82a5.98 5.98 0 0 0-.52-4.91 6.05 6.05 0 0 0-6.51-2.9A6.07 6.07 0 0 0 10.68 0a6.05 6.05 0 0 0-5.77 4.2 5.99 5.99 0 0 0-4 2.9 6.06 6.06 0 0 0 .74 7.1 5.98 5.98 0 0 0 .51 4.91 6.05 6.05 0 0 0 6.51 2.9A5.98 5.98 0 0 0 13.26 24a6.06 6.06 0 0 0 5.77-4.2 5.99 5.99 0 0 0 4-2.9 6.06 6.06 0 0 0-.75-7.08ZM13.26 22.43a4.48 4.48 0 0 1-2.88-1.04l.14-.08 4.78-2.76a.8.8 0 0 0 .39-.68v-6.74l2.02 1.17a.07.07 0 0 1 .04.05v5.58a4.5 4.5 0 0 1-4.49 4.5Zm-9.66-4.13a4.47 4.47 0 0 1-.54-3.01l.14.08 4.79 2.76a.77.77 0 0 0 .78 0l5.84-3.37v2.33a.08.08 0 0 1-.03.06L9.74 19.95a4.5 4.5 0 0 1-6.14-1.65ZM2.34 7.9a4.49 4.49 0 0 1 2.37-1.97V11.6a.77.77 0 0 0 .39.68l5.81 3.35-2.02 1.17a.08.08 0 0 1-.07 0l-4.83-2.79A4.5 4.5 0 0 1 2.34 7.9Zm16.6 3.86L13.1 8.36l2.02-1.16a.08.08 0 0 1 .07 0l4.83 2.79a4.49 4.49 0 0 1-.68 8.1v-5.67a.79.79 0 0 0-.4-.66Zm2.01-3.02-.14-.09-4.77-2.78a.78.78 0 0 0-.79 0L9.41 9.23V6.9a.07.07 0 0 1 .03-.06l4.83-2.79a4.5 4.5 0 0 1 6.68 4.66ZM8.31 12.86l-2.02-1.16a.08.08 0 0 1-.04-.06V6.07a4.5 4.5 0 0 1 7.38-3.45l-.14.08L8.7 5.46a.8.8 0 0 0-.39.68Zm1.1-2.37 2.6-1.5 2.6 1.5v3l-2.6 1.5-2.6-1.5Z", fill: "currentColor" },
+      ];
+    case "claude":
+      // Anthropic starburst spark
+      return [
+        { d: "M12 2.2v19.6M3.5 7.1l17 9.8M20.5 7.1l-17 9.8", stroke: "currentColor", strokeWidth: 2.2, strokeLinecap: "round", fill: "none" },
+        { d: "M12 7.5v9M7.8 9.8l8.4 4.4M16.2 9.8l-8.4 4.4", stroke: "currentColor", strokeWidth: 1.4, strokeLinecap: "round", fill: "none" },
+      ];
+    case "gemini":
+      // 4-point Gemini star
+      return [
+        { d: "M12 1.5C12.8 7.4 16.6 11.2 22.5 12 16.6 12.8 12.8 16.6 12 22.5 11.2 16.6 7.4 12.8 1.5 12 7.4 11.2 11.2 7.4 12 1.5Z", fill: "currentColor" },
+      ];
+    case "antigravity":
+      // Orbiting 4-point spark
+      return [
+        { d: "M12 2C12.7 7.2 16.2 10.7 21.5 11.5 16.2 12.3 12.7 15.8 12 21 11.3 15.8 7.8 12.3 2.5 11.5 7.8 10.7 11.3 7.2 12 2Z", fill: "currentColor" },
+        { d: "M4.5 18.5C8 21.2 16 21.2 19.5 18.5", stroke: "currentColor", strokeWidth: 1.8, strokeLinecap: "round", fill: "none" },
+      ];
+    case "opencode":
+      // Bracketed prompt chevron
+      return [
+        { d: "M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5Z", stroke: "currentColor", strokeWidth: 1.9, fill: "none" },
+        { d: "M7.5 9.2 10.8 12l-3.3 2.8M12.5 15h4", stroke: "currentColor", strokeWidth: 1.9, strokeLinecap: "round", strokeLinejoin: "round", fill: "none" },
+      ];
+    case "cursor":
+      // Crisp cursor cube/arrow mark
+      return [
+        { d: "M12 2 21 7v10l-9 5-9-5V7l9-5Z", stroke: "currentColor", strokeWidth: 1.8, strokeLinejoin: "round", fill: "none" },
+        { d: "M12 22V12m0 0L3 7m9 5 9-5", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round", strokeLinejoin: "round", fill: "none" },
+        { d: "M12 2l9 5-9 5-9-5 9-5Z", fill: "currentColor", fillOpacity: 0.25 },
+      ];
+    case "grok":
+      // Grok diagonal slash ring
+      return [
+        { d: "M12 3a9 9 0 1 0 6.36 2.64", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", fill: "none" },
+        { d: "M7 17 18 4", stroke: "currentColor", strokeWidth: 2.2, strokeLinecap: "round", fill: "none" },
+      ];
+    default:
+      // Terminal fallback icon
+      return [
+        { d: "M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6Z", stroke: "currentColor", strokeWidth: 1.8, fill: "none" },
+        { d: "M8 10l2.5 2L8 14m4 0h4", stroke: "currentColor", strokeWidth: 1.8, strokeLinecap: "round", strokeLinejoin: "round", fill: "none" },
+      ];
+  }
+}
+
+export function renderRuntimeLogo(jsx, threadOrBrand, { size = 14, className = "", key = "rt-logo" } = {}) {
+  const info = typeof threadOrBrand === "string"
+    ? resolveRuntimeBrand({ provider: threadOrBrand })
+    : (threadOrBrand && typeof threadOrBrand.brand === "string" && typeof threadOrBrand.tooltip === "string"
+      ? threadOrBrand
+      : resolveRuntimeBrand(threadOrBrand));
+  if (!info) return null;
+  const paths = runtimeLogoPaths(info.brand);
+  const cls = ["t3-rt-logo-wrap", `t3-rt-logo--${info.brand}`, className].filter(Boolean).join(" ");
+  return jsx("span", {
+    className: cls,
+    role: "img",
+    "aria-label": info.tooltip,
+    title: info.tooltip,
+    "data-t3-runtime-brand": info.brand,
+    children: jsx("svg", {
+      viewBox: "0 0 24 24",
+      width: size,
+      height: size,
+      className: "t3-rt-logo-svg",
+      "aria-hidden": true,
+      focusable: "false",
+      children: paths.map((attrs, idx) => jsx("path", attrs, `p${idx}`)),
+    }, "svg"),
+  }, key);
 }
 
 /**
@@ -1726,6 +1933,7 @@ export function createRuntimeVersionsStore({
   let knownEnvironments = [];
   let hasConfiguredEnvironments = false;
   let discoveredPrimaryUrl = parseRuntimeVersionsFallbackUrl(win?.__T3_INFINITY_RUNTIME_VERSIONS_URL__) ?? null;
+  let discoveredLimitsUrl = parseRuntimeVersionsFallbackUrl(win?.__T3_INFINITY_RUNTIME_LIMITS_URL__) ?? null;
   const effectiveCacheTtlMs = typeof threadCacheTtlMs === "number" && Number.isFinite(threadCacheTtlMs) && threadCacheTtlMs >= 0
     ? threadCacheTtlMs
     : RUNTIME_VERSIONS_THREAD_CACHE_TTL_MS;
@@ -1733,7 +1941,7 @@ export function createRuntimeVersionsStore({
     ? Math.floor(threadCacheMaxEntries)
     : RUNTIME_VERSIONS_THREAD_CACHE_MAX_ENTRIES;
   let discoveredPrimaryToken = nonEmptyString(win?.__T3_INFINITY_RUNTIME_VERSIONS_TOKEN__) ?? null;
-  let configLookupDone = Boolean(discoveredPrimaryUrl);
+  let configLookupDone = Boolean(discoveredPrimaryUrl && discoveredLimitsUrl);
   let sameOriginBackoffUntil = 0;
   let inFlight = null;
   let timer = null;
@@ -1999,7 +2207,7 @@ export function createRuntimeVersionsStore({
 
   async function discoverRuntimeConfig(request) {
     if (configLookupDone || explicitCandidates.length || !fetchImpl) {
-      return { url: discoveredPrimaryUrl, token: discoveredPrimaryToken };
+      return { url: discoveredPrimaryUrl, limitsUrl: discoveredLimitsUrl, token: discoveredPrimaryToken };
     }
     const controller = typeof AbortController === "function" ? new AbortController() : null;
     if (controller) request.controllers.add(controller);
@@ -2019,18 +2227,20 @@ export function createRuntimeVersionsStore({
       });
       if (response?.status === 404) {
         configLookupDone = true;
-        return { url: null, token: null };
+        return { url: null, limitsUrl: null, token: null };
       }
-      if (!response?.ok) return { url: null, token: null };
+      if (!response?.ok) return { url: null, limitsUrl: null, token: null };
       const cfg = await response.json();
       configLookupDone = true;
       const url = parseRuntimeVersionsFallbackUrl(cfg?.runtimeVersionsUrl);
+      const limitsUrl = parseRuntimeVersionsFallbackUrl(cfg?.runtimeLimitsUrl);
       const token = nonEmptyString(cfg?.runtimeVersionsToken);
       if (url) discoveredPrimaryUrl = url;
+      if (limitsUrl) discoveredLimitsUrl = limitsUrl;
       if (token) discoveredPrimaryToken = token;
-      return { url: discoveredPrimaryUrl, token: discoveredPrimaryToken };
+      return { url: discoveredPrimaryUrl, limitsUrl: discoveredLimitsUrl, token: discoveredPrimaryToken };
     } catch {
-      return { url: null, token: null };
+      return { url: null, limitsUrl: null, token: null };
     } finally {
       if (controller) request.controllers.delete(controller);
       if (timeoutId !== null && typeof clearTimeoutImpl === "function") clearTimeoutImpl(timeoutId);
@@ -2259,6 +2469,156 @@ export function createRuntimeVersionsStore({
     return resolveThreadEntry(snapshot, threadId, environmentId, nowMs);
   }
 
+  async function resolveLimitsProxyUrl() {
+    if (!discoveredLimitsUrl && !configLookupDone && !explicitCandidates.length) {
+      const discoveryRequest = { controllers: new Set() };
+      await discoverRuntimeConfig(discoveryRequest);
+    }
+    return discoveredLimitsUrl ?? (
+      discoveredPrimaryUrl
+        ? (() => {
+            try {
+              const parsed = new URL(discoveredPrimaryUrl, win?.location?.origin || "http://127.0.0.1");
+              return `${parsed.origin}${RUNTIME_LIMITS_PROXY_ENDPOINT}`;
+            } catch {
+              return RUNTIME_LIMITS_PROXY_ENDPOINT;
+            }
+          })()
+        : RUNTIME_LIMITS_PROXY_ENDPOINT
+    );
+  }
+
+  async function fetchLimits(threadId) {
+    const cleanThreadId = nonEmptyString(threadId);
+    if (!cleanThreadId) {
+      return { ok: false, status: 400, error: "Missing thread ID." };
+    }
+    if (!fetchImpl) {
+      return { ok: false, status: 0, error: "Network client unavailable." };
+    }
+    const baseUrl = await resolveLimitsProxyUrl();
+    const targetUrl = `${baseUrl}?threadId=${encodeURIComponent(cleanThreadId)}`;
+    const headers = { Accept: "application/json" };
+    if (discoveredPrimaryToken) {
+      headers.Authorization = `Bearer ${discoveredPrimaryToken}`;
+    }
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    let timeoutId = null;
+    try {
+      if (controller && fetchTimeoutMs > 0 && typeof setTimeoutImpl === "function") {
+        timeoutId = setTimeoutImpl(() => controller.abort(), Math.min(fetchTimeoutMs, 10_000));
+        timeoutId?.unref?.();
+      }
+      const response = await fetchImpl(targetUrl, {
+        method: "GET",
+        headers,
+        credentials: "omit",
+        cache: "no-store",
+        signal: controller?.signal,
+      });
+      if (!response) {
+        return { ok: false, status: 502, error: "No response from runtime-limits proxy." };
+      }
+      let payload = null;
+      try {
+        payload = await response.json();
+      } catch {
+        payload = null;
+      }
+      if (!response.ok) {
+        return { ok: false, status: response.status, error: mapBrokerErrorMessage(response.status, payload) };
+      }
+      return { ok: true, status: response.status, data: payload };
+    } catch (err) {
+      const msg = err?.name === "AbortError"
+        ? "Timed out fetching runtime limits."
+        : "Failed to reach runtime-limits endpoint.";
+      return { ok: false, status: 0, error: msg };
+    } finally {
+      if (timeoutId !== null && typeof clearTimeoutImpl === "function") clearTimeoutImpl(timeoutId);
+    }
+  }
+
+  async function updateLimits({
+    threadId,
+    cpuMilli,
+    memoryBytes,
+    cpuLimitMillicores,
+    memoryLimitBytes,
+    reason,
+    actor,
+    requestId,
+  } = {}) {
+    const cleanThreadId = nonEmptyString(threadId);
+    if (!cleanThreadId) {
+      return { ok: false, status: 400, error: "Missing thread ID." };
+    }
+    if (!fetchImpl) {
+      return { ok: false, status: 0, error: "Network client unavailable." };
+    }
+    const baseUrl = await resolveLimitsProxyUrl();
+    const targetUrl = `${baseUrl}?threadId=${encodeURIComponent(cleanThreadId)}`;
+    const body = {};
+    const resolvedCpu = cpuMilli ?? cpuLimitMillicores;
+    const resolvedMem = memoryBytes ?? memoryLimitBytes;
+    if (typeof resolvedCpu === "number" && Number.isFinite(resolvedCpu)) {
+      body.cpuMilli = Math.round(resolvedCpu);
+    }
+    if (typeof resolvedMem === "number" && Number.isFinite(resolvedMem)) {
+      body.memoryBytes = Math.round(resolvedMem);
+    }
+    if (nonEmptyString(reason)) body.reason = nonEmptyString(reason);
+    if (nonEmptyString(actor)) body.actor = nonEmptyString(actor);
+    if (nonEmptyString(requestId)) body.requestId = nonEmptyString(requestId);
+
+    const headers = {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+    };
+    if (discoveredPrimaryToken) {
+      headers.Authorization = `Bearer ${discoveredPrimaryToken}`;
+    }
+
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    let timeoutId = null;
+    try {
+      if (controller && fetchTimeoutMs > 0 && typeof setTimeoutImpl === "function") {
+        timeoutId = setTimeoutImpl(() => controller.abort(), Math.min(fetchTimeoutMs, 15_000));
+        timeoutId?.unref?.();
+      }
+      const response = await fetchImpl(targetUrl, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify(body),
+        credentials: "omit",
+        cache: "no-store",
+        signal: controller?.signal,
+      });
+      if (!response) {
+        return { ok: false, status: 502, error: "No response from runtime-limits proxy." };
+      }
+      let payload = null;
+      try {
+        payload = await response.json();
+      } catch {
+        payload = null;
+      }
+      if (!response.ok) {
+        return { ok: false, status: response.status, error: mapBrokerErrorMessage(response.status, payload) };
+      }
+      lastSuccessAt = 0;
+      void refresh();
+      return { ok: true, status: response.status, data: payload };
+    } catch (err) {
+      const msg = err?.name === "AbortError"
+        ? "Timed out updating runtime limits."
+        : "Failed to reach runtime-limits endpoint.";
+      return { ok: false, status: 0, error: msg };
+    } finally {
+      if (timeoutId !== null && typeof clearTimeoutImpl === "function") clearTimeoutImpl(timeoutId);
+    }
+  }
+
   return {
     subscribe,
     getSnapshot,
@@ -2267,6 +2627,8 @@ export function createRuntimeVersionsStore({
     setRemoteOrigins,
     setKnownEnvironments,
     refresh,
+    fetchLimits,
+    updateLimits,
     stop: stopPolling,
   };
 }
@@ -2350,6 +2712,9 @@ function buildResourceItems(resources) {
       percentText: formatResourcePercent(pct),
       state: getResourceBarState(pct),
       title: `CPU: ${cpuUsage} (${pctExact})`,
+      limitValue: resources.cpuLimitMillicores,
+      minLimit: RUNTIME_CPU_LIMIT_MIN_MILLICORES,
+      maxLimit: RUNTIME_CPU_LIMIT_MAX_MILLICORES,
     });
   }
   const memUsage = formatMemoryUsage(resources.memoryUsedBytes, resources.memoryLimitBytes);
@@ -2368,6 +2733,9 @@ function buildResourceItems(resources) {
       percentText: formatResourcePercent(pct),
       state: getResourceBarState(pct),
       title: `Memory: ${memUsage} (${pctExact})`,
+      limitValue: resources.memoryLimitBytes,
+      minLimit: RUNTIME_MEMORY_LIMIT_MIN_BYTES,
+      maxLimit: RUNTIME_MEMORY_LIMIT_MAX_BYTES,
     });
   }
   return items;
@@ -2464,7 +2832,7 @@ function renderStaleWarningBadge(jsx, info, { compact = false } = {}, key = "sta
   }, key);
 }
 
-function renderResourceBar(jsx, item, { compact = false, inline = false, raised = false } = {}) {
+function renderResourceBar(jsx, item, { compact = false, inline = false, raised = false, limitControls = null } = {}) {
   const widthPct = item.percent !== null && item.percent > 0 ? `max(${item.percent}%, 6px)` : "0%";
   const a11yProps = {
     role: "progressbar",
@@ -2475,8 +2843,45 @@ function renderResourceBar(jsx, item, { compact = false, inline = false, raised 
   };
   if (inline && !compact) {
     const metaUsage = item.usageText ?? item.detailText ?? null;
+    const controlsEl = limitControls
+      ? jsx("span", {
+        className: "t3-rt-limit-controls",
+        "data-t3-limit-controls": item.id,
+        children: [
+          jsx("button", {
+            type: "button",
+            className: "t3-rt-limit-btn",
+            "data-t3-limit-action": "decrease",
+            "data-t3-limit-kind": item.id,
+            disabled: limitControls.disabled || !limitControls.canDecrease,
+            "aria-label": limitControls.decreaseLabel,
+            title: limitControls.decreaseTitle,
+            onClick: limitControls.onDecrease,
+            children: "−",
+          }, "dec"),
+          limitControls.pending
+            ? jsx("span", {
+              className: "t3-rt-limit-spinner",
+              "aria-hidden": true,
+              "data-t3-limit-spinner": item.id,
+            }, "spin")
+            : null,
+          jsx("button", {
+            type: "button",
+            className: "t3-rt-limit-btn",
+            "data-t3-limit-action": "increase",
+            "data-t3-limit-kind": item.id,
+            disabled: limitControls.disabled || !limitControls.canIncrease,
+            "aria-label": limitControls.increaseLabel,
+            title: limitControls.increaseTitle,
+            onClick: limitControls.onIncrease,
+            children: "+",
+          }, "inc"),
+        ],
+      }, "limctl")
+      : null;
     return jsx("div", {
-      className: "t3-rt-res t3-rt-res--inline",
+      className: `t3-rt-res t3-rt-res--inline${controlsEl ? " t3-rt-res--adjustable" : ""}`,
       "data-t3-resource-kind": item.id,
       title: item.title,
       children: [
@@ -2504,6 +2909,7 @@ function renderResourceBar(jsx, item, { compact = false, inline = false, raised 
             item.percentText
               ? jsx("span", { className: `t3-rt-res-pct t3-rt-res-pct--${item.state}`, children: item.percentText }, "pct")
               : null,
+            controlsEl,
           ],
         }, "meta"),
       ],
@@ -2600,7 +3006,15 @@ function renderTooltipSummary(React, jsx, threadId, environmentId = null) {
       children: `guard ${shortGuard}`,
     }, "guard"));
   }
-  if (cliText) {
+  const brandInfo = resolveRuntimeBrand(thread);
+  if (brandInfo) {
+    chips.push(jsx("span", {
+      className: "t3-rt-tip-chip t3-rt-tip-chip--logo",
+      title: brandInfo.tooltip,
+      "aria-label": brandInfo.tooltip,
+      children: renderRuntimeLogo(jsx, brandInfo, { size: 12, key: "tip-logo" }),
+    }, cliText ? "cli" : "provider"));
+  } else if (cliText) {
     chips.push(jsx("span", {
       className: "t3-rt-tip-chip",
       title: `CLI: ${cliText}`,
@@ -2871,16 +3285,42 @@ function renderGrantDetailCard(jsx, jsxs, item) {
   }, `detail-${item.key}`);
 }
 
-function buildRuntimeSummaryText({ nodeT3Version, nodeBrokerVersion, cliText, providerText, shortDigest, shortGuard, shortAis }) {
+function buildRuntimeSummaryText({ nodeT3Version, nodeBrokerVersion, cliText, providerText, hasBrandLogo, shortDigest, shortGuard, shortAis }) {
   const parts = [];
   if (nodeT3Version) parts.push(`T3 ${nodeT3Version}`);
   if (nodeBrokerVersion) parts.push(`Broker ${nodeBrokerVersion}`);
-  if (cliText) parts.push(cliText);
-  else if (providerText) parts.push(providerText);
+  if (!hasBrandLogo) {
+    if (cliText) parts.push(cliText);
+    else if (providerText) parts.push(providerText);
+  }
   if (parts.length === 0 && shortDigest) parts.push(`img ${shortDigest}`);
   if (parts.length === 0 && shortGuard) parts.push(`guard ${shortGuard}`);
   if (parts.length === 0 && shortAis) parts.push(`.ais ${shortAis}`);
   return parts.join(" · ");
+}
+
+function renderRuntimeBrandRow(jsx, jsxs, key, label, brandInfo, { versionText, outdated, latestHint } = {}) {
+  if (!brandInfo) return null;
+  const fullTitle = latestHint ? `${brandInfo.tooltip} (latest: ${latestHint})` : brandInfo.tooltip;
+  return jsxs("div", {
+    className: `t3-rt-row${outdated ? " t3-rt-row--outdated" : ""}`,
+    children: [
+      jsx("span", { className: "t3-rt-row-label", children: label }, "lbl"),
+      jsxs("span", {
+        className: "t3-rt-row-value t3-rt-row-value--logo",
+        title: fullTitle,
+        children: [
+          renderRuntimeLogo(jsx, brandInfo, { size: 14, key: "logo" }),
+          versionText
+            ? jsx("span", { className: "t3-rt-row-code", children: versionText }, "ver")
+            : null,
+          outdated && latestHint
+            ? jsx("span", { className: "t3-rt-row-latest", children: `→ ${latestHint}` }, "latest")
+            : null,
+        ],
+      }, "val"),
+    ],
+  }, key);
 }
 
 function renderDetailsSection(
@@ -2906,6 +3346,34 @@ function renderDetailsSection(
   const [hoveredKey, setHoveredKey] = hasStateHook ? React.useState(null) : [null, () => {}];
   const [focusedKey, setFocusedKey] = hasStateHook ? React.useState(null) : [null, () => {}];
   const [pinnedKey, setPinnedKey] = hasStateHook ? React.useState(null) : [null, () => {}];
+  const [limitPendingKind, setLimitPendingKind] = hasStateHook ? React.useState(null) : [null, () => {}];
+  const [limitError, setLimitError] = hasStateHook ? React.useState(null) : [null, () => {}];
+  const [brokerBounds, setBrokerBounds] = hasStateHook ? React.useState(null) : [null, () => {}];
+  const [appliedLimits, setAppliedLimits] = hasStateHook ? React.useState(null) : [null, () => {}];
+  if (hasStateHook && typeof React.useEffect === "function") {
+    React.useEffect(() => {
+      if (!info || info.idle || !info.thread?.resources || !threadId) return undefined;
+      let cancelled = false;
+      const store = getRuntimeVersionsStore();
+      void store.fetchLimits(threadId).then((res) => {
+        if (cancelled || !res?.ok || !isPlainObject(res.data)) return;
+        if (isPlainObject(res.data.bounds)) {
+          setBrokerBounds(res.data.bounds);
+        }
+        const cpuLimitMilli = toNonNegativeNumber(res.data.cpuLimitMilli);
+        const memoryLimitBytes = toNonNegativeNumber(res.data.memoryLimitBytes);
+        if (cpuLimitMilli || memoryLimitBytes) {
+          setAppliedLimits({
+            cpuLimitMillicores: cpuLimitMilli,
+            memoryLimitBytes,
+          });
+        }
+      }).catch(() => {});
+      return () => {
+        cancelled = true;
+      };
+    }, [threadId, Boolean(info && !info.idle && info.thread?.resources)]);
+  }
   if (!info) return null;
   const { thread, latest, node, ownerNode = node, status, receivedAtMs = null } = info;
   const nowMs = typeof nowOverride === "number" && Number.isFinite(nowOverride) ? nowOverride : clockNow;
@@ -2917,7 +3385,9 @@ function renderDetailsSection(
   const latestGuard = latest ? formatShortVersion(latest.agentGuard) : null;
   const cliText = formatCliVersion(thread.cli);
   const cliName = thread.cli ? nonEmptyString(thread.cli.name) : null;
+  const cliVersion = thread.cli ? nonEmptyString(thread.cli.version) : null;
   const providerText = !cliText ? nonEmptyString(thread.provider) : null;
+  const brandInfo = resolveRuntimeBrand(thread);
   const latestCli = cliName && latest?.clis && Object.hasOwn(latest.clis, cliName)
     ? nonEmptyString(latest.clis[cliName])
     : null;
@@ -2961,14 +3431,22 @@ function renderDetailsSection(
       outdated: outdatedSet.has("agentGuard"),
       latestHint: latestGuard,
     }),
-    renderVersionRow(jsx, jsxs, "cli", "CLI", cliText, {
-      title: cliText,
-      outdated: isCliOutdated(outdatedSet, cliName),
-      latestHint: latestCli,
-    }),
-    renderVersionRow(jsx, jsxs, "provider", "Provider", providerText, {
-      title: providerText,
-    }),
+    brandInfo && (cliText || providerText)
+      ? renderRuntimeBrandRow(jsx, jsxs, cliText ? "cli" : "provider", cliText ? "CLI" : "Provider", brandInfo, {
+        versionText: cliVersion,
+        outdated: cliText ? isCliOutdated(outdatedSet, cliName) : false,
+        latestHint: cliText ? latestCli : null,
+      })
+      : (
+        renderVersionRow(jsx, jsxs, "cli", "CLI", cliText, {
+          title: cliText,
+          outdated: isCliOutdated(outdatedSet, cliName),
+          latestHint: latestCli,
+        })
+        ?? renderVersionRow(jsx, jsxs, "provider", "Provider", providerText, {
+          title: providerText,
+        })
+      ),
     renderVersionRow(jsx, jsxs, "ais", ".ais", shortAis, {
       title: thread.ais,
       outdated: outdatedSet.has("ais"),
@@ -2978,9 +3456,48 @@ function renderDetailsSection(
     renderVersionRow(jsx, jsxs, "started", "Started", startedLabel, { title: thread.podStartedAt }),
   ].filter(Boolean);
 
-  const resourceItems = buildResourceItems(thread.resources);
+  const effectiveResources = thread.resources && appliedLimits
+    ? {
+        ...thread.resources,
+        ...(appliedLimits.cpuLimitMillicores ? { cpuLimitMillicores: appliedLimits.cpuLimitMillicores } : {}),
+        ...(appliedLimits.memoryLimitBytes ? { memoryLimitBytes: appliedLimits.memoryLimitBytes } : {}),
+      }
+    : thread.resources;
+  const resourceItems = buildResourceItems(effectiveResources);
   const nodeDiskItems = buildNodeDiskItems(node, { compact: false });
   const allResourceItems = [...resourceItems, ...nodeDiskItems];
+  const canAdjustLimits = !info.idle && Boolean(effectiveResources);
+  const applyLimitUpdate = async (kind, nextValue) => {
+    if (limitPendingKind || nextValue === null) return;
+    setLimitError(null);
+    setLimitPendingKind(kind);
+    try {
+      const store = getRuntimeVersionsStore();
+      const result = await store.updateLimits({
+        threadId,
+        ...(kind === "cpu" ? { cpuMilli: nextValue } : { memoryBytes: nextValue }),
+        reason: "Manual limit adjustment from T3 Infinity",
+      });
+      if (!result?.ok) {
+        setLimitError(result?.error ?? "Failed to update limit.");
+      } else if (isPlainObject(result.data)) {
+        if (isPlainObject(result.data.bounds)) {
+          setBrokerBounds(result.data.bounds);
+        }
+        const applied = result.data.applied;
+        if (isPlainObject(applied)) {
+          setAppliedLimits({
+            cpuLimitMillicores: toNonNegativeNumber(applied.cpuLimitMilli),
+            memoryLimitBytes: toNonNegativeNumber(applied.memoryLimitBytes),
+          });
+        }
+      }
+    } catch {
+      setLimitError("Failed to update limit.");
+    } finally {
+      setLimitPendingKind(null);
+    }
+  };
   const grantItems = buildActiveGrantItems(rawGrants, nowMs, receivedAtMs);
   const activeGrantKey = hoveredKey ?? focusedKey ?? pinnedKey;
   const activeGrantItem = activeGrantKey
@@ -2994,6 +3511,7 @@ function renderDetailsSection(
     nodeBrokerVersion,
     cliText,
     providerText,
+    hasBrandLogo: Boolean(brandInfo),
     shortDigest,
     shortGuard,
     shortAis,
@@ -3037,6 +3555,9 @@ function renderDetailsSection(
                       title: summaryText,
                       children: summaryText,
                     }, "summary")
+                    : null,
+                  brandInfo
+                    ? renderRuntimeLogo(jsx, brandInfo, { size: 13, className: "t3-rt-toggle-logo", key: "logo" })
                     : null,
                   jsx("svg", {
                     viewBox: "0 0 16 16",
@@ -3103,16 +3624,63 @@ function renderDetailsSection(
   }
   if (allResourceItems.length > 0) {
     detailsChildren.push(
-      jsx("div", {
+      jsxs("div", {
         className: `t3-rt-details-resources${rows.length > 0 && !(info.idle && resourceItems.length === 0) ? " t3-rt-details-resources--separated" : ""}`,
         "data-t3-runtime-resources": threadId,
-        children: allResourceItems.map((item, idx) =>
-          renderResourceBar(jsx, item, {
-            compact: false,
-            inline: true,
-            raised: idx === 0 && Boolean(thread.resources?.raised),
+        children: [
+          ...allResourceItems.map((item, idx) => {
+            let limitControls = null;
+            if (canAdjustLimits && (item.id === "cpu" || item.id === "memory") && item.limitValue > 0) {
+              const isCpu = item.id === "cpu";
+              const nextDown = isCpu
+                ? computeNextCpuLimit(item.limitValue, -1, brokerBounds)
+                : computeNextMemoryLimit(item.limitValue, -1, brokerBounds);
+              const nextUp = isCpu
+                ? computeNextCpuLimit(item.limitValue, 1, brokerBounds)
+                : computeNextMemoryLimit(item.limitValue, 1, brokerBounds);
+              const fmt = (val) => (isCpu ? `${formatCpuCoresValue(val)} vCPU` : formatMemoryValue(val));
+              limitControls = {
+                canDecrease: nextDown !== null && nextDown < item.limitValue,
+                canIncrease: nextUp !== null && nextUp > item.limitValue,
+                disabled: Boolean(limitPendingKind),
+                pending: limitPendingKind === item.id,
+                decreaseLabel: `Decrease ${item.label} limit`,
+                increaseLabel: `Increase ${item.label} limit`,
+                decreaseTitle: nextDown !== null && nextDown < item.limitValue
+                  ? `Decrease ${item.label} limit to ${fmt(nextDown)}`
+                  : `${item.label} limit is at minimum`,
+                increaseTitle: nextUp !== null && nextUp > item.limitValue
+                  ? `Increase ${item.label} limit to ${fmt(nextUp)}`
+                  : `${item.label} limit is at maximum`,
+                onDecrease: () => void applyLimitUpdate(item.id, nextDown),
+                onIncrease: () => void applyLimitUpdate(item.id, nextUp),
+              };
+            }
+            return renderResourceBar(jsx, item, {
+              compact: false,
+              inline: true,
+              raised: idx === 0 && Boolean(thread.resources?.raised),
+              limitControls,
+            });
           }),
-        ),
+          limitError
+            ? jsxs("div", {
+              className: "t3-rt-limit-error",
+              role: "alert",
+              "data-t3-limit-error": "true",
+              children: [
+                jsx("span", { className: "t3-rt-limit-error-text", children: limitError }, "msg"),
+                jsx("button", {
+                  type: "button",
+                  className: "t3-rt-limit-error-dismiss",
+                  "aria-label": "Dismiss error",
+                  onClick: () => setLimitError(null),
+                  children: "×",
+                }, "dismiss"),
+              ],
+            }, "limit-error")
+            : null,
+        ],
       }, "resources"),
     );
   }
