@@ -3638,7 +3638,7 @@ function renderDetailsSection(
                 appliedLimits: {
                   cpuLimitMillicores: toNonNegativeNumber(applied.cpuLimitMilli),
                   memoryLimitBytes: toNonNegativeNumber(applied.memoryLimitBytes),
-                  appliedAtMs: nowMs,
+                  appliedAtMs: Date.now(),
                   telemetryReceivedAtMs: snap.receivedAtMs,
                   telemetrySnapshot: snap.snapshot,
                 },

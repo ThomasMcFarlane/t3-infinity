@@ -9,6 +9,45 @@
 import type { PillLocale } from "./pillI18n";
 
 export const RUNTIME_LIMITS_PROXY_ENDPOINT = "/@t3code/desktop-frontend-runtime-limits";
+export const DEFAULT_T3_INFINITY_ORIGIN = "https://t3.dynacom.dev";
+export const T3_INFINITY_ORIGIN: string =
+  (typeof process !== "undefined" && typeof process.env?.EXPO_PUBLIC_T3_INFINITY_ORIGIN === "string"
+    ? process.env.EXPO_PUBLIC_T3_INFINITY_ORIGIN.trim()
+    : "") || DEFAULT_T3_INFINITY_ORIGIN;
+
+function normalizeOrigin(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (parsed.username || parsed.password) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve the base URL for `t3-infinity` runtime-limits requests.
+ *
+ * Uses `explicitBaseUrl` only when it matches the configured `t3-infinity`
+ * origin (`EXPO_PUBLIC_T3_INFINITY_ORIGIN` or `DEFAULT_T3_INFINITY_ORIGIN`),
+ * so a paired T3 Code server URL is never used for runtime-limits calls.
+ */
+export function resolveRuntimeLimitsBaseUrl(options?: {
+  explicitBaseUrl?: string | null;
+  configuredOrigin?: string | null;
+}): string {
+  const configured =
+    normalizeOrigin(options?.configuredOrigin) ??
+    normalizeOrigin(T3_INFINITY_ORIGIN) ??
+    DEFAULT_T3_INFINITY_ORIGIN;
+  const explicit = normalizeOrigin(options?.explicitBaseUrl);
+  if (explicit && explicit === configured) return explicit;
+  return configured;
+}
 export const RUNTIME_CPU_LIMIT_MIN_MILLICORES = 500;
 export const RUNTIME_CPU_LIMIT_MAX_MILLICORES = 32_000;
 export const RUNTIME_CPU_LIMIT_STEP_SMALL_MILLICORES = 500;
@@ -419,6 +458,9 @@ export async function fetchThreadRuntimeLimits(params: {
     }
     if (!response.ok) {
       return { ok: false, status: response.status, error: mapBrokerError(response.status, payload, copy, resolvedLocale) };
+    }
+    if (payload === null) {
+      return { ok: false, status: response.status, error: copy.badGateway };
     }
     return { ok: true, status: response.status, data: payload };
   } catch {

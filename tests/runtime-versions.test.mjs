@@ -3938,4 +3938,110 @@ describe("mo-a7rhhb runtime logo-only & manual CPU/Memory limit controls", () =>
       globalThis.fetch = origFetch;
     }
   });
+
+  test("stamps appliedAtMs with Date.now() on PATCH success even after idle render", async () => {
+    const store = getRuntimeVersionsStore();
+    const origFetch = globalThis.fetch;
+    const GiB = 1024 * 1024 * 1024;
+    globalThis.fetch = async (url, init) => {
+      const href = String(url);
+      if (href.includes("runtime-limits")) {
+        if (init?.method === "PATCH") {
+          return Response.json({
+            ok: true,
+            applied: { cpuLimitMilli: 2000, memoryLimitBytes: 5 * GiB },
+          });
+        }
+        return Response.json({ writable: true, bounds: {} });
+      }
+      return Response.json({
+        threads: {
+          "t-idle-patch": {
+            podName: "pod-idle-patch",
+            node: "hq0",
+            provider: "claude",
+            resources: {
+              cpuUsedMillicores: 500,
+              cpuLimitMillicores: 2000,
+              cpuPercent: 25,
+              memoryUsedBytes: 1 * GiB,
+              memoryLimitBytes: 4 * GiB,
+              memoryPercent: 25,
+            },
+          },
+        },
+      });
+    };
+
+    try {
+      store.setRemoteOrigins(["https://t3.hq0.dynacom.dev"]);
+      await store.refresh();
+
+      const states = [];
+      const refs = [];
+      const effectDeps = [];
+      const effectCleanups = [];
+      let stateIdx = 0;
+      let refIdx = 0;
+      let effectIdx = 0;
+      const fakeReact = {
+        useSyncExternalStore: (_sub, getSnap) => getSnap(),
+        useState: (init) => {
+          const i = stateIdx++;
+          if (!(i in states)) states[i] = typeof init === "function" ? init() : init;
+          const setState = (val) => {
+            states[i] = typeof val === "function" ? val(states[i]) : val;
+          };
+          return [states[i], setState];
+        },
+        useRef: (init) => {
+          const i = refIdx++;
+          if (!(i in refs)) refs[i] = { current: init };
+          return refs[i];
+        },
+        useEffect: (fn, deps) => {
+          const i = effectIdx++;
+          const prev = effectDeps[i];
+          const changed = !prev || deps.length !== prev.length || deps.some((d, k) => !Object.is(d, prev[k]));
+          if (changed) {
+            effectCleanups[i]?.();
+            effectDeps[i] = deps;
+            effectCleanups[i] = fn();
+          }
+        },
+      };
+      const render = (nowOverride) => {
+        stateIdx = 0;
+        refIdx = 0;
+        effectIdx = 0;
+        const Details = createRuntimeDetailsComponent(fakeReact, fakeJsx, fakeJsx, null);
+        return Details({ threadId: "t-idle-patch", now: nowOverride });
+      };
+
+      const now = Date.now();
+      // Simulate a component that last rendered 30s ago before the user clicked +
+      render(now - 30_000);
+      await new Promise((r) => setTimeout(r, 20));
+      const staleTree = render(now - 30_000);
+      const memIncBtn = collectNodes(
+        staleTree,
+        (n) => n.props?.["data-t3-limit-action"] === "increase" && /Memory/i.test(n.props?.["aria-label"] ?? ""),
+      )[0];
+      assert.ok(memIncBtn, "expected increase memory button");
+      memIncBtn.props.onClick();
+      await new Promise((r) => setTimeout(r, 50));
+
+      // Immediately after PATCH, override must still be active (next step is 6 GiB, NOT 5 GiB).
+      const rightAfter = render(now + 500);
+      const memIncRightAfter = collectNodes(
+        rightAfter,
+        (n) => n.props?.["data-t3-limit-action"] === "increase" && /Memory/i.test(n.props?.["aria-label"] ?? ""),
+      )[0];
+      assert.match(memIncRightAfter.props.title ?? "", /6 GiB/);
+    } finally {
+      store.stop();
+      store.setRemoteOrigins([]);
+      globalThis.fetch = origFetch;
+    }
+  });
 });

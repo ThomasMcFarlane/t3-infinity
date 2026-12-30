@@ -844,6 +844,53 @@ describe("runtime-limits-proxy (mo-a7rhhb / mo-3lortc)", () => {
     assert.strictEqual(allowedTailscaleRes.status, 200);
     assert.strictEqual(JSON.parse(tailscaleCalls[0].init.body).actor, "t3-infinity-owner");
 
+    // Rejects foreign *.dynacom.dev and localhost origins when not same-host or explicitly configured
+    for (const badOrigin of ["https://other.dynacom.dev", "http://localhost:9999", "https://artifacts.dynacom.dev"]) {
+      const foreignOriginRes = makeRes();
+      await handler(
+        makePatchReq(
+          `${RUNTIME_LIMITS_PROXY_ENDPOINT}?threadId=mcp%3Alaunch%3At1`,
+          {
+            origin: badOrigin,
+            host: "t3-infinity.internal:5173",
+            authorization: "Bearer owner-limits-token",
+          },
+          { cpuMilli: 2500 },
+        ),
+        foreignOriginRes,
+      );
+      assert.strictEqual(foreignOriginRes.status, 403, `expected 403 for foreign origin ${badOrigin}`);
+      assert.strictEqual(JSON.parse(foreignOriginRes.body).error, "forbidden_origin");
+    }
+
+    // Accepts explicitly configured T3_INFINITY_ALLOWED_ORIGINS on PATCH
+    const explicitOriginCalls = [];
+    const explicitOriginHandler = createRuntimeLimitsProxyHandler({
+      brokerUrl: "http://agent-resource-broker.t3-cluster.svc.cluster.local:8080",
+      writeAuthToken: "owner-limits-token",
+      allowedOrigins: ["https://allowed.dynacom.dev"],
+      fetchImpl: async (url, init) => {
+        explicitOriginCalls.push({ url, init });
+        return { ok: true, status: 200, json: async () => brokerPatchPayload };
+      },
+    });
+    const explicitOriginRes = makeRes();
+    await explicitOriginHandler(
+      makePatchReq(
+        `${RUNTIME_LIMITS_PROXY_ENDPOINT}?threadId=mcp%3Alaunch%3At1`,
+        {
+          origin: "https://allowed.dynacom.dev",
+          host: "t3-infinity.internal:5173",
+          authorization: "Bearer owner-limits-token",
+        },
+        { cpuMilli: 2500 },
+      ),
+      explicitOriginRes,
+    );
+    assert.strictEqual(explicitOriginRes.status, 200);
+    assert.strictEqual(explicitOriginRes.headers["access-control-allow-origin"], "https://allowed.dynacom.dev");
+    assert.strictEqual(explicitOriginCalls.length, 1);
+
     // Unconfigured brokerUrl fails closed with 503 broker_unconfigured and writable: false
     const uncfgHandler = createRuntimeLimitsProxyHandler({
       brokerUrl: "",

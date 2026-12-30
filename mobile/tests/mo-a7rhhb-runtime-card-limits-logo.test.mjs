@@ -13,6 +13,7 @@ import {
   getRuntimeCardCopy,
   getRuntimeLogoPaths,
   resolveRuntimeBrand,
+  resolveRuntimeLimitsBaseUrl,
   updateThreadRuntimeLimits,
 } from "../overlay/apps/mobile/src/features/infinity/runtimeLimits.ts";
 
@@ -186,7 +187,9 @@ describe("mo-a7rhhb Android runtime card helpers", () => {
     );
     assert.match(patch, /a\/apps\/mobile\/src\/features\/threads\/ThreadAgentsSheet\.tsx/);
     assert.match(patch, /import \{ RuntimeCard \} from "\.\.\/infinity\/RuntimeCard"/);
-    assert.match(patch, /usePreparedConnection\(target\.environmentId\)/);
+    assert.match(patch, /resolveRuntimeLimitsBaseUrl\(\)/);
+    assert.doesNotMatch(patch, /usePreparedConnection/);
+    assert.doesNotMatch(patch, /modelSelection\?\.\s*provider|modelSelection\.provider/);
     assert.match(patch, /environmentId=\{target\.environmentId\}/);
     assert.match(patch, /provider=\{runtimeProvider\}/);
     assert.match(patch, /limitsBaseUrl=\{limitsBaseUrl\}/);
@@ -198,6 +201,53 @@ describe("mo-a7rhhb Android runtime card helpers", () => {
     );
     assert.match(verifyScript, /<RuntimeCard\\b/);
     assert.match(verifyScript, /limitsBaseUrl/);
+  });
+
+  test("resolveRuntimeLimitsBaseUrl rejects foreign T3 Code server URLs and falls back to configured Infinity origin", () => {
+    assert.equal(
+      resolveRuntimeLimitsBaseUrl({
+        explicitBaseUrl: "https://t3.hq0.dynacom.dev",
+        configuredOrigin: "https://t3.dynacom.dev",
+      }),
+      "https://t3.dynacom.dev",
+    );
+    assert.equal(
+      resolveRuntimeLimitsBaseUrl({
+        explicitBaseUrl: "https://t3.dynacom.dev/some/path",
+        configuredOrigin: "https://t3.dynacom.dev",
+      }),
+      "https://t3.dynacom.dev",
+    );
+    assert.equal(
+      resolveRuntimeLimitsBaseUrl({
+        explicitBaseUrl: "https://custom-infinity.dynacom.dev",
+        configuredOrigin: "https://custom-infinity.dynacom.dev",
+      }),
+      "https://custom-infinity.dynacom.dev",
+    );
+    assert.equal(
+      resolveRuntimeLimitsBaseUrl({
+        explicitBaseUrl: "https://t3.hq0.dynacom.dev",
+      }),
+      "https://t3.dynacom.dev",
+    );
+  });
+
+  test("fetchThreadRuntimeLimits rejects non-JSON HTML responses on 200 OK", async () => {
+    const res = await fetchThreadRuntimeLimits({
+      baseUrl: "https://t3.dynacom.dev",
+      threadId: "mcp:launch:html",
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => {
+          throw new SyntaxError("Unexpected token '<'");
+        },
+      }),
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 200);
+    assert.equal(res.error, getRuntimeCardCopy("en-GB").badGateway);
   });
 
   test("mounted RuntimeCard triggers GET limits fetch and renders non-null runtime UI", async () => {

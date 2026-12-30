@@ -179,6 +179,7 @@ const explicitAllowedOrigins = typeof T3_INFINITY_ALLOWED_ORIGINS === "string"
   : [];
 const runtimeVersionsUpstreams = parseUpstreamUrls(T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM);
 const runtimeVersionsAllowedOrigins = [TELEMETRY_ORIGIN, PERF_REPORT_ORIGIN, ...explicitAllowedOrigins].filter(Boolean);
+const runtimeLimitsAllowedOrigins = [...explicitAllowedOrigins];
 const handleRuntimeVersionsProxyRequest = createRuntimeVersionsProxyHandler({
   upstreams: runtimeVersionsUpstreams,
   cacheTtlMs: parseOptionalPositiveMs(T3_INFINITY_RUNTIME_VERSIONS_CACHE_TTL_MS),
@@ -199,7 +200,7 @@ const handleRuntimeLimitsProxyRequest = createRuntimeLimitsProxyHandler({
   upstreamTimeoutMs: parseOptionalPositiveMs(T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM_TIMEOUT_MS),
   countStatus: count,
   isDraining: () => draining,
-  allowedOrigins: runtimeVersionsAllowedOrigins,
+  allowedOrigins: runtimeLimitsAllowedOrigins,
   onSuccess: () => {
     void handleRuntimeVersionsProxyRequest.refreshFromUpstreams?.().catch(() => {});
   },
@@ -598,11 +599,6 @@ const metrics = createServer((request, response) => {
   if (handleRendererTelemetryRequest(request, response)) return;
   if (request.url?.split("?", 1)[0] === RUNTIME_VERSIONS_PROXY_ENDPOINT) {
     void handleRuntimeVersionsProxyRequest(request, response);
-    return;
-  }
-  const metricsPath = request.url?.split("?", 1)[0];
-  if (metricsPath === RUNTIME_LIMITS_PROXY_ENDPOINT || metricsPath?.startsWith(`${RUNTIME_LIMITS_PROXY_ENDPOINT}/`)) {
-    void handleRuntimeLimitsProxyRequest(request, response);
     return;
   }
   if (request.method === "GET" && request.url === "/healthz") {

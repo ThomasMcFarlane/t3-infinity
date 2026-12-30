@@ -12,6 +12,7 @@ import {
   formatMemoryLimitLabel,
   getRuntimeCardCopy,
   resolveRuntimeBrand,
+  resolveRuntimeLimitsBaseUrl,
   updateThreadRuntimeLimits,
   type RuntimeLimitBounds,
 } from "./runtimeLimits";
@@ -69,6 +70,10 @@ export function RuntimeCard({
   const [fetchedProvider, setFetchedProvider] = useState<string | null>(null);
   const [limitsWritable, setLimitsWritable] = useState<boolean | null>(null);
 
+  const effectiveLimitsBaseUrl = resolveRuntimeLimitsBaseUrl({
+    explicitBaseUrl: limitsBaseUrl,
+  });
+
   useEffect(() => {
     setPendingKind(null);
     setErrorText(null);
@@ -77,10 +82,10 @@ export function RuntimeCard({
     setAppliedMemLimit(null);
     setFetchedProvider(null);
     setLimitsWritable(null);
-    if (idle || !limitsBaseUrl || !threadId) return undefined;
+    if (idle || !effectiveLimitsBaseUrl || !threadId) return undefined;
     let cancelled = false;
     void fetchThreadRuntimeLimits({
-      baseUrl: limitsBaseUrl,
+      baseUrl: effectiveLimitsBaseUrl,
       threadId,
       authToken: limitsAuthToken,
       locale,
@@ -110,13 +115,13 @@ export function RuntimeCard({
     return () => {
       cancelled = true;
     };
-  }, [idle, limitsBaseUrl, limitsAuthToken, locale, threadId]);
+  }, [idle, effectiveLimitsBaseUrl, limitsAuthToken, locale, threadId]);
 
   const brand = resolveRuntimeBrand({ provider: provider ?? fetchedProvider, cli });
   const cpuLimit = appliedCpuLimit ?? resources?.cpuLimitMillicores ?? null;
   const memLimit = appliedMemLimit ?? resources?.memoryLimitBytes ?? null;
   const canAdjust = !idle
-    && Boolean(limitsBaseUrl)
+    && Boolean(effectiveLimitsBaseUrl)
     && limitsWritable !== false
     && (Boolean(cpuLimit && cpuLimit > 0) || Boolean(memLimit && memLimit > 0));
 
@@ -125,12 +130,12 @@ export function RuntimeCard({
   }
 
   const applyUpdate = async (kind: "cpu" | "memory", nextValue: number | null) => {
-    if (!limitsBaseUrl || pendingKind || nextValue === null) return;
+    if (!effectiveLimitsBaseUrl || pendingKind || nextValue === null) return;
     setErrorText(null);
     setPendingKind(kind);
     try {
       const result = await updateThreadRuntimeLimits({
-        baseUrl: limitsBaseUrl,
+        baseUrl: effectiveLimitsBaseUrl,
         threadId,
         authToken: limitsAuthToken,
         locale,

@@ -1334,3 +1334,47 @@ test("packaged Desktop reads signed config with GET and posts the exact report d
       assert.deepEqual((await read.json()).reports[0].report, report);
     }, { observeListeners: true });
 });
+
+test("metrics port 9464 does not serve runtime-limits proxy endpoint (mo-a7rhhb)", async () => {
+  await withServer(
+    (_dir, frontendHost) => ({
+      T3_INFINITY_TELEMETRY_URL: `http://${frontendHost}/@t3code/desktop-frontend-telemetry`,
+      T3_INFINITY_RUNTIME_VERSIONS_TOKEN: "test-read-token",
+      T3_INFINITY_RESOURCE_BROKER_URL: "http://127.0.0.1:1",
+    }),
+    async ({ baseUrl, metricsUrl }) => {
+      const getMetrics = await fetch(`${metricsUrl}/@t3code/desktop-frontend-runtime-limits?threadId=t1`, {
+        headers: { "X-T3-Infinity-Client": "desktop" },
+      });
+      assert.equal(getMetrics.status, 404);
+
+      const patchMetrics = await fetch(`${metricsUrl}/@t3code/desktop-frontend-runtime-limits?threadId=t1`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          "X-T3-Infinity-Client": "desktop",
+        },
+        body: JSON.stringify({ cpuMilli: 2000 }),
+      });
+      assert.equal(patchMetrics.status, 404);
+
+      const optMetrics = await fetch(`${metricsUrl}/@t3code/desktop-frontend-runtime-limits/t1`, {
+        method: "OPTIONS",
+      });
+      assert.equal(optMetrics.status, 404);
+
+      // Main frontend listener still handles the endpoint (returns 403 for foreign origin, not 404).
+      const foreignMain = await fetch(`${baseUrl}/@t3code/desktop-frontend-runtime-limits?threadId=t1`, {
+        method: "PATCH",
+        headers: {
+          Origin: "https://other.dynacom.dev",
+          "Content-Type": "application/json",
+          "X-T3-Infinity-Client": "desktop",
+        },
+        body: JSON.stringify({ cpuMilli: 2000 }),
+      });
+      assert.equal(foreignMain.status, 403);
+    },
+    { observeListeners: true },
+  );
+});

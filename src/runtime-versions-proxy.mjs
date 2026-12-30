@@ -315,7 +315,14 @@ export function resolveRuntimeLimitsCorsOrigin(originHeader, hostHeader, allowed
   const origin = originHeader.trim();
   if (origin === "*") return null;
   if (isSameOriginHeader(origin, hostHeader)) return origin;
-  return resolveRuntimeVersionsCorsOrigin(origin, allowedOrigins);
+  if (origin === "t3code://app") return origin;
+  const normalized = parseTelemetryOrigin(origin);
+  if (!normalized) return null;
+  for (const candidate of allowedOrigins) {
+    const allowed = parseTelemetryOrigin(candidate);
+    if (allowed && allowed === normalized) return origin;
+  }
+  return null;
 }
 
 function constantTimeBearerMatch(authHeader, expectedToken) {
