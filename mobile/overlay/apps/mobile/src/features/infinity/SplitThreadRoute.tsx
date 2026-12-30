@@ -70,6 +70,7 @@ function LiveWorkspace({
                     <ThreadRouteScreen
                       route={route}
                       inspectorPresentation={{
+                        ...(layout.usesSplitView ? {} : { onBack: goBack }),
                         onMaximize: () => navigation.navigate("ThreadInspectorFullscreen", thread),
                       }}
                     />

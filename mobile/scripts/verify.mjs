@@ -23,7 +23,7 @@ assert.match(source("src/features/layout/workspace/useAndroidWorkspaceNavigation
 assert.match(source("src/features/threads/ThreadRouteScreen.tsx"), /useAndroidWorkspaceBack\(use\(PaneVisibleContext\) === null\)/);
 assert.match(source("src/features/threads/ThreadDetailScreen.tsx"), /paneVisible !== false/);
 assert.match(source("src/features/threads/ThreadDetailScreen.tsx"), /use\(PaneBottomGapContext\)/);
-assert.match(source("src/features/threads/ThreadDetailScreen.tsx"), /keyboardOffset: Math\.max\(composerKeyboardOffset, paneBottomGap\)/);
+assert.match(source("src/features/threads/ThreadDetailScreen.tsx"), /keyboardOffset: composerKeyboardOffset \+ paneBottomGap/);
 assert.doesNotMatch(config, /appleTeamId:|associatedDomains:/);
 assert.ok(config.includes(': "dev.dynacom.t3infinity";'));
 assert.match(config, /package: "dev\.dynacom\.t3infinity"/);

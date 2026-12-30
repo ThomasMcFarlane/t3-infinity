@@ -112,16 +112,27 @@ vi.mock("../threads/ThreadRouteScreen", async () => {
   const { useWorkspaceBackNavigation } =
     await import("../layout/workspace/useAndroidWorkspaceNavigation");
   return {
-    ThreadRouteScreen: ({ route: { params } }: { route: { params: Thread } }) => {
+    ThreadRouteScreen: ({
+      route: { params },
+      inspectorPresentation,
+    }: {
+      route: { params: Thread };
+      inspectorPresentation?: {
+        onBack?: () => void;
+        onMaximize?: () => void;
+        onClose?: () => void;
+      };
+    }) => {
       const open = useOpenLinkedThread();
       const read = useOpenLinkedThreadRead();
       const preview = useOpenLocalPreview();
       const inspect = useOpenThreadInspector();
-      const goBack = useWorkspaceBackNavigation();
+      const workspaceGoBack = useWorkspaceBackNavigation();
+      const onBack = inspectorPresentation ? inspectorPresentation.onBack : workspaceGoBack;
       const target = { environmentId: "local", threadId: "C" };
       return (
         <article data-id={params.threadId}>
-          <button onClick={goBack}>Back {params.threadId}</button>
+          {onBack ? <button onClick={onBack}>Back {params.threadId}</button> : null}
           <button
             onClick={() =>
               read(

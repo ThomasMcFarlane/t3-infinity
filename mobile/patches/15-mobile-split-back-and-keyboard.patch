@@ -137,7 +137,7 @@ diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobi
      return { maxHeight: Math.max(0, composerTop - navigationHeaderHeight - 12) };
    });
 +  const paneKeyboardStickyStyle = useAnimatedStyle(() => {
-+    if (!keyboardStickyEnabled || paneBottomGap <= 0) return {};
++    if (!keyboardStickyEnabled || paneBottomGap <= 0) return { transform: [{ translateY: 0 }] };
 +    const overlap = Math.max(0, -keyboardTranslation.value - paneBottomGap);
 +    const insetOffset = Math.min(overlap, keyboardProgress.value * composerKeyboardOffset);
 +    return { transform: [{ translateY: -(overlap - insetOffset) }] };
@@ -161,7 +161,7 @@ diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobi
      onJumpedToMessage: () => finishThreadMessageJump(selectedThreadKey),
      contentInsetEndAdjustment: combinedContentInsetEndAdjustment,
 -    keyboardOffset: composerKeyboardOffset,
-+    keyboardOffset: Math.max(composerKeyboardOffset, paneBottomGap),
++    keyboardOffset: composerKeyboardOffset + paneBottomGap,
      sendingWithKeyboard,
      fitShortFeedToViewport: questionInFlow && !isKeyboardVisible,
      contentBottomInset: questionInFlow
