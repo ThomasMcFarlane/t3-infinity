@@ -1,8 +1,10 @@
+import { use } from "react";
 import { act, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
 import { deriveLayout } from "../../lib/layout";
 import { MobileSplitWorkspace } from "./MobileSplitWorkspace";
+import { PaneBackActionContext } from "./paneVisits";
 import type { Thread } from "./splitTree";
 
 const backListeners: (() => boolean)[] = [];
@@ -64,7 +66,17 @@ const threads = [
 const first = threads[0]!;
 function Editor({ id }: { id: string }) {
   const [dirty, setDirty] = useState(false);
-  return <textarea aria-label={id} data-dirty={dirty} onInput={() => setDirty(true)} />;
+  const onBack = use(PaneBackActionContext);
+  return (
+    <div>
+      {onBack && (
+        <button aria-label={`Pane back ${id}`} onClick={onBack}>
+          Back
+        </button>
+      )}
+      <textarea aria-label={id} data-dirty={dirty} onInput={() => setDirty(true)} />
+    </div>
+  );
 }
 
 function Screen({ width, onBack }: { width: number; onBack?: () => void }) {
@@ -158,7 +170,7 @@ it.each(["Left", "Right", "Top", "Bottom"])(
   },
 );
 
-it("closes the split picker on Android back and shows a working compact back button when folded", () => {
+it("closes the split picker on Android back and provides host back action to panes when folded", () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   using _globals = { [Symbol.dispose]: () => vi.unstubAllGlobals() };
   backListeners.length = 0;
@@ -182,11 +194,13 @@ it("closes the split picker on Android back and shows a working compact back but
   });
   expect(backListeners.length).toBe(0);
   expect(onBack).not.toHaveBeenCalled();
-  // Split and then fold: compact header must render a working back button.
+  // Split and then fold: no duplicate "Back to threads" row, and pane back action invokes host onBack.
   press("Split thread");
   press("Second");
   press("Open in Right");
   act(() => root.render(<Screen width={390} onBack={onBack} />));
-  press("Back to threads");
+  expect(container.querySelector('button[aria-label="Back to threads"]')).toBeNull();
+  expect(container.querySelector('button[aria-label="Split thread"]')).toBeNull();
+  press("Pane back a");
   expect(onBack).toHaveBeenCalledTimes(1);
 });

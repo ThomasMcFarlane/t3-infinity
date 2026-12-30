@@ -109,15 +109,19 @@ vi.mock("../threads/ThreadRouteScreen", async () => {
     await import("../threads/useOpenLinkedThread");
   const { useOpenLocalPreview } = await import("../browser/useOpenLocalPreview");
   const { useOpenThreadInspector } = await import("../threads/thread-inspector-navigation");
+  const { useWorkspaceBackNavigation } =
+    await import("../layout/workspace/useAndroidWorkspaceNavigation");
   return {
     ThreadRouteScreen: ({ route: { params } }: { route: { params: Thread } }) => {
       const open = useOpenLinkedThread();
       const read = useOpenLinkedThreadRead();
       const preview = useOpenLocalPreview();
       const inspect = useOpenThreadInspector();
+      const goBack = useWorkspaceBackNavigation();
       const target = { environmentId: "local", threadId: "C" };
       return (
         <article data-id={params.threadId}>
+          <button onClick={goBack}>Back {params.threadId}</button>
           <button
             onClick={() =>
               read(
@@ -178,6 +182,10 @@ function setup(width: number) {
   return {
     container,
     press,
+    rerender: (nextWidth: number) => {
+      host.width = nextWidth;
+      act(() => root.render(<Host />));
+    },
     [Symbol.dispose]() {
       act(() => root.unmount());
       vi.unstubAllGlobals();
@@ -245,14 +253,14 @@ it("handles Android back on the host stack when split and when folded", () => {
   const handled = host.backListeners.at(-1)!();
   expect(handled).toBe(true);
   expect(host.goBack).toHaveBeenCalledTimes(1);
-  // Folding keeps the back button reachable in the compact header.
-  host.width = 390;
+  // Folding re-renders at compact width without a duplicate header row;
+  // both hardware back and the embedded pane's back action call host.goBack.
   host.goBack.mockClear();
-  const compactButton = [...screen.container.querySelectorAll("button")].find(
-    (b) => b.ariaLabel === "Back to threads",
-  );
-  // Re-render at compact width happens via layout mock; verify handler still calls host.goBack.
+  screen.rerender(390);
+  expect(screen.container.querySelector('button[aria-label="Back to threads"]')).toBeNull();
   expect(host.backListeners.at(-1)!()).toBe(true);
   expect(host.goBack).toHaveBeenCalledTimes(1);
-  expect(compactButton).toBeUndefined();
+  host.goBack.mockClear();
+  screen.press("Back A");
+  expect(host.goBack).toHaveBeenCalledTimes(1);
 });

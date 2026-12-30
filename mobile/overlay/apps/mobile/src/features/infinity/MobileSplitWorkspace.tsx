@@ -10,7 +10,7 @@ import {
   useWindowDimensions,
   View,
 } from "react-native";
-import { PaneBottomGapContext, PaneVisibleContext } from "./paneVisits";
+import { PaneBackActionContext, PaneBottomGapContext, PaneVisibleContext } from "./paneVisits";
 import {
   canFitTree,
   close,
@@ -380,7 +380,6 @@ export function MobileSplitWorkspace({
           dragging?.drop && same(dragging.drop.target, thread) ? dragging.drop.edge : null;
         const title = titles.get(keyOf(thread)) ?? "Thread";
         const bottomGap = paneBottomGap(windowHeight, originState.y, box, expanded, fits);
-        const showCompactBackHeader = !expanded && multi && !!onBack;
         return (
           <View
             key={keyOf(thread)}
@@ -394,7 +393,7 @@ export function MobileSplitWorkspace({
               { backgroundColor: colors.background },
             ]}
           >
-            {(expanded || showCompactBackHeader) && (
+            {expanded && (
               <View
                 style={[
                   styles.row,
@@ -405,15 +404,7 @@ export function MobileSplitWorkspace({
                   },
                 ]}
               >
-                {showCompactBackHeader && (
-                  <Control
-                    label="Back to threads"
-                    text="‹"
-                    color={colors.primary}
-                    press={onBack}
-                  />
-                )}
-                {expanded && multi && (
+                {multi && (
                   <Handle
                     thread={thread}
                     color={colors.text}
@@ -462,10 +453,12 @@ export function MobileSplitWorkspace({
             <View style={styles.flex} onTouchStart={() => !selected && onSelect(thread)}>
               <PaneVisibleContext value={visiblePane}>
                 <PaneBottomGapContext value={bottomGap}>
-                  {renderThread(thread, multi, (target) => {
-                    // Accessibility actions can fire without a preceding touch to focus this pane.
-                    commit(navigate(tree, thread, target), target);
-                  })}
+                  <PaneBackActionContext value={onBack ?? null}>
+                    {renderThread(thread, multi, (target) => {
+                      // Accessibility actions can fire without a preceding touch to focus this pane.
+                      commit(navigate(tree, thread, target), target);
+                    })}
+                  </PaneBackActionContext>
                 </PaneBottomGapContext>
               </PaneVisibleContext>
             </View>

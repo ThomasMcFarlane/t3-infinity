@@ -8,6 +8,7 @@ import { createContext, use, useLayoutEffect, useState } from "react";
 
 export const PaneVisibleContext = createContext<boolean | null>(null);
 export const PaneBottomGapContext = createContext<number>(0);
+export const PaneBackActionContext = createContext<(() => void) | null>(null);
 
 export function createPaneVisits(options: ThreadVisitTrackerOptions) {
   const shared = createThreadVisitTracker(options);

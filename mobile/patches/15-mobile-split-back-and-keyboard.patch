@@ -1,8 +1,25 @@
 diff --git a/apps/mobile/src/features/layout/workspace/useAndroidWorkspaceNavigation.ts b/apps/mobile/src/features/layout/workspace/useAndroidWorkspaceNavigation.ts
-index 0165634..48a7e78 100644
 --- a/apps/mobile/src/features/layout/workspace/useAndroidWorkspaceNavigation.ts
 +++ b/apps/mobile/src/features/layout/workspace/useAndroidWorkspaceNavigation.ts
-@@ -12,18 +12,18 @@ export function useWorkspaceBackNavigation() {
+@@ -1,29 +1,35 @@
+ import { StackActions, useFocusEffect, useNavigation } from "@react-navigation/native";
+-import { useCallback } from "react";
++import { use, useCallback } from "react";
+ import { BackHandler, Keyboard, Platform } from "react-native";
+ import { returnToAndroidWorkspaceList } from "../../../lib/android-workspace-navigation";
++import { PaneBackActionContext } from "../../infinity/paneVisits";
+ 
+ export function useWorkspaceBackNavigation() {
+   const navigation = useNavigation();
++  const paneBackAction = use(PaneBackActionContext);
+   return () => {
++    if (paneBackAction) {
++      paneBackAction();
++      return;
++    }
+     if (Platform.OS === "android") returnToAndroidWorkspaceList(navigation);
+     else if (navigation.canGoBack()) navigation.goBack();
+     else navigation.dispatch(StackActions.replace("Home"));
    };
  }
  
@@ -25,10 +42,9 @@ index 0165634..48a7e78 100644
    return goBack;
  }
 diff --git a/apps/mobile/src/features/threads/ThreadRouteScreen.tsx b/apps/mobile/src/features/threads/ThreadRouteScreen.tsx
-index 6668a2e..a175294 100644
 --- a/apps/mobile/src/features/threads/ThreadRouteScreen.tsx
 +++ b/apps/mobile/src/features/threads/ThreadRouteScreen.tsx
-@@ -162,6 +162,7 @@ import {
+@@ -162,6 +162,7 @@
  } from "./thread-route-hydration";
  import { ThreadHeader } from "./ThreadHeader";
  import { resumeThread } from "@t3tools/client-runtime/state/resume-thread";
@@ -36,7 +52,7 @@ index 6668a2e..a175294 100644
  import {
    useAndroidWorkspaceBack,
    useWorkspaceBackNavigation,
-@@ -500,7 +501,7 @@ export function ThreadRouteScreen(props: ThreadRouteScreenProps) {
+@@ -500,7 +501,7 @@
  
  function LiveThreadRouteController(props: ThreadRouteScreenProps) {
    const gt = useGT();
@@ -140,19 +156,16 @@ diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobi
        navigationHeaderHeight,
        // An in-flow question shares the room above it with the floating control.
        composerOverlapHeight:
-@@ -1883,7 +1897,10 @@
+@@ -1883,7 +1897,7 @@
      jumpToMessageId: jumpMessageLoaded ? jumpMessageId : null,
      onJumpedToMessage: () => finishThreadMessageJump(selectedThreadKey),
      contentInsetEndAdjustment: combinedContentInsetEndAdjustment,
 -    keyboardOffset: composerKeyboardOffset,
-+    keyboardOffset:
-+      paneBottomGap > 0 && liveKeyboardHeight > 0
-+        ? Math.max(composerKeyboardOffset, liveKeyboardHeight - effectiveLiveKeyboardHeight)
-+        : composerKeyboardOffset,
++    keyboardOffset: Math.max(composerKeyboardOffset, paneBottomGap),
      sendingWithKeyboard,
      fitShortFeedToViewport: questionInFlow && !isKeyboardVisible,
      contentBottomInset: questionInFlow
-@@ -1918,7 +1935,7 @@
+@@ -1918,7 +1932,7 @@
        {props.draftMode ? (
          props.draftMode.content(
            navigationHeaderHeight,
@@ -161,12 +174,13 @@ diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobi
            draftViewportHeight,
          )
        ) : showContent ? (
-@@ -1981,17 +1998,18 @@
+@@ -1980,20 +1994,29 @@
+       ) : null}
  
        {showContent ? (
-         <KeyboardStickyView
+-        <KeyboardStickyView
 -          enabled={keyboardStickyEnabled}
-+          enabled={keyboardStickyEnabled && paneBottomGap <= 0}
++        <Animated.View
            pointerEvents="box-none"
 -          style={
 +          style={[
@@ -178,9 +192,29 @@ diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobi
                  }
 -              : { position: "absolute", bottom: 0, left: 0, right: 0, top: 0 }
 -          }
+-          offset={{ closed: 0, opened: composerKeyboardOffset }}
 +              : { position: "absolute", bottom: 0, left: 0, right: 0, top: 0 },
 +            paneKeyboardStickyStyle,
 +          ]}
-           offset={{ closed: 0, opened: composerKeyboardOffset }}
          >
++          <KeyboardStickyView
++            enabled={keyboardStickyEnabled && paneBottomGap <= 0}
++            pointerEvents="box-none"
++            style={
++              questionInFlow
++                ? undefined
++                : { position: "absolute", bottom: 0, left: 0, right: 0, top: 0 }
++            }
++            offset={{ closed: 0, opened: composerKeyboardOffset }}
++          >
            <ComposerPopoverHost
+             hidden={composerSlotHidden}
+             popoverHeight={composerPopoverHeight}
+@@ -2414,6 +2437,7 @@
+             </Animated.View>
+           </ComposerPopoverHost>
+         </KeyboardStickyView>
++        </Animated.View>
+       ) : null}
+       {goalSheetOpen ? (
+         <ThreadGoalSheet
