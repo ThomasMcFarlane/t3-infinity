@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { ActivityIndicator, Pressable, View } from "react-native";
+import { ActivityIndicator, Pressable, StyleSheet, View } from "react-native";
 import { Circle, Path, Rect, Svg } from "react-native-svg";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useControlTheme } from "../../components/ui/useControlTheme";
@@ -219,7 +219,19 @@ export function PillBar({
             ? pillCopy.tabQuestions
             : pillCopy.tabApprovals;
   return (
-    <View className={containerClassName}>
+    <View
+      className={containerClassName}
+      style={
+        joined
+          ? {
+              marginTop: -StyleSheet.hairlineWidth,
+              borderTopLeftRadius: 0,
+              borderTopRightRadius: 0,
+              zIndex: 1,
+            }
+          : undefined
+      }
+    >
       {counts.own > 0 && (
         <Pressable
           accessibilityRole="tab"

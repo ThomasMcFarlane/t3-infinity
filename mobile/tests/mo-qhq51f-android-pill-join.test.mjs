@@ -50,7 +50,7 @@ test("mo-qhq51f: PillBar expands full-width with flat top seam when joined and r
 
   // Segment corner radius transitions to rounded-lg when joined (matching Desktop)
   assert.match(bar, /const segmentRadius = joined \? "rounded-lg" : "rounded-full";/);
-  assert.match(bar, /<View className=\{containerClassName\}>/);
+  assert.match(bar, /<View\s+className=\{containerClassName\}/);
   assert.match(bar, /\$\{segmentRadius\} px-1\.5/);
   assert.match(bar, /\$\{segmentRadius\} px-2\.5/);
   assert.match(bar, /\$\{button\} flex-row items-center justify-center \$\{segmentRadius\}/);
@@ -67,7 +67,7 @@ test("mo-qhq51f: PillOverlay removes panel-to-bar gap and uses flat bottom borde
 
   // Expanded panel: rounded top corners matching PillBar rounded-b-2xl, flat bottom corners, no bottom border (single divider lives on PillBar top border)
   const panelMatch = overlay.match(
-    /<Animated\.View\s+className="([^"]+)"\s+style=\{\[\{ transformOrigin: "bottom center" \}, panelAnimatedStyle\]\}/,
+    /<Animated\.View\s+className="([^"]+)"\s+style=\{\[\s*\{\s*transformOrigin:\s*"bottom center"[^}]*\},\s*panelAnimatedStyle,?\s*\]\}/,
   );
   assert.ok(panelMatch, "expected expanded panel Animated.View className");
   const panelClasses = panelMatch[1];
@@ -106,7 +106,7 @@ test("mo-qhq51f: PillOverlay floats sync-paused tooltip over expanded panel with
   // Panel wrapper is non-clipping so the floating tooltip can overlay above the bar seam
   assert.match(
     overlay,
-    /\{children && \(\s*<View className="min-h-0 min-w-0 shrink">/,
+    /\{children && \(\s*<View className="min-h-0 min-w-0 shrink" style=\{\{ marginBottom: 0, zIndex: 0 \}\}>/,
   );
 
   // Dismiss Pressable sits before the floating tooltip so Retry remains clickable above it
