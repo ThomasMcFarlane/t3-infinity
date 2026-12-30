@@ -739,8 +739,8 @@ export function InfinityPill(props: Props) {
             }
       }
     >
-      <View ref={root} collapsable={false} className="min-w-0 shrink-0 px-2">
-        {overlay ? <View style={{ height: anchor?.barHeight }} /> : bar}
+      <View ref={root} collapsable={false} pointerEvents="box-none" className="min-w-0 shrink-0 px-2">
+        {overlay ? <View pointerEvents="none" style={{ height: anchor?.barHeight }} /> : bar}
       </View>
       {overlay && anchor && (
         <PillOverlay
