@@ -2,11 +2,25 @@
 import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vite-plus/test";
-import { createResourceSliderController, QuestionDetail } from "./QuestionDetail";
+import { createResourceSliderController, pruneApprovalReasonDrafts, QuestionDetail } from "./QuestionDetail";
 
 const getQuestion = vi.hoisted(() => vi.fn());
 const answerQuestion = vi.hoisted(() => vi.fn());
-vi.mock("./useMomento", () => ({ client: { getQuestion, answerQuestion } }));
+const saveQuestionDraft = vi.hoisted(() => vi.fn());
+const kvStore = vi.hoisted(() => new Map<string, string>());
+vi.mock("./useMomento", () => ({ client: { getQuestion, answerQuestion, saveQuestionDraft } }));
+vi.mock("expo-sqlite/kv-store", () => ({
+  default: {
+    getItemSync: (key: string) => kvStore.get(key) ?? null,
+    setItemSync: (key: string, value: string) => {
+      kvStore.set(key, value);
+    },
+    removeItemSync: (key: string) => {
+      kvStore.delete(key);
+    },
+    getAllKeysSync: () => Array.from(kvStore.keys()),
+  },
+}));
 vi.mock("react-native", () => ({
   View: "div",
   PanResponder: {
@@ -36,16 +50,19 @@ vi.mock("../../components/ui/AppText", () => ({
   AppTextInput: ({
     value,
     onChangeText,
+    placeholder,
     onBlur,
     accessibilityLabel,
   }: {
     value?: string;
     onChangeText?: (text: string) => void;
+    placeholder?: string;
     onBlur?: () => void;
     accessibilityLabel?: string;
   }) => (
     <input
       aria-label={accessibilityLabel}
+      placeholder={placeholder}
       value={value ?? ""}
       onChange={(e) => onChangeText?.(e.target.value)}
       onBlur={() => onBlur?.()}
@@ -88,6 +105,8 @@ afterEach(() => {
   act(() => root.unmount());
   getQuestion.mockReset();
   answerQuestion.mockReset();
+  saveQuestionDraft.mockReset();
+  kvStore.clear();
   mockLocale.value = "en-GB";
   vi.unstubAllGlobals();
 });
@@ -326,6 +345,221 @@ it("renders CPU and memory stepper controls and submits stepped values on Approv
     }),
   );
 });
+
+it("persists optional approval note across remount and clears on Approve", async () => {
+  answerQuestion.mockResolvedValue({});
+  saveQuestionDraft.mockResolvedValue({});
+  const q = {
+    id: "ap-note-1",
+    title: "Approve pod raise",
+    approval: {
+      action: "pod_raise",
+      title: "Approve pod raise",
+      controls: [],
+    },
+  };
+
+  const first = await renderDetail({ question: q }, q);
+  const input = first.querySelector("input")!;
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    setter.call(input, "Temporary compile boost");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  expect(kvStore.get("infinity.approvalReasonDraft.v1:ap-note-1")).toBe("Temporary compile boost");
+  expect(saveQuestionDraft).not.toHaveBeenCalled();
+
+  // Unmount and remount -> note is restored automatically.
+  act(() => root.unmount());
+  const second = await renderDetail({ question: q }, q);
+  expect(second.querySelector("input")?.value).toBe("Temporary compile boost");
+
+  // Approve clears the draft and submits the saved reason.
+  const approveBtn = Array.from(second.querySelectorAll("button")).find(
+    (b) => b.textContent === "Approve",
+  );
+  await act(async () => approveBtn?.click());
+  expect(answerQuestion).toHaveBeenCalledWith(
+    "ap-note-1",
+    expect.objectContaining({
+      approval_decision: expect.objectContaining({
+        decision: "approved",
+        reason: "Temporary compile boost",
+      }),
+    }),
+  );
+  expect(kvStore.has("infinity.approvalReasonDraft.v1:ap-note-1")).toBe(false);
+
+  // Remount after submit -> stays empty.
+  act(() => root.unmount());
+  const third = await renderDetail({ question: q }, q);
+  expect(third.querySelector("input")?.value).toBe("");
+});
+
+it("clears approval note draft on 409 already-answered error", async () => {
+  answerQuestion.mockRejectedValue(
+    Object.assign(new Error("Question has already been answered"), { status: 409 }),
+  );
+  const q = {
+    id: "ap-note-409",
+    title: "Approve pod raise",
+    approval: {
+      action: "pod_raise",
+      title: "Approve pod raise",
+      controls: [],
+    },
+  };
+
+  const view = await renderDetail({ question: q }, q);
+  const input = view.querySelector("input")!;
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    setter.call(input, "Stale note before 409");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  expect(kvStore.get("infinity.approvalReasonDraft.v1:ap-note-409")).toBe("Stale note before 409");
+
+  const approveBtn = Array.from(view.querySelectorAll("button")).find(
+    (b) => b.textContent === "Approve",
+  );
+  await act(async () => approveBtn?.click());
+  expect(kvStore.has("infinity.approvalReasonDraft.v1:ap-note-409")).toBe(false);
+});
+
+it("prunes approval note drafts removed from open questions list", async () => {
+  kvStore.set("infinity.approvalReasonDraft.v1:ap-keep", "Still open");
+  kvStore.set("infinity.approvalReasonDraft.v1:ap-removed", "Resolved elsewhere");
+  pruneApprovalReasonDrafts(["ap-keep"]);
+  expect(kvStore.get("infinity.approvalReasonDraft.v1:ap-keep")).toBe("Still open");
+  expect(kvStore.has("infinity.approvalReasonDraft.v1:ap-removed")).toBe(false);
+});
+
+it("flushes cleared server-synced approval note on unmount and lets newer server state win after sync", async () => {
+  saveQuestionDraft.mockResolvedValue({});
+  const qWithServerNote = {
+    id: "ap-sync-1",
+    title: "Approve deploy?",
+    host_context: { kind: "permission" },
+    prompts: [
+      {
+        id: "approval",
+        prompt: "Approve deploy?",
+        options: [
+          { id: "approve", label: "Approve" },
+          { id: "deny", label: "Deny" },
+        ],
+      },
+    ],
+    draft_answers: {
+      approval: { selected_option_ids: [], selected_labels: [], free_text: "Initial server note" },
+    },
+  };
+
+  const view = await renderDetail({ question: qWithServerNote }, qWithServerNote);
+  const input = view.querySelector("input")!;
+  expect(input.value).toBe("Initial server note");
+
+  // Clear the note and immediately unmount before the 400ms debounce timer fires.
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    setter.call(input, "");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await act(async () => {
+    root.unmount();
+  });
+
+  expect(saveQuestionDraft).toHaveBeenCalledWith("ap-sync-1", { approval: null });
+
+  // Once the server confirms, reopening reflects fresh server state (e.g. another device updated it).
+  const qUpdatedByOtherDevice = {
+    ...qWithServerNote,
+    draft_answers: {
+      approval: { selected_option_ids: [], selected_labels: [], free_text: "Updated elsewhere" },
+    },
+  };
+  const reopened = await renderDetail(
+    { question: qUpdatedByOtherDevice },
+    qUpdatedByOtherDevice,
+  );
+  expect(reopened.querySelector("input")?.value).toBe("Updated elsewhere");
+});
+
+it.each([
+  { label: "edit", nextValue: "new note", expectedReopen: "new note" },
+  { label: "clear", nextValue: "", expectedReopen: "" },
+])(
+  "keeps confirmed approval note $label when closing and reopening from the same stale inbox snapshot",
+  async ({ label, nextValue, expectedReopen }) => {
+    saveQuestionDraft.mockResolvedValue({});
+    const staleSnapshot = {
+      id: `ap-reopen-${label}`,
+      title: "Approve deploy?",
+      host_context: { kind: "permission" },
+      prompts: [
+        {
+          id: "approval",
+          prompt: "Approve deploy?",
+          options: [
+            { id: "approve", label: "Approve" },
+            { id: "deny", label: "Deny" },
+          ],
+        },
+      ],
+      draft_answers: {
+        approval: { selected_option_ids: [], selected_labels: [], free_text: "old note" },
+      },
+    };
+
+    const view = await renderDetail({ question: staleSnapshot }, staleSnapshot);
+    const input = view.querySelector("input")!;
+    expect(input.value).toBe("old note");
+
+    // Change (or clear) the note, unmount to trigger flush, and wait for the save promise to resolve.
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(input, nextValue);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => {
+      root.unmount();
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(saveQuestionDraft).toHaveBeenCalledWith(
+      staleSnapshot.id,
+      {
+        approval: nextValue
+          ? { selected_option_ids: [], selected_labels: [], free_text: nextValue }
+          : null,
+      },
+    );
+
+    // Immediately reopen from the exact same stale snapshot (before the next inbox poll).
+    const reopened = await renderDetail({ question: staleSnapshot }, staleSnapshot);
+    expect(reopened.querySelector("input")?.value).toBe(expectedReopen);
+
+    // When a fresh snapshot arrives later with another device's change, it wins.
+    const fresherSnapshot = {
+      ...staleSnapshot,
+      draft_answers: {
+        approval: { selected_option_ids: [], selected_labels: [], free_text: "From desktop" },
+      },
+    };
+    await act(async () => {
+      root.unmount();
+    });
+    const reopenedFresh = await renderDetail({ question: fresherSnapshot }, fresherSnapshot);
+    expect(reopenedFresh.querySelector("input")?.value).toBe("From desktop");
+  },
+);
 
 it("allows vertical scroll without claiming slider PanResponder and claims horizontal drag", () => {
   const onChange = vi.fn();

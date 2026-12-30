@@ -16,6 +16,7 @@ import { AppText as Text, AppTextInput as Input } from "../../components/ui/AppT
 import { uuidv4 } from "../../lib/uuid";
 import { File } from "expo-file-system";
 import { getDocumentAsync } from "expo-document-picker";
+import Storage from "expo-sqlite/kv-store";
 import { removeDocumentPickerCacheFiles } from "../../lib/composerImages";
 import { QuestionText } from "./QuestionText";
 import { InlineAudioPlayer } from "./InlineAudioPlayer";
@@ -58,6 +59,7 @@ import {
   buildApprovalAnswerBody,
   buildPromptDraftPayload,
   buildStructuredAnswers,
+  canSyncApprovalReasonDraftToServer,
   collectOptionImagePreviewCanonicalKeys,
   collectOptionImagePreviewEntries,
   extractOptionAudioPreview,
@@ -739,6 +741,177 @@ async function updateFiles(questionId: string, files: Uploaded[], remove?: Uploa
 const saves = new Map<string, Promise<unknown>>();
 const edited = new Map<string, Drafts>();
 const uploads = new Map<string, Uploaded[]>();
+const approvalReasonDraftKeyPrefix = "infinity.approvalReasonDraft.v1:";
+const approvalReasonDraftMaxAgeMs = 7 * 24 * 60 * 60 * 1000;
+const approvalReasonDraftMaxEntries = 100;
+const approvalReasonDrafts = new Map<string, string>();
+const approvalReasonDraftTimestamps = new Map<string, number>();
+const approvalReasonUnsyncedClears = new Set<string>();
+const approvalReasonSaveSeq = new Map<string, number>();
+const approvalReasonConfirmed = new Map<
+  string,
+  { text: string; staleServerText: string; confirmedAtMs: number }
+>();
+
+function parseServerDraftTimestampMs(question: Question): number {
+  const q = question as unknown as Record<string, unknown>;
+  for (const val of [q.draft_updated_at, q.draftUpdatedAt, q.updated_at, q.updatedAt]) {
+    if (typeof val === "number" && Number.isFinite(val) && val > 0) return val;
+    if (typeof val === "string" && val.trim()) {
+      const parsed = Date.parse(val);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+  }
+  return 0;
+}
+
+function isAlreadyResolvedError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const status = "status" in err && typeof err.status === "number" ? err.status : null;
+  if (status === 409) return true;
+  const message = "message" in err && typeof err.message === "string" ? err.message : "";
+  return /already (?:been )?(?:answered|closed|resolved|dismissed)|no longer open/i.test(message);
+}
+
+function readApprovalReasonDraft(question: Question): string {
+  // If a local clear has not yet been confirmed by the server, do not resurrect stale server text.
+  if (approvalReasonUnsyncedClears.has(question.id)) return "";
+  const canSync = canSyncApprovalReasonDraftToServer(question);
+  const cached = approvalReasonDrafts.get(question.id);
+  if (cached !== undefined) return cached;
+  try {
+    const raw = Storage.getItemSync(approvalReasonDraftKeyPrefix + question.id);
+    if (typeof raw === "string" && raw.trim()) {
+      approvalReasonDrafts.set(question.id, raw);
+      return raw;
+    }
+  } catch {
+    // Ignore storage read errors and fall back to server draft / empty string.
+  }
+  if (canSync) {
+    const resolved = resolveApprovalOptions(question);
+    const serverEntry = resolved?.promptId ? question.draft_answers?.[resolved.promptId] : null;
+    const serverText = typeof serverEntry?.free_text === "string" ? serverEntry.free_text : "";
+    const confirmed = approvalReasonConfirmed.get(question.id);
+    if (confirmed) {
+      const serverTs = parseServerDraftTimestampMs(question);
+      if (serverText.trim() === confirmed.text.trim()) {
+        // Server snapshot caught up with the confirmed save or clear.
+        approvalReasonConfirmed.delete(question.id);
+        return confirmed.text;
+      }
+      if (serverTs > confirmed.confirmedAtMs || serverText.trim() !== confirmed.staleServerText.trim()) {
+        // Server snapshot moved ahead (e.g. edited from another device).
+        approvalReasonConfirmed.delete(question.id);
+        return serverText.trim() ? serverText : "";
+      }
+      // Snapshot is still the stale pre-save copy; keep the confirmed value/clear on reopen.
+      return confirmed.text;
+    }
+    if (serverText.trim()) {
+      // Do not permanently cache server-synced text locally so newer changes/clears from
+      // another device win on reopen.
+      return serverText;
+    }
+  }
+  return "";
+}
+
+function writeApprovalReasonDraft(questionId: string, text: string, canSync = false): void {
+  const nowMs = Date.now();
+  approvalReasonSaveSeq.set(questionId, (approvalReasonSaveSeq.get(questionId) ?? 0) + 1);
+  if (!text.trim()) {
+    approvalReasonConfirmed.delete(questionId);
+    approvalReasonDrafts.set(questionId, "");
+    approvalReasonDraftTimestamps.set(questionId, nowMs);
+    if (canSync) {
+      approvalReasonUnsyncedClears.add(questionId);
+    } else {
+      approvalReasonUnsyncedClears.delete(questionId);
+    }
+    try {
+      Storage.removeItemSync(approvalReasonDraftKeyPrefix + questionId);
+    } catch {
+      // Ignore storage cleanup errors.
+    }
+    return;
+  }
+  approvalReasonUnsyncedClears.delete(questionId);
+  approvalReasonConfirmed.delete(questionId);
+  approvalReasonDrafts.set(questionId, text);
+  approvalReasonDraftTimestamps.set(questionId, nowMs);
+  try {
+    Storage.setItemSync(approvalReasonDraftKeyPrefix + questionId, text);
+  } catch {
+    // Ignore storage write errors; in-memory cache still preserves the draft.
+  }
+}
+
+export function clearApprovalReasonDraft(questionId: string): void {
+  approvalReasonSaveSeq.set(questionId, (approvalReasonSaveSeq.get(questionId) ?? 0) + 1);
+  approvalReasonDrafts.delete(questionId);
+  approvalReasonDraftTimestamps.delete(questionId);
+  approvalReasonUnsyncedClears.delete(questionId);
+  approvalReasonConfirmed.delete(questionId);
+  try {
+    Storage.removeItemSync(approvalReasonDraftKeyPrefix + questionId);
+  } catch {
+    // Ignore storage cleanup errors.
+  }
+}
+
+export function pruneApprovalReasonDrafts(
+  activeQuestionIds: Iterable<string>,
+  {
+    nowMs = Date.now(),
+    maxAgeMs = approvalReasonDraftMaxAgeMs,
+    maxEntries = approvalReasonDraftMaxEntries,
+  }: { nowMs?: number; maxAgeMs?: number; maxEntries?: number } = {},
+): void {
+  const active = activeQuestionIds instanceof Set ? activeQuestionIds : new Set(activeQuestionIds);
+  for (const id of [...approvalReasonDrafts.keys()]) {
+    const ts = approvalReasonDraftTimestamps.get(id) ?? 0;
+    const expiredByTtl = maxAgeMs > 0 && ts > 0 && nowMs - ts > maxAgeMs;
+    if (!active.has(id) || expiredByTtl) {
+      clearApprovalReasonDraft(id);
+    }
+  }
+  for (const id of [...approvalReasonUnsyncedClears]) {
+    if (!active.has(id)) {
+      clearApprovalReasonDraft(id);
+    }
+  }
+  for (const id of [...approvalReasonConfirmed.keys()]) {
+    if (!active.has(id)) {
+      approvalReasonConfirmed.delete(id);
+    }
+  }
+  try {
+    const storageWithKeys = Storage as typeof Storage & { getAllKeysSync?: () => string[] };
+    if (typeof storageWithKeys.getAllKeysSync === "function") {
+      const keys = storageWithKeys.getAllKeysSync();
+      for (const key of keys) {
+        if (typeof key !== "string" || !key.startsWith(approvalReasonDraftKeyPrefix)) continue;
+        const id = key.slice(approvalReasonDraftKeyPrefix.length);
+        if (!id || !active.has(id)) {
+          Storage.removeItemSync(key);
+        }
+      }
+    }
+  } catch {
+    // Ignore storage enumeration errors.
+  }
+  if (maxEntries >= 0 && approvalReasonDrafts.size > maxEntries) {
+    const sorted = [...approvalReasonDrafts.keys()].sort(
+      (a, b) => (approvalReasonDraftTimestamps.get(a) ?? 0) - (approvalReasonDraftTimestamps.get(b) ?? 0),
+    );
+    const excess = sorted.length - maxEntries;
+    for (let i = 0; i < excess; i += 1) {
+      const id = sorted[i];
+      if (id) clearApprovalReasonDraft(id);
+    }
+  }
+}
 type DetailProps = { question: Question; onResolved: () => void };
 
 export function QuestionDetail(props: DetailProps) {
@@ -797,7 +970,11 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
   const [showTechDetails, setShowTechDetails] = useState(false);
   const pending = useRef<Record<string, unknown>>({});
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const [reason, setReason] = useState("");
+  const [reason, setReason] = useState(() => (isApprovalQuestion(q) ? readApprovalReasonDraft(q) : ""));
+  const reasonRef = useRef(reason);
+  useEffect(() => {
+    reasonRef.current = reason;
+  }, [reason]);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
@@ -951,21 +1128,73 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
           stops: cpuSpec.stops,
           hasOptions: cpuSpec.hasOptions,
         })));
+  const canSyncApproval = canSyncApprovalReasonDraftToServer(q);
+  const approvalPromptId = canSyncApproval ? (resolveApprovalOptions(q)?.promptId ?? null) : null;
+  const serverDraftEntry = approvalPromptId ? q.draft_answers?.[approvalPromptId] : null;
+  const serverDraftText =
+    typeof serverDraftEntry?.free_text === "string" ? serverDraftEntry.free_text : "";
+  const serverDraftTextRef = useRef(serverDraftText);
+  const approvalPromptIdRef = useRef(approvalPromptId);
+  useEffect(() => {
+    serverDraftTextRef.current = serverDraftText;
+    approvalPromptIdRef.current = approvalPromptId;
+  }, [serverDraftText, approvalPromptId]);
   const flush = useCallback(() => {
     clearTimeout(timer.current);
     const changes = pending.current;
     if (!Object.keys(changes).length) return;
     pending.current = {};
+    const saveSeqAtStart = approvalReasonSaveSeq.get(q.id) ?? 0;
+    const promptIdAtStart = approvalPromptIdRef.current;
+    const staleServerTextAtStart = serverDraftTextRef.current;
     const save = (saves.get(q.id) ?? Promise.resolve())
       .then(() => client.saveQuestionDraft(q.id, changes))
-      .catch(() => {
+      .then(() => {
+        if (
+          canSyncApproval
+          && (approvalReasonSaveSeq.get(q.id) ?? 0) === saveSeqAtStart
+        ) {
+          // Record the confirmed value/clear so reopening from the cached pre-save
+          // inbox snapshot does not restore the old note before the next poll.
+          const savedEntry = promptIdAtStart && Object.prototype.hasOwnProperty.call(changes, promptIdAtStart)
+            ? (changes[promptIdAtStart] as { free_text?: unknown } | null)
+            : undefined;
+          if (savedEntry !== undefined) {
+            const savedText = typeof savedEntry?.free_text === "string" ? savedEntry.free_text : "";
+            if (savedText.trim() !== staleServerTextAtStart.trim()) {
+              approvalReasonConfirmed.set(q.id, {
+                text: savedText,
+                staleServerText: staleServerTextAtStart,
+                confirmedAtMs: Date.now(),
+              });
+            } else {
+              approvalReasonConfirmed.delete(q.id);
+            }
+          }
+          // Server confirmed the approval note save/clear; remove local copy so
+          // newer server state from other devices wins once the snapshot refreshes.
+          approvalReasonDrafts.delete(q.id);
+          approvalReasonDraftTimestamps.delete(q.id);
+          approvalReasonUnsyncedClears.delete(q.id);
+          try {
+            Storage.removeItemSync(approvalReasonDraftKeyPrefix + q.id);
+          } catch {
+            // Ignore storage cleanup errors.
+          }
+        }
+      })
+      .catch((err) => {
+        if (isAlreadyResolvedError(err)) {
+          clearApprovalReasonDraft(q.id);
+          return;
+        }
         setError("Draft did not sync. Your edits are still here.");
       })
       .finally(() => {
         if (saves.get(q.id) === save) saves.delete(q.id);
       });
     saves.set(q.id, save);
-  }, [q.id]);
+  }, [q.id, canSyncApproval]);
   useEffect(() => flush, [flush]);
   function checkAnswer(action: string) {
     if (action === "answer") {
@@ -1080,7 +1309,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
         await client.answerQuestion(
           q.id,
           buildApprovalAnswerBody(q, {
-            reason,
+            reason: reasonRef.current,
             decision: action,
             ...(Object.keys(grantedOverrides).length > 0 ? { grantedOverrides } : {}),
           }),
@@ -1088,8 +1317,14 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
       }
       uploads.delete(q.id);
       edited.delete(q.id);
+      clearApprovalReasonDraft(q.id);
       onResolved();
     } catch (e) {
+      if (isAlreadyResolvedError(e)) {
+        uploads.delete(q.id);
+        edited.delete(q.id);
+        clearApprovalReasonDraft(q.id);
+      }
       setError(e instanceof Error ? e.message : "Reply failed. Try again.");
       lock.current = false;
       setBusy(false);
@@ -1554,7 +1789,23 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
             multiline
             placeholder="Reason (optional)"
             value={reason}
-            onChangeText={setReason}
+            onChangeText={(nextReason) => {
+              const canSync = canSyncApprovalReasonDraftToServer(q);
+              reasonRef.current = nextReason;
+              setReason(nextReason);
+              writeApprovalReasonDraft(q.id, nextReason, canSync);
+              if (canSync) {
+                const resolved = resolveApprovalOptions(q);
+                if (resolved?.promptId) {
+                  const trimmed = nextReason.trim();
+                  pending.current[resolved.promptId] = trimmed
+                    ? { selected_option_ids: [], selected_labels: [], free_text: trimmed }
+                    : null;
+                  clearTimeout(timer.current);
+                  timer.current = setTimeout(flush, DEFAULT_DRAFT_SAVE_DEBOUNCE_MS);
+                }
+              }
+            }}
           />
           {grantScopeSpec && selectedGrantScope && (
             <View className="min-w-0 gap-1.5 overflow-hidden">
