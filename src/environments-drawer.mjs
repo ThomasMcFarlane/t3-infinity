@@ -1383,13 +1383,16 @@ export function createEnvironmentsDrawerComponents({
     });
   }
 
-  function renderMetricBar(labelText, percent, testId, { detailText = null, title = undefined, compactLabel = false } = {}) {
+  function renderMetricBar(labelText, percent, testId, { detailText = null, title = undefined, compactLabel = false, inlineDetail = false } = {}) {
     const tone = getMetricBarTone(percent);
     const pctText = formatMetricPercent(percent);
     const widthPct = percent === null ? 0 : Math.min(100, Math.max(0, Math.round(percent)));
+    const hasInlineDetail = Boolean(inlineDetail && detailText);
+    const hasStackedDetail = Boolean(!inlineDetail && detailText);
     return jsxs("div", {
-      className: `t3i-env-drawer__metric-group${detailText ? " t3i-env-drawer__metric-group--detailed" : ""}`,
+      className: `t3i-env-drawer__metric-group${detailText ? " t3i-env-drawer__metric-group--detailed" : ""}${hasInlineDetail ? " t3i-env-drawer__metric-group--inline" : ""}`,
       "data-t3i-env-metric": testId,
+      tabIndex: hasInlineDetail ? 0 : undefined,
       title,
       children: [
         jsxs("div", {
@@ -1411,13 +1414,20 @@ export function createEnvironmentsDrawerComponents({
                 style: { width: `${widthPct}%` },
               }),
             }),
+            hasInlineDetail
+              ? jsx("span", {
+                  className: "t3i-env-drawer__metric-inline-detail",
+                  "data-t3i-env-metric-detail": testId,
+                  children: detailText,
+                })
+              : null,
             jsx("span", {
               className: "t3i-env-drawer__metric-value",
               children: pctText,
             }),
           ],
         }),
-        detailText
+        hasStackedDetail
           ? jsx("div", {
               className: "t3i-env-drawer__metric-detail",
               children: detailText,
@@ -1644,12 +1654,14 @@ export function createEnvironmentsDrawerComponents({
                                       ? renderMetricBar("CPU", item.telemetry.cpuPercent, "cpu", {
                                           detailText: cpuDetail,
                                           title: cpuDetail ? `CPU: ${cpuDetail} (${cpuPctText})` : `CPU: ${cpuPctText}`,
+                                          inlineDetail: true,
                                         })
                                       : null,
                                     item.telemetry.memoryPercent !== null || ramDetail !== null
                                       ? renderMetricBar("RAM", item.telemetry.memoryPercent, "ram", {
                                           detailText: ramDetail,
                                           title: ramDetail ? `RAM: ${ramDetail} (${ramPctText})` : `RAM: ${ramPctText}`,
+                                          inlineDetail: true,
                                         })
                                       : null,
                                     ...renderDiskMetricBars(item.telemetry.disks),
