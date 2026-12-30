@@ -457,15 +457,20 @@ export function computeNextMemoryLimit(currentBytes, direction, bounds = null) {
 }
 
 function mapBrokerErrorMessage(status, payload) {
-  const code = nonEmptyString(payload?.error);
-  const explicitMsg = nonEmptyString(payload?.message);
-  if (explicitMsg) return explicitMsg;
+  const code = nonEmptyString(payload?.error) ?? nonEmptyString(payload?.code);
   if (code === "limit_below_usage") return "Limit cannot be lowered below current usage.";
   if (code === "resize_conflict") return "A resource resize is already in progress for this pod.";
   if (code === "thread_pod_not_found") return "No running pod found for this thread.";
   if (code === "out_of_bounds") return "Requested limit is outside the allowed bounds.";
   if (code === "kube_resize_failed") return "Cluster failed to resize pod resources.";
   if (code === "broker_unconfigured") return "Resource broker URL is not configured.";
+  if (code === "unauthorized") return "Authentication required to adjust runtime limits.";
+  if (code === "forbidden") return "You are not authorised to adjust runtime limits.";
+  if (code === "service_unavailable" || code === "unconfigured") return "Runtime limits service is currently unavailable.";
+  const explicitMsg = nonEmptyString(payload?.message);
+  if (explicitMsg) return explicitMsg;
+  if (status === 401) return "Authentication required to adjust runtime limits.";
+  if (status === 403) return "You are not authorised to adjust runtime limits.";
   if (status === 409) return "Limit cannot be lowered below current usage or a resize is in progress.";
   if (status === 422) return "Requested limit is outside the allowed bounds.";
   if (status === 404) return "No running pod found for this thread.";
@@ -2488,7 +2493,7 @@ export function createRuntimeVersionsStore({
     );
   }
 
-  async function fetchLimits(threadId) {
+  async function fetchLimits(threadId, options = {}) {
     const cleanThreadId = nonEmptyString(threadId);
     if (!cleanThreadId) {
       return { ok: false, status: 400, error: "Missing thread ID." };
@@ -2502,7 +2507,16 @@ export function createRuntimeVersionsStore({
     if (discoveredPrimaryToken) {
       headers.Authorization = `Bearer ${discoveredPrimaryToken}`;
     }
+    const externalSignal = options && typeof options === "object" ? options.signal : null;
     const controller = typeof AbortController === "function" ? new AbortController() : null;
+    let onExternalAbort = null;
+    if (controller && externalSignal) {
+      if (externalSignal.aborted) {
+        return { ok: false, status: 0, error: "Request aborted." };
+      }
+      onExternalAbort = () => controller.abort();
+      externalSignal.addEventListener?.("abort", onExternalAbort, { once: true });
+    }
     let timeoutId = null;
     try {
       if (controller && fetchTimeoutMs > 0 && typeof setTimeoutImpl === "function") {
@@ -2535,6 +2549,9 @@ export function createRuntimeVersionsStore({
         : "Failed to reach runtime-limits endpoint.";
       return { ok: false, status: 0, error: msg };
     } finally {
+      if (onExternalAbort && externalSignal) {
+        externalSignal.removeEventListener?.("abort", onExternalAbort);
+      }
       if (timeoutId !== null && typeof clearTimeoutImpl === "function") clearTimeoutImpl(timeoutId);
     }
   }
@@ -3346,33 +3363,124 @@ function renderDetailsSection(
   const [hoveredKey, setHoveredKey] = hasStateHook ? React.useState(null) : [null, () => {}];
   const [focusedKey, setFocusedKey] = hasStateHook ? React.useState(null) : [null, () => {}];
   const [pinnedKey, setPinnedKey] = hasStateHook ? React.useState(null) : [null, () => {}];
-  const [limitPendingKind, setLimitPendingKind] = hasStateHook ? React.useState(null) : [null, () => {}];
-  const [limitError, setLimitError] = hasStateHook ? React.useState(null) : [null, () => {}];
-  const [brokerBounds, setBrokerBounds] = hasStateHook ? React.useState(null) : [null, () => {}];
-  const [appliedLimits, setAppliedLimits] = hasStateHook ? React.useState(null) : [null, () => {}];
+  const threadKey = `${environmentId ?? ""}::${threadId ?? ""}`;
+  const currentResources = info?.thread?.resources ?? null;
+  const currentTelemetryReceivedAtMs = typeof info?.receivedAtMs === "number" && Number.isFinite(info.receivedAtMs)
+    ? info.receivedAtMs
+    : null;
+  const currentTelemetrySnapshot = currentResources
+    ? `${toNonNegativeNumber(currentResources.cpuLimitMillicores) ?? ""}:${toNonNegativeNumber(currentResources.memoryLimitBytes) ?? ""}`
+    : null;
+
+  const emptyLimitState = {
+    threadKey,
+    pendingKind: null,
+    error: null,
+    bounds: null,
+    appliedLimits: null,
+  };
+  const [rawLimitState, setRawLimitState] = hasStateHook
+    ? React.useState(emptyLimitState)
+    : [emptyLimitState, () => {}];
+  const hasRefHook = Boolean(React && typeof React.useRef === "function");
+  const limitReqGenRef = hasRefHook ? React.useRef(0) : { current: 0 };
+  const limitThreadKeyRef = hasRefHook ? React.useRef(threadKey) : { current: threadKey };
+  const latestTelemetryRef = hasRefHook
+    ? React.useRef({ receivedAtMs: currentTelemetryReceivedAtMs, snapshot: currentTelemetrySnapshot })
+    : { current: { receivedAtMs: currentTelemetryReceivedAtMs, snapshot: currentTelemetrySnapshot } };
+  latestTelemetryRef.current = { receivedAtMs: currentTelemetryReceivedAtMs, snapshot: currentTelemetrySnapshot };
+  if (limitThreadKeyRef.current !== threadKey) {
+    limitThreadKeyRef.current = threadKey;
+    limitReqGenRef.current += 1;
+  }
+
+  const activeLimitState = rawLimitState && rawLimitState.threadKey === threadKey
+    ? rawLimitState
+    : emptyLimitState;
+  const limitPendingKind = activeLimitState.pendingKind;
+  const limitError = activeLimitState.error;
+  const brokerBounds = activeLimitState.bounds;
+  const rawAppliedLimits = activeLimitState.appliedLimits;
+  const isAppliedLimitsStale = Boolean(
+    rawAppliedLimits && (
+      (
+        currentTelemetryReceivedAtMs !== null
+        && rawAppliedLimits.telemetryReceivedAtMs !== null
+        && currentTelemetryReceivedAtMs > rawAppliedLimits.telemetryReceivedAtMs
+      )
+      || (
+        currentTelemetrySnapshot !== null
+        && rawAppliedLimits.telemetrySnapshot !== null
+        && currentTelemetrySnapshot !== rawAppliedLimits.telemetrySnapshot
+      )
+    ),
+  );
+  const appliedLimits = isAppliedLimitsStale ? null : rawAppliedLimits;
+
+  const updateLimitStateForThread = (targetKey, updater) => {
+    setRawLimitState((prev) => {
+      const base = prev && prev.threadKey === targetKey
+        ? prev
+        : {
+            threadKey: targetKey,
+            pendingKind: null,
+            error: null,
+            bounds: null,
+            appliedLimits: null,
+          };
+      if (limitThreadKeyRef.current !== targetKey) {
+        return prev;
+      }
+      return { ...base, ...updater(base), threadKey: targetKey };
+    });
+  };
+  const setLimitError = (nextError) => {
+    updateLimitStateForThread(threadKey, () => ({ error: nextError }));
+  };
+
   if (hasStateHook && typeof React.useEffect === "function") {
     React.useEffect(() => {
+      limitThreadKeyRef.current = threadKey;
+      limitReqGenRef.current += 1;
+      const myGen = limitReqGenRef.current;
+      const myThreadKey = threadKey;
+      setRawLimitState({
+        threadKey: myThreadKey,
+        pendingKind: null,
+        error: null,
+        bounds: null,
+        appliedLimits: null,
+      });
       if (!info || info.idle || !info.thread?.resources || !threadId) return undefined;
       let cancelled = false;
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
       const store = getRuntimeVersionsStore();
-      void store.fetchLimits(threadId).then((res) => {
-        if (cancelled || !res?.ok || !isPlainObject(res.data)) return;
-        if (isPlainObject(res.data.bounds)) {
-          setBrokerBounds(res.data.bounds);
-        }
+      void store.fetchLimits(threadId, controller ? { signal: controller.signal } : undefined).then((res) => {
+        if (cancelled || limitReqGenRef.current !== myGen || limitThreadKeyRef.current !== myThreadKey) return;
+        if (!res?.ok || !isPlainObject(res.data)) return;
+        const nextBounds = isPlainObject(res.data.bounds) ? res.data.bounds : undefined;
         const cpuLimitMilli = toNonNegativeNumber(res.data.cpuLimitMilli);
         const memoryLimitBytes = toNonNegativeNumber(res.data.memoryLimitBytes);
-        if (cpuLimitMilli || memoryLimitBytes) {
-          setAppliedLimits({
-            cpuLimitMillicores: cpuLimitMilli,
-            memoryLimitBytes,
-          });
-        }
+        const snap = latestTelemetryRef.current;
+        updateLimitStateForThread(myThreadKey, (prev) => ({
+          ...(nextBounds !== undefined ? { bounds: nextBounds } : {}),
+          ...(cpuLimitMilli || memoryLimitBytes
+            ? {
+                appliedLimits: {
+                  cpuLimitMillicores: cpuLimitMilli,
+                  memoryLimitBytes,
+                  telemetryReceivedAtMs: snap.receivedAtMs,
+                  telemetrySnapshot: snap.snapshot,
+                },
+              }
+            : { appliedLimits: prev.appliedLimits }),
+        }));
       }).catch(() => {});
       return () => {
         cancelled = true;
+        controller?.abort?.();
       };
-    }, [threadId, Boolean(info && !info.idle && info.thread?.resources)]);
+    }, [threadKey, Boolean(info && !info.idle && info.thread?.resources)]);
   }
   if (!info) return null;
   const { thread, latest, node, ownerNode = node, status, receivedAtMs = null } = info;
@@ -3469,33 +3577,49 @@ function renderDetailsSection(
   const canAdjustLimits = !info.idle && Boolean(effectiveResources);
   const applyLimitUpdate = async (kind, nextValue) => {
     if (limitPendingKind || nextValue === null) return;
-    setLimitError(null);
-    setLimitPendingKind(kind);
+    const opThreadKey = threadKey;
+    const opThreadId = threadId;
+    const opGen = limitReqGenRef.current;
+    updateLimitStateForThread(opThreadKey, () => ({ error: null, pendingKind: kind }));
     try {
       const store = getRuntimeVersionsStore();
       const result = await store.updateLimits({
-        threadId,
+        threadId: opThreadId,
         ...(kind === "cpu" ? { cpuMilli: nextValue } : { memoryBytes: nextValue }),
         reason: "Manual limit adjustment from T3 Infinity",
       });
+      if (limitReqGenRef.current !== opGen || limitThreadKeyRef.current !== opThreadKey) {
+        return;
+      }
       if (!result?.ok) {
-        setLimitError(result?.error ?? "Failed to update limit.");
+        updateLimitStateForThread(opThreadKey, () => ({ error: result?.error ?? "Failed to update limit." }));
       } else if (isPlainObject(result.data)) {
-        if (isPlainObject(result.data.bounds)) {
-          setBrokerBounds(result.data.bounds);
-        }
+        const nextBounds = isPlainObject(result.data.bounds) ? result.data.bounds : undefined;
         const applied = result.data.applied;
-        if (isPlainObject(applied)) {
-          setAppliedLimits({
-            cpuLimitMillicores: toNonNegativeNumber(applied.cpuLimitMilli),
-            memoryLimitBytes: toNonNegativeNumber(applied.memoryLimitBytes),
-          });
-        }
+        const snap = latestTelemetryRef.current;
+        updateLimitStateForThread(opThreadKey, () => ({
+          ...(nextBounds !== undefined ? { bounds: nextBounds } : {}),
+          ...(isPlainObject(applied)
+            ? {
+                appliedLimits: {
+                  cpuLimitMillicores: toNonNegativeNumber(applied.cpuLimitMilli),
+                  memoryLimitBytes: toNonNegativeNumber(applied.memoryLimitBytes),
+                  telemetryReceivedAtMs: snap.receivedAtMs,
+                  telemetrySnapshot: snap.snapshot,
+                },
+              }
+            : {}),
+        }));
       }
     } catch {
-      setLimitError("Failed to update limit.");
+      if (limitReqGenRef.current !== opGen || limitThreadKeyRef.current !== opThreadKey) {
+        return;
+      }
+      updateLimitStateForThread(opThreadKey, () => ({ error: "Failed to update limit." }));
     } finally {
-      setLimitPendingKind(null);
+      if (limitReqGenRef.current === opGen && limitThreadKeyRef.current === opThreadKey) {
+        updateLimitStateForThread(opThreadKey, () => ({ pendingKind: null }));
+      }
     }
   };
   const grantItems = buildActiveGrantItems(rawGrants, nowMs, receivedAtMs);

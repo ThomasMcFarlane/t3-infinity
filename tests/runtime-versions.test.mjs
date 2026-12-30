@@ -3677,4 +3677,141 @@ describe("mo-a7rhhb runtime logo-only & manual CPU/Memory limit controls", () =>
       globalThis.fetch = origFetch;
     }
   });
+
+  test("switching from Thread A (8 vCPU / 16 GiB) to Thread B (2 vCPU / 4 GiB, GET 404) isolates limits state and ignores late responses", async () => {
+    const GiB = 1024 ** 3;
+    const store = getRuntimeVersionsStore();
+    const origFetch = globalThis.fetch;
+    let resolveThreadAGet;
+    const patchCalls = [];
+    const telemetryA = {
+      nodes: { hq0: { t3Version: "0.2.0" } },
+      threads: {
+        "t-a": {
+          podName: "pod-a",
+          node: "hq0",
+          provider: "codex",
+          resources: {
+            cpuUsedMillicores: 2000,
+            cpuLimitMillicores: 8000,
+            cpuPercent: 25,
+            memoryUsedBytes: 4 * GiB,
+            memoryLimitBytes: 16 * GiB,
+            memoryPercent: 25,
+          },
+        },
+        "t-b": {
+          podName: "pod-b",
+          node: "hq0",
+          provider: "claude",
+          resources: {
+            cpuUsedMillicores: 500,
+            cpuLimitMillicores: 2000,
+            cpuPercent: 25,
+            memoryUsedBytes: 1 * GiB,
+            memoryLimitBytes: 4 * GiB,
+            memoryPercent: 25,
+          },
+        },
+      },
+    };
+    globalThis.fetch = async (url, init) => {
+      const href = String(url);
+      if (href.includes("runtime-limits")) {
+        if (init?.method === "PATCH") {
+          patchCalls.push({ url: href, body: JSON.parse(init.body) });
+          return Response.json({ ok: true, applied: { cpuLimitMilli: 2000, memoryLimitBytes: 3 * GiB } });
+        }
+        if (href.includes("threadId=t-a")) {
+          return new Promise((resolve) => {
+            resolveThreadAGet = resolve;
+          });
+        }
+        return Response.json({ error: "thread_pod_not_found" }, { status: 404 });
+      }
+      return Response.json(telemetryA);
+    };
+
+    try {
+      store.setRemoteOrigins(["https://t3.hq0.dynacom.dev"]);
+      await store.refresh();
+
+      // Lightweight persistent hook harness simulating an unkeyed reused ChatView
+      const states = [];
+      const refs = [];
+      const effectDeps = [];
+      const effectCleanups = [];
+      let stateIdx = 0;
+      let refIdx = 0;
+      let effectIdx = 0;
+      const fakeReact = {
+        useSyncExternalStore: (_sub, getSnap) => getSnap(),
+        useState: (init) => {
+          const i = stateIdx++;
+          if (!(i in states)) states[i] = typeof init === "function" ? init() : init;
+          const setState = (val) => {
+            states[i] = typeof val === "function" ? val(states[i]) : val;
+          };
+          return [states[i], setState];
+        },
+        useRef: (init) => {
+          const i = refIdx++;
+          if (!(i in refs)) refs[i] = { current: init };
+          return refs[i];
+        },
+        useEffect: (fn, deps) => {
+          const i = effectIdx++;
+          const prev = effectDeps[i];
+          const changed = !prev || deps.length !== prev.length || deps.some((d, k) => !Object.is(d, prev[k]));
+          if (changed) {
+            effectCleanups[i]?.();
+            effectDeps[i] = deps;
+            effectCleanups[i] = fn();
+          }
+        },
+      };
+      const render = (tid) => {
+        stateIdx = 0;
+        refIdx = 0;
+        effectIdx = 0;
+        const Details = createRuntimeDetailsComponent(fakeReact, fakeJsx, fakeJsx, null);
+        return Details({ threadId: tid });
+      };
+
+      // Mount Thread A (GET hangs)
+      render("t-a");
+      await new Promise((r) => setTimeout(r, 10));
+      assert.ok(resolveThreadAGet, "expected in-flight GET for Thread A");
+
+      // Switch to Thread B (GET 404)
+      const treeB = render("t-b");
+      assert.ok(treeB);
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Late GET response from Thread A resolves with 16 GiB / 8 vCPU
+      resolveThreadAGet(Response.json({
+        cpuLimitMilli: 8000,
+        memoryLimitBytes: 16 * GiB,
+        bounds: { minMemoryBytes: 512 * 1024 ** 2, maxMemoryBytes: 64 * GiB },
+      }));
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Re-render Thread B: decreasing memory MUST target Thread B (4 GiB -> 3 GiB), NOT Thread A (15 GiB)
+      const treeBAfterLateA = render("t-b");
+      const memDecBtn = collectNodes(
+        treeBAfterLateA,
+        (n) => n.props?.["data-t3-limit-action"] === "decrease" && /Memory/i.test(n.props?.["aria-label"] ?? ""),
+      )[0];
+      assert.ok(memDecBtn, "expected decrease memory button on Thread B");
+      assert.match(memDecBtn.props.title ?? "", /3 GiB/);
+      await memDecBtn.props.onClick();
+      assert.equal(patchCalls.length, 1);
+      assert.ok(patchCalls[0].url.includes("threadId=t-b"));
+      assert.equal(patchCalls[0].body.memoryBytes, 3 * GiB);
+    } finally {
+      store.stop();
+      store.setRemoteOrigins([]);
+      globalThis.fetch = origFetch;
+    }
+  });
 });

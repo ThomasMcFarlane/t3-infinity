@@ -134,4 +134,44 @@ describe("mo-a7rhhb Android runtime card helpers", () => {
     assert.doesNotMatch(card, /border-l-[34]|borderLeftWidth/);
     assert.match(card, /min-w-0/);
   });
+
+  test("Thai locale (including th-TH) maps structured error codes before English message", async () => {
+    const thCopy = getRuntimeCardCopy("th-TH");
+    assert.equal(thCopy.runtimeTitle, "รันไทม์");
+
+    const mockFetch = async () => ({
+      ok: false,
+      status: 409,
+      json: async () => ({
+        error: "limit_below_usage",
+        message: "English fallback message that must not hide Thai localisation",
+      }),
+    });
+    const res = await updateThreadRuntimeLimits({
+      baseUrl: "https://t3-infinity.dynacom.dev",
+      threadId: "mcp:launch:th",
+      cpuMilli: 500,
+      locale: "th-TH",
+      fetchImpl: mockFetch,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.error, thCopy.limitBelowUsage);
+  });
+
+  test("mounts Android RuntimeCard via numbered mobile patch alongside WatchedTasksPanel", () => {
+    const patch = readFileSync(
+      resolve(repoRoot, "mobile/patches/16-runtime-card.patch"),
+      "utf8",
+    );
+    assert.match(patch, /a\/apps\/mobile\/src\/features\/threads\/ThreadAgentsSheet\.tsx/);
+    assert.match(patch, /import \{ RuntimeCard \} from "\.\.\/infinity\/RuntimeCard"/);
+    assert.match(patch, /<RuntimeCard\b/);
+    assert.match(patch, /<WatchedTasksPanel\b/);
+
+    const verifyScript = readFileSync(
+      resolve(repoRoot, "mobile/scripts/verify.mjs"),
+      "utf8",
+    );
+    assert.match(verifyScript, /<RuntimeCard\\b/);
+  });
 });

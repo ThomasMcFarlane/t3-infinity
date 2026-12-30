@@ -28,7 +28,16 @@ const RUNTIME_LIMITS_ERROR_MESSAGES = Object.freeze({
   out_of_bounds: "Requested limit is outside the allowed bounds.",
   kube_resize_failed: "Cluster failed to resize pod resources.",
   broker_unconfigured: "Resource broker URL is not configured.",
+  unauthorized: "Authentication required to adjust runtime limits.",
+  forbidden: "You are not authorised to adjust runtime limits.",
+  service_unavailable: "Runtime limits service is currently unavailable.",
 });
+
+const TRUSTED_OWNER_HEADERS = Object.freeze([
+  "tailscale-user-login",
+  "x-auth-request-user",
+  "cf-access-authenticated-user-email",
+]);
 
 const DYNACOM_DEV_ORIGIN_RE = /^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.dynacom\.dev(?::\d{1,5})?$/i;
 
@@ -122,6 +131,7 @@ export function validateRuntimeLimitsThreadId(raw) {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 256) return null;
+  if (trimmed === "." || trimmed === "..") return null;
   if (hasControlChars(trimmed)) return null;
   if (trimmed.includes("..") || trimmed.includes("/") || trimmed.includes("\\")) return null;
   if (!VALID_THREAD_ID_RE.test(trimmed)) return null;
@@ -201,7 +211,7 @@ export function validateRuntimeLimitsPayload(raw) {
   if (cpuMilli !== undefined) value.cpuMilli = cpuMilli;
   if (memoryBytes !== undefined) value.memoryBytes = memoryBytes;
 
-  for (const field of ["reason", "actor", "requestId"]) {
+  for (const field of ["reason", "requestId"]) {
     if (raw[field] === undefined || raw[field] === null) continue;
     if (typeof raw[field] !== "string") {
       return { ok: false, error: `${field} must be a string.` };
@@ -212,6 +222,7 @@ export function validateRuntimeLimitsPayload(raw) {
     }
     if (trimmed) value[field] = trimmed;
   }
+  // Never trust client-supplied `actor`; caller derives it server-side.
 
   return { ok: true, value };
 }
@@ -248,29 +259,62 @@ function readProjectedToken(tokenPath, fallbackToken = "") {
 }
 
 function mapBrokerErrorPayload(status, rawPayload) {
-  const code = isPlainObject(rawPayload) && typeof rawPayload.error === "string"
-    ? rawPayload.error.trim()
+  const safeObj = isPlainObject(rawPayload) ? rawPayload : null;
+  const rawError = safeObj && typeof safeObj.error === "string" ? safeObj.error.trim() : null;
+  const rawCode = safeObj && typeof safeObj.code === "string" ? safeObj.code.trim() : null;
+  const fallbackCode = status === 401
+    ? "unauthorized"
+    : status === 403
+      ? "forbidden"
+      : status === 404
+        ? "thread_pod_not_found"
+        : status === 409
+          ? "resize_conflict"
+          : status === 422
+            ? "out_of_bounds"
+            : status === 502
+              ? "kube_resize_failed"
+              : status === 503
+                ? "service_unavailable"
+                : "upstream_error";
+  const resolvedCode = rawError || rawCode || fallbackCode;
+  const rawMessage = safeObj && typeof safeObj.message === "string" && safeObj.message.trim()
+    ? safeObj.message.trim()
     : null;
-  const fallbackCode = status === 404
-    ? "thread_pod_not_found"
-    : status === 409
-      ? "resize_conflict"
-      : status === 422
-        ? "out_of_bounds"
-        : status === 502
-          ? "kube_resize_failed"
-          : "upstream_error";
-  const resolvedCode = code || fallbackCode;
-  const message = (isPlainObject(rawPayload) && typeof rawPayload.message === "string" && rawPayload.message.trim())
-    ? rawPayload.message.trim()
-    : (Object.hasOwn(RUNTIME_LIMITS_ERROR_MESSAGES, resolvedCode)
-      ? RUNTIME_LIMITS_ERROR_MESSAGES[resolvedCode]
-      : `Request failed (HTTP ${status}).`);
-  return {
-    ...(isPlainObject(rawPayload) ? rawPayload : {}),
+  const message = Object.hasOwn(RUNTIME_LIMITS_ERROR_MESSAGES, resolvedCode)
+    ? (rawMessage ?? RUNTIME_LIMITS_ERROR_MESSAGES[resolvedCode])
+    : (rawMessage ?? `Request failed (HTTP ${status}).`);
+
+  const result = {
     error: resolvedCode,
     message,
   };
+  if (rawCode) result.code = rawCode;
+  if (safeObj && isPlainObject(safeObj.bounds)) result.bounds = safeObj.bounds;
+  if (safeObj && typeof safeObj.currentUsageBytes === "number" && Number.isFinite(safeObj.currentUsageBytes)) {
+    result.currentUsageBytes = safeObj.currentUsageBytes;
+  }
+  if (safeObj && typeof safeObj.currentUsageMilli === "number" && Number.isFinite(safeObj.currentUsageMilli)) {
+    result.currentUsageMilli = safeObj.currentUsageMilli;
+  }
+  return result;
+}
+
+function extractTrustedOwnerIdentity(headers, allowedOwnersSet, trustProxyHeaders) {
+  if (!trustProxyHeaders && allowedOwnersSet.size === 0) return null;
+  if (!headers || typeof headers !== "object") return null;
+  for (const name of TRUSTED_OWNER_HEADERS) {
+    const raw = headers[name];
+    if (typeof raw !== "string") continue;
+    const candidate = raw.trim();
+    if (!candidate || candidate.length > 256 || hasControlChars(candidate)) continue;
+    if (allowedOwnersSet.size > 0) {
+      if (allowedOwnersSet.has(candidate.toLowerCase())) return candidate;
+      continue;
+    }
+    if (trustProxyHeaders) return candidate;
+  }
+  return null;
 }
 
 function constantTimeBearerMatch(authHeader, expectedToken) {
@@ -755,6 +799,9 @@ export function createRuntimeLimitsProxyHandler({
   brokerToken = "",
   brokerTokenPath = "",
   authToken = "",
+  writeAuthToken = "",
+  allowedOwners = [],
+  trustProxyHeaders = false,
   upstreamTimeoutMs = RUNTIME_VERSIONS_UPSTREAM_TIMEOUT_MS,
   fetchImpl = globalThis.fetch,
   countStatus = () => {},
@@ -763,7 +810,14 @@ export function createRuntimeLimitsProxyHandler({
   onSuccess = null,
 } = {}) {
   const normalizedBrokerUrl = normalizeBrokerBaseUrl(brokerUrl);
-  const expectedAuthToken = typeof authToken === "string" ? authToken.trim() : "";
+  const expectedReadToken = typeof authToken === "string" ? authToken.trim() : "";
+  const expectedWriteToken = typeof writeAuthToken === "string" ? writeAuthToken.trim() : "";
+  const normalizedAllowedOwners = new Set(
+    (Array.isArray(allowedOwners) ? allowedOwners : [])
+      .map((entry) => (typeof entry === "string" ? entry.trim().toLowerCase() : ""))
+      .filter(Boolean),
+  );
+  const proxyHeadersEnabled = Boolean(trustProxyHeaders) || normalizedAllowedOwners.size > 0;
   const effectiveTimeoutMs = Number.isFinite(upstreamTimeoutMs) && upstreamTimeoutMs > 0
     ? upstreamTimeoutMs
     : RUNTIME_VERSIONS_UPSTREAM_TIMEOUT_MS;
@@ -819,14 +873,38 @@ export function createRuntimeLimitsProxyHandler({
       return true;
     }
 
-    if (!expectedAuthToken) {
-      writeProxyJson(response, 503, { error: "unconfigured" }, { countStatus, isDraining });
-      return true;
-    }
+    const authHeader = request.headers?.authorization;
+    const matchesWriteToken = Boolean(expectedWriteToken) && constantTimeBearerMatch(authHeader, expectedWriteToken);
+    const matchesReadToken = Boolean(expectedReadToken) && constantTimeBearerMatch(authHeader, expectedReadToken);
+    const verifiedOwner = extractTrustedOwnerIdentity(
+      request.headers,
+      normalizedAllowedOwners,
+      Boolean(trustProxyHeaders),
+    );
 
-    if (!constantTimeBearerMatch(request.headers?.authorization, expectedAuthToken)) {
-      writeProxyJson(response, 401, { error: "unauthorized" }, { countStatus, isDraining });
-      return true;
+    if (request.method === "GET") {
+      if (!expectedReadToken && !expectedWriteToken && !proxyHeadersEnabled) {
+        writeProxyJson(response, 503, { error: "unconfigured" }, { countStatus, isDraining });
+        return true;
+      }
+      if (!matchesWriteToken && !matchesReadToken && !verifiedOwner) {
+        writeProxyJson(response, 401, { error: "unauthorized", message: RUNTIME_LIMITS_ERROR_MESSAGES.unauthorized }, { countStatus, isDraining });
+        return true;
+      }
+    } else if (request.method === "PATCH") {
+      // Public read-only telemetry token MUST NEVER authorise PATCH limit changes.
+      if (!expectedWriteToken && !proxyHeadersEnabled) {
+        writeProxyJson(response, 403, { error: "forbidden", message: RUNTIME_LIMITS_ERROR_MESSAGES.forbidden }, { countStatus, isDraining });
+        return true;
+      }
+      if (!matchesWriteToken && !verifiedOwner) {
+        if (matchesReadToken) {
+          writeProxyJson(response, 403, { error: "forbidden", message: RUNTIME_LIMITS_ERROR_MESSAGES.forbidden }, { countStatus, isDraining });
+        } else {
+          writeProxyJson(response, 401, { error: "unauthorized", message: RUNTIME_LIMITS_ERROR_MESSAGES.unauthorized }, { countStatus, isDraining });
+        }
+        return true;
+      }
     }
 
     const threadId = extractRuntimeLimitsThreadId(request.url);
@@ -860,7 +938,10 @@ export function createRuntimeLimitsProxyHandler({
         writeProxyJson(response, 400, { error: "invalid_payload", message: validation.error }, { countStatus, isDraining });
         return true;
       }
-      requestBody = JSON.stringify(validation.value);
+      requestBody = JSON.stringify({
+        ...validation.value,
+        actor: verifiedOwner || "t3-infinity-owner",
+      });
     }
 
     const upstreamUrl = buildBrokerResourcesUrl(normalizedBrokerUrl, threadId);

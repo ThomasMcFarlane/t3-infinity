@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { ActivityIndicator, Pressable, View } from "react-native";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
+import { resolvePillLocale } from "./pillI18n";
 import { RuntimeLogo } from "./RuntimeLogo";
 import {
   computeNextCpuLimit,
@@ -58,15 +59,22 @@ export function RuntimeCard({
   onRefresh,
 }: RuntimeCardProps) {
   const formattingLocale = useFormattingLocale();
-  const locale = formattingLocale === "th" ? "th" : "en-GB";
+  const locale = resolvePillLocale(formattingLocale);
   const copy = getRuntimeCardCopy(locale);
   const [pendingKind, setPendingKind] = useState<"cpu" | "memory" | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [bounds, setBounds] = useState<RuntimeLimitBounds | null>(null);
   const [appliedCpuLimit, setAppliedCpuLimit] = useState<number | null>(null);
   const [appliedMemLimit, setAppliedMemLimit] = useState<number | null>(null);
+  const [fetchedProvider, setFetchedProvider] = useState<string | null>(null);
 
   useEffect(() => {
+    setPendingKind(null);
+    setErrorText(null);
+    setBounds(null);
+    setAppliedCpuLimit(null);
+    setAppliedMemLimit(null);
+    setFetchedProvider(null);
     if (idle || !limitsBaseUrl || !threadId) return undefined;
     let cancelled = false;
     void fetchThreadRuntimeLimits({
@@ -85,13 +93,16 @@ export function RuntimeCard({
       if (typeof res.data.memoryLimitBytes === "number" && res.data.memoryLimitBytes > 0) {
         setAppliedMemLimit(res.data.memoryLimitBytes);
       }
+      if (typeof res.data.provider === "string" && res.data.provider.trim()) {
+        setFetchedProvider(res.data.provider.trim());
+      }
     });
     return () => {
       cancelled = true;
     };
   }, [idle, limitsBaseUrl, limitsAuthToken, locale, threadId]);
 
-  const brand = resolveRuntimeBrand({ provider, cli });
+  const brand = resolveRuntimeBrand({ provider: provider ?? fetchedProvider, cli });
   const cpuLimit = appliedCpuLimit ?? resources?.cpuLimitMillicores ?? null;
   const memLimit = appliedMemLimit ?? resources?.memoryLimitBytes ?? null;
   const canAdjust = !idle && Boolean(limitsBaseUrl) && (Boolean(cpuLimit && cpuLimit > 0) || Boolean(memLimit && memLimit > 0));

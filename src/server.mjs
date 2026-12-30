@@ -48,7 +48,9 @@ const {
   T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM_TOKEN, T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM_TIMEOUT_MS,
   T3_INFINITY_RUNTIME_VERSIONS_STALE_MS, T3_INFINITY_RUNTIME_VERSIONS_CACHE_TTL_MS,
   T3_INFINITY_RUNTIME_VERSIONS_REFRESH_INTERVAL_MS, T3_INFINITY_RESOURCE_BROKER_URL,
-  T3_INFINITY_RESOURCE_BROKER_TOKEN_PATH, TELEMETRY_ORIGIN,
+  T3_INFINITY_RESOURCE_BROKER_TOKEN_PATH, T3_INFINITY_RUNTIME_LIMITS_TOKEN,
+  T3_INFINITY_RUNTIME_LIMITS_ALLOWED_OWNERS, T3_INFINITY_RUNTIME_LIMITS_TRUST_PROXY_HEADERS,
+  TELEMETRY_ORIGIN,
 } = process.env;
 function parseOptionalPositiveMs(raw) {
   if (typeof raw !== "string" || !raw.trim()) return undefined;
@@ -162,6 +164,17 @@ const handleRendererTelemetryRequest = createRendererTelemetryHandler(rendererTe
 const runtimeVersionsAuthToken = typeof T3_INFINITY_RUNTIME_VERSIONS_TOKEN === "string"
   ? T3_INFINITY_RUNTIME_VERSIONS_TOKEN.trim()
   : "";
+const runtimeLimitsAuthToken = typeof T3_INFINITY_RUNTIME_LIMITS_TOKEN === "string"
+  ? T3_INFINITY_RUNTIME_LIMITS_TOKEN.trim()
+  : "";
+const runtimeLimitsAllowedOwners = typeof T3_INFINITY_RUNTIME_LIMITS_ALLOWED_OWNERS === "string"
+  ? T3_INFINITY_RUNTIME_LIMITS_ALLOWED_OWNERS.split(",").map((entry) => entry.trim()).filter(Boolean)
+  : [];
+const runtimeLimitsTrustProxyHeaders = /^(?:1|true|yes)$/i.test(
+  typeof T3_INFINITY_RUNTIME_LIMITS_TRUST_PROXY_HEADERS === "string"
+    ? T3_INFINITY_RUNTIME_LIMITS_TRUST_PROXY_HEADERS.trim()
+    : "",
+);
 const runtimeVersionsUpstreams = parseUpstreamUrls(T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM);
 const runtimeVersionsAllowedOrigins = [TELEMETRY_ORIGIN, PERF_REPORT_ORIGIN].filter(Boolean);
 const handleRuntimeVersionsProxyRequest = createRuntimeVersionsProxyHandler({
@@ -180,6 +193,9 @@ const handleRuntimeLimitsProxyRequest = createRuntimeLimitsProxyHandler({
   brokerUrl: T3_INFINITY_RESOURCE_BROKER_URL ?? "",
   brokerTokenPath: T3_INFINITY_RESOURCE_BROKER_TOKEN_PATH ?? "",
   authToken: runtimeVersionsAuthToken,
+  writeAuthToken: runtimeLimitsAuthToken,
+  allowedOwners: runtimeLimitsAllowedOwners,
+  trustProxyHeaders: runtimeLimitsTrustProxyHeaders,
   upstreamTimeoutMs: parseOptionalPositiveMs(T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM_TIMEOUT_MS),
   countStatus: count,
   isDraining: () => draining,

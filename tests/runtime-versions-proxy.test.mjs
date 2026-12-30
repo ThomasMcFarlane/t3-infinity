@@ -574,6 +574,8 @@ describe("runtime-limits-proxy (mo-a7rhhb / mo-3lortc)", () => {
       brokerUrl: "http://agent-resource-broker.t3-cluster.svc.cluster.local:8080",
       brokerToken: "broker-sa-token",
       authToken: "proxy-client-token",
+      writeAuthToken: "owner-limits-token",
+      allowedOwners: ["thomas@example.com"],
       onSuccess: () => { refreshed += 1; },
       fetchImpl: async (url, init) => {
         calls.push({ url, init });
@@ -582,7 +584,17 @@ describe("runtime-limits-proxy (mo-a7rhhb / mo-3lortc)", () => {
         }
         const body = JSON.parse(init.body);
         if (body.cpuMilli === 500) {
-          return { ok: false, status: 409, json: async () => ({ error: "limit_below_usage" }) };
+          return {
+            ok: false,
+            status: 409,
+            json: async () => ({
+              error: "limit_below_usage",
+              code: "limit_below_usage",
+              currentUsageMilli: 900,
+              secretInternalField: "must-not-leak",
+              stackTrace: "Error: boom",
+            }),
+          };
         }
         return { ok: true, status: 200, json: async () => brokerPatchPayload };
       },
@@ -619,7 +631,7 @@ describe("runtime-limits-proxy (mo-a7rhhb / mo-3lortc)", () => {
     await handler(makeReq("GET", `${RUNTIME_LIMITS_PROXY_ENDPOINT}?threadId=t1`, { origin: "https://evil.example" }), badOriginRes);
     assert.strictEqual(badOriginRes.status, 403);
 
-    // Rejects invalid threadId traversal
+    // Rejects invalid threadId traversal including "." and ".."
     const badThreadRes = makeRes();
     await handler(
       makeReq("GET", `${RUNTIME_LIMITS_PROXY_ENDPOINT}?threadId=..%2Fsecret`, {
@@ -630,7 +642,33 @@ describe("runtime-limits-proxy (mo-a7rhhb / mo-3lortc)", () => {
     );
     assert.strictEqual(badThreadRes.status, 400);
 
-    // Authorized GET proxies to broker
+    for (const badId of [".", ".."]) {
+      const dotRes = makeRes();
+      await handler(
+        makeReq("GET", `${RUNTIME_LIMITS_PROXY_ENDPOINT}?threadId=${encodeURIComponent(badId)}`, {
+          origin: "t3code://app",
+          authorization: "Bearer proxy-client-token",
+        }),
+        dotRes,
+      );
+      assert.strictEqual(dotRes.status, 400, `expected 400 for threadId=${badId}`);
+    }
+
+    // Read-only telemetry token MUST be rejected on PATCH
+    const readTokPatchRes = makeRes();
+    await handler(
+      makePatchReq(
+        `${RUNTIME_LIMITS_PROXY_ENDPOINT}?threadId=mcp%3Alaunch%3At1`,
+        { origin: "t3code://app", authorization: "Bearer proxy-client-token" },
+        { cpuMilli: 2500 },
+      ),
+      readTokPatchRes,
+    );
+    assert.strictEqual(readTokPatchRes.status, 403);
+    assert.strictEqual(JSON.parse(readTokPatchRes.body).error, "forbidden");
+    assert.strictEqual(calls.length, 0, "PATCH with read-only telemetry token must not reach broker");
+
+    // Authorized GET with read-only telemetry token proxies to broker
     const getRes = makeRes();
     await handler(
       makeReq("GET", `${RUNTIME_LIMITS_PROXY_ENDPOINT}?threadId=mcp%3Alaunch%3At1`, {
@@ -647,35 +685,71 @@ describe("runtime-limits-proxy (mo-a7rhhb / mo-3lortc)", () => {
     );
     assert.strictEqual(calls[0].init.headers.Authorization, "Bearer broker-sa-token");
 
-    // 409 limit_below_usage maps cleanly
+    // 409 limit_below_usage maps cleanly and strips non-whitelisted broker fields
     const conflictRes = makeRes();
     await handler(
       makePatchReq(
         `${RUNTIME_LIMITS_PROXY_ENDPOINT}?threadId=mcp%3Alaunch%3At1`,
-        { origin: "t3code://app", authorization: "Bearer proxy-client-token" },
-        { cpuMilli: 500 },
+        { origin: "t3code://app", authorization: "Bearer owner-limits-token" },
+        { cpuMilli: 500, actor: "spoofed-actor" },
       ),
       conflictRes,
     );
     assert.strictEqual(conflictRes.status, 409);
     const conflictBody = JSON.parse(conflictRes.body);
     assert.strictEqual(conflictBody.error, "limit_below_usage");
+    assert.strictEqual(conflictBody.code, "limit_below_usage");
+    assert.strictEqual(conflictBody.currentUsageMilli, 900);
+    assert.strictEqual("secretInternalField" in conflictBody, false);
+    assert.strictEqual("stackTrace" in conflictBody, false);
     assert.match(conflictBody.message, /below current usage/i);
+    assert.strictEqual(JSON.parse(calls[1].init.body).actor, "t3-infinity-owner");
     assert.strictEqual(refreshed, 0);
 
-    // Successful PATCH forwards and triggers onSuccess refresh hook
+    // Successful PATCH with dedicated owner token forwards, overwrites actor, and triggers onSuccess
     const patchRes = makeRes();
     await handler(
       makePatchReq(
         `${RUNTIME_LIMITS_PROXY_ENDPOINT}?threadId=mcp%3Alaunch%3At1`,
-        { origin: "t3code://app", authorization: "Bearer proxy-client-token" },
-        { cpuMilli: 2500, reason: "manual step" },
+        { origin: "t3code://app", authorization: "Bearer owner-limits-token" },
+        { cpuMilli: 2500, reason: "manual step", actor: "attacker@evil.example" },
       ),
       patchRes,
     );
     assert.strictEqual(patchRes.status, 200);
     assert.deepStrictEqual(JSON.parse(patchRes.body), brokerPatchPayload);
+    assert.strictEqual(JSON.parse(calls[2].init.body).actor, "t3-infinity-owner");
     assert.strictEqual(refreshed, 1);
+
+    // Successful PATCH with trusted owner header derives actor from header and ignores client actor
+    const headerPatchRes = makeRes();
+    await handler(
+      makePatchReq(
+        `${RUNTIME_LIMITS_PROXY_ENDPOINT}?threadId=mcp%3Alaunch%3At1`,
+        { origin: "t3code://app", "tailscale-user-login": "thomas@example.com" },
+        { cpuMilli: 2500, actor: "fake-user" },
+      ),
+      headerPatchRes,
+    );
+    assert.strictEqual(headerPatchRes.status, 200);
+    assert.strictEqual(JSON.parse(calls[3].init.body).actor, "thomas@example.com");
+    assert.strictEqual(refreshed, 2);
+
+    // Unconfigured writeAuthToken and no trusted proxy headers rejects PATCH even with read-only token
+    const readOnlyHandler = createRuntimeLimitsProxyHandler({
+      brokerUrl: "http://agent-resource-broker.t3-cluster.svc.cluster.local:8080",
+      authToken: "proxy-client-token",
+    });
+    const deniedRes = makeRes();
+    await readOnlyHandler(
+      makePatchReq(
+        `${RUNTIME_LIMITS_PROXY_ENDPOINT}?threadId=t1`,
+        { origin: "t3code://app", authorization: "Bearer proxy-client-token" },
+        { cpuMilli: 2000 },
+      ),
+      deniedRes,
+    );
+    assert.strictEqual(deniedRes.status, 403);
 
     // Unconfigured brokerUrl fails closed with 503 broker_unconfigured
     const uncfgHandler = createRuntimeLimitsProxyHandler({

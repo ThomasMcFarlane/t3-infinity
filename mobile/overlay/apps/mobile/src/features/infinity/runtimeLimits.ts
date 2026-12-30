@@ -70,6 +70,9 @@ export type RuntimeCardCopy = {
   outOfBounds: string;
   kubeResizeFailed: string;
   brokerUnconfigured: string;
+  unauthorized: string;
+  forbidden: string;
+  serviceUnavailable: string;
   updateFailed: string;
   networkError: string;
 };
@@ -95,6 +98,9 @@ const COPY: Record<PillLocale, RuntimeCardCopy> = {
     outOfBounds: "Requested limit is outside the allowed bounds.",
     kubeResizeFailed: "Cluster failed to resize pod resources.",
     brokerUnconfigured: "Resource broker URL is not configured.",
+    unauthorized: "Authentication required to adjust runtime limits.",
+    forbidden: "You are not authorised to adjust runtime limits.",
+    serviceUnavailable: "Runtime limits service is currently unavailable.",
     updateFailed: "Failed to update limit.",
     networkError: "Failed to reach runtime-limits endpoint.",
   },
@@ -118,6 +124,9 @@ const COPY: Record<PillLocale, RuntimeCardCopy> = {
     outOfBounds: "ค่าที่ร้องขออยู่นอกขอบเขตที่อนุญาต",
     kubeResizeFailed: "คลัสเตอร์ไม่สามารถปรับขนาดทรัพยากรพอดได้",
     brokerUnconfigured: "ยังไม่ได้ตั้งค่า URL ของ Resource Broker",
+    unauthorized: "ต้องยืนยันตัวตนเพื่อปรับขีดจำกัดรันไทม์",
+    forbidden: "คุณไม่มีสิทธิ์ปรับขีดจำกัดรันไทม์",
+    serviceUnavailable: "บริการปรับขีดจำกัดรันไทม์ไม่พร้อมใช้งานในขณะนี้",
     updateFailed: "ไม่สามารถอัปเดตขีดจำกัดได้",
     networkError: "ไม่สามารถเชื่อมต่อปลายทางปรับขีดจำกัดได้",
   },
@@ -132,7 +141,8 @@ export type RuntimeLimitBounds = {
 };
 
 export function getRuntimeCardCopy(locale: PillLocale | string = "en-GB"): RuntimeCardCopy {
-  return locale === "th" ? COPY.th : COPY["en-GB"];
+  const normalized = typeof locale === "string" && /^th(?:-|$)/i.test(locale.trim()) ? "th" : "en-GB";
+  return COPY[normalized];
 }
 
 function nonEmptyString(value: unknown): string | null {
@@ -286,20 +296,25 @@ export function computeNextMemoryLimit(
 }
 
 function mapBrokerError(status: number, payload: Record<string, unknown> | null, copy: RuntimeCardCopy): string {
-  const msg = nonEmptyString(payload?.message);
-  if (msg) return msg;
-  const code = nonEmptyString(payload?.error);
+  const code = nonEmptyString(payload?.error) ?? nonEmptyString(payload?.code);
   if (code === "limit_below_usage") return copy.limitBelowUsage;
+  if (code === "out_of_bounds") return copy.outOfBounds;
   if (code === "resize_conflict") return copy.resizeConflict;
   if (code === "thread_pod_not_found") return copy.podNotFound;
-  if (code === "out_of_bounds") return copy.outOfBounds;
   if (code === "kube_resize_failed") return copy.kubeResizeFailed;
   if (code === "broker_unconfigured") return copy.brokerUnconfigured;
+  if (code === "unauthorized") return copy.unauthorized;
+  if (code === "forbidden") return copy.forbidden;
+  if (code === "service_unavailable" || code === "unconfigured") return copy.serviceUnavailable;
+  const msg = nonEmptyString(payload?.message);
+  if (msg) return msg;
+  if (status === 401) return copy.unauthorized;
+  if (status === 403) return copy.forbidden;
   if (status === 404) return copy.podNotFound;
   if (status === 409) return copy.limitBelowUsage;
   if (status === 422) return copy.outOfBounds;
   if (status === 502) return copy.kubeResizeFailed;
-  if (status === 503) return copy.brokerUnconfigured;
+  if (status === 503) return copy.serviceUnavailable;
   if (status === 501) return copy.notImplemented;
   return code ?? copy.updateFailed;
 }
