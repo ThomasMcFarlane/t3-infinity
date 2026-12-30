@@ -1,6 +1,9 @@
 package expo.modules.t3bgnotifications
 
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 
@@ -190,6 +193,39 @@ class T3BgNotificationsModule : Module() {
 
     Function("isServiceRunning") {
       T3BgSyncService.isRunning()
+    }
+
+    Function("isIgnoringBatteryOptimizations") {
+      val context = appContext.reactContext ?: appContext.currentActivity ?: return@Function true
+      T3BgWatchdogReceiver.isIgnoringBatteryOptimizations(context)
+    }
+
+    Function("requestIgnoreBatteryOptimizations") {
+      val context = appContext.currentActivity ?: appContext.reactContext ?: return@Function false
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return@Function true
+      if (T3BgWatchdogReceiver.isIgnoringBatteryOptimizations(context)) return@Function true
+      return@Function try {
+        val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+          data = Uri.parse("package:${context.packageName}")
+          if (appContext.currentActivity == null) {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          }
+        }
+        context.startActivity(intent)
+        true
+      } catch (_: Exception) {
+        try {
+          val fallback = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+            if (appContext.currentActivity == null) {
+              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+          }
+          context.startActivity(fallback)
+          true
+        } catch (_: Exception) {
+          false
+        }
+      }
     }
   }
 }

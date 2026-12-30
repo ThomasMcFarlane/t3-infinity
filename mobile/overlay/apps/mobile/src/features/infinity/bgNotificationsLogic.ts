@@ -15,6 +15,10 @@ export type BgSyncStrings = {
   readonly ongoingText: string;
   readonly settingsLabel: string;
   readonly settingsSubtitle: string;
+  readonly batteryLabel: string;
+  readonly batteryUnrestricted: string;
+  readonly batteryRestricted: string;
+  readonly batteryActionSubtitle: string;
 };
 
 export const BG_SYNC_NOTIFICATION_STRINGS: Readonly<Record<NotificationLocale, BgSyncStrings>> =
@@ -26,6 +30,10 @@ export const BG_SYNC_NOTIFICATION_STRINGS: Readonly<Record<NotificationLocale, B
       ongoingText: "Listening for notifications in background",
       settingsLabel: "Background listener",
       settingsSubtitle: "Keeps Momento alerts arriving when the app is in the background.",
+      batteryLabel: "Unrestricted battery use",
+      batteryUnrestricted: "Allowed (Doze exempt)",
+      batteryRestricted: "Optimised (may delay alerts)",
+      batteryActionSubtitle: "Allow T3 Infinity to ignore battery optimisation so alerts arrive during Deep Doze.",
     },
     th: {
       channelName: "การซิงค์พื้นหลัง",
@@ -34,6 +42,10 @@ export const BG_SYNC_NOTIFICATION_STRINGS: Readonly<Record<NotificationLocale, B
       ongoingText: "กำลังรับการแจ้งเตือนในพื้นหลัง",
       settingsLabel: "ตัวรับการแจ้งเตือนพื้นหลัง",
       settingsSubtitle: "ช่วยให้รับการแจ้งเตือนจาก Momento ได้ต่อเนื่องเมื่อแอปอยู่เบื้องหลัง",
+      batteryLabel: "การใช้แบตเตอรี่แบบไม่จำกัด",
+      batteryUnrestricted: "อนุญาตแล้ว (ยกเว้น Doze)",
+      batteryRestricted: "ปรับให้เหมาะสม (อาจแจ้งเตือนช้า)",
+      batteryActionSubtitle: "อนุญาตให้ T3 Infinity ข้ามการประหยัดแบตเตอรี่เพื่อให้รับการแจ้งเตือนได้ระหว่าง Deep Doze",
     },
   });
 

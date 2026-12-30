@@ -551,3 +551,222 @@ test("mo-2lajwd: Kotlin T3BgMomentoClient mirrors JS isReadyForTestQuestion prec
   assert.ok(rftGuardIdx > approvalObjIdx, "Kotlin isReadyForTestQuestion guard must come after structured approval check");
   assert.ok(heuristicIdx > rftGuardIdx, "Kotlin isReadyForTestQuestion guard must come before heuristic approval checks");
 });
+
+test("mo-yer7x7: AndroidManifest declares WAKE_LOCK, REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, RECEIVE_BOOT_COMPLETED, and non-exported T3BgWatchdogReceiver", () => {
+  const manifest = readFileSync(
+    join(MODULE_DIR, "android/src/main/AndroidManifest.xml"),
+    "utf8",
+  );
+  assert.match(manifest, /android\.permission\.WAKE_LOCK"/);
+  assert.match(manifest, /android\.permission\.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/);
+  assert.match(manifest, /android\.permission\.RECEIVE_BOOT_COMPLETED"/);
+  assert.match(manifest, /android:name="\.T3BgWatchdogReceiver"/);
+  assert.match(manifest, /android:exported="false"/);
+  assert.match(manifest, /android\.intent\.action\.BOOT_COMPLETED/);
+  assert.match(manifest, /android\.intent\.action\.MY_PACKAGE_REPLACED/);
+});
+
+test("mo-yer7x7: T3BgWatchdogReceiver uses Doze-safe AlarmManager, bounded WakeLock, and never starts FGS from background", () => {
+  const watchdog = readFileSync(join(SRC_DIR, "T3BgWatchdogReceiver.kt"), "utf8");
+  assert.match(watchdog, /setAndAllowWhileIdle/);
+  assert.match(watchdog, /setExactAndAllowWhileIdle/);
+  assert.match(watchdog, /canScheduleExactAlarms\(\)/);
+  assert.match(watchdog, /ELAPSED_REALTIME_WAKEUP/);
+  assert.match(watchdog, /PARTIAL_WAKE_LOCK/);
+  assert.match(watchdog, /setReferenceCounted\(false\)/);
+  assert.match(watchdog, /acquire\(timeoutMs\.coerceIn/);
+  assert.match(watchdog, /isIgnoringBatteryOptimizations/);
+  assert.match(watchdog, /T3BgSyncService\.requestWakeAndReconnect/);
+  assert.match(watchdog, /T3BgRestartWorker\.scheduleFallbackPoll/);
+  assert.match(watchdog, /expedited = true/);
+  // Must never start FGS from background or log secrets.
+  assert.doesNotMatch(watchdog, /startForegroundService/);
+  assert.doesNotMatch(watchdog, /startIfAllowed/);
+  assert.doesNotMatch(watchdog, /Log\.[a-z]\(/i);
+  assert.doesNotMatch(watchdog, /println\(/);
+});
+
+test("mo-yer7x7: T3BgSyncService listens for Doze exit, screen-on, power-save, and NetworkCallback recovery with bounded WakeLock", () => {
+  const service = readFileSync(join(SRC_DIR, "T3BgSyncService.kt"), "utf8");
+  assert.match(service, /ACTION_DEVICE_IDLE_MODE_CHANGED/);
+  assert.match(service, /ACTION_SCREEN_ON/);
+  assert.match(service, /ACTION_POWER_SAVE_MODE_CHANGED/);
+  assert.match(service, /RECEIVER_NOT_EXPORTED/);
+  assert.match(service, /ConnectivityManager\.NetworkCallback/);
+  assert.match(service, /NET_CAPABILITY_VALIDATED/);
+  assert.match(service, /override fun onAvailable\(/);
+  assert.match(service, /override fun onCapabilitiesChanged\(/);
+  assert.match(service, /override fun onLost\(/);
+  assert.match(service, /override fun onTaskRemoved\(/);
+  assert.match(service, /lastStreamActivityAtMs/);
+  assert.match(service, /STALE_STREAM_THRESHOLD_MS/);
+  assert.match(service, /acquireBoundedWakeLock/);
+  assert.match(service, /releaseWakeLock/);
+  assert.match(service, /T3BgWatchdogReceiver\.scheduleWatchdog/);
+  assert.match(service, /T3BgWatchdogReceiver\.cancelWatchdog/);
+  assert.match(service, /fun requestWakeAndReconnect\(/);
+  assert.doesNotMatch(service, /Log\.[a-z]\(/i);
+  assert.doesNotMatch(service, /println\(/);
+});
+
+test("mo-yer7x7: T3BgRestartWorker uses expedited WorkManager option, WakeLock, and re-arms watchdog", () => {
+  const worker = readFileSync(join(SRC_DIR, "T3BgRestartWorker.kt"), "utf8");
+  assert.match(worker, /OutOfQuotaPolicy\.RUN_AS_NON_EXPEDITED_WORK_REQUEST/);
+  assert.match(worker, /acquireBoundedWakeLock/);
+  assert.match(worker, /releaseWakeLock/);
+  assert.match(worker, /T3BgWatchdogReceiver\.scheduleWatchdog/);
+  assert.doesNotMatch(worker, /startForegroundService/);
+  assert.doesNotMatch(worker, /startIfAllowed/);
+});
+
+test("mo-yer7x7: native module and settings expose battery-optimisation check with en-GB/th strings", async () => {
+  const mod = readFileSync(join(SRC_DIR, "T3BgNotificationsModule.kt"), "utf8");
+  const bg = readFileSync(join(INFINITY_DIR, "bgNotifications.ts"), "utf8");
+  const settings = readFileSync(join(INFINITY_DIR, "InfinityNotificationsSettings.tsx"), "utf8");
+  assert.match(mod, /Function\("isIgnoringBatteryOptimizations"\)/);
+  assert.match(mod, /Function\("requestIgnoreBatteryOptimizations"\)/);
+  assert.match(mod, /ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS/);
+  assert.match(mod, /ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS/);
+  assert.match(bg, /export function isIgnoringBatteryOptimizations\(/);
+  assert.match(bg, /export function requestIgnoreBatteryOptimizations\(/);
+  assert.match(settings, /isIgnoringBatteryOptimizations/);
+  assert.match(settings, /requestIgnoreBatteryOptimizations/);
+  assert.match(settings, /bgStrings\.batteryLabel/);
+  assert.match(settings, /batteryTimerRef/);
+  assert.match(settings, /clearTimeout\(batteryTimerRef\.current\)/);
+
+  const { BG_SYNC_NOTIFICATION_STRINGS } = await loadBgLogic();
+  for (const locale of ["en-GB", "th"]) {
+    const strings = BG_SYNC_NOTIFICATION_STRINGS[locale];
+    for (const key of ["batteryLabel", "batteryUnrestricted", "batteryRestricted", "batteryActionSubtitle"]) {
+      assert.ok(typeof strings[key] === "string" && strings[key].trim().length > 0, `Missing ${locale}.${key}`);
+    }
+  }
+});
+
+test("mo-yer7x7 R1: WakeLock handoff, 0ms watchdog delay, goAsync, RETRY WorkManager fallback, stale poll disconnect, default network callback, API 31 expedited guard, and interruptible backoff", () => {
+  const watchdog = readFileSync(join(SRC_DIR, "T3BgWatchdogReceiver.kt"), "utf8");
+  const service = readFileSync(join(SRC_DIR, "T3BgSyncService.kt"), "utf8");
+  const worker = readFileSync(join(SRC_DIR, "T3BgRestartWorker.kt"), "utf8");
+
+  // 1. Synchronous WakeLock acquisition before scheduling watchdog poll, released on rejection/onDestroy/finally.
+  const requestWakeBody = service.slice(
+    service.indexOf("fun requestWakeAndReconnect("),
+    service.indexOf("fun startIfAllowed("),
+  );
+  const acquireIdx = requestWakeBody.indexOf("acquireBoundedWakeLock(instance)");
+  const wakeCallIdx = requestWakeBody.indexOf("instance.wakeAndReconnect(");
+  assert.ok(acquireIdx > -1 && wakeCallIdx > acquireIdx, "requestWakeAndReconnect must acquire WakeLock before scheduling");
+  assert.match(requestWakeBody, /if \(!scheduled\)[\s\S]*releaseWakeLock\(wakeLock\)/);
+  assert.match(service, /pendingWakeLock/);
+  assert.match(service, /releasePendingWakeLock\(\)/);
+  const onDestroyBody = service.slice(
+    service.indexOf("override fun onDestroy()"),
+    service.indexOf("private fun registerDozeAndNetworkHooks()"),
+  );
+  assert.match(onDestroyBody, /releasePendingWakeLock\(\)/);
+  const scheduleBody = service.slice(
+    service.indexOf("private fun scheduleDebouncedPoll("),
+    service.indexOf("private fun scheduleSsePollRetry("),
+  );
+  assert.match(scheduleBody, /finally\s*\{[\s\S]*releaseWakeLock\(taskWakeLock\)/);
+  assert.match(scheduleBody, /catch \(_: Exception\)[\s\S]*releasePendingWakeLock\(\)[\s\S]*releaseWakeLock\(wakeLock\)/);
+
+  // 2. Watchdog ticks use 0 ms delay (no 750 ms debounce).
+  const wakeBody = service.slice(
+    service.indexOf("private fun wakeAndReconnect("),
+    service.indexOf("private fun promoteToForeground("),
+  );
+  assert.match(wakeBody, /if \(immediate\) 0L else SSE_POLL_DEBOUNCE_MS/);
+
+  // 3. goAsync() wraps WorkManager enqueue when service is not alive.
+  assert.match(watchdog, /val pendingResult = goAsync\(\)/);
+  assert.match(watchdog, /operation\.result\.addListener/);
+  assert.match(watchdog, /pendingResult\.finish\(\)/);
+
+  // 4. Watchdog RETRY triggers expedited WorkManager fallback.
+  assert.match(worker, /fun enqueueExpeditedPoll\(/);
+  assert.match(scheduleBody, /if \(immediate\)[\s\S]*T3BgRestartWorker\.enqueueExpeditedPoll\(this\)/);
+
+  // 5. disconnectPoll() restored on ACTION_REFRESH_CONFIG and per-poll stale tracking (>20s).
+  assert.match(service, /activePollConnections = ConcurrentHashMap<HttpURLConnection, Long>\(\)/);
+  assert.match(service, /STALE_POLL_THRESHOLD_MS = 20_000L/);
+  assert.match(wakeBody, /disconnectStalePolls\(\)/);
+  const staleBody = service.slice(
+    service.indexOf("private fun disconnectStalePolls("),
+    service.indexOf("private fun disconnectPoll()"),
+  );
+  assert.match(staleBody, /nowElapsedMs - entry\.value > STALE_POLL_THRESHOLD_MS/);
+  assert.match(staleBody, /conn\.disconnect\(\)/);
+  const onStartBody = service.slice(
+    service.indexOf("override fun onStartCommand("),
+    service.indexOf("override fun onTimeout("),
+  );
+  assert.match(onStartBody, /action == ACTION_REFRESH_CONFIG[\s\S]*disconnectPoll\(\)/);
+
+  // 6. Default network callback used on API 24+ so VPN/Tailscale routes are followed.
+  assert.match(service, /Build\.VERSION\.SDK_INT >= Build\.VERSION_CODES\.N[\s\S]*cm\.registerDefaultNetworkCallback\(networkCallback\)/);
+
+  // 7. setExpedited guarded by Build.VERSION.SDK_INT >= Build.VERSION_CODES.S (API 31+).
+  assert.match(worker, /if \(Build\.VERSION\.SDK_INT >= Build\.VERSION_CODES\.S\)[\s\S]*setExpedited\(OutOfQuotaPolicy\.RUN_AS_NON_EXPEDITED_WORK_REQUEST\)/);
+
+  // 8. Main loop backoff uses interruptible wait signalled by wake.
+  assert.match(service, /private val backoffLock = Object\(\)/);
+  assert.match(service, /private fun waitInterruptible\(/);
+  assert.match(service, /backoffLock\.wait\(/);
+  assert.match(service, /backoffLock\.notifyAll\(\)/);
+  assert.match(wakeBody, /signalBackoffWake\(\)/);
+  assert.doesNotMatch(service, /Thread\.sleep\(/);
+});
+
+test("mo-yer7x7 R2: immediate watchdog tick preempts pending debounced poll without WakeLock leak and per-poll connection map disconnects stale/all polls cleanly", () => {
+  const service = readFileSync(join(SRC_DIR, "T3BgSyncService.kt"), "utf8");
+  const client = readFileSync(join(SRC_DIR, "T3BgMomentoClient.kt"), "utf8");
+
+  // R1-1: scheduleDebouncedPoll synchronizes pendingDebounceTask, ssePollPending, and pendingWakeLock
+  // under debounceLock, and immediate == true preempts a pending debounced task instead of bailing out.
+  assert.match(service, /private val debounceLock = Any\(\)/);
+  assert.match(service, /private var debounceGeneration: Long = 0L/);
+  const scheduleBody = service.slice(
+    service.indexOf("private fun scheduleDebouncedPoll("),
+    service.indexOf("private fun scheduleSsePollRetry("),
+  );
+  assert.match(scheduleBody, /if \(ssePollPending && !immediate\)/);
+  assert.match(scheduleBody, /if \(ssePollPending && immediate\)[\s\S]*cancelledTask = pendingDebounceTask[\s\S]*pendingDebounceTask = null[\s\S]*prevWakeLock = pendingWakeLock[\s\S]*pendingWakeLock = null/);
+  assert.match(scheduleBody, /val taskGeneration = \+\+debounceGeneration/);
+  assert.match(scheduleBody, /if \(taskGeneration != debounceGeneration\)[\s\S]*return@schedule/);
+  assert.match(scheduleBody, /val effectiveDelayMs = if \(immediate\) 0L else delayMs\.coerceAtLeast\(0L\)/);
+  assert.match(scheduleBody, /cancelledTask\?\.cancel\(false\)/);
+  assert.match(scheduleBody, /if \(prevWakeLock != null && prevWakeLock !== wakeLock\)[\s\S]*releaseWakeLock\(prevWakeLock\)/);
+  assert.match(scheduleBody, /if \(immediate\)[\s\S]*T3BgRestartWorker\.enqueueExpeditedPoll\(this\)/);
+
+  // R1-2: Per-poll connection tracking replaces shared activePollConnection/activePollStartedAtElapsedMs.
+  assert.doesNotMatch(service, /activePollStartedAtElapsedMs/);
+  assert.doesNotMatch(service, /activePollConnection\.getAndSet/);
+  assert.match(service, /private val activePollConnections = ConcurrentHashMap<HttpURLConnection, Long>\(\)/);
+  assert.match(service, /private fun registerPollConnection\(connection: HttpURLConnection\)/);
+  assert.match(service, /private fun unregisterPollConnection\(connection: HttpURLConnection\)/);
+  assert.match(client, /onConnectionOpened: \(\(HttpURLConnection\) -> Unit\)\? = null/);
+  assert.match(client, /onConnectionClosed: \(\(HttpURLConnection\) -> Unit\)\? = null/);
+  assert.match(client, /onConnectionOpened\?\.invoke\(connection\)/);
+  assert.match(client, /onConnectionClosed\?\.invoke\(connection\)/);
+
+  const wakeBody = service.slice(
+    service.indexOf("private fun wakeAndReconnect("),
+    service.indexOf("private fun promoteToForeground("),
+  );
+  assert.match(wakeBody, /disconnectStalePolls\(\)/);
+  const onDestroyBody = service.slice(
+    service.indexOf("override fun onDestroy()"),
+    service.indexOf("private fun registerDozeAndNetworkHooks()"),
+  );
+  assert.match(onDestroyBody, /disconnectPoll\(\)/);
+  const disconnectPollBody = service.slice(
+    service.indexOf("private fun disconnectPoll()"),
+    service.indexOf("private fun releasePendingWakeLock()"),
+  );
+  assert.match(disconnectPollBody, /activePollConnections\.entries\.iterator\(\)/);
+  assert.match(disconnectPollBody, /activePollConnections\.remove\(entry\.key, entry\.value\)/);
+  assert.match(disconnectPollBody, /toDisconnect\.add\(entry\.key\)/);
+  assert.match(disconnectPollBody, /conn\.disconnect\(\)/);
+});

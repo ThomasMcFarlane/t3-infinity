@@ -1,12 +1,15 @@
 package expo.modules.t3bgnotifications
 
 import android.content.Context
+import android.os.Build
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.Operation
+import androidx.work.OutOfQuotaPolicy
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.Worker
@@ -66,17 +69,23 @@ class T3BgRestartWorker(
     }
 
     val baseUrl = config.baseUrl ?: return Result.success()
-    val result = T3BgMomentoClient.pollQuestions(
-      context = applicationContext,
-      baseUrl = baseUrl,
-      config = config,
-      stopped = stopped,
-      connectionRef = activeConnection,
-    )
+    val wakeLock = T3BgWatchdogReceiver.acquireBoundedWakeLock(applicationContext)
+    val result = try {
+      T3BgMomentoClient.pollQuestions(
+        context = applicationContext,
+        baseUrl = baseUrl,
+        config = config,
+        stopped = stopped,
+        connectionRef = activeConnection,
+      )
+    } finally {
+      T3BgWatchdogReceiver.releaseWakeLock(wakeLock)
+    }
 
     return when (result) {
       T3BgMomentoClient.PollResult.OK -> {
         schedulePeriodicFallback(applicationContext)
+        T3BgWatchdogReceiver.scheduleWatchdog(applicationContext)
         Result.success()
       }
       T3BgMomentoClient.PollResult.RETRY -> {
@@ -105,14 +114,28 @@ class T3BgRestartWorker(
         .build()
     }
 
-    fun scheduleFallbackPoll(context: Context, delaySeconds: Long = DEFAULT_DELAY_SECONDS) {
-      val safeDelay = delaySeconds.coerceIn(15L, 900L)
-      val request = OneTimeWorkRequestBuilder<T3BgRestartWorker>()
-        .setInitialDelay(safeDelay, TimeUnit.SECONDS)
+    fun enqueueExpeditedPoll(context: Context): Operation? {
+      return scheduleFallbackPoll(context, delaySeconds = 1L, expedited = true)
+    }
+
+    fun scheduleFallbackPoll(
+      context: Context,
+      delaySeconds: Long = DEFAULT_DELAY_SECONDS,
+      expedited: Boolean = false,
+    ): Operation? {
+      val safeDelay = delaySeconds.coerceIn(1L, 900L)
+      val builder = OneTimeWorkRequestBuilder<T3BgRestartWorker>()
         .setConstraints(networkConstraints())
         .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30L, TimeUnit.SECONDS)
-        .build()
-      try {
+      if (expedited && safeDelay <= 1L) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+          builder.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+        }
+      } else {
+        builder.setInitialDelay(safeDelay.coerceIn(15L, 900L), TimeUnit.SECONDS)
+      }
+      val request = builder.build()
+      return try {
         WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
           UNIQUE_ONETIME_WORK_NAME,
           ExistingWorkPolicy.REPLACE,
@@ -120,6 +143,7 @@ class T3BgRestartWorker(
         )
       } catch (_: Exception) {
         // Ignore WorkManager scheduling errors during shutdown.
+        null
       }
     }
 

@@ -158,6 +158,8 @@ object T3BgMomentoClient {
     forceRefresh: Boolean = false,
     stopped: AtomicBoolean = AtomicBoolean(false),
     connectionRef: AtomicReference<HttpURLConnection?>? = null,
+    onConnectionOpened: ((HttpURLConnection) -> Unit)? = null,
+    onConnectionClosed: ((HttpURLConnection) -> Unit)? = null,
     onAuthFailure: ((String) -> Unit)? = null,
   ): String? {
     if (!forceRefresh) {
@@ -180,6 +182,7 @@ object T3BgMomentoClient {
         setRequestProperty("X-Momento-Client", CLIENT_HEADER)
       }
       connectionRef?.set(connection)
+      onConnectionOpened?.invoke(connection)
       val payload = JSONObject()
         .put("project", JSONObject.NULL)
         .put("ttl_seconds", DEFAULT_TOKEN_TTL_SECONDS)
@@ -206,6 +209,7 @@ object T3BgMomentoClient {
     } finally {
       if (connection != null) {
         connectionRef?.compareAndSet(connection, null)
+        onConnectionClosed?.invoke(connection)
         connection.disconnect()
       }
     }
@@ -245,6 +249,8 @@ object T3BgMomentoClient {
     config: BgConfigSnapshot,
     stopped: AtomicBoolean = AtomicBoolean(false),
     connectionRef: AtomicReference<HttpURLConnection?>? = null,
+    onConnectionOpened: ((HttpURLConnection) -> Unit)? = null,
+    onConnectionClosed: ((HttpURLConnection) -> Unit)? = null,
     onAuthFailure: ((String) -> Unit)? = null,
   ): PollResult {
     var token = ensureToken(
@@ -253,6 +259,8 @@ object T3BgMomentoClient {
       forceRefresh = false,
       stopped = stopped,
       connectionRef = connectionRef,
+      onConnectionOpened = onConnectionOpened,
+      onConnectionClosed = onConnectionClosed,
       onAuthFailure = onAuthFailure,
     )
     if (stopped.get()) return PollResult.STOPPED
@@ -288,10 +296,12 @@ object T3BgMomentoClient {
           setRequestProperty("X-Momento-Client", CLIENT_HEADER)
         }
         connectionRef?.set(connection)
+        onConnectionOpened?.invoke(connection)
         val code = connection.responseCode
         if ((code == 401 || code == 403) && !retriedAuth) {
           retriedAuth = true
           connectionRef?.compareAndSet(connection, null)
+          onConnectionClosed?.invoke(connection)
           connection.disconnect()
           connection = null
           token = ensureToken(
@@ -300,6 +310,8 @@ object T3BgMomentoClient {
             forceRefresh = true,
             stopped = stopped,
             connectionRef = connectionRef,
+            onConnectionOpened = onConnectionOpened,
+            onConnectionClosed = onConnectionClosed,
             onAuthFailure = onAuthFailure,
           )
           if (stopped.get()) return PollResult.STOPPED
@@ -341,6 +353,7 @@ object T3BgMomentoClient {
       } finally {
         if (connection != null) {
           connectionRef?.compareAndSet(connection, null)
+          onConnectionClosed?.invoke(connection)
           connection.disconnect()
         }
       }
