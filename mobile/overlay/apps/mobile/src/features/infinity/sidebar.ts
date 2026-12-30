@@ -129,6 +129,75 @@ export function migrateSidebarPreferences(saved: unknown): Preferences {
   };
 }
 
+export function isInboxThread(thread: Pick<Thread, "title"> | null | undefined): boolean {
+  const title = thread?.title;
+  if (typeof title !== "string" || title.length < 5) return false;
+  const trimmed = title.trim();
+  return trimmed.length === 5 && trimmed.toLowerCase() === "inbox";
+}
+
+function inboxCandidateTimestamp(thread: StatusThread): number {
+  return (
+    timestamp(thread.updatedAt) ||
+    timestamp(thread.latestRun?.updatedAt) ||
+    timestamp(thread.latestTurn?.completedAt) ||
+    timestamp(thread.createdAt)
+  );
+}
+
+/**
+ * Tier 0 Inbox extraction matching Desktop (`src/sidebar-sections.js`):
+ * picks the most recent non-archived thread titled "Inbox" (case-insensitive)
+ * and moves it to the very top of the sidebar list, deduplicated from all lower sections.
+ */
+export function selectInboxRow(
+  items: readonly ThreadListRowItem[],
+  threads: Map<string, Thread>,
+): { inboxKey: string; inboxRow: Row } | null {
+  const candidates: Array<{ key: string; thread: StatusThread; row: Row }> = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    if (item.type !== "list-thread") continue;
+    const key = keyOf(item.item.thread);
+    if (seen.has(key)) continue;
+    const thread = (threads.get(key) ?? item.item.thread) as StatusThread;
+    if (thread.archivedAt || !isInboxThread(thread)) continue;
+    seen.add(key);
+    candidates.push({
+      key,
+      thread,
+      row: { ...item, item: { ...item.item, thread } },
+    });
+  }
+  if (candidates.length === 0) return null;
+  candidates.sort(
+    (a, b) =>
+      inboxCandidateTimestamp(b.thread) - inboxCandidateTimestamp(a.thread) ||
+      a.key.localeCompare(b.key),
+  );
+  const top = candidates[0]!;
+  return { inboxKey: top.key, inboxRow: top.row };
+}
+
+/**
+ * Pins the Inbox thread row to the very top of a flat/native list while preserving
+ * the relative order of all other rows and avoiding duplicate Inbox entries.
+ */
+export function pinInboxRowFirst(
+  items: readonly ThreadListRowItem[],
+  threads: Map<string, Thread>,
+  fallbackRow?: Row | null,
+): ThreadListRowItem[] {
+  const picked = selectInboxRow(items, threads);
+  if (!picked) {
+    return fallbackRow ? [fallbackRow, ...items] : [...items];
+  }
+  const rest = items.filter(
+    (item) => !(item.type === "list-thread" && keyOf(item.item.thread) === picked.inboxKey),
+  );
+  return [picked.inboxRow, ...rest];
+}
+
 export const keyOf = (t: Pick<Thread, "environmentId" | "id">) => t.environmentId + ":" + t.id;
 export const projectKeyOf = (t: Pick<Thread, "environmentId" | "projectId">) =>
   t.environmentId + ":" + t.projectId;
@@ -537,6 +606,8 @@ export function organise(
   const order = rank(prefs.order);
   const compare = (a: Section, b: Section) =>
     pinned(b.key) - pinned(a.key) || order(a.key) - order(b.key);
+  const pickedInbox = selectInboxRow(items, threads);
+  const inboxKey = pickedInbox?.inboxKey ?? null;
   const pending = sections.get("pending")!;
   const leading: ThreadListRowItem[] = [];
   let shelf = "everything";
@@ -550,6 +621,7 @@ export function organise(
     if (item.type === "list-settled-shelf") shelf = "settled";
     if (item.type !== "list-thread") continue;
     const key = keyOf(item.item.thread);
+    if (key === inboxKey) continue;
     const thread = threads.get(key) ?? item.item.thread;
     const projKey = projectKeyOf(thread);
     if (hiddenThreads.has(key) || hiddenProjects.has(projKey)) continue;
@@ -596,7 +668,10 @@ export function organise(
       );
     })
     .sort(compare);
-  const rows: (ThreadListRowItem | Section)[] = [...leading];
+  const rows: (ThreadListRowItem | Section)[] = [
+    ...(pickedInbox ? [pickedInbox.inboxRow] : []),
+    ...leading,
+  ];
   const owners = new Map<string, Section>();
   const times = observe(
     ordered.flatMap((section) =>

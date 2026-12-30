@@ -14,12 +14,15 @@ import {
   groupsFor,
   hiddenCount,
   hideItem,
+  isInboxThread,
   keyOf,
   membership,
   migrateSidebarPreferences,
   move,
   needsInput,
   organise,
+  pinInboxRowFirst,
+  selectInboxRow,
   unhideItem,
   usesCustomLayout,
 } from "../overlay/apps/mobile/src/features/infinity/sidebar.ts";
@@ -447,5 +450,131 @@ test("hidden threads and projects stay filtered when Needs input and search are 
   assert.deepEqual(
     filtered.map((t) => t.title),
     ["visible-pending"],
+  );
+});
+
+test("isInboxThread matches exact case-insensitive trimmed Inbox title only", () => {
+  assert.equal(isInboxThread({ title: "Inbox" }), true);
+  assert.equal(isInboxThread({ title: "  inbox  " }), true);
+  assert.equal(isInboxThread({ title: "INBOX" }), true);
+  assert.equal(isInboxThread({ title: "Inbox Zero" }), false);
+  assert.equal(isInboxThread({ title: "My Inbox" }), false);
+  assert.equal(isInboxThread({ title: "" }), false);
+  assert.equal(isInboxThread(null), false);
+});
+
+test("organise pins Inbox thread at row 0 above pending, groups, and shelves without duplication (mo-3qf8br)", () => {
+  const inbox = thread("inbox-1", {
+    title: "Inbox",
+    group,
+    updatedAt: "2026-01-10T00:00:00Z",
+    hasPendingApprovals: true,
+  });
+  const pendingThread = thread("pending-1", {
+    title: "Urgent task",
+    updatedAt: "2026-02-05T00:00:00Z",
+    hasPendingUserInput: true,
+  });
+  const alpha = thread("alpha-1", {
+    title: "Alpha",
+    group,
+    updatedAt: "2026-02-06T00:00:00Z",
+  });
+  const other = thread("other-1", {
+    title: "Other",
+    updatedAt: "2026-02-07T00:00:00Z",
+  });
+
+  const result = build([alpha, other, pendingThread, inbox], {
+    sections: {
+      "custom:games": { pinned: true },
+    },
+  });
+
+  assert.equal(result.rows[0].type, "list-thread");
+  assert.equal(result.rows[0].item.thread.id, "inbox-1");
+  assert.equal(result.rows[0].item.thread.title, "Inbox");
+
+  const inboxOccurrences = result.rows.filter(
+    (r) => r.type === "list-thread" && r.item.thread.id === "inbox-1",
+  );
+  assert.equal(inboxOccurrences.length, 1);
+
+  assert.equal(result.owners.has(keyOf(inbox)), false);
+  assert.equal(result.owners.get(keyOf(pendingThread)).key, "pending");
+  assert.equal(result.owners.get(keyOf(alpha)).key, "custom:games");
+  assert.equal(result.owners.get(keyOf(other)).key, "everything");
+
+  // Pending section must not include Inbox.
+  const pendingSection = result.ordered.find((s) => s.key === "pending");
+  assert.equal(pendingSection.count, 1);
+  assert.equal(pendingSection.rows[0].item.thread.id, "pending-1");
+});
+
+test("organise pins Inbox thread even when hiddenThreads/hiddenProjects includes it or it is settled (mo-3qf8br)", () => {
+  const inbox = thread("inbox-settled", {
+    title: "inbox",
+    projectId: "hidden-proj",
+    updatedAt: "2026-01-01T00:00:00Z",
+  });
+  const other = thread("other-1", { title: "Other" });
+  const prefs = {
+    hiddenThreads: [keyOf(inbox)],
+    hiddenProjects: ["one:hidden-proj"],
+  };
+  const result = build(
+    [
+      other,
+      { type: "list-settled-shelf", key: "settled-shelf" },
+      inbox,
+    ],
+    prefs,
+  );
+  assert.equal(result.rows[0].type, "list-thread");
+  assert.equal(result.rows[0].item.thread.id, "inbox-settled");
+  assert.equal(
+    result.rows.filter((r) => r.type === "list-thread" && r.item.thread.id === "inbox-settled")
+      .length,
+    1,
+  );
+});
+
+test("selectInboxRow picks most recent non-archived Inbox and ignores archived Inbox (mo-3qf8br)", () => {
+  const archived = thread("inbox-archived", {
+    title: "Inbox",
+    updatedAt: "2026-03-01T00:00:00Z",
+    archivedAt: "2026-03-02T00:00:00Z",
+  });
+  const older = thread("inbox-old", {
+    title: "Inbox",
+    updatedAt: "2026-01-01T00:00:00Z",
+  });
+  const newer = thread("inbox-new", {
+    title: "Inbox",
+    updatedAt: "2026-02-01T00:00:00Z",
+  });
+  const items = [row(archived), row(older), row(newer)];
+  const map = new Map([archived, older, newer].map((t) => [keyOf(t), t]));
+  const picked = selectInboxRow(items, map);
+  assert.equal(picked?.inboxKey, keyOf(newer));
+});
+
+test("pinInboxRowFirst pins Inbox to top of flat native list and supports fallback row (mo-3qf8br)", () => {
+  const first = thread("a", { title: "Alpha" });
+  const inbox = thread("inbox-1", { title: "Inbox" });
+  const last = thread("z", { title: "Zeta" });
+  const map = new Map([first, inbox, last].map((t) => [keyOf(t), t]));
+
+  const pinned = pinInboxRowFirst([row(first), row(last), row(inbox)], map);
+  assert.deepEqual(
+    pinned.map((r) => r.item.thread.id),
+    ["inbox-1", "a", "z"],
+  );
+
+  // When Inbox is missing from native list items, fallbackRow is prepended at index 0.
+  const withFallback = pinInboxRowFirst([row(first), row(last)], map, row(inbox));
+  assert.deepEqual(
+    withFallback.map((r) => r.item.thread.id),
+    ["inbox-1", "a", "z"],
   );
 });

@@ -32,9 +32,11 @@ import {
   filterNativeThreads,
   groupsFor,
   hiddenCount,
+  isInboxThread,
   keyOf,
   migrateSidebarPreferences,
   organise,
+  pinInboxRowFirst,
   projectKeyOf,
   usesCustomLayout,
   type Preferences,
@@ -265,38 +267,82 @@ export function useSidebarList(
     options.queuedThreadKeys,
     resolve,
   ]);
-  const { rows, owners, ordered } = useMemo(
-    () =>
-      custom
-        ? organise(
-            native.items,
-            byKey,
-            prefs,
-            groups,
-            attention,
-            projects,
-            selectedThreadKey,
-            native.layout.settledCount,
-            children,
-            observe,
-            strings,
-          )
-        : { rows: native.items, owners: new Map<string, Section>(), ordered: [] },
-    [
-      custom,
-      native.items,
-      byKey,
-      prefs,
-      groups,
-      attention,
-      projects,
-      selectedThreadKey,
-      native.layout.settledCount,
-      children,
-      observe,
-      strings,
-    ],
-  );
+  const fallbackInboxRow = useMemo(() => {
+    if (searching || prefs.needsInput) return null;
+    const present = native.items.some(
+      (item) =>
+        item.type === "list-thread" &&
+        !item.item.thread.archivedAt &&
+        isInboxThread(item.item.thread),
+    );
+    if (present) return null;
+    const candidates = threads
+      .filter((t) => !t.archivedAt && isInboxThread(t))
+      .sort(
+        (a, b) =>
+          (Date.parse(b.updatedAt) || Date.parse(b.createdAt) || 0) -
+            (Date.parse(a.updatedAt) || Date.parse(a.createdAt) || 0) ||
+          keyOf(a).localeCompare(keyOf(b)),
+      );
+    const top = candidates[0];
+    if (!top) return null;
+    const built = buildThreadListRowItems({
+      items: [
+        {
+          thread: top,
+          variant: "card",
+          pinned: false,
+          snoozed: false,
+          isLast: false,
+          wokeAt: null,
+        },
+      ],
+      pendingTasks: [],
+      queuedThreadKeys: options.queuedThreadKeys,
+      resolve,
+    });
+    const row = built.find((item) => item.type === "list-thread");
+    return row ?? null;
+  }, [searching, prefs.needsInput, native.items, threads, options.queuedThreadKeys, resolve]);
+  const { rows, owners, ordered } = useMemo(() => {
+    if (custom) {
+      const result = organise(
+        native.items,
+        byKey,
+        prefs,
+        groups,
+        attention,
+        projects,
+        selectedThreadKey,
+        native.layout.settledCount,
+        children,
+        observe,
+        strings,
+      );
+      return fallbackInboxRow
+        ? { ...result, rows: [fallbackInboxRow, ...result.rows] }
+        : result;
+    }
+    return {
+      rows: pinInboxRowFirst(native.items, byKey, fallbackInboxRow),
+      owners: new Map<string, Section>(),
+      ordered: [],
+    };
+  }, [
+    custom,
+    native.items,
+    byKey,
+    prefs,
+    groups,
+    attention,
+    projects,
+    selectedThreadKey,
+    native.layout.settledCount,
+    children,
+    observe,
+    strings,
+    fallbackInboxRow,
+  ]);
   const resolveThreadProject = (thread: Thread) => projectByKey.get(projectKeyOf(thread)) ?? null;
   const sidebar = {
     prefs,
