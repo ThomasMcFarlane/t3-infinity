@@ -1495,7 +1495,22 @@ describe("createEnvironmentsDrawerComponents UI & overload relieve action", () =
     assert.match(css, /\.t3i-env-drawer__metric-inline-detail\s*\{[^}]*transition:\s*max-width\s+160ms\s+ease,\s*opacity\s+160ms\s+ease,\s*margin-left\s+160ms\s+ease;/);
     assert.match(
       css,
-      /\.t3i-env-drawer__metric-group--inline:hover\s+\.t3i-env-drawer__metric-inline-detail,[\s\S]*?\.t3i-env-drawer__metric-group--inline:focus-visible\s+\.t3i-env-drawer__metric-inline-detail[\s\S]*?\{[^}]*max-width:\s*140px;[^}]*opacity:\s*0\.76;[^}]*margin-left:\s*0;/,
+      /\.t3i-env-drawer__metric-group--inline:hover\s+\.t3i-env-drawer__metric-inline-detail,\s*\.t3i-env-drawer__metric-group--inline:focus-visible\s+\.t3i-env-drawer__metric-inline-detail\s*\{[^}]*max-width:\s*140px;[^}]*opacity:\s*0\.76;[^}]*margin-left:\s*0;/,
+    );
+    assert.doesNotMatch(
+      css,
+      /\.t3i-env-drawer__metric-group--inline:focus-within/,
+      ":focus-within must not reveal inline detail (keeps row stuck open after click)",
+    );
+    assert.match(
+      css,
+      /\.t3i-env-drawer__metric-group--inline:hover\s+\.t3i-env-drawer__metric-value,\s*\.t3i-env-drawer__metric-group--inline:focus-visible\s+\.t3i-env-drawer__metric-value\s*\{[^}]*flex:\s*0\s+0\s+auto;[^}]*min-width:\s*0;/,
+      "percentage box must hug digits on hover/focus-visible so visible gaps match 6px",
+    );
+    assert.match(
+      css,
+      /\.t3i-env-drawer__metric-group--inline:focus-visible\s*\{[^}]*outline-offset:\s*-(?:1|1\.5|2)px;/,
+      "negative outline-offset prevents focus ring clipping under overflow-x: clip",
     );
     assert.match(css, /\.t3i-env-drawer__metric-group--inline\s+\.t3i-env-drawer__metric-track\s*\{[^}]*min-width:\s*24px;/);
     assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.t3i-env-drawer__metric-inline-detail\s*\{[^}]*transition:\s*none;/);

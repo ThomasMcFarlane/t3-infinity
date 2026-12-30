@@ -308,7 +308,7 @@
 
 .t3i-env-drawer__metric-group--inline:focus-visible {
   outline: 1.5px solid var(--ring, #2563eb);
-  outline-offset: 2px;
+  outline-offset: -2px;
 }
 
 .t3i-env-drawer__metric {
@@ -366,12 +366,17 @@
 }
 
 .t3i-env-drawer__metric-group--inline:hover .t3i-env-drawer__metric-inline-detail,
-.t3i-env-drawer__metric-group--inline:focus-visible .t3i-env-drawer__metric-inline-detail,
-.t3i-env-drawer__metric-group--inline:focus-within .t3i-env-drawer__metric-inline-detail {
+.t3i-env-drawer__metric-group--inline:focus-visible .t3i-env-drawer__metric-inline-detail {
   max-width: 140px;
   opacity: 0.76;
   margin-left: 0;
   pointer-events: auto;
+}
+
+.t3i-env-drawer__metric-group--inline:hover .t3i-env-drawer__metric-value,
+.t3i-env-drawer__metric-group--inline:focus-visible .t3i-env-drawer__metric-value {
+  flex: 0 0 auto;
+  min-width: 0;
 }
 
 @media (prefers-reduced-motion: reduce) {
