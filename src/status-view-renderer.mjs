@@ -2320,6 +2320,9 @@ export function installStatusViewObserver(options = {}) {
         if (!node) continue;
       }
       if (node.closest?.(`.${MOUNT_CLASS}`)) continue;
+      const tag = node.tagName?.toUpperCase();
+      if (tag === "TEXTAREA" || tag === "INPUT" || node.isContentEditable === true
+        || node.closest?.('textarea, input, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]')) continue;
       if (!removed && record.removedNodes?.length) {
         removed = Array.from(record.removedNodes).some(n => n.nodeType === 1);
       }

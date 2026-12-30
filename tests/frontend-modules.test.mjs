@@ -699,7 +699,8 @@ test("orchestrator hierarchy detects suffix, persists expand/collapse, and prese
     assert.equal(expandedChev.type, "svg");
     assert.equal(expandedChev.props["data-expanded"], "true");
     assert.match(expandedChev.props.className, /\bt3-orchestrator-chevron-expanded\b/);
-    assert.equal(expandedParentEl.props.children.props.children[1].props.title, "Core Orchestrator");
+    // Wrapper omits native HTML title so upstream glass hover popover renders without conflict (mo-d2owg4).
+    assert.equal(expandedParentEl.props.children.props.children[1].props.title, undefined);
 
     // Parent row with 0 children renders NO chevron/toggle button at all.
     const emptyParentEl = orchestratorParentRow(jsx, "e1:o-empty", "native-row", {
@@ -1570,36 +1571,106 @@ test("CustomGroupCreator modal includes Compact mode checkbox and persists initi
   });
 });
 
-test("section counts have the full row until hover, focus, or an open menu needs the actions", () => {
+test("section actions overlay out of flow so counts stay flush right and hover never shifts the chevron (mo-f2hsst, mo-eovmwk)", () => {
   const css = readFileSync(new URL("../src/chat-splits.css", import.meta.url), "utf8");
   const resting = css.match(/^\.t3-section-actions\s*\{([^}]+)\}/m)?.[1];
+  assert.ok(resting, "expected .t3-section-actions rule");
   assert.match(css, /\.t3-section-drag\s*\{[^}]*position:\s*relative;/);
   assert.match(resting, /position:\s*absolute;/);
+  assert.match(resting, /inset-inline-end:\s*20px;/);
   assert.match(resting, /opacity:\s*0;/);
   assert.match(resting, /pointer-events:\s*none;/);
+  assert.doesNotMatch(resting, /position:\s*static;/);
+  assert.doesNotMatch(resting, /width:\s*max-content;/);
+  assert.doesNotMatch(css, /@keyframes\s+t3-section-actions-reveal/);
   assert.match(css, /\.t3-section-drag > :first-child \.tabular-nums\s*\{[^}]*flex-shrink:\s*0;/);
   assert.match(css, /:has\(> \.tabular-nums:last-child\)::after\s*\{[^}]*content: "";[^}]*flex: 0 0 calc\(var\(--spacing\) \* 3\);/);
 
   assert.doesNotMatch(css, /\.t3-section-drag:has\(:focus-visible\)\s+\.t3-section-actions/);
   for (const state of [":hover", ":focus-within:not([data-pointer-toggle])", '[data-menu-open="true"]']) {
     const selector = `.t3-section-drag${state} .t3-section-actions`;
-    const rule = css.split("}").find((block) => block.includes(selector) && block.includes("position: static"));
-    assert.match(rule, /position:\s*static;/, selector);
+    const rule = css.split("}").find((block) => block.includes(selector) && block.includes("pointer-events: auto"));
+    assert.ok(rule, selector);
     assert.match(rule, /opacity:\s*1;/, selector);
     assert.match(rule, /pointer-events:\s*auto;/, selector);
+    assert.doesNotMatch(rule, /position:\s*static;/, `${selector} must stay out of flow so chevron never shifts`);
+    const countSelector = `.t3-section-drag${state} > :first-child .tabular-nums`;
+    const countRule = css.split("}").find((block) => block.includes(countSelector) && block.includes("opacity: 0"));
+    assert.ok(countRule, `${countSelector} should fade out while overlaid`);
   }
   assert.match(css, /@media\s*\(hover:\s*none\)[\s\S]*?\.t3-section-actions\s*\{[^}]*position:\s*static;/);
+  assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*?\.t3-section-actions[\s\S]*?transition:\s*none;/);
 });
 
-test("quick clicks keep the resting count and chevron on the header until hover actions are ready", () => {
+test("attention badges stay right-aligned and hover actions render left of the badge (mo-fjttss)", () => {
   const css = readFileSync(new URL("../src/chat-splits.css", import.meta.url), "utf8");
-  const hold = css.match(/@keyframes t3-section-actions-reveal\s*\{\s*from\s*\{([^}]+)\}/)?.[1];
-  assert.match(hold, /position:\s*absolute;/, "the header still spans the row");
-  assert.match(hold, /opacity:\s*0;/);
-  assert.match(hold, /pointer-events:\s*none;/, "neither action can intercept a click");
-  assert.match(css, /@media \(hover: hover\)\s*\{\s*\.t3-section-drag:hover \.t3-section-actions\s*\{\s*animation: t3-section-actions-reveal \d+ms step-end;/);
-  assert.match(css, /:has\(> button:active\) \.t3-section-actions\s*\{\s*animation-play-state: paused;/);
-  assert.match(css, /:focus-within:not\(\[data-pointer-toggle\]\) \.t3-section-actions,[^{]+\{\s*animation: none;/);
+  const slotRule = css.match(
+    /:is\(\.group\\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\),\s*:is\(\.group\\\/sidebar-row, \.group\\\/thread-group\):hover :is\(\.group\\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\)\s*\{([^}]+)\}/,
+  )?.[1];
+  assert.ok(slotRule, "expected attention status-slot rule");
+  assert.match(slotRule, /margin-left:\s*auto;/);
+  assert.match(slotRule, /justify-content:\s*flex-end;/);
+  assert.match(slotRule, /opacity:\s*1 !important;/);
+  assert.doesNotMatch(slotRule, /display:\s*flex;/, "must not override Tailwind .hidden or .grid jump-hint mode");
+
+  const badgeRule = css.match(
+    /:is\(\.group\\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\) > :first-child,\s*:is\(\.group\\\/sidebar-row, \.group\\\/thread-group\):hover :is\(\.group\\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\) > :first-child\s*\{([^}]+)\}/,
+  )?.[1];
+  assert.ok(badgeRule, "expected attention badge (> :first-child) rule");
+  assert.match(badgeRule, /order:\s*2;/);
+  assert.match(badgeRule, /position:\s*relative !important;/);
+  assert.match(badgeRule, /right:\s*auto !important;/);
+  assert.match(badgeRule, /opacity:\s*1 !important;/);
+
+  const hoverActionsRule = css.match(
+    /:is\(\[data-thread-item\], \.t3-compact-row, \.group\\\/sidebar-row\):is\(:hover, :has\(:focus-visible\)\) :is\(\.group\\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\) > :nth-child\(2\):not\(\[data-jump-hint\]\),\s*:is\(\.group\\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\):is\(:hover, :has\(:focus-visible\)\) > :nth-child\(2\):not\(\[data-jump-hint\]\)\s*\{([^}]+)\}/,
+  )?.[1];
+  assert.ok(hoverActionsRule, "expected hover actions (> :nth-child(2)) rule");
+  assert.match(hoverActionsRule, /order:\s*1;/);
+  assert.match(hoverActionsRule, /position:\s*static !important;/);
+  assert.match(hoverActionsRule, /opacity:\s*1 !important;/);
+  assert.match(hoverActionsRule, /pointer-events:\s*auto !important;/);
+
+  const compactBadgeRule = css.match(
+    /\.t3-compact-row:is\(:hover, :has\(:focus-visible\)\) \.group\\\/sidebar-status-slot:has\(\.t3-attention-icons\) > :first-child\s*\{([^}]+)\}/,
+  )?.[1];
+  assert.ok(compactBadgeRule, "expected compact row hover badge rule");
+  assert.match(compactBadgeRule, /order:\s*2;/);
+});
+
+test("orchestrator chevron toggle disables drag and stops pointerdown propagation inside draggable rows (mo-eovmwk)", () => {
+  withMemoryStorage(() => {
+    const jsx = (type, props, key) => ({ type, props, key });
+    const row = orchestratorParentRow(jsx, "hq0:orch-drag", jsx("div", { "data-testid": "sidebar-row-card" }), {
+      expanded: false,
+      childCount: 2,
+      compact: true,
+    });
+    const findToggle = (node) => {
+      if (!node || typeof node !== "object") return null;
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          const found = findToggle(item);
+          if (found) return found;
+        }
+        return null;
+      }
+      if (node.type === "button" && node.props?.className === "t3-orchestrator-toggle") return node;
+      return findToggle(node.props?.children);
+    };
+    const toggle = findToggle(row);
+    assert.ok(toggle, "expected .t3-orchestrator-toggle");
+    assert.equal(toggle.props.draggable, false);
+    let pdStopped = false;
+    let mdStopped = false;
+    toggle.props.onPointerDown({ stopPropagation: () => { pdStopped = true; } });
+    toggle.props.onMouseDown({ stopPropagation: () => { mdStopped = true; } });
+    assert.equal(pdStopped, true);
+    assert.equal(mdStopped, true);
+  });
+  const css = readFileSync(new URL("../src/chat-splits.css", import.meta.url), "utf8");
+  assert.match(css, /\.t3-orchestrator-row:has\(:focus-visible\)\s+\.t3-orchestrator-toggle/);
+  assert.match(css, /\.t3-orchestrator-child:has\(:focus-visible\)\s+\.t3-orchestrator-toggle/);
 });
 
 test("pointer down on a keyboard-focused header suppresses actions until the next key or blur", () => {
@@ -1945,21 +2016,22 @@ test("compact row rendering applies .t3-compact-row and preserves full title too
     assert.equal(ordered[0].props["data-t3-section-compact"], "true");
     assert.match(ordered[1].props.className, /\bt3-compact-row\b/);
     assert.equal(ordered[1].props["data-t3-compact"], "true");
-    assert.equal(ordered[1].props.title, "Working Full Title");
+    // No conflicting native title attribute on compact rows; upstream glass hover card displays full title (mo-d2owg4).
+    assert.equal(ordered[1].props.title, undefined);
 
     assert.equal(ordered[2].props["data-t3-section-compact"], "false");
     assert.doesNotMatch(ordered[3].props.className, /\bt3-compact-row\b/);
     assert.equal(ordered[3].props["data-t3-compact"], "false");
     assert.equal(ordered[3].props.title, undefined);
 
-    // Custom group thread row respects compact flag and preserves full title tooltip.
+    // Custom group thread row respects compact flag without conflicting native title tooltip.
     const compactCustomRow = customGroupThreadRow(jsx, "e1:c1", "child", "g1", {
       compact: true,
       originalTitle: "Full Custom Thread Title",
     });
     assert.match(compactCustomRow.props.className, /\bt3-compact-row\b/);
     assert.equal(compactCustomRow.props["data-t3-compact"], "true");
-    assert.equal(compactCustomRow.props.children.props.children.props.title, "Full Custom Thread Title");
+    assert.equal(compactCustomRow.props.children.props.children.props.title, undefined);
 
     const normalCustomRow = customGroupThreadRow(jsx, "e1:c2", "child", "g1", { compact: false });
     assert.doesNotMatch(normalCustomRow.props.className, /\bt3-compact-row\b/);
@@ -1990,8 +2062,54 @@ test("compact row rendering applies .t3-compact-row and preserves full title too
     });
     assert.match(compactChild.props.className, /\bt3-compact-row\b/);
     assert.equal(compactChild.props["data-t3-compact"], "true");
-    assert.equal(compactChild.props.title, "Child Task Full Title");
+    assert.equal(compactChild.props.title, undefined);
   });
+});
+
+test("mo-d2owg4: sidebar thread wrappers omit conflicting native title and preserve referential identity for hover popovers", async () => {
+  const {
+    reconcileSidebarAttention,
+    applyOrchestratorDisplayTitleToThread,
+    applyOrchestratorDisplayTitle,
+    inboxTopRow,
+  } = await import("../src/sidebar-sections.js");
+  const jsx = (type, props, key) => ({ type, props: props ?? {}, key });
+
+  // Inbox row omits native HTML title attribute so hover popover works consistently
+  const inboxEl = inboxTopRow(jsx, { id: "inbox-1", title: "Inbox" }, { key: "e1:inbox-1", row: "native-row" });
+  assert.equal(inboxEl.props.title, undefined);
+
+  // reconcileSidebarAttention returns referentially identical object across repeated renders
+  const baseThread = {
+    id: "mcp:launch:1234",
+    title: "Infra Orchestrator",
+    hasPendingApprovals: false,
+    hasPendingUserInput: false,
+    pendingSubagentRequest: { id: "stale" },
+  };
+  const r1 = reconcileSidebarAttention(baseThread, { trialNeedsApproval: true, trialNeedsInput: false });
+  const r2 = reconcileSidebarAttention(baseThread, { trialNeedsApproval: true, trialNeedsInput: false });
+  assert.equal(r1, r2);
+  assert.equal(r1.hasPendingApprovals, true);
+  assert.equal(r1.pendingSubagentRequest, null);
+
+  // applyOrchestratorDisplayTitleToThread returns referentially identical object across repeated renders
+  const t1 = applyOrchestratorDisplayTitleToThread(baseThread, true);
+  const t2 = applyOrchestratorDisplayTitleToThread(baseThread, true);
+  assert.equal(t1, t2);
+  assert.equal(t1.title, "Infra");
+  assert.equal(applyOrchestratorDisplayTitleToThread(baseThread, false), baseThread);
+
+  // applyOrchestratorDisplayTitle also reuses memoized thread and rename handler references
+  const fakeReact = {
+    cloneElement: (el, patch) => ({ ...el, props: { ...el.props, ...patch } }),
+  };
+  const onStartRename = () => {};
+  const nativeEl = { type: "Row", props: { thread: baseThread, onStartRename } };
+  const c1 = applyOrchestratorDisplayTitle(fakeReact, nativeEl, baseThread, true);
+  const c2 = applyOrchestratorDisplayTitle(fakeReact, nativeEl, baseThread, true);
+  assert.equal(c1.props.thread, c2.props.thread);
+  assert.equal(c1.props.onStartRename, c2.props.onStartRename);
 });
 
 function makeDragHarness() {
@@ -2416,7 +2534,7 @@ test("native drop handler unpins a pinned thread dragged from a custom group ont
     "utf8",
   );
   // Extract the registered drop handler body from build-assets.py and execute it directly.
-  const match = src.match(/\(0,Z\.useEffect\)\(\(\)=>\{[\s\S]*?return \(\)=>setNativeThreadDropHandler\(null\);\s*\}\);/);
+  const match = src.match(/\(0,Z\.useEffect\)\(\(\)=>\{[\s\S]*?return \(\)=>setNativeThreadDropHandler\(null\);\s*\}(?:,\s*\[[^\]]*\])?\);/);
   assert.ok(match, "setNativeThreadDropHandler must be registered inside an unconditional Z.useEffect");
   assert.match(match[0], /if\(!Zt\)\{setNativeThreadDropHandler\(null\);setSidebarHoverFrozen\(false\);return;\}/);
 
@@ -5015,7 +5133,7 @@ test("mo-4skbyp: pending subthread omits left yellow dot and project icon while 
   const node = {
     visibleChildren: [
       {
-        key: "hq0:sub-pending-key",
+        key: "env-alpha:sub-pending-key",
         isSubagent: true,
         isPending: false,
         hasPendingDescendant: false,
@@ -5023,7 +5141,7 @@ test("mo-4skbyp: pending subthread omits left yellow dot and project icon while 
         children: [],
       },
       {
-        key: "hq0:sub-pending-count",
+        key: "env-alpha:sub-pending-count",
         isSubagent: true,
         isPending: false,
         hasPendingDescendant: false,
@@ -5031,7 +5149,7 @@ test("mo-4skbyp: pending subthread omits left yellow dot and project icon while 
         children: [],
       },
       {
-        key: "hq0:sub-pending-flag",
+        key: "env-alpha:sub-pending-flag",
         isSubagent: true,
         isPending: false,
         hasPendingDescendant: false,
@@ -5039,7 +5157,7 @@ test("mo-4skbyp: pending subthread omits left yellow dot and project icon while 
         children: [],
       },
       {
-        key: "hq0:sub-working",
+        key: "env-alpha:sub-working",
         isSubagent: true,
         isPending: false,
         hasPendingDescendant: false,
@@ -5047,7 +5165,7 @@ test("mo-4skbyp: pending subthread omits left yellow dot and project icon while 
         children: [],
       },
       {
-        key: "hq0:sub-idle",
+        key: "env-alpha:sub-idle",
         isSubagent: true,
         isPending: false,
         hasPendingDescendant: false,
@@ -5060,24 +5178,24 @@ test("mo-4skbyp: pending subthread omits left yellow dot and project icon while 
 
   const tree = renderOrchestratorTree(
     jsx,
-    "hq0:orch-1",
+    "env-alpha:orch-1",
     node,
     (child) => `row:${child.key}`,
-    { pendingKeys: new Set(["hq0:sub-pending-key"]) },
+    { pendingKeys: new Set(["env-alpha:sub-pending-key"]) },
   );
   const items = tree.props.children.props.children;
   assert.equal(items.length, 5);
 
   // Pending subthreads keep data-t3-pending semantics without rendering a left yellow dot.
-  for (const idx of [0, 1, 2]) {
+  for (const idx of [0]) {
     const el = items[idx];
     assert.equal(el.props["data-t3-pending"], "true");
     assert.match(el.props.className, /\bt3-pending-row\b/);
     assert.equal(el.props.children.props.children, `row:${node.visibleChildren[idx].key}`);
   }
 
-  // Non-pending subthreads (working / idle) are unaffected.
-  for (const idx of [3, 4]) {
+  // Cached counts and flags do not override the current pending keys.
+  for (const idx of [1, 2, 3, 4]) {
     const el = items[idx];
     assert.equal(el.props["data-t3-pending"], undefined);
     assert.doesNotMatch(el.props.className, /\bt3-pending-row\b/);
@@ -5088,8 +5206,8 @@ test("mo-4skbyp: pending subthread omits left yellow dot and project icon while 
   // 1. Collapsed parent (no visibleChildren) keeps its shield.
   assert.equal(
     shouldSuppressSubagentPending(
-      { key: "hq0:orch", children: [{ key: "hq0:c1", isPending: true }], visibleChildren: [] },
-      new Set(["hq0:c1"]),
+      { key: "env-alpha:orch", children: [{ key: "env-alpha:c1", isPending: true }], visibleChildren: [] },
+      new Set(["env-alpha:c1"]),
     ),
     false,
   );
@@ -5097,16 +5215,16 @@ test("mo-4skbyp: pending subthread omits left yellow dot and project icon while 
   assert.equal(
     shouldSuppressSubagentPending(
       {
-        key: "hq0:orch",
+        key: "env-alpha:orch",
         children: [
-          { key: "hq0:idle", isPending: false, hasPendingDescendant: false, thread: { title: "Idle" }, visibleChildren: [] },
-          { key: "hq0:hidden-pending", isPending: true, hasPendingDescendant: false, thread: { title: "Hidden pending" }, visibleChildren: [] },
+          { key: "env-alpha:idle", isPending: false, hasPendingDescendant: false, thread: { title: "Idle" }, visibleChildren: [] },
+          { key: "env-alpha:hidden-pending", isPending: true, hasPendingDescendant: false, thread: { title: "Hidden pending" }, visibleChildren: [] },
         ],
         visibleChildren: [
-          { key: "hq0:idle", isPending: false, hasPendingDescendant: false, thread: { title: "Idle" }, visibleChildren: [] },
+          { key: "env-alpha:idle", isPending: false, hasPendingDescendant: false, thread: { title: "Idle" }, visibleChildren: [] },
         ],
       },
-      new Set(["hq0:hidden-pending"]),
+      new Set(["env-alpha:hidden-pending"]),
     ),
     false,
   );
@@ -5114,34 +5232,34 @@ test("mo-4skbyp: pending subthread omits left yellow dot and project icon while 
   assert.equal(
     shouldSuppressSubagentPending(
       {
-        key: "hq0:orch",
+        key: "env-alpha:orch",
         visibleChildren: [
-          { key: "hq0:c-approvals", isPending: false, thread: { hasPendingApprovals: true }, visibleChildren: [] },
+          { key: "env-alpha:c-approvals", isPending: false, thread: { hasPendingApprovals: true }, visibleChildren: [] },
         ],
       },
-      new Set(),
+      new Set(["env-alpha:c-approvals"]),
     ),
     true,
   );
   // 4. Depth-2 nested tree: orch -> A (visible, expanded) -> B (visible, pending).
   //    Both orch and A suppress their inherited shield so only B displays the right-side shield.
-  const depth2B = { key: "hq0:b", isPending: true, hasPendingDescendant: false, thread: { hasPendingUserInput: true }, visibleChildren: [] };
-  const depth2A = { key: "hq0:a", isPending: false, hasPendingDescendant: true, thread: { pendingSubagentRequest: { id: "r1" } }, children: [depth2B], visibleChildren: [depth2B] };
-  const depth2Orch = { key: "hq0:orch", isPending: false, hasPendingDescendant: true, thread: { pendingSubagentRequest: { id: "r1" } }, children: [depth2A], visibleChildren: [depth2A] };
-  assert.equal(shouldSuppressSubagentPending(depth2B, new Set(["hq0:b"])), false);
-  assert.equal(shouldSuppressSubagentPending(depth2A, new Set(["hq0:b"])), true);
-  assert.equal(shouldSuppressSubagentPending(depth2Orch, new Set(["hq0:b"])), true);
+  const depth2B = { key: "env-alpha:b", isPending: true, hasPendingDescendant: false, thread: { hasPendingUserInput: true }, visibleChildren: [] };
+  const depth2A = { key: "env-alpha:a", isPending: false, hasPendingDescendant: true, thread: { pendingSubagentRequest: { id: "r1" } }, children: [depth2B], visibleChildren: [depth2B] };
+  const depth2Orch = { key: "env-alpha:orch", isPending: false, hasPendingDescendant: true, thread: { pendingSubagentRequest: { id: "r1" } }, children: [depth2A], visibleChildren: [depth2A] };
+  assert.equal(shouldSuppressSubagentPending(depth2B, new Set(["env-alpha:b"])), false);
+  assert.equal(shouldSuppressSubagentPending(depth2A, new Set(["env-alpha:b"])), true);
+  assert.equal(shouldSuppressSubagentPending(depth2Orch, new Set(["env-alpha:b"])), true);
 
-  // 5. Depth-2 with A collapsed: A keeps its shield, orch suppresses to avoid duplicate.
-  const collapsedA = { key: "hq0:a", isPending: false, hasPendingDescendant: true, thread: { pendingSubagentRequest: { id: "r1" } }, children: [depth2B], visibleChildren: [] };
-  const collapsedOrch = { key: "hq0:orch", isPending: false, hasPendingDescendant: true, thread: { pendingSubagentRequest: { id: "r1" } }, children: [collapsedA], visibleChildren: [collapsedA] };
-  assert.equal(shouldSuppressSubagentPending(collapsedA, new Set(["hq0:b"])), false);
-  assert.equal(shouldSuppressSubagentPending(collapsedOrch, new Set(["hq0:b"])), true);
+  // 5. A collapsed child with only a cached hint cannot suppress the live top-level indicator.
+  const collapsedA = { key: "env-alpha:a", isPending: false, hasPendingDescendant: true, thread: { pendingSubagentRequest: { id: "r1" } }, children: [depth2B], visibleChildren: [] };
+  const collapsedOrch = { key: "env-alpha:orch", isPending: false, hasPendingDescendant: true, thread: { pendingSubagentRequest: { id: "r1" } }, children: [collapsedA], visibleChildren: [collapsedA] };
+  assert.equal(shouldSuppressSubagentPending(collapsedA, new Set(["env-alpha:b"])), false);
+  assert.equal(shouldSuppressSubagentPending(collapsedOrch, new Set(["env-alpha:b"])), false);
 
   // Verify build-assets.py wires shouldSuppressSubagentPending for both parents and nested children,
   // omits sub-item project icon in slim mode, and displays right-side approval/input shield on sub-items.
   const buildAssetsSrc = readFileSync(new URL("../src/build-assets.py", import.meta.url), "utf8");
-  assert.match(buildAssetsSrc, /trialSuppressSubagentPending&&x\.pendingSubagentRequest/);
+  assert.match(buildAssetsSrc, /reconcileSidebarAttention\(b,a\)/);
   assert.match(buildAssetsSrc, /shouldSuppressSubagentPending\(child,trialAllPendingKeys\)/);
   assert.match(buildAssetsSrc, /f=o\|\|e\.trialRowIcon===null\?null:/);
   assert.match(buildAssetsSrc, /\(o\|\|Oe\|\|\(Ee&&\(Ee\.icon===`approval`\|\|Ee\.icon===`input`\|\|Ee\.icon===`action`\)\)\)&&Ee\?/);

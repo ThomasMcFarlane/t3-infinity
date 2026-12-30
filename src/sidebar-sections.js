@@ -515,9 +515,11 @@ const listeners = new Set();
 // Explicit user actions bump hoverUserActionVersion and apply immediately.
 let hoverFrozen = false;
 let hoverUserActionVersion = 0;
+let hoverStateVersion = 0;
 let hoverFlushNonce = 0;
 let hoverDeferredDirty = false;
 let lastPartitionSnapshot = null;
+let lastPartitionState = null;
 let frozenPartitionSnapshot = null;
 let lastPendingKeysSnapshot = null;
 let frozenPendingKeysSnapshot = null;
@@ -526,8 +528,13 @@ export function isSidebarHoverFrozen() {
   return hoverFrozen;
 }
 
+export function getSidebarHoverVersion() {
+  return hoverStateVersion;
+}
+
 export function notifySidebarUserAction() {
   hoverUserActionVersion += 1;
+  hoverStateVersion += 1;
   frozenPartitionSnapshot = null;
   frozenPendingKeysSnapshot = null;
   hoverDeferredDirty = false;
@@ -537,9 +544,15 @@ export function setSidebarHoverFrozen(frozen) {
   const next = Boolean(frozen);
   if (hoverFrozen === next) return hoverFrozen;
   hoverFrozen = next;
+  hoverStateVersion += 1;
   if (hoverFrozen) {
     if (lastPartitionSnapshot && lastPartitionSnapshot.version === hoverUserActionVersion) {
       frozenPartitionSnapshot = lastPartitionSnapshot;
+    } else if (lastPartitionState && lastPartitionState.version === hoverUserActionVersion) {
+      const snap = capturePartitionSnapshot(lastPartitionState.result, lastPartitionState.getKey);
+      snap.requestKeys = lastPartitionState.requestKeys;
+      lastPartitionSnapshot = snap;
+      frozenPartitionSnapshot = snap;
     }
     if (lastPendingKeysSnapshot && lastPendingKeysSnapshot.version === hoverUserActionVersion) {
       frozenPendingKeysSnapshot = lastPendingKeysSnapshot;
@@ -684,12 +697,17 @@ export function reloadSidebarState() {
   knownOrchestratorKeys.clear();
   hoverFrozen = false;
   hoverUserActionVersion = 0;
+  hoverStateVersion = 0;
   hoverFlushNonce = 0;
   hoverDeferredDirty = false;
   lastPartitionSnapshot = null;
+  lastPartitionState = null;
   frozenPartitionSnapshot = null;
   lastPendingKeysSnapshot = null;
   frozenPendingKeysSnapshot = null;
+  lastAllThreadsIndex = null;
+  threadByKeyAllCache = null;
+  threadByKeyLoadedCache = null;
   for (const listener of listeners) listener();
   return state;
 }
@@ -1838,11 +1856,360 @@ export async function executeBulkContextMenuAction(actionId, {
 // Auto-seed orchestrator threads into the standard "Orchestrators" group ONCE when first seen.
 // Once recorded in seenOrchestrators, moving an orchestrator out of "Orchestrators" is respected
 // permanently and never forced back on subsequent renders.
+const DEFAULT_THREAD_KEY = (thread) => `${thread.environmentId}:${thread.id}`;
+const EMPTY_THREAD_MAP = new Map();
+let lastAllThreadsIndex = null;
+let threadByKeyAllCache = null;
+let threadByKeyLoadedCache = null;
+
+function updateIncrementalThreadMap(cache, threads, getKey) {
+  if (!Array.isArray(threads) || threads.length === 0) {
+    return {
+      threads: null,
+      getKey,
+      map: EMPTY_THREAD_MAP,
+      hasDuplicateKeys: false,
+    };
+  }
+  if (cache && cache.threads === threads && cache.getKey === getKey) {
+    return cache;
+  }
+  if (
+    cache
+    && cache.threads
+    && !cache.hasDuplicateKeys
+    && cache.getKey === getKey
+    && cache.threads.length === threads.length
+  ) {
+    const prev = cache.threads;
+    const changed = [];
+    let canIncrement = true;
+    for (let i = 0; i < threads.length; i += 1) {
+      const nextThread = threads[i];
+      const prevThread = prev[i];
+      if (nextThread === prevThread) continue;
+      if (!nextThread || !prevThread) {
+        canIncrement = false;
+        break;
+      }
+      const nextKey = getKey(nextThread);
+      const prevKey = getKey(prevThread);
+      if (nextKey !== prevKey) {
+        canIncrement = false;
+        break;
+      }
+      changed.push([nextKey, nextThread]);
+    }
+    if (canIncrement) {
+      const { map } = cache;
+      for (let i = 0; i < changed.length; i += 1) {
+        map.set(changed[i][0], changed[i][1]);
+      }
+      cache.threads = threads;
+      return cache;
+    }
+  }
+  const map = new Map();
+  let hasDuplicateKeys = false;
+  for (let i = 0; i < threads.length; i += 1) {
+    const thread = threads[i];
+    if (!thread) continue;
+    const key = getKey(thread);
+    if (map.has(key)) hasDuplicateKeys = true;
+    map.set(key, thread);
+  }
+  return {
+    threads,
+    getKey,
+    map,
+    hasDuplicateKeys,
+  };
+}
+
+/**
+ * Incremental lookup wrapper over `(allThreads, loadedThreads)` where `loadedThreads`
+ * overrides `allThreads` on key collisions. Avoids allocating an O(N) merged array
+ * and Map on every 1-shell WS delta while returning a fresh lightweight view object
+ * whenever either input array changes so React memo deps stay accurate.
+ */
+export function buildThreadByKeyMap(allThreads, loadedThreads, getKey = DEFAULT_THREAD_KEY) {
+  threadByKeyAllCache = updateIncrementalThreadMap(threadByKeyAllCache, allThreads, getKey);
+  threadByKeyLoadedCache = updateIncrementalThreadMap(threadByKeyLoadedCache, loadedThreads, getKey);
+  const allMap = threadByKeyAllCache.map;
+  const loadedMap = threadByKeyLoadedCache.map;
+  return {
+    get(key) {
+      return loadedMap.has(key) ? loadedMap.get(key) : allMap.get(key);
+    },
+    has(key) {
+      return loadedMap.has(key) || allMap.has(key);
+    },
+  };
+}
+
+const sectionsLayoutSigCache = new WeakMap();
+const sectionsAnimateSigCache = new WeakMap();
+const draftKeysSigCache = new WeakMap();
+const orchGroupsSigCache = new WeakMap();
+
+function getDraftKeysSignature(draftKeys) {
+  if (!draftKeys || typeof draftKeys !== "object") return "";
+  const cached = draftKeysSigCache.get(draftKeys);
+  if (cached !== undefined) return cached;
+  const sig = [...draftKeys].sort().join(",");
+  draftKeysSigCache.set(draftKeys, sig);
+  return sig;
+}
+
+function collectVisibleChildKeysFlat(children, out) {
+  if (!Array.isArray(children) || children.length === 0) return;
+  for (let i = 0; i < children.length; i += 1) {
+    const child = children[i];
+    if (!child) continue;
+    out.push(child.key);
+    if (Array.isArray(child.visibleChildren) && child.visibleChildren.length > 0) {
+      collectVisibleChildKeysFlat(child.visibleChildren, out);
+    }
+  }
+}
+
+export function getOrchestratorGroupsLayoutSignature(orchestratorGroupsByKey) {
+  if (!orchestratorGroupsByKey || typeof orchestratorGroupsByKey !== "object") return "";
+  const cached = orchGroupsSigCache.get(orchestratorGroupsByKey);
+  if (cached !== undefined) return cached;
+  const parts = [];
+  for (const g of orchestratorGroupsByKey.values()) {
+    parts.push(`${g.key}:${g.children.length}:${g.expanded}:${g.subagentsExpanded}`);
+    collectVisibleChildKeysFlat(g.visibleChildren, parts);
+  }
+  const sig = parts.join("\n");
+  orchGroupsSigCache.set(orchestratorGroupsByKey, sig);
+  return sig;
+}
+
+export function getTrialLayoutSignature(trialSections, trialDraftKeys, trialOrchestratorGroupsByKey) {
+  let sectionsSig = "";
+  if (trialSections && typeof trialSections === "object") {
+    sectionsSig = sectionsLayoutSigCache.get(trialSections);
+    if (sectionsSig === undefined) {
+      sectionsSig = [
+        trialSections.hoverFlushNonce ?? 0,
+        trialSections.multiSelectMode ? 1 : 0,
+        JSON.stringify(trialSections.selectedThreadKeys ?? []),
+        JSON.stringify(trialSections.customGroups),
+        JSON.stringify(trialSections.order),
+        JSON.stringify(trialSections.pinnedGroups),
+        JSON.stringify(trialSections.pinnedThreads),
+        JSON.stringify(trialSections.threadOrder),
+        JSON.stringify(trialSections.sectionSortModes),
+      ].join("\0");
+      sectionsLayoutSigCache.set(trialSections, sectionsSig);
+    }
+  }
+  const draftSig = getDraftKeysSignature(trialDraftKeys);
+  const orchSig = getOrchestratorGroupsLayoutSignature(trialOrchestratorGroupsByKey);
+  return `${draftSig}\0${sectionsSig}\0${orchSig}`;
+}
+
+export function getTrialLayoutAnimateSignature(trialSections, trialDraftKeys) {
+  let sectionsSig = "";
+  if (trialSections && typeof trialSections === "object") {
+    sectionsSig = sectionsAnimateSigCache.get(trialSections);
+    if (sectionsSig === undefined) {
+      sectionsSig = [
+        trialSections.hoverFlushNonce ?? 0,
+        trialSections.multiSelectMode ? 1 : 0,
+        JSON.stringify(trialSections.selectedThreadKeys ?? []),
+        JSON.stringify(trialSections.expanded),
+        JSON.stringify(trialSections.pinnedGroups),
+        JSON.stringify(trialSections.orchestratorExpanded),
+        JSON.stringify(trialSections.subagentsExpanded),
+        JSON.stringify(trialSections.compactSections),
+        JSON.stringify(trialSections.hideWhenEmpty),
+        JSON.stringify(trialSections.hideOrchestratorSuffix),
+        JSON.stringify(trialSections.sectionInputLevels),
+        JSON.stringify(trialSections.customGroupIcons),
+        JSON.stringify(trialSections.sectionSortModes),
+      ].join(":");
+      sectionsAnimateSigCache.set(trialSections, sectionsSig);
+    }
+  }
+  const draftSig = getDraftKeysSignature(trialDraftKeys);
+  return `${draftSig}:${sectionsSig}`;
+}
+
+function buildAllThreadsIndex(allThreads, getKey) {
+  if (!Array.isArray(allThreads) || allThreads.length === 0) {
+    return {
+      allListByKey: EMPTY_THREAD_MAP,
+      inboxByKey: EMPTY_THREAD_MAP,
+      parentedByKey: EMPTY_THREAD_MAP,
+      entryByKey: EMPTY_THREAD_MAP,
+      entryByEnvThreadId: EMPTY_THREAD_MAP,
+      threadByIdOnly: EMPTY_THREAD_MAP,
+    };
+  }
+  if (
+    lastAllThreadsIndex
+    && lastAllThreadsIndex.allThreads === allThreads
+    && lastAllThreadsIndex.getKey === getKey
+  ) {
+    return lastAllThreadsIndex;
+  }
+  if (
+    lastAllThreadsIndex
+    && !lastAllThreadsIndex.hasDuplicateKeys
+    && lastAllThreadsIndex.getKey === getKey
+    && lastAllThreadsIndex.allThreads.length === allThreads.length
+  ) {
+    const prevAll = lastAllThreadsIndex.allThreads;
+    const changed = [];
+    let canIncrement = true;
+    for (let i = 0; i < allThreads.length; i += 1) {
+      const nextThread = allThreads[i];
+      const prevThread = prevAll[i];
+      if (nextThread === prevThread) continue;
+      if (!nextThread || !prevThread) {
+        canIncrement = false;
+        break;
+      }
+      const nextKey = getKey(nextThread);
+      const prevKey = getKey(prevThread);
+      if (nextKey !== prevKey) {
+        canIncrement = false;
+        break;
+      }
+      changed.push([nextKey, nextThread, prevThread]);
+    }
+    if (canIncrement) {
+      const {
+        allListByKey,
+        inboxByKey,
+        parentedByKey,
+        entryByKey,
+        entryByEnvThreadId,
+        threadByIdOnly,
+      } = lastAllThreadsIndex;
+      for (let i = 0; i < changed.length; i += 1) {
+        const [key, thread, prevThread] = changed[i];
+        const prevEt = prevThread?.environmentId && prevThread?.id
+          ? `${prevThread.environmentId}:${prevThread.id}`
+          : null;
+        const prevIdOnly = !prevThread?.environmentId && prevThread?.id
+          ? String(prevThread.id)
+          : null;
+        if (!isArchivedThread(thread)) {
+          allListByKey.set(key, thread);
+          const entry = { key, thread };
+          entryByKey.set(key, entry);
+          const nextEt = thread.environmentId && thread.id
+            ? `${thread.environmentId}:${thread.id}`
+            : null;
+          if (prevEt && prevEt !== nextEt && entryByEnvThreadId.get(prevEt)?.key === key) {
+            entryByEnvThreadId.delete(prevEt);
+          }
+          if (nextEt) {
+            entryByEnvThreadId.set(nextEt, entry);
+          }
+          const nextIdOnly = !thread.environmentId && thread.id ? String(thread.id) : null;
+          if (prevIdOnly && prevIdOnly !== nextIdOnly && threadByIdOnly.get(prevIdOnly) === prevThread) {
+            threadByIdOnly.delete(prevIdOnly);
+          }
+          if (nextIdOnly) {
+            threadByIdOnly.set(nextIdOnly, thread);
+          }
+          if (isInboxThread(thread)) inboxByKey.set(key, thread);
+          else inboxByKey.delete(key);
+          if (getDirectParentLookupKeys(thread).length > 0) parentedByKey.set(key, thread);
+          else parentedByKey.delete(key);
+        } else {
+          allListByKey.delete(key);
+          entryByKey.delete(key);
+          if (prevEt && entryByEnvThreadId.get(prevEt)?.key === key) {
+            entryByEnvThreadId.delete(prevEt);
+          }
+          if (prevIdOnly && threadByIdOnly.get(prevIdOnly) === prevThread) {
+            threadByIdOnly.delete(prevIdOnly);
+          }
+          inboxByKey.delete(key);
+          parentedByKey.delete(key);
+        }
+      }
+      lastAllThreadsIndex.allThreads = allThreads;
+      return lastAllThreadsIndex;
+    }
+  }
+  const allListByKey = new Map();
+  const inboxByKey = new Map();
+  const parentedByKey = new Map();
+  const entryByKey = new Map();
+  const entryByEnvThreadId = new Map();
+  const threadByIdOnly = new Map();
+  const seenKeys = new Set();
+  let hasDuplicateKeys = false;
+  for (let i = 0; i < allThreads.length; i += 1) {
+    const thread = allThreads[i];
+    if (!thread) continue;
+    const key = getKey(thread);
+    if (seenKeys.has(key)) hasDuplicateKeys = true;
+    else seenKeys.add(key);
+    const et = thread.environmentId && thread.id ? `${thread.environmentId}:${thread.id}` : null;
+    const idOnly = !thread.environmentId && thread.id ? String(thread.id) : null;
+    if (!isArchivedThread(thread)) {
+      allListByKey.set(key, thread);
+      const entry = { key, thread };
+      entryByKey.set(key, entry);
+      if (et) entryByEnvThreadId.set(et, entry);
+      if (idOnly) threadByIdOnly.set(idOnly, thread);
+      if (isInboxThread(thread)) inboxByKey.set(key, thread);
+      else inboxByKey.delete(key);
+      if (getDirectParentLookupKeys(thread).length > 0) parentedByKey.set(key, thread);
+      else parentedByKey.delete(key);
+    } else {
+      allListByKey.delete(key);
+      entryByKey.delete(key);
+      if (et && entryByEnvThreadId.get(et)?.key === key) entryByEnvThreadId.delete(et);
+      if (idOnly) threadByIdOnly.delete(idOnly);
+      inboxByKey.delete(key);
+      parentedByKey.delete(key);
+    }
+  }
+  lastAllThreadsIndex = {
+    allThreads,
+    getKey,
+    allListByKey,
+    inboxByKey,
+    parentedByKey,
+    entryByKey,
+    entryByEnvThreadId,
+    threadByIdOnly,
+    hasDuplicateKeys,
+  };
+  return lastAllThreadsIndex;
+}
+
 export function autoSeedOrchestratorThreads(
   threads,
-  { getKey = (thread) => `${thread.environmentId}:${thread.id}`, isSnoozed = () => false } = {},
+  { getKey = DEFAULT_THREAD_KEY, isSnoozed = () => false } = {},
 ) {
   if (!Array.isArray(threads) || threads.length === 0) return false;
+  // Fast zero-storage pre-scan: since nextSeen is the union of state.seenOrchestrators
+  // and storedSeen, if every eligible orchestrator thread is already in state.seenOrchestrators,
+  // seeding is guaranteed to be a no-op and we avoid localStorage.getItem + JSON.parse
+  // on every 5,600-shell stream tick.
+  let candidateKeys = null;
+  for (let i = 0; i < threads.length; i += 1) {
+    const thread = threads[i];
+    if (!thread || !isOrchestratorThread(thread)) continue;
+    if (isInboxThread(thread) || isArchivedThread(thread) || isSettledThread(thread) || isSnoozed(thread)) continue;
+    const key = getKey(thread);
+    if (typeof key !== "string" || !key) continue;
+    if (state.seenOrchestrators[key]) continue;
+    if (!candidateKeys) candidateKeys = [];
+    candidateKeys.push(key);
+  }
+  if (!candidateKeys) return false;
+
   // Re-read storage before writing so seeding never clobbers groups, assignments, or seen flags created in another window.
   const rawStoredGroups = readJson(customGroupsKey);
   const hasStoredGroups = rawStoredGroups !== null && typeof rawStoredGroups === "object" && !Array.isArray(rawStoredGroups);
@@ -1858,11 +2225,8 @@ export function autoSeedOrchestratorThreads(
 
   let seenChanged = false;
   let assignChanged = false;
-  for (const thread of threads) {
-    if (!thread || !isOrchestratorThread(thread)) continue;
-    if (isInboxThread(thread) || isArchivedThread(thread) || isSettledThread(thread) || isSnoozed(thread)) continue;
-    const key = getKey(thread);
-    if (typeof key !== "string" || !key) continue;
+  for (let i = 0; i < candidateKeys.length; i += 1) {
+    const key = candidateKeys[i];
     if (nextSeen[key]) continue;
     nextSeen[key] = true;
     seenChanged = true;
@@ -2150,11 +2514,7 @@ function toTimestampMs(value) {
 // 2 = working / running
 // 3 = done / idle
 export function getThreadStatusBucket(thread, key, pendingKeys = null) {
-  if (
-    (pendingKeys && typeof pendingKeys.has === "function" && key && pendingKeys.has(key)) ||
-    Boolean(thread?.hasPendingApprovals) ||
-    Boolean(thread?.hasPendingUserInput)
-  ) {
+  if (pendingKeys ? pendingKeys.has(key) : thread?.hasPendingApprovals || thread?.hasPendingUserInput) {
     return 0;
   }
   const latestRunStatus = String(thread?.latestRun?.status ?? thread?.runtime?.latestRun?.status ?? "").toLowerCase();
@@ -2378,11 +2738,15 @@ export function toggleOrchestratorGroup(orchestratorKey, defaultExpanded = false
 
 // Orchestrator detection, Inbox detection, display title formatting, and deterministic date descending sorting.
 export function isOrchestratorThread(thread) {
-  return typeof thread?.title === "string" && ORCHESTRATOR_TITLE_RE.test(thread.title.trim());
+  const title = thread?.title;
+  return typeof title === "string" && title.length >= 12 && ORCHESTRATOR_TITLE_RE.test(title.trim());
 }
 
 export function isInboxThread(thread) {
-  return typeof thread?.title === "string" && thread.title.trim().toLowerCase() === "inbox";
+  const title = thread?.title;
+  if (typeof title !== "string" || title.length < 5) return false;
+  const trimmed = title.trim();
+  return trimmed.length === 5 && trimmed.toLowerCase() === "inbox";
 }
 
 // Pure, host-agnostic normalized project-identity helpers for cross-node orchestrator nesting.
@@ -2809,19 +3173,58 @@ export function formatOrchestratorDisplayTitle(title) {
   return stripped || trimmed;
 }
 
+const orchestratorDisplayThreadCache = new WeakMap();
+const orchestratorRenameHandlerCache = new WeakMap();
+
+/**
+ * Memoized helper returning a referentially stable thread object with the trailing
+ * "Orchestrator" suffix removed when `hideSuffix` is enabled.
+ * Preserving object identity prevents upstream sidebar hover cards (`b_`/`AX`/`Cbn`)
+ * from resetting on unrelated parent re-renders.
+ */
+export function applyOrchestratorDisplayTitleToThread(thread, hideSuffix = true) {
+  if (!hideSuffix || !thread || typeof thread !== "object" || !isOrchestratorThread(thread)) {
+    return thread;
+  }
+  const originalTitle = thread.title;
+  const displayTitle = formatOrchestratorDisplayTitle(originalTitle);
+  if (displayTitle === originalTitle) return thread;
+  const cached = orchestratorDisplayThreadCache.get(thread);
+  if (cached && cached.originalTitle === originalTitle && cached.displayTitle === displayTitle) {
+    return cached.result;
+  }
+  const result = { ...thread, title: displayTitle };
+  orchestratorDisplayThreadCache.set(thread, { originalTitle, displayTitle, result });
+  return result;
+}
+
+function getMemoizedOrchestratorRenameHandler(origStartRename, originalTitle) {
+  let byTitle = orchestratorRenameHandlerCache.get(origStartRename);
+  if (!byTitle) {
+    byTitle = new Map();
+    orchestratorRenameHandlerCache.set(origStartRename, byTitle);
+  }
+  let handler = byTitle.get(originalTitle);
+  if (!handler) {
+    handler = (ref, _title) => origStartRename(ref, originalTitle);
+    byTitle.set(originalTitle, handler);
+  }
+  return handler;
+}
+
 export function applyOrchestratorDisplayTitle(React, element, thread, hideSuffix = true) {
   if (!hideSuffix || !isOrchestratorThread(thread) || !element?.props || typeof React?.cloneElement !== "function") {
     return element;
   }
   const originalTitle = thread.title;
-  const displayTitle = formatOrchestratorDisplayTitle(originalTitle);
-  if (displayTitle === originalTitle) return element;
+  const transformedThread = applyOrchestratorDisplayTitleToThread(thread, hideSuffix);
+  if (transformedThread === thread) return element;
   const origStartRename = element.props.onStartRename;
   return React.cloneElement(element, {
-    thread: { ...thread, title: displayTitle },
+    thread: transformedThread,
     trialHideOrchestratorSuffix: true,
     ...(typeof origStartRename === "function"
-      ? { onStartRename: (ref, _title) => origStartRename(ref, originalTitle) }
+      ? { onStartRename: getMemoizedOrchestratorRenameHandler(origStartRename, originalTitle) }
       : {}),
   });
 }
@@ -2831,107 +3234,159 @@ function isArchivedThread(thread) {
 }
 
 function isSettledThread(thread) {
-  return (thread?.settledOverride ?? thread?.source?.settledOverride) === "settled";
+  const override = thread?.settledOverride ?? thread?.source?.settledOverride ?? null;
+  if (override !== null) return override === "settled";
+  return thread?.settled === true
+    || thread?.source?.settled === true
+    || Boolean(thread?.settledAt ?? thread?.source?.settledAt);
 }
 
+const EMPTY_PARENT_LOOKUP_KEYS = Object.freeze([]);
+const DIRECT_PARENT_KEYS_CACHE = new WeakMap();
+
 function isSideChatThread(thread) {
-  for (const lineage of extractLineageCandidates(thread)) {
-    if (lineage?.sideChat === true) return true;
-  }
+  if (!thread) return false;
+  if (thread.lineage?.sideChat === true) return true;
+  if (thread.source?.lineage?.sideChat === true) return true;
+  if (thread.metadata?.lineage?.sideChat === true) return true;
+  if (thread.source?.metadata?.lineage?.sideChat === true) return true;
   return false;
+}
+
+function isForkLineage(lineage) {
+  return lineage?.relationshipToParent === "fork" || lineage?.kind === "fork";
 }
 
 export function isForkThread(thread) {
-  for (const lineage of extractLineageCandidates(thread)) {
-    if (lineage?.relationshipToParent === "fork" || lineage?.kind === "fork") return true;
+  if (!thread) return false;
+  return (
+    isForkLineage(thread.lineage)
+    || isForkLineage(thread.source?.lineage)
+    || isForkLineage(thread.metadata?.lineage)
+    || isForkLineage(thread.source?.metadata?.lineage)
+  );
+}
+
+function isDelegatedFromValue(delegatedFrom) {
+  if (typeof delegatedFrom === "string") return delegatedFrom.trim().length > 0;
+  if (delegatedFrom && typeof delegatedFrom === "object") {
+    const parentId = delegatedFrom.threadId ?? delegatedFrom.parentThreadId ?? delegatedFrom.id;
+    return typeof parentId === "string" && parentId.trim().length > 0;
   }
   return false;
-}
-
-function extractDelegatedFromCandidates(thread) {
-  return [
-    thread?.delegatedFrom,
-    thread?.source?.delegatedFrom,
-    thread?.metadata?.delegatedFrom,
-    thread?.source?.metadata?.delegatedFrom,
-    thread?.lineage?.delegatedFrom,
-    thread?.source?.lineage?.delegatedFrom,
-  ];
-}
-
-function extractLineageCandidates(thread) {
-  return [
-    thread?.lineage,
-    thread?.source?.lineage,
-    thread?.metadata?.lineage,
-    thread?.source?.metadata?.lineage,
-  ];
 }
 
 function hasDelegatedFromParent(thread) {
-  for (const delegatedFrom of extractDelegatedFromCandidates(thread)) {
-    if (typeof delegatedFrom === "string" && delegatedFrom.trim()) return true;
-    if (delegatedFrom && typeof delegatedFrom === "object") {
-      const parentId = delegatedFrom.threadId ?? delegatedFrom.parentThreadId ?? delegatedFrom.id;
-      if (typeof parentId === "string" && parentId.trim()) return true;
-    }
-  }
-  return false;
+  if (!thread) return false;
+  return (
+    isDelegatedFromValue(thread.delegatedFrom)
+    || isDelegatedFromValue(thread.source?.delegatedFrom)
+    || isDelegatedFromValue(thread.metadata?.delegatedFrom)
+    || isDelegatedFromValue(thread.source?.metadata?.delegatedFrom)
+    || isDelegatedFromValue(thread.lineage?.delegatedFrom)
+    || isDelegatedFromValue(thread.source?.lineage?.delegatedFrom)
+  );
+}
+
+function isSubagentLineage(lineage) {
+  if (!lineage) return false;
+  return (
+    lineage.relationshipToParent === "subagent"
+    || lineage.kind === "subagent"
+    || lineage.kind === "delegate"
+    || lineage.kind === "delegate_task"
+  );
 }
 
 export function isSubagentThread(thread) {
-  const id = typeof thread?.id === "string"
+  if (!thread) return false;
+  const id = typeof thread.id === "string"
     ? thread.id
-    : typeof thread?.source?.id === "string"
+    : typeof thread.source?.id === "string"
       ? thread.source.id
       : "";
   if (id.startsWith("thread:delegated-task:")) return true;
-  for (const lineage of extractLineageCandidates(thread)) {
-    if (lineage?.relationshipToParent === "subagent") return true;
-    if (lineage?.kind === "subagent" || lineage?.kind === "delegate" || lineage?.kind === "delegate_task") {
-      return true;
-    }
+  if (
+    isSubagentLineage(thread.lineage)
+    || isSubagentLineage(thread.source?.lineage)
+    || isSubagentLineage(thread.metadata?.lineage)
+    || isSubagentLineage(thread.source?.metadata?.lineage)
+  ) {
+    return true;
   }
-  if (thread?.isSubagent === true || thread?.source?.isSubagent === true) return true;
+  if (thread.isSubagent === true || thread.source?.isSubagent === true) return true;
   return false;
 }
 
 function getDirectParentLookupKeys(thread) {
+  if (!thread || typeof thread !== "object") return EMPTY_PARENT_LOOKUP_KEYS;
+  const cached = DIRECT_PARENT_KEYS_CACHE.get(thread);
+  if (cached) return cached;
+
+  const d0 = thread.delegatedFrom;
+  const d1 = thread.source?.delegatedFrom;
+  const d2 = thread.metadata?.delegatedFrom;
+  const d3 = thread.source?.metadata?.delegatedFrom;
+  const d4 = thread.lineage?.delegatedFrom;
+  const d5 = thread.source?.lineage?.delegatedFrom;
+  const l0 = thread.lineage;
+  const l1 = thread.source?.lineage;
+  const l2 = thread.metadata?.lineage;
+  const l3 = thread.source?.metadata?.lineage;
+
+  if (!d0 && !d1 && !d2 && !d3 && !d4 && !d5 && !l0?.parentThreadId && !l1?.parentThreadId && !l2?.parentThreadId && !l3?.parentThreadId) {
+    DIRECT_PARENT_KEYS_CACHE.set(thread, EMPTY_PARENT_LOOKUP_KEYS);
+    return EMPTY_PARENT_LOOKUP_KEYS;
+  }
+
   const keys = [];
   const addKey = (key) => {
     if (typeof key !== "string") return;
     const trimmed = key.trim();
     if (trimmed && !keys.includes(trimmed)) keys.push(trimmed);
   };
-  for (const delegatedFrom of extractDelegatedFromCandidates(thread)) {
+  const visitDelegated = (delegatedFrom) => {
+    if (!delegatedFrom) return;
     if (typeof delegatedFrom === "string") {
       const trimmed = delegatedFrom.trim();
-      if (!trimmed) continue;
+      if (!trimmed) return;
       const isBarePrefixedThreadId = trimmed.startsWith("mcp:") || trimmed.startsWith("thread:");
       if (isBarePrefixedThreadId) {
-        if (thread?.environmentId) addKey(`${thread.environmentId}:${trimmed}`);
+        if (thread.environmentId) addKey(`${thread.environmentId}:${trimmed}`);
         addKey(trimmed);
       } else if (trimmed.includes(":")) {
         addKey(trimmed);
       } else {
-        if (thread?.environmentId) addKey(`${thread.environmentId}:${trimmed}`);
+        if (thread.environmentId) addKey(`${thread.environmentId}:${trimmed}`);
         addKey(trimmed);
       }
-    } else if (delegatedFrom && typeof delegatedFrom === "object") {
-      const parentEnv = delegatedFrom.environmentId ?? delegatedFrom.parentEnvironmentId ?? thread?.environmentId;
+    } else if (typeof delegatedFrom === "object") {
+      const parentEnv = delegatedFrom.environmentId ?? delegatedFrom.parentEnvironmentId ?? thread.environmentId;
       const parentId = delegatedFrom.threadId ?? delegatedFrom.parentThreadId ?? delegatedFrom.id;
       if (parentEnv && parentId) addKey(`${parentEnv}:${parentId}`);
     }
-  }
-  for (const lineage of extractLineageCandidates(thread)) {
+  };
+  visitDelegated(d0);
+  visitDelegated(d1);
+  visitDelegated(d2);
+  visitDelegated(d3);
+  visitDelegated(d4);
+  visitDelegated(d5);
+  const visitLineage = (lineage) => {
     if (lineage && typeof lineage === "object" && lineage.parentThreadId) {
-      const parentEnv = lineage.parentEnvironmentId ?? thread?.environmentId;
+      const parentEnv = lineage.parentEnvironmentId ?? thread.environmentId;
       if (parentEnv) {
         addKey(`${parentEnv}:${lineage.parentThreadId}`);
       }
     }
-  }
-  return keys;
+  };
+  visitLineage(l0);
+  visitLineage(l1);
+  visitLineage(l2);
+  visitLineage(l3);
+  const result = keys.length > 0 ? keys : EMPTY_PARENT_LOOKUP_KEYS;
+  DIRECT_PARENT_KEYS_CACHE.set(thread, result);
+  return result;
 }
 
 export function threadTimestamp(thread) {
@@ -3487,7 +3942,7 @@ export function partitionSidebarThreads({
   working = [],
   snoozed = [],
   settled = [],
-  allThreads = [],
+  allThreads = null,
   projects = null,
   connectedEnvironmentIds = null,
   isSnoozed = () => false,
@@ -3505,10 +3960,35 @@ export function partitionSidebarThreads({
   sectionInputLevels = {},
   routeKey = null,
   draftKeys = null,
-  getKey = (thread) => `${thread.environmentId}:${thread.id}`,
+  getKey = DEFAULT_THREAD_KEY,
 } = {}) {
-  const rawPendingSet = pendingKeys instanceof Set ? pendingKeys : new Set(pendingKeys);
-  const allList = Array.isArray(allThreads) ? allThreads : [];
+  const rawPendingSet = new Set(pendingKeys);
+  // Upstream section lists can lag the unfiltered snapshot. They supply
+  // ordering and section membership, never permission to revive a removed row.
+  const {
+    allListByKey,
+    inboxByKey,
+    parentedByKey,
+    entryByKey,
+    entryByEnvThreadId,
+    threadByIdOnly,
+  } = buildAllThreadsIndex(allThreads, getKey);
+  if (Array.isArray(allThreads)) {
+    for (const key of rawPendingSet) {
+      if (!allListByKey.has(key)) rawPendingSet.delete(key);
+    }
+  }
+  const current = (list, includeSettled = false) => (Array.isArray(list) ? list : []).filter(thread => {
+    if (!thread || isArchivedThread(thread)) return false;
+    if (!Array.isArray(allThreads)) return true;
+    const shell = allListByKey.get(getKey(thread));
+    return shell && (includeSettled || !isSettledThread(shell));
+  });
+  pinned = current(pinned);
+  active = current(active);
+  const workingList = current(working);
+  const snoozedList = current(snoozed);
+  const settledList = current(settled, true);
   const openQuestionSet = openQuestionKeys instanceof Set
     ? openQuestionKeys
     : Array.isArray(openQuestionKeys)
@@ -3519,14 +3999,6 @@ export function partitionSidebarThreads({
     : Array.isArray(draftKeys)
       ? new Set(draftKeys)
       : null;
-  const settledList = Array.isArray(settled) ? settled : [];
-  const snoozedList = Array.isArray(snoozed) ? snoozed : [];
-  const workingList = Array.isArray(working) ? working : [];
-  const allListByKey = new Map();
-  for (const thread of allList) {
-    if (!thread) continue;
-    allListByKey.set(getKey(thread), thread);
-  }
   function resolveIsOrchestrator(thread, key) {
     const title = typeof thread?.title === "string" ? thread.title.trim() : "";
     if (title) {
@@ -3563,7 +4035,7 @@ export function partitionSidebarThreads({
   let inboxKey = null;
   const inboxCandidates = [];
   const seenInbox = new Set();
-  for (const list of [pinned, active, workingList, snoozedList, settledList, allList]) {
+  for (const list of [pinned, active, workingList, snoozedList, settledList]) {
     if (!Array.isArray(list)) continue;
     for (const thread of list) {
       if (!thread || !isInboxThread(thread)) continue;
@@ -3574,6 +4046,12 @@ export function partitionSidebarThreads({
       seenInbox.add(key);
       inboxCandidates.push({ key, thread });
     }
+  }
+  for (const [key, thread] of inboxByKey) {
+    if (connected && !connected.has(thread.environmentId)) continue;
+    if (seenInbox.has(key)) continue;
+    seenInbox.add(key);
+    inboxCandidates.push({ key, thread });
   }
   if (inboxCandidates.length > 0) {
     inboxCandidates.sort((a, b) => threadTimestamp(b.thread) - threadTimestamp(a.thread));
@@ -3623,6 +4101,23 @@ export function partitionSidebarThreads({
 
   const candidateByKey = new Map();
   const candidatePoolSectionByKey = new Map();
+  let candidateDiffLookup = null;
+  const recordCandidateDiff = (key, thread) => {
+    if (allListByKey.get(key) === thread) return;
+    if (!candidateDiffLookup) candidateDiffLookup = new Map();
+    const entry = { key, thread };
+    candidateDiffLookup.set(key, entry);
+    if (thread?.environmentId && thread?.id) {
+      candidateDiffLookup.set(`${thread.environmentId}:${thread.id}`, entry);
+    }
+  };
+  const lookupAncestorEntry = (pk) => {
+    if (candidateDiffLookup) {
+      const diff = candidateDiffLookup.get(pk);
+      if (diff) return diff;
+    }
+    return entryByKey.get(pk) ?? entryByEnvThreadId.get(pk) ?? null;
+  };
   for (const [poolSection, list] of [
     ["active", activePool],
     ["working", workingList],
@@ -3635,6 +4130,7 @@ export function partitionSidebarThreads({
       if (key === inboxKey || candidateByKey.has(key)) continue;
       candidateByKey.set(key, thread);
       candidatePoolSectionByKey.set(key, poolSection);
+      recordCandidateDiff(key, thread);
     }
   }
   // Include pending threads that only exist in allThreads (e.g. subagents or threads outside active lists)
@@ -3776,19 +4272,6 @@ export function partitionSidebarThreads({
       }
     }
 
-    const preAncestorLookup = new Map();
-    for (const [k, t] of allListByKey.entries()) {
-      preAncestorLookup.set(k, { key: k, thread: t });
-      if (t?.environmentId && t?.id) {
-        preAncestorLookup.set(`${t.environmentId}:${t.id}`, { key: k, thread: t });
-      }
-    }
-    for (const [k, t] of candidateByKey.entries()) {
-      preAncestorLookup.set(k, { key: k, thread: t });
-      if (t?.environmentId && t?.id) {
-        preAncestorLookup.set(`${t.environmentId}:${t.id}`, { key: k, thread: t });
-      }
-    }
     for (const startKey of rawPendingSet) {
       if (startKey === inboxKey) continue;
       const startAssigned = assignments[startKey];
@@ -3815,7 +4298,7 @@ export function partitionSidebarThreads({
         if (!parentLookupKeys.length) break;
         let parentEntry = null;
         for (const pk of parentLookupKeys) {
-          const found = preAncestorLookup.get(pk);
+          const found = lookupAncestorEntry(pk);
           if (!found || visited.has(found.key)) continue;
           parentEntry = found;
           break;
@@ -4005,19 +4488,6 @@ export function partitionSidebarThreads({
   // terminal/parked sections (Settled/Snoozed), or sections ranked above Pending stay put.
   const pendingRank = effectiveOrder.indexOf("pending");
   if (pendingRank >= 0 && placedPendingKeys.size > 0) {
-    const ancestorLookup = new Map();
-    for (const [k, t] of allListByKey.entries()) {
-      ancestorLookup.set(k, { key: k, thread: t });
-      if (t?.environmentId && t?.id) {
-        ancestorLookup.set(`${t.environmentId}:${t.id}`, { key: k, thread: t });
-      }
-    }
-    for (const [k, t] of candidateByKey.entries()) {
-      ancestorLookup.set(k, { key: k, thread: t });
-      if (t?.environmentId && t?.id) {
-        ancestorLookup.set(`${t.environmentId}:${t.id}`, { key: k, thread: t });
-      }
-    }
     const promotedToPendingKeys = new Set();
     for (const startKey of [...placedPendingKeys]) {
       let cursor = candidateByKey.get(startKey) ?? allListByKey.get(startKey);
@@ -4034,7 +4504,7 @@ export function partitionSidebarThreads({
         if (!parentLookupKeys.length) break;
         let parentEntry = null;
         for (const pk of parentLookupKeys) {
-          const found = ancestorLookup.get(pk);
+          const found = lookupAncestorEntry(pk);
           if (!found) continue;
           if (visited.has(found.key)) {
             hitCycle = true;
@@ -4445,34 +4915,31 @@ export function partitionSidebarThreads({
   const remainingPendingEntries = placedPendingEntries.filter((entry) => !nestedChildKeys.has(entry.key));
   if (remainingPendingEntries.length === 1) {
     const single = remainingPendingEntries[0];
-    const allLookup = new Map();
-    const keyOf = (t) => (t.environmentId && t.id ? `${t.environmentId}:${t.id}` : String(t.id ?? ""));
-    for (const t of allThreads) {
-      if (!t) continue;
-      const k = keyOf(t);
-      if (k) allLookup.set(k, t);
-    }
     let inCycle = false;
-    let cur = single.thread;
-    const seen = new Set([single.key]);
-    for (let depth = 0; depth < 16 && cur; depth++) {
-      const parentKeys = getDirectParentLookupKeys(cur);
-      let nextParent = null;
-      for (const pk of parentKeys) {
-        const candidate = allLookup.get(pk) ?? null;
-        if (candidate) {
-          const ck = keyOf(candidate);
-          if (seen.has(ck)) {
-            inCycle = true;
+    const firstParentKeys = getDirectParentLookupKeys(single.thread);
+    if (firstParentKeys.length > 0) {
+      const keyOf = (t) => (t.environmentId && t.id ? `${t.environmentId}:${t.id}` : String(t.id ?? ""));
+      let cur = single.thread;
+      const seen = new Set([single.key]);
+      for (let depth = 0; depth < 16 && cur; depth++) {
+        const parentKeys = depth === 0 ? firstParentKeys : getDirectParentLookupKeys(cur);
+        let nextParent = null;
+        for (const pk of parentKeys) {
+          const candidate = entryByEnvThreadId.get(pk)?.thread ?? threadByIdOnly.get(pk) ?? null;
+          if (candidate) {
+            const ck = keyOf(candidate);
+            if (seen.has(ck)) {
+              inCycle = true;
+              break;
+            }
+            seen.add(ck);
+            nextParent = candidate;
             break;
           }
-          seen.add(ck);
-          nextParent = candidate;
-          break;
         }
+        if (inCycle) break;
+        cur = nextParent;
       }
-      if (inCycle) break;
-      cur = nextParent;
     }
     if (!inCycle) {
       singlePendingRootKey = single.key;
@@ -4562,12 +5029,7 @@ export function partitionSidebarThreads({
   // Third pass: recursively nest active, unsettled delegate_task worker subthreads (and any
   // cross-env child threads) from threadShellsAtom under their direct parent at every depth.
   const eligibleFromAll = [];
-  const seenAllKeys = new Set();
-  for (const thread of allList) {
-    if (!thread) continue;
-    const key = getKey(thread);
-    if (seenAllKeys.has(key)) continue;
-    seenAllKeys.add(key);
+  for (const [key, thread] of parentedByKey) {
     if (
       key === inboxKey ||
       placedPendingKeys.has(key) ||
@@ -4581,9 +5043,7 @@ export function partitionSidebarThreads({
     if (isSideChatThread(thread)) continue;
     const isSub = isSubagentThread(thread);
     if (!isSub && isForkThread(thread) && !hasDelegatedFromParent(thread)) continue;
-    if (getDirectParentLookupKeys(thread).length === 0) continue;
     if (connected && !connected.has(thread.environmentId)) continue;
-    if (isArchivedThread(thread)) continue;
     if (isSettledThread(thread)) continue;
     if (isSnoozed(thread)) continue;
     eligibleFromAll.push({
@@ -4721,9 +5181,7 @@ export function partitionSidebarThreads({
         const entryPending = Boolean(
           rawPendingSet.has(entry.key) ||
           orchGrp?.isPending ||
-          orchGrp?.hasPendingDescendant ||
-          entry.thread?.hasPendingApprovals ||
-          entry.thread?.hasPendingUserInput,
+          orchGrp?.hasPendingDescendant,
         );
         if (entryPending) {
           pendingEntries.push({ ...entry, isPending: true });
@@ -4820,38 +5278,63 @@ export function partitionSidebarThreads({
     claimedKeys,
   };
 
-  const freshSnapshot = capturePartitionSnapshot(freshResult, getKey);
   let outputResult = freshResult;
-  if (hoverFrozen && frozenPartitionSnapshot && frozenPartitionSnapshot.version === hoverUserActionVersion) {
-    if (freshSnapshot.signature !== frozenPartitionSnapshot.signature) {
-      hoverDeferredDirty = true;
+  if (hoverFrozen) {
+    const freshSnapshot = capturePartitionSnapshot(freshResult, getKey);
+    // Freeze ordering, but never retain a resolved request or its promoted
+    // ancestor. Rebase all shelves together when pending membership changes.
+    freshSnapshot.requestKeys = new Set(rawPendingSet);
+    if (frozenPartitionSnapshot && (
+      frozenPartitionSnapshot.requestKeys.size !== rawPendingSet.size ||
+      [...rawPendingSet].some(key => !frozenPartitionSnapshot.requestKeys.has(key))
+    )) {
+      frozenPartitionSnapshot = null;
+      frozenPendingKeysSnapshot = null;
     }
-    const liveByKey = new Map();
-    for (const list of [allList, settledList, snoozedList, workingList, activePool]) {
-      if (!Array.isArray(list)) continue;
-      for (const thread of list) {
-        if (!thread) continue;
-        liveByKey.set(getKey(thread), thread);
+    if (frozenPartitionSnapshot && frozenPartitionSnapshot.version === hoverUserActionVersion) {
+      if (freshSnapshot.signature !== frozenPartitionSnapshot.signature) {
+        hoverDeferredDirty = true;
       }
-    }
-    outputResult = reconstructFrozenPartition(
-      frozenPartitionSnapshot,
-      freshResult,
-      liveByKey,
-      placedPendingKeys,
-      orchestratorExpanded,
-      subagentsExpanded,
-      routeKey,
-      getKey,
-      rawPendingSet,
-      draftKeySet,
-      sectionInputLevels,
-    );
-  } else {
-    lastPartitionSnapshot = freshSnapshot;
-    if (hoverFrozen) {
+      const liveByKey = new Map();
+      for (const key of freshResult.renderedThreadKeys) {
+        const fromAll = allListByKey.get(key);
+        if (fromAll) liveByKey.set(key, fromAll);
+      }
+      for (const list of [settledList, snoozedList, workingList, activePool]) {
+        if (!Array.isArray(list)) continue;
+        for (const thread of list) {
+          if (!thread) continue;
+          const key = getKey(thread);
+          if (freshResult.renderedThreadKeys.has(key)) liveByKey.set(key, thread);
+        }
+      }
+      outputResult = reconstructFrozenPartition(
+        frozenPartitionSnapshot,
+        freshResult,
+        liveByKey,
+        placedPendingKeys,
+        orchestratorExpanded,
+        subagentsExpanded,
+        routeKey,
+        getKey,
+        rawPendingSet,
+        draftKeySet,
+        sectionInputLevels,
+      );
+    } else {
+      lastPartitionSnapshot = freshSnapshot;
       frozenPartitionSnapshot = freshSnapshot;
     }
+  } else {
+    // Avoid O(N) snapshot allocation and JSON.stringify over all 5,500+ threads on
+    // every non-hovered render; materialize lazily only if hover-freeze is entered.
+    lastPartitionSnapshot = null;
+    lastPartitionState = {
+      version: hoverUserActionVersion,
+      result: freshResult,
+      getKey,
+      requestKeys: new Set(rawPendingSet),
+    };
   }
 
   // Refresh thread -> section index for right-click context menu lookup.
@@ -4951,6 +5434,17 @@ function getDraggedThreadSection() {
   return draggedThread?.sectionId ?? null;
 }
 
+function dispatchSidebarThreadDrag(phase, detail = {}) {
+  if (typeof window === "undefined" || typeof window.dispatchEvent !== "function") return;
+  try {
+    if (typeof CustomEvent === "function") {
+      window.dispatchEvent(new CustomEvent("t3-sidebar-thread-drag", { detail: { phase, ...detail } }));
+    }
+  } catch {
+    // Best-effort bridge to split workspace.
+  }
+}
+
 function startThreadDrag(event, threadKey, sectionId = null) {
   const secId = normaliseCompactSectionId(sectionId);
   const selected = isMultiSelectMode() && isThreadSelected(threadKey)
@@ -4958,6 +5452,7 @@ function startThreadDrag(event, threadKey, sectionId = null) {
     : [];
   const keys = selected.length > 1 ? selected : [threadKey];
   draggedThread = { key: threadKey, keys, sectionId: secId };
+  globalThis.__t3DraggedThread = draggedThread;
   draggedSection = null;
   event?.dataTransfer?.setData?.(threadDragType, threadKey);
   if (keys.length > 1) {
@@ -4981,11 +5476,14 @@ function startThreadDrag(event, threadKey, sectionId = null) {
     }
   }
   if (event?.dataTransfer) event.dataTransfer.effectAllowed = "move";
+  dispatchSidebarThreadDrag("start", { key: threadKey, keys, sectionId: secId });
 }
 
 function endThreadDrag() {
   draggedThread = null;
+  globalThis.__t3DraggedThread = null;
   clearDropMarks();
+  dispatchSidebarThreadDrag("end");
 }
 
 function performThreadDropIntoSection(threadKey, targetSectionId, sourceSectionId = null) {
@@ -5328,7 +5826,6 @@ export function getVisibleCustomGroupEntries(
       if (entry.isPending) return true;
       if (pendingKeys?.has?.(key)) return true;
       if (orchGroup?.isPending || orchGroup?.hasPendingDescendant) return true;
-      if (entry.thread?.hasPendingApprovals || entry.thread?.hasPendingUserInput) return true;
     }
     return false;
   });
@@ -5359,7 +5856,6 @@ export function customGroupThreadRow(jsx, threadKey, child, groupId, {
     ...makeRowThreadDropHandlers({ sectionId: secId, rowKey: threadKey, sectionRowKeys }),
     children: threadDragWrap(jsx, threadKey, jsx("div", {
       className: "t3-custom-thread-main",
-      title: originalTitle || undefined,
       children: child,
     }, "main"), { sectionId: secId, pinned: pinnedInGroup, pendingInGroup }),
   }, `custom-row:${groupId}:${threadKey}`);
@@ -5398,15 +5894,19 @@ export function inboxTopRow(jsx, thread, {
   key,
   row = null,
   hasPending = false,
+  hasApproval = false,
+  hasInput = false,
 } = {}) {
+  const attentionKind = classifySidebarAttention({ hasApproval, hasInput });
   return jsx("li", {
     className: "list-none t3-inbox-row t3-compact-row",
     "data-t3-inbox-row": "true",
     "data-t3-inbox-needs-input": hasPending ? "true" : undefined,
+    "data-t3-inbox-needs-approval": hasApproval ? "true" : undefined,
+    "data-t3-inbox-attention-kind": attentionKind !== "none" ? attentionKind : undefined,
     "data-t3-thread-key": key,
     "data-t3-compact": "true",
     "data-thread-selection-safe": true,
-    title: typeof thread?.title === "string" && thread.title.trim() ? thread.title.trim() : "Inbox",
     children: jsx("div", {
       className: "t3-inbox-main",
       children: row,
@@ -5460,6 +5960,13 @@ function orchestratorToggleButton(jsx, nodeKey, expanded, count, defaultExpanded
     "aria-expanded": expanded,
     "aria-label": label,
     title: label,
+    draggable: false,
+    onPointerDown: (event) => {
+      event.stopPropagation?.();
+    },
+    onMouseDown: (event) => {
+      event.stopPropagation?.();
+    },
     onClick: (event) => {
       event.stopPropagation();
       event.currentTarget?.blur?.();
@@ -5504,7 +6011,6 @@ export function orchestratorParentRow(jsx, orchestratorKey, child, {
   const attentionKind = classifySidebarAttention({ hasApproval, hasInput });
   const mainNode = jsx("div", {
     className: "t3-orchestrator-main",
-    title: originalTitle || undefined,
     children: child,
   }, "main");
   const toggleBtn = hasChildren
@@ -5610,6 +6116,46 @@ function renderNativeCutoutAttentionIcon(jsx, kind) {
   }, `icon-${kind}`);
 }
 
+const sidebarAttentionThreadCache = new WeakMap();
+
+// Apply the same scoped snapshot after the native row re-reads its store.
+// Clearing false values matters as much as setting true ones. Inherited
+// requests are represented by the visible tree, never by stale shell hints.
+// Memoized per thread object so upstream hover cards keep a stable thread reference.
+export function reconcileSidebarAttention(thread, props) {
+  if (!thread || typeof thread !== "object") return thread;
+  if (props.trialNeedsApproval === undefined && props.trialNeedsInput === undefined) return thread;
+  const hasPendingApprovals = Boolean(props.trialNeedsApproval);
+  const hasPendingUserInput = Boolean(props.trialNeedsInput);
+  if (thread.hasPendingApprovals === hasPendingApprovals &&
+      thread.hasPendingUserInput === hasPendingUserInput && !thread.pendingSubagentRequest) return thread;
+  const cached = sidebarAttentionThreadCache.get(thread);
+  if (
+    cached &&
+    cached.hasPendingApprovals === hasPendingApprovals &&
+    cached.hasPendingUserInput === hasPendingUserInput
+  ) {
+    return cached.result;
+  }
+  const result = { ...thread, hasPendingApprovals, hasPendingUserInput, pendingSubagentRequest: null };
+  sidebarAttentionThreadCache.set(thread, { hasPendingApprovals, hasPendingUserInput, result });
+  return result;
+}
+
+export function sidebarRequestKeys(requests, toKey) {
+  const approval = new Set();
+  const input = new Set();
+  for (const item of requests) {
+    const key = toKey(item.ref);
+    if (item.isApproval || ["approval", "widget_approval", "secret_request"].includes(item.kind)) {
+      approval.add(key);
+    } else if (["question", "input", "widget_attention", "link_request", "feedback_request", "handoff_request"].includes(item.kind)) {
+      input.add(key);
+    }
+  }
+  return { approval, input };
+}
+
 export function renderSidebarAttentionIcons(jsx, {
   hasApproval = false,
   hasInput = false,
@@ -5676,7 +6222,6 @@ export function orchestratorChildRow(jsx, orchestratorKey, childKey, child, {
         orchestratorToggleButton(jsx, childKey, expanded, count, true),
         jsx("div", {
           className: "t3-orchestrator-main",
-          title: originalTitle || undefined,
           children: child,
         }, "main"),
       ]
@@ -5697,7 +6242,6 @@ export function orchestratorChildRow(jsx, orchestratorKey, childKey, child, {
     "data-t3-orchestrator-parent": orchestratorKey,
     "data-t3-compact": compact ? "true" : "false",
     "data-t3-icon-only-status": "true",
-    title: originalTitle || undefined,
     ...(attentionKind !== "none" ? { "data-t3-attention-kind": attentionKind } : {}),
     ...(hasChildren ? {
       "data-t3-orchestrator-key": childKey,
@@ -5736,9 +6280,9 @@ export function subagentToggleRow(jsx, parentKey, expanded) {
 
 function isNodeDirectlyPending(node, pendingKeys = null) {
   if (!node) return false;
+  if (pendingKeys) return pendingKeys.has(node.key);
   return Boolean(
     node.isPending ||
-    pendingKeys?.has?.(node.key) ||
     node.thread?.hasPendingApprovals ||
     node.thread?.hasPendingUserInput ||
     Number(node.thread?.pendingRequestCount) > 0 ||
@@ -5759,7 +6303,7 @@ export function shouldSuppressSubagentPending(node, pendingKeys = null) {
   for (const child of node.visibleChildren) {
     if (
       isNodeDirectlyPending(child, pendingKeys) ||
-      Boolean(child.thread?.pendingSubagentRequest) ||
+      (!pendingKeys && child.thread?.pendingSubagentRequest) ||
       shouldSuppressSubagentPending(child, pendingKeys)
     ) {
       return true;
@@ -5783,14 +6327,8 @@ export function renderOrchestratorTree(jsx, parentKey, node, renderThreadRow, {
     const childCount = Array.isArray(child.children) ? child.children.length : 0;
     const isPending = isNodeDirectlyPending(child, pendingKeys);
     const hasPendingDescendant = Boolean(child.hasPendingDescendant);
-    const hasApproval = Boolean(
-      approvalKeys?.has?.(child.key) ||
-      child.thread?.hasPendingApprovals,
-    );
-    const hasInput = Boolean(
-      inputKeys?.has?.(child.key) ||
-      child.thread?.hasPendingUserInput,
-    );
+    const hasApproval = Boolean(approvalKeys?.has(child.key));
+    const hasInput = Boolean(inputKeys?.has(child.key));
     items.push(
       orchestratorChildRow(
         jsx,
@@ -6378,9 +6916,18 @@ export function CustomGroupCreator({ React, jsx, createPortal = null, showFooter
         // Mobile can leave the sidebar unmounted while a transcript streams.
         // Only a newly inserted menu (or its wrapper) can satisfy the lookup.
         const menu = '[data-sidebar="menu"]';
-        const inserted = records.some(record => Array.from(record.addedNodes).some(
-          node => node.matches?.(menu) || node.querySelector?.(menu),
-        ));
+        const inserted = records.some(record => {
+          const target = record.target;
+          const el = target?.nodeType === 1 ? target : target?.parentElement ?? null;
+          const tag = el?.tagName?.toUpperCase();
+          if (el && (tag === "TEXTAREA" || tag === "INPUT" || el.isContentEditable === true
+            || el.closest?.('textarea, input, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]'))) {
+            return false;
+          }
+          return Array.from(record.addedNodes).some(
+            node => node.matches?.(menu) || node.querySelector?.(menu),
+          );
+        });
         if (inserted && mountButton()) {
           bodyObserver?.disconnect();
           bodyObserver = null;
@@ -6919,6 +7466,8 @@ export function sectionDragWrap(jsx, id, child) {
     onDragStart: (event) => {
       draggedSection = id;
       draggedThread = null;
+      globalThis.__t3DraggedThread = null;
+      dispatchSidebarThreadDrag("end");
       event.dataTransfer?.setData(sectionDragType, id);
       if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
     },
@@ -7205,7 +7754,6 @@ function wrapNativeThreadRow(React, element, { compact = false, sectionId = null
         "data-t3-compact": compact ? "true" : "false",
         ...(pinnedInGroup ? { "data-t3-thread-pinned": "true" } : {}),
         ...(multiSelect ? { "data-t3-multi-select": "true", "data-t3-thread-selected": selected ? "true" : "false" } : {}),
-        ...(compact && title ? { title } : {}),
         draggable: true,
         onDragStart: (event) => {
           startThreadDrag(event, nativeKey, secId);

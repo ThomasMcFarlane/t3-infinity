@@ -300,6 +300,37 @@ test("requestOpenPillItem delivers direct-open payload to subscribers", () => {
   }
 });
 
+test("requestOpenPillItem delivers direct-open payload with Momento notification metadata", () => {
+  const received = [];
+  const unsub = subscribeOpenPillItem((payload) => received.push(payload));
+  try {
+    const ok = requestOpenPillItem({
+      questionId: "moq-77",
+      tab: "questions",
+      itemKind: "sign_off",
+      sourceThreadId: "thread-src",
+      environmentId: "hq1",
+      title: "Verify UI",
+    });
+    assert.equal(ok, true);
+    assert.equal(received.length, 1);
+    assert.deepEqual(received[0], {
+      kind: "question",
+      id: "moq-77",
+      questionId: "moq-77",
+      tab: "questions",
+      itemKind: "sign_off",
+      environmentId: "hq1",
+      sourceThreadId: "thread-src",
+      entryKey: null,
+      chatKey: "hq1:thread-src",
+      title: "Verify UI",
+    });
+  } finally {
+    unsub();
+  }
+});
+
 test("resolveCardStatus reconciles live questions, approvals, and settled sets", () => {
   const qCard = { kind: "question", id: "moq-live1", status: "Answered" };
   assert.equal(resolveCardStatus(qCard, { regularQuestions: [{ id: "moq-live1" }] }), "Open");
@@ -4567,5 +4598,59 @@ test("mo-t4owa4: a pane live-state change stays local and a global resolution st
     assert.deepEqual(reads, ["env:a", "env:a", "env:b"]);
   } finally {
     stops.forEach(stop => stop());
+  }
+});
+
+test("mo-uiy4ok: startTranscriptCardObserver ignores mutations and interactions inside editable composers", async () => {
+  const doc = makeFakeDoc();
+  const root = doc.createElement("section");
+  const composer = doc.createElement("div");
+  composer.setAttribute("contenteditable", "true");
+  composer.isContentEditable = true;
+  root.appendChild(composer);
+  const observers = [];
+  let scans = 0;
+  const stop = startTranscriptCardObserver({
+    root,
+    doc,
+    chatKey: "env:composer-test",
+    getLiveState() { scans += 1; return null; },
+    MutationObserverImpl: class {
+      constructor(cb) { this.cb = cb; observers.push(this); }
+      observe() {}
+      disconnect() {}
+    },
+  });
+  try {
+    scans = 0;
+    const textNode = { nodeType: 3, parentNode: composer, parentElement: composer, textContent: "typing" };
+    observers[0].cb([{ type: "childList", target: composer, addedNodes: [textNode], removedNodes: [] }]);
+    observers[0].cb([{ type: "characterData", target: textNode, addedNodes: [], removedNodes: [] }]);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(scans, 0, "composer mutations must not trigger transcript card rescans");
+  } finally {
+    stop();
+  }
+});
+
+test("mo-uiy4ok: startTranscriptCardObserver omits characterData so streaming text tokens do not trigger observer callbacks", () => {
+  const doc = makeFakeDoc();
+  let observedOptions = null;
+  const stop = startTranscriptCardObserver({
+    root: doc.createElement("section"),
+    doc,
+    chatKey: "env:stream-test",
+    MutationObserverImpl: class {
+      observe(_target, opts) { observedOptions = opts; }
+      disconnect() {}
+    },
+  });
+  try {
+    assert.ok(observedOptions);
+    assert.equal(Boolean(observedOptions.characterData), false);
+    assert.equal(observedOptions.childList, true);
+    assert.equal(observedOptions.attributes, true);
+  } finally {
+    stop();
   }
 });

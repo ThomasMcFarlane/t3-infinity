@@ -25,13 +25,20 @@ import {
   getPinnedWidgetStore,
   getRuntimeConfigStore,
   getThemeStore,
+  markImmutableStringRecordForSignatureCache,
   parseAllowedWidgetUrl,
   readHostThemeCssVars,
   resolveWidgetId,
+  serialiseStringRecordSignature,
 } from "./composer-widget-slot.mjs";
 import { getVoiceDockStore } from "./voice-dock.mjs";
 import { DEFAULT_MOMENTO_BASE_URL } from "./momento-bridge.mjs";
-import { isOpaqueThreadId, parseScopedThreadId } from "./momento-api-client.mjs";
+import {
+  isOpaqueThreadId,
+  parseScopedThreadId,
+  sanitizeAspectRatio,
+  sanitizeMediaUrl,
+} from "./momento-api-client.mjs";
 
 export {
   ALLOWED_RIGHT_PANEL_NAVIGATION_MODES,
@@ -601,33 +608,104 @@ function isOpaqueOrMatchingIdTitle(key, title) {
   return false;
 }
 
-export function buildRightPanelThreadTitlesMap(threadShells) {
-  if (!Array.isArray(threadShells) || threadShells.length === 0) return null;
-  const titles = {};
-  let count = 0;
-  for (const thread of threadShells) {
-    if (!thread || typeof thread !== "object") continue;
-    const rawId = thread.id ?? thread.threadId;
-    const threadId = typeof rawId === "string" ? rawId.trim() : "";
-    if (!threadId || threadId === "__proto__" || threadId === "constructor" || threadId === "prototype") continue;
+const RIGHT_PANEL_TITLES_CACHE = new WeakMap();
+const PRE_SANITISED_RIGHT_PANEL_TITLES = new WeakSet();
+const RIGHT_PANEL_TITLES_SIGNATURE_CACHE = new WeakMap();
+const RIGHT_PANEL_TITLE_ROW_CACHE = new WeakMap();
+let lastRightPanelTitlesState = null;
+
+function extractRightPanelTitleEntry(thread) {
+  if (!thread || typeof thread !== "object") return null;
+  if (RIGHT_PANEL_TITLE_ROW_CACHE.has(thread)) {
+    return RIGHT_PANEL_TITLE_ROW_CACHE.get(thread);
+  }
+  const rawId = thread.id ?? thread.threadId;
+  const threadId = typeof rawId === "string" ? rawId.trim() : "";
+  let entry = null;
+  if (threadId && threadId !== "__proto__" && threadId !== "constructor" && threadId !== "prototype") {
     const rawTitle = typeof thread.title === "string" ? thread.title.trim() : "";
     const envId = typeof thread.environmentId === "string" ? thread.environmentId.trim() : "";
-    const chatKey = envId ? `${envId}:${threadId}` : null;
-    if (!rawTitle || rawTitle === threadId || (chatKey && rawTitle === chatKey) || isOpaqueThreadId(rawTitle)) continue;
-    if (chatKey && chatKey !== "__proto__" && chatKey !== "constructor" && chatKey !== "prototype") {
-      titles[chatKey] = rawTitle;
+    const rawChatKey = envId ? `${envId}:${threadId}` : null;
+    const chatKey = rawChatKey && rawChatKey !== "__proto__" && rawChatKey !== "constructor" && rawChatKey !== "prototype"
+      ? rawChatKey
+      : null;
+    if (rawTitle && !isOpaqueOrMatchingIdTitle(chatKey ?? threadId, rawTitle)) {
+      entry = { threadId, chatKey, title: rawTitle };
+    }
+  }
+  RIGHT_PANEL_TITLE_ROW_CACHE.set(thread, entry);
+  return entry;
+}
+
+function sameRightPanelTitleEntries(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.threadId === b.threadId && a.chatKey === b.chatKey && a.title === b.title;
+}
+
+function getRightPanelTitlesSignature(record) {
+  if (!record || typeof record !== "object") return "";
+  if (PRE_SANITISED_RIGHT_PANEL_TITLES.has(record) && RIGHT_PANEL_TITLES_SIGNATURE_CACHE.has(record)) {
+    return RIGHT_PANEL_TITLES_SIGNATURE_CACHE.get(record);
+  }
+  const sig = serialiseStringRecordSignature(record);
+  if (PRE_SANITISED_RIGHT_PANEL_TITLES.has(record)) {
+    RIGHT_PANEL_TITLES_SIGNATURE_CACHE.set(record, sig);
+  }
+  return sig;
+}
+
+export function buildRightPanelThreadTitlesMap(threadShells) {
+  if (!Array.isArray(threadShells) || threadShells.length === 0) return null;
+  if (RIGHT_PANEL_TITLES_CACHE.has(threadShells)) {
+    return RIGHT_PANEL_TITLES_CACHE.get(threadShells);
+  }
+  // Fast incremental check: when shells update non-title fields (timestamps, run status),
+  // reuse the prior titles map and its cached signature without allocating/sorting 11k keys.
+  if (lastRightPanelTitlesState && lastRightPanelTitlesState.shells.length === threadShells.length) {
+    const prevShells = lastRightPanelTitlesState.shells;
+    let changed = false;
+    for (let i = 0; i < threadShells.length; i += 1) {
+      if (threadShells[i] === prevShells[i]) continue;
+      if (!sameRightPanelTitleEntries(extractRightPanelTitleEntry(threadShells[i]), extractRightPanelTitleEntry(prevShells[i]))) {
+        changed = true;
+        break;
+      }
+    }
+    if (!changed) {
+      const reused = lastRightPanelTitlesState.result;
+      lastRightPanelTitlesState = { shells: threadShells, result: reused };
+      RIGHT_PANEL_TITLES_CACHE.set(threadShells, reused);
+      return reused;
+    }
+  }
+  const titles = {};
+  let count = 0;
+  for (let i = 0; i < threadShells.length; i += 1) {
+    const entry = extractRightPanelTitleEntry(threadShells[i]);
+    if (!entry) continue;
+    if (entry.chatKey) {
+      titles[entry.chatKey] = entry.title;
       count += 1;
     }
-    if (!Object.prototype.hasOwnProperty.call(titles, threadId)) {
-      titles[threadId] = rawTitle;
+    if (!Object.prototype.hasOwnProperty.call(titles, entry.threadId)) {
+      titles[entry.threadId] = entry.title;
       count += 1;
     }
   }
-  return count > 0 ? titles : null;
+  const result = count > 0 ? titles : null;
+  if (result) {
+    PRE_SANITISED_RIGHT_PANEL_TITLES.add(result);
+    markImmutableStringRecordForSignatureCache(result);
+  }
+  lastRightPanelTitlesState = { shells: threadShells, result };
+  RIGHT_PANEL_TITLES_CACHE.set(threadShells, result);
+  return result;
 }
 
 function sanitiseRightPanelThreadTitles(record) {
   if (!record || typeof record !== "object" || Array.isArray(record)) return null;
+  if (PRE_SANITISED_RIGHT_PANEL_TITLES.has(record)) return record;
   const out = {};
   let count = 0;
   for (const [k, v] of Object.entries(record)) {
@@ -638,7 +716,9 @@ function sanitiseRightPanelThreadTitles(record) {
     out[k] = trimmed;
     count += 1;
   }
-  return count > 0 ? out : null;
+  if (count === 0) return null;
+  PRE_SANITISED_RIGHT_PANEL_TITLES.add(out);
+  return out;
 }
 
 export function buildRightPanelContextMessage({
@@ -689,6 +769,299 @@ function postToPanel(targetWindow, origin, payload) {
   }
 }
 
+const MAX_LIGHTBOX_HTML_CHARS = 262_144;
+const MAX_LIGHTBOX_TEXT_CHARS = 512;
+const MAX_LIGHTBOX_URL_CHARS = 65_536;
+const MAX_LIGHTBOX_DATA_URI_BYTES = 16 * 1024 * 1024;
+const MAX_LIGHTBOX_BLOB_BYTES = 100 * 1024 * 1024;
+const MAX_LIGHTBOX_FILENAME_CHARS = 128;
+
+const SAFE_LIGHTBOX_RASTER_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|webp|gif|avif);base64,[A-Za-z0-9+/]+=*$/i;
+const SAFE_LIGHTBOX_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+]);
+const SAFE_LIGHTBOX_VIDEO_MIMES = new Set([
+  "video/mp4",
+  "video/webm",
+  "video/ogg",
+  "video/quicktime",
+]);
+const LIGHTBOX_MIME_EXT = new Map([
+  ["image/png", "png"],
+  ["image/jpeg", "jpg"],
+  ["image/webp", "webp"],
+  ["image/gif", "gif"],
+  ["image/avif", "avif"],
+  ["video/mp4", "mp4"],
+  ["video/webm", "webm"],
+  ["video/ogg", "ogv"],
+  ["video/quicktime", "mov"],
+]);
+
+function isBlobLike(value) {
+  if (!value || typeof value !== "object") return false;
+  if (typeof Blob === "function" && value instanceof Blob) return true;
+  return typeof value.size === "number"
+    && typeof value.type === "string"
+    && typeof value.arrayBuffer === "function";
+}
+
+function estimateLightboxBase64Bytes(dataUri) {
+  const commaIdx = dataUri.indexOf(",");
+  if (commaIdx === -1) return Number.POSITIVE_INFINITY;
+  const b64 = dataUri.slice(commaIdx + 1);
+  if (!b64) return 0;
+  let padding = 0;
+  if (b64.endsWith("==")) padding = 2;
+  else if (b64.endsWith("=")) padding = 1;
+  return Math.max(0, Math.floor((b64.length * 3) / 4) - padding);
+}
+
+function resolveLightboxOriginUrl(rawUrl, expectedOrigin) {
+  if (!rawUrl.startsWith("/") || !expectedOrigin) return null;
+  if (/\s/.test(rawUrl) || /(?:^|\/)\.\.(?:\/|$)/.test(rawUrl)) return null;
+  try {
+    const resolved = new URL(rawUrl, expectedOrigin);
+    const base = new URL(expectedOrigin);
+    if (resolved.origin !== base.origin || resolved.username || resolved.password) return null;
+    return resolved.href;
+  } catch {
+    return null;
+  }
+}
+
+export function sanitizeLightboxFilename(rawFilename, { kind = "image", mimeType = "", src = "" } = {}) {
+  const normalizedMime = (() => {
+    if (typeof mimeType === "string" && mimeType.trim()) {
+      return mimeType.split(";", 1)[0].trim().toLowerCase();
+    }
+    if (typeof src === "string" && src.toLowerCase().startsWith("data:")) {
+      const m = /^data:([^;,]+)[;,]/i.exec(src);
+      if (m) return m[1].trim().toLowerCase();
+    }
+    return "";
+  })();
+  const canonicalExt = LIGHTBOX_MIME_EXT.has(normalizedMime) ? LIGHTBOX_MIME_EXT.get(normalizedMime) : null;
+  const fallbackExt = (() => {
+    if (canonicalExt) return canonicalExt;
+    if (typeof src === "string" && src && !src.toLowerCase().startsWith("data:") && !src.toLowerCase().startsWith("blob:")) {
+      try {
+        const pathname = new URL(src, "https://placeholder.invalid").pathname;
+        const m = pathname.match(/\.([a-zA-Z0-9]{1,5})$/);
+        if (m) return m[1].toLowerCase();
+      } catch {
+        // Ignore invalid URL during fallback extension lookup.
+      }
+    }
+    return kind === "video" ? "mp4" : "png";
+  })();
+  const fallback = `attachment.${fallbackExt}`;
+
+  if (typeof rawFilename !== "string") return fallback;
+  // Strip all Unicode control & format characters (including C1 controls and bidi overrides).
+  let cleaned = rawFilename.replace(/[\p{Cc}\p{Cf}]/gu, "");
+  // Keep only the basename when path separators are supplied.
+  const parts = cleaned.split(/[\\/]+/);
+  cleaned = (parts[parts.length - 1] ?? "").trim();
+  // Strip remaining unsafe filename chars, leading dots, and trailing dots/spaces.
+  cleaned = cleaned.replace(/[<>:"|?*]/g, "").replace(/^\.+/, "").replace(/[. ]+$/, "").trim();
+  if (!cleaned) return fallback;
+
+  if (canonicalExt) {
+    const extSuffix = `.${canonicalExt}`;
+    const dotIdx = cleaned.lastIndexOf(".");
+    if (dotIdx > 0) {
+      const existingExt = cleaned.slice(dotIdx + 1).toLowerCase();
+      if (existingExt !== canonicalExt) {
+        const stem = cleaned.slice(0, dotIdx).replace(/[. ]+$/, "").trim();
+        cleaned = stem ? `${stem}${extSuffix}` : `attachment${extSuffix}`;
+      }
+    } else {
+      cleaned = `${cleaned}${extSuffix}`;
+    }
+  }
+
+  if (cleaned.length > MAX_LIGHTBOX_FILENAME_CHARS) {
+    const dotIdx = cleaned.lastIndexOf(".");
+    if (dotIdx > 0 && cleaned.length - dotIdx <= 10) {
+      const ext = cleaned.slice(dotIdx);
+      cleaned = `${cleaned.slice(0, MAX_LIGHTBOX_FILENAME_CHARS - ext.length)}${ext}`;
+    } else {
+      cleaned = cleaned.slice(0, MAX_LIGHTBOX_FILENAME_CHARS);
+    }
+  }
+  return cleaned || fallback;
+}
+
+const LIGHTBOX_FOCUSABLE_SELECTOR = [
+  "button:not([disabled])",
+  "a[href]",
+  "video[controls]",
+  "audio[controls]",
+  "input:not([disabled])",
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  "[tabindex]:not([tabindex=\"-1\"])",
+].join(", ");
+
+function getLightboxFocusableElements(dlg) {
+  if (!dlg || typeof dlg.querySelectorAll !== "function") return [];
+  const raw = Array.from(dlg.querySelectorAll(LIGHTBOX_FOCUSABLE_SELECTOR));
+  return raw.filter((el) => el && el.disabled !== true && el.tabIndex !== -1);
+}
+
+function isFocusableLightboxControl(target, dlg) {
+  if (!target || !dlg) return false;
+  if (typeof dlg.contains === "function" && !dlg.contains(target)) return false;
+  const tag = typeof target.tagName === "string" ? target.tagName.toLowerCase() : "";
+  if (tag === "button" || tag === "input" || tag === "select" || tag === "textarea") {
+    return target.disabled !== true;
+  }
+  if (tag === "a") {
+    if (typeof target.hasAttribute === "function") return target.hasAttribute("href");
+    return Boolean(target.href);
+  }
+  if (tag === "video" || tag === "audio") {
+    return true;
+  }
+  if (typeof target.matches === "function") {
+    try {
+      return target.matches(LIGHTBOX_FOCUSABLE_SELECTOR);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function canDownloadLightboxUrl(src) {
+  if (typeof src !== "string" || !src) return false;
+  const lower = src.toLowerCase();
+  if (lower.startsWith("blob:") || lower.startsWith("data:")) return true;
+  const winOrigin = globalThis?.window?.location?.origin;
+  if (!winOrigin || typeof winOrigin !== "string" || winOrigin === "null") return false;
+  try {
+    const parsed = new URL(src, winOrigin);
+    return parsed.origin === winOrigin;
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizeRightPanelLightboxPayload(payload, { expectedOrigin = null } = {}) {
+  if (!payload || typeof payload !== "object") return null;
+  const clipText = (value) => (typeof value === "string" ? value.trim().slice(0, MAX_LIGHTBOX_TEXT_CHARS) : "");
+  const alt = clipText(payload.alt);
+  const label = clipText(payload.label);
+  const caption = clipText(payload.caption);
+
+  if (payload.kind === "html") {
+    if (typeof payload.html !== "string" || !payload.html.trim()) return null;
+    if (payload.html.length > MAX_LIGHTBOX_HTML_CHARS) return null;
+    return {
+      kind: "html",
+      html: payload.html,
+      aspectRatio: sanitizeAspectRatio(payload.aspectRatio),
+      alt,
+      label,
+      caption,
+    };
+  }
+
+  // Authenticated attachment blob (structured-cloned over postMessage).
+  if (payload.blob !== undefined && payload.blob !== null) {
+    if (!isBlobLike(payload.blob)) return null;
+    const { size } = payload.blob;
+    if (!Number.isFinite(size) || size <= 0 || size > MAX_LIGHTBOX_BLOB_BYTES) return null;
+    const mimeType = payload.blob.type.split(";", 1)[0].trim().toLowerCase();
+    const isImageMime = SAFE_LIGHTBOX_IMAGE_MIMES.has(mimeType);
+    const isVideoMime = SAFE_LIGHTBOX_VIDEO_MIMES.has(mimeType);
+    if (!isImageMime && !isVideoMime) return null;
+    const resolvedKind = isVideoMime ? "video" : "image";
+    if (payload.kind !== undefined && payload.kind !== null && payload.kind !== resolvedKind) {
+      return null;
+    }
+    return {
+      kind: resolvedKind,
+      blob: payload.blob,
+      mimeType,
+      filename: sanitizeLightboxFilename(payload.filename, { kind: resolvedKind, mimeType }),
+      alt,
+      label,
+      caption,
+    };
+  }
+
+  const rawUrl = typeof payload.src === "string" && payload.src.trim()
+    ? payload.src.trim()
+    : (typeof payload.url === "string" ? payload.url.trim() : "");
+  if (!rawUrl || /[\u0000-\u001f\u007f\\]/.test(rawUrl)) return null;
+
+  const lower = rawUrl.toLowerCase();
+  if (
+    lower.startsWith("javascript:") ||
+    lower.startsWith("vbscript:") ||
+    lower.startsWith("blob:") ||
+    rawUrl.startsWith("//")
+  ) {
+    return null;
+  }
+
+  let safeSrc = null;
+  if (lower.startsWith("data:")) {
+    if (payload.kind === "video") return null;
+    if (!SAFE_LIGHTBOX_RASTER_DATA_IMAGE_RE.test(rawUrl)) return null;
+    if (estimateLightboxBase64Bytes(rawUrl) > MAX_LIGHTBOX_DATA_URI_BYTES) return null;
+    safeSrc = rawUrl;
+  } else {
+    if (rawUrl.length > MAX_LIGHTBOX_URL_CHARS) return null;
+    const candidate = sanitizeMediaUrl(rawUrl, {
+      allowedOrigin: expectedOrigin,
+      allowDataImage: false,
+    });
+    if (candidate) {
+      if (candidate.startsWith("/")) {
+        safeSrc = resolveLightboxOriginUrl(candidate, expectedOrigin);
+      } else {
+        safeSrc = candidate;
+      }
+    } else if (rawUrl.startsWith("/")) {
+      safeSrc = resolveLightboxOriginUrl(rawUrl, expectedOrigin);
+    } else if (lower.startsWith("https://")) {
+      try {
+        const parsed = new URL(rawUrl);
+        if (parsed.protocol !== "https:" || parsed.username || parsed.password || !parsed.hostname) return null;
+        safeSrc = parsed.href;
+      } catch {
+        return null;
+      }
+    }
+  }
+  if (!safeSrc) return null;
+  if (!lower.startsWith("data:") && safeSrc.length > MAX_LIGHTBOX_URL_CHARS) return null;
+  const dataMimeMatch = lower.startsWith("data:")
+    ? /^data:(image\/(?:png|jpeg|webp|gif|avif));base64,/i.exec(rawUrl)
+    : null;
+  const resolvedMimeType = dataMimeMatch ? dataMimeMatch[1].toLowerCase() : "";
+  const resolvedKind = payload.kind === "video" ? "video" : "image";
+  return {
+    kind: resolvedKind,
+    src: safeSrc,
+    filename: sanitizeLightboxFilename(payload.filename, {
+      kind: resolvedKind,
+      mimeType: resolvedMimeType,
+      src: safeSrc,
+    }),
+    alt,
+    label,
+    caption,
+  };
+}
+
 export async function handleRightPanelMessage(event, {
   iframe = null,
   expectedOrigin = null,
@@ -698,6 +1071,9 @@ export async function handleRightPanelMessage(event, {
   onReady = null,
   onState = null,
   onError = null,
+  onOpenLightbox = null,
+  onCloseLightbox = null,
+  visible = true,
   openThreadHandler = undefined,
   resolveThreadId = null,
   voiceDockStore = null,
@@ -858,6 +1234,47 @@ export async function handleRightPanelMessage(event, {
       return false;
     }
     return Boolean(store?.unpin?.(chatKey.trim(), targetId));
+  }
+
+  if (type === "t3:open_lightbox") {
+    if (typeof onOpenLightbox !== "function") return false;
+    if (!visible) {
+      postToPanel(sourceWindow, targetOrigin, {
+        protocol: WIDGET_PROTOCOL,
+        type: "t3:lightbox_state",
+        open: false,
+        error: "Panel is hidden",
+      });
+      return false;
+    }
+    const sanitized = sanitizeRightPanelLightboxPayload(event.data, { expectedOrigin });
+    if (!sanitized) {
+      postToPanel(sourceWindow, targetOrigin, {
+        protocol: WIDGET_PROTOCOL,
+        type: "t3:lightbox_state",
+        open: false,
+        error: "Invalid lightbox payload",
+      });
+      return false;
+    }
+    onOpenLightbox(sanitized);
+    postToPanel(sourceWindow, targetOrigin, {
+      protocol: WIDGET_PROTOCOL,
+      type: "t3:lightbox_state",
+      open: true,
+    });
+    return true;
+  }
+
+  if (type === "t3:close_lightbox") {
+    if (typeof onCloseLightbox !== "function") return false;
+    onCloseLightbox();
+    postToPanel(sourceWindow, targetOrigin, {
+      protocol: WIDGET_PROTOCOL,
+      type: "t3:lightbox_state",
+      open: false,
+    });
+    return true;
   }
 
   return false;
@@ -1081,6 +1498,7 @@ const EMPTY_PINNED_WIDGETS = Object.freeze([]);
 export function RightPanelSurfaceFrame({
   React,
   jsx,
+  createPortal = null,
   surface = null,
   visible = true,
   chatKey = null,
@@ -1184,6 +1602,18 @@ export function RightPanelSurfaceFrame({
   const [widgetReloadNonce, setWidgetReloadNonce] = typeof React.useState === "function"
     ? React.useState(0)
     : [0, () => {}];
+  const [lightbox, setLightbox] = typeof React.useState === "function"
+    ? React.useState(null)
+    : [null, () => {}];
+  const [lightboxObjectUrl, setLightboxObjectUrl] = typeof React.useState === "function"
+    ? React.useState(null)
+    : [null, () => {}];
+  const lightboxDialogRef = React.useRef(null);
+  const lightboxCloseBtnRef = React.useRef(null);
+  const lightboxPrevFocusRef = React.useRef(null);
+  const lightboxOpenRef = React.useRef(false);
+  const visibleRef = React.useRef(visible);
+  visibleRef.current = visible;
   const bootstrapClearTimerRef = React.useRef(null);
   const bootstrapHardTimerRef = React.useRef(null);
   const clearBootstrapTimers = typeof React.useCallback === "function"
@@ -1319,19 +1749,40 @@ export function RightPanelSurfaceFrame({
     if (!allowThreadTitles) {
       return { resolvedThreadTitles: null, resolvedThreadTitlesSignature: "" };
     }
-    const computed = explicitThreadTitles && typeof explicitThreadTitles === "object"
-      ? explicitThreadTitles
+    const base = explicitThreadTitles && typeof explicitThreadTitles === "object"
+      ? sanitiseRightPanelThreadTitles(explicitThreadTitles)
       : buildRightPanelThreadTitlesMap(liveThreadShells);
-    const merged = computed ? { ...computed } : {};
-    if (typeof threadTitle === "string" && threadTitle.trim()) {
-      if (chatKey && !merged[chatKey]) merged[chatKey] = threadTitle.trim();
-      if (threadId && !merged[threadId]) merged[threadId] = threadTitle.trim();
+    const trimmedTitle = typeof threadTitle === "string" ? threadTitle.trim() : "";
+    const needsChatKey = Boolean(
+      trimmedTitle
+      && chatKey
+      && chatKey !== "__proto__"
+      && chatKey !== "constructor"
+      && chatKey !== "prototype"
+      && !isOpaqueOrMatchingIdTitle(chatKey, trimmedTitle)
+      && !(base && Object.prototype.hasOwnProperty.call(base, chatKey)),
+    );
+    const needsThreadId = Boolean(
+      trimmedTitle
+      && threadId
+      && threadId !== "__proto__"
+      && threadId !== "constructor"
+      && threadId !== "prototype"
+      && !isOpaqueOrMatchingIdTitle(threadId, trimmedTitle)
+      && !(base && Object.prototype.hasOwnProperty.call(base, threadId)),
+    );
+    let safe = base;
+    if (needsChatKey || needsThreadId) {
+      const merged = base ? { ...base } : {};
+      if (needsChatKey) merged[chatKey] = trimmedTitle;
+      if (needsThreadId) merged[threadId] = trimmedTitle;
+      PRE_SANITISED_RIGHT_PANEL_TITLES.add(merged);
+      safe = merged;
     }
-    const safe = sanitiseRightPanelThreadTitles(merged);
-    const sig = safe
-      ? Object.entries(safe).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}\0${v}`).join("\u0001")
-      : "";
-    return { resolvedThreadTitles: safe, resolvedThreadTitlesSignature: sig };
+    return {
+      resolvedThreadTitles: safe,
+      resolvedThreadTitlesSignature: getRightPanelTitlesSignature(safe),
+    };
   }, [allowThreadTitles, explicitThreadTitles, liveThreadShells, chatKey, threadId, threadTitle]);
 
   const currentContext = React.useMemo(() => {
@@ -1508,6 +1959,9 @@ export function RightPanelSurfaceFrame({
     postToPanel(frame.contentWindow, resolvedPanel.origin, currentContext);
   }, [isDirectMode, visible, activePanel?.id, resolvedPanel?.origin, currentContext]);
 
+  const currentContextRef = React.useRef(currentContext);
+  currentContextRef.current = currentContext;
+
   React.useEffect(() => {
     if (isDirectMode) return;
     if (!activePanel || !resolvedPanel) return;
@@ -1519,7 +1973,7 @@ export function RightPanelSurfaceFrame({
         expectedOrigin: activeOriginRef.current,
         widgetId: activePanel.id,
         chatKey,
-        getContext: () => currentContext,
+        getContext: () => currentContextRef.current,
         onReady: () => {
           widgetReadyRef.current = true;
           // Give the embedded panel one settle window (~120ms) after t3:widget_ready
@@ -1533,6 +1987,14 @@ export function RightPanelSurfaceFrame({
         onError: () => {
           finishFrameBootstrap();
         },
+        onOpenLightbox: (payload) => {
+          if (!visibleRef.current) return;
+          setLightbox(payload);
+        },
+        onCloseLightbox: () => {
+          setLightbox(null);
+        },
+        visible: visibleRef.current,
         resolveThreadId: getHostThreadIdResolver(),
         voiceDockStore,
         pinnedStore,
@@ -1542,7 +2004,7 @@ export function RightPanelSurfaceFrame({
     return () => {
       globalThis.window?.removeEventListener("message", onMessage);
     };
-  }, [isDirectMode, activePanel?.id, resolvedPanel?.origin, chatKey, currentContext, voiceDockStore, pinnedStore, scheduleFrameBootstrapClear, finishFrameBootstrap]);
+  }, [isDirectMode, activePanel?.id, resolvedPanel?.origin, chatKey, voiceDockStore, pinnedStore, scheduleFrameBootstrapClear, finishFrameBootstrap]);
 
   React.useEffect(() => () => {
     if (typeof directReloadArmCleanupRef.current === "function") {
@@ -1693,6 +2155,137 @@ export function RightPanelSurfaceFrame({
       }
     }, [reloadDirectFrame])
     : () => {};
+
+  // All lightbox hooks MUST stay above every early return (React 19 hook-order invariant).
+  const isLightboxOpen = Boolean(lightbox);
+  const activeLightboxBlob = lightbox?.blob ?? null;
+
+  React.useEffect(() => {
+    setLightbox(null);
+  }, [chatKey]);
+
+  React.useEffect(() => {
+    if (!visible || !activePanel || !resolvedPanel || isDirectMode) {
+      setLightbox(null);
+    }
+  }, [visible, chatKey, activePanel?.id, resolvedPanel?.origin, isDirectMode]);
+
+  React.useEffect(() => {
+    if (!activeLightboxBlob) {
+      setLightboxObjectUrl(null);
+      return undefined;
+    }
+    const urlApi = globalThis?.URL;
+    if (!urlApi || typeof urlApi.createObjectURL !== "function") {
+      setLightboxObjectUrl(null);
+      return undefined;
+    }
+    const objectUrl = urlApi.createObjectURL(activeLightboxBlob);
+    setLightboxObjectUrl(objectUrl);
+    return () => {
+      if (typeof urlApi.revokeObjectURL === "function") {
+        try {
+          urlApi.revokeObjectURL(objectUrl);
+        } catch {
+          // Ignore revoke errors during teardown.
+        }
+      }
+    };
+  }, [activeLightboxBlob]);
+
+  React.useEffect(() => {
+    const wasOpen = lightboxOpenRef.current;
+    lightboxOpenRef.current = isLightboxOpen;
+    const dlg = lightboxDialogRef.current;
+    if (isLightboxOpen && !wasOpen) {
+      lightboxPrevFocusRef.current = globalThis?.document?.activeElement ?? null;
+    }
+    if (isLightboxOpen) {
+      if (dlg && !dlg.open && typeof dlg.showModal === "function") {
+        try {
+          dlg.showModal();
+        } catch {
+          // Best-effort top-layer modal promotion.
+        }
+      }
+      if (!wasOpen) {
+        lightboxCloseBtnRef.current?.focus?.();
+      }
+    } else if (!isLightboxOpen && wasOpen) {
+      if (dlg && dlg.open && typeof dlg.close === "function") {
+        try {
+          dlg.close();
+        } catch {
+          // Best-effort modal teardown.
+        }
+      }
+      const prevEl = lightboxPrevFocusRef.current;
+      lightboxPrevFocusRef.current = null;
+      if (prevEl && prevEl.isConnected !== false && typeof prevEl.focus === "function") {
+        try {
+          prevEl.focus();
+        } catch {
+          // Best-effort focus restore.
+        }
+      }
+    }
+    return () => {
+      if (dlg && dlg.open && typeof dlg.close === "function") {
+        try {
+          dlg.close();
+        } catch {
+          // Best-effort modal teardown.
+        }
+      }
+    };
+  }, [isLightboxOpen]);
+
+  React.useEffect(() => {
+    if (!isLightboxOpen) return undefined;
+    const target = globalThis?.window ?? globalThis?.document ?? null;
+    if (!target || typeof target.addEventListener !== "function") return undefined;
+    const onKeyDown = (event) => {
+      const key = event?.key;
+      if (key === "Escape") {
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        setLightbox(null);
+        return;
+      }
+      if (key === "Tab") {
+        const dlg = lightboxDialogRef.current;
+        const focusables = getLightboxFocusableElements(dlg);
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        if (focusables.length === 0) {
+          lightboxCloseBtnRef.current?.focus?.();
+          return;
+        }
+        const activeEl = globalThis?.document?.activeElement ?? null;
+        const currentIdx = focusables.indexOf(activeEl);
+        let nextIdx;
+        if (event?.shiftKey) {
+          nextIdx = currentIdx <= 0 ? focusables.length - 1 : currentIdx - 1;
+        } else {
+          nextIdx = currentIdx < 0 || currentIdx >= focusables.length - 1 ? 0 : currentIdx + 1;
+        }
+        focusables[nextIdx]?.focus?.();
+        return;
+      }
+      if (key === " " || key === "Spacebar" || key === "Enter") {
+        const dlg = lightboxDialogRef.current;
+        if (event?.target === lightboxCloseBtnRef.current || isFocusableLightboxControl(event?.target, dlg)) {
+          return;
+        }
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+      }
+    };
+    target.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      target.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [isLightboxOpen]);
 
   if (!activePanel || !resolvedPanel) {
     const emptyText = panelsLoaded
@@ -1905,13 +2498,140 @@ export function RightPanelSurfaceFrame({
     ]
     : iframeEl;
 
+  const activeLightboxSrc = lightbox
+    ? (lightbox.blob ? lightboxObjectUrl : (lightbox.src ?? null))
+    : null;
+  const lightboxDownloadName = lightbox && lightbox.kind !== "html"
+    ? sanitizeLightboxFilename(lightbox.filename, {
+      kind: lightbox.kind,
+      mimeType: lightbox.mimeType,
+      src: lightbox.src ?? "",
+    })
+    : "";
+  const lightboxMediaEl = (() => {
+    if (!lightbox) return [];
+    if (lightbox.kind === "html" && lightbox.html) {
+      return [jsx("iframe", {
+        className: "mo-preview-lightbox-iframe",
+        srcDoc: lightbox.html,
+        sandbox: "",
+        title: lightbox.alt || lightbox.label || "Option preview",
+        style: lightbox.aspectRatio ? { aspectRatio: lightbox.aspectRatio } : undefined,
+      }, "lb-iframe")];
+    }
+    if (!activeLightboxSrc) return [];
+    if (lightbox.kind === "video") {
+      return [jsx("video", {
+        className: "mo-preview-lightbox-video",
+        src: activeLightboxSrc,
+        controls: true,
+        playsInline: true,
+        "aria-label": lightbox.alt || lightbox.label || "Video preview",
+      }, "lb-video")];
+    }
+    return [jsx("img", {
+      className: "mo-preview-lightbox-img",
+      src: activeLightboxSrc,
+      alt: lightbox.alt || lightbox.label || "",
+      referrerPolicy: "no-referrer",
+    }, "lb-img")];
+  })();
+  const lightboxFooterChildren = [
+    ...(lightbox?.caption
+      ? [jsx("div", {
+        className: "mo-preview-lightbox-caption",
+        children: lightbox.caption,
+      }, "lb-cap")]
+      : []),
+    ...(lightbox && lightbox.kind !== "html" && activeLightboxSrc
+      ? [canDownloadLightboxUrl(activeLightboxSrc)
+        ? jsx("a", {
+          className: "mo-preview-lightbox-download",
+          href: activeLightboxSrc,
+          download: lightboxDownloadName,
+          rel: "noopener noreferrer",
+          onClick: (event) => {
+            event?.stopPropagation?.();
+          },
+          children: "Download",
+        }, "lb-dl")
+        : jsx("a", {
+          className: "mo-preview-lightbox-download",
+          href: activeLightboxSrc,
+          target: "_blank",
+          rel: "noopener noreferrer",
+          onClick: (event) => {
+            event?.stopPropagation?.();
+          },
+          children: "Open original",
+        }, "lb-dl")]
+      : []),
+  ];
+
+  const lightboxDialogEl = lightbox
+    ? jsx("dialog", {
+      ref: lightboxDialogRef,
+      className: "mo-preview-lightbox",
+      role: "dialog",
+      "aria-modal": "true",
+      "aria-label": lightbox.alt || lightbox.label || (lightbox.kind === "video" ? "Video preview" : "Image preview"),
+      "data-t3-pill-lightbox": "true",
+      "data-t3-right-panel-lightbox": "true",
+      onCancel: (event) => {
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        setLightbox(null);
+      },
+      onClick: (event) => {
+        event?.stopPropagation?.();
+        setLightbox(null);
+      },
+      children: jsx("div", {
+        className: "mo-preview-lightbox-card",
+        onClick: (event) => {
+          event?.stopPropagation?.();
+        },
+        children: [
+          jsx("button", {
+            ref: lightboxCloseBtnRef,
+            type: "button",
+            className: "mo-preview-lightbox-close",
+            "aria-label": "Close preview",
+            title: "Close",
+            onClick: (event) => {
+              event?.stopPropagation?.();
+              setLightbox(null);
+            },
+            children: "×",
+          }, "lb-close"),
+          ...lightboxMediaEl,
+          ...(lightboxFooterChildren.length > 0
+            ? [jsx("div", {
+              className: "mo-preview-lightbox-footer",
+              children: lightboxFooterChildren,
+            }, "lb-footer")]
+            : []),
+        ],
+      }, "lb-card"),
+    }, "rp-lightbox")
+    : null;
+
+  const portalTarget = typeof globalThis?.document !== "undefined" ? globalThis.document.body ?? null : null;
+  const renderedLightbox = lightboxDialogEl
+    ? (typeof createPortal === "function" && portalTarget
+      ? createPortal(lightboxDialogEl, portalTarget)
+      : lightboxDialogEl)
+    : null;
+
   return jsx("div", {
     className: "t3-right-panel-surface",
     "data-t3-right-panel-surface": activePanel.id,
     "data-t3-right-panel-loading": showWidgetLoadingMask ? "true" : undefined,
     "data-t3-right-panel-timeout": showWidgetTimeoutFallback ? (frameLoadError ? "error" : "timeout") : undefined,
     style: { colorScheme: effectiveTheme },
-    children,
+    children: renderedLightbox
+      ? (Array.isArray(children) ? [...children, renderedLightbox] : [children, renderedLightbox])
+      : children,
   });
 }
 

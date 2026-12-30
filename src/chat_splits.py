@@ -150,6 +150,7 @@ def patch_right_panel_store(code: str) -> str:
         'import {findSplitFocusPane,isInSplitFocusScope} from "./chat-splits.mjs";\n'
         'import {beginActiveVoiceSession,endActiveVoiceSession,hasActiveVoiceSessionTarget,notifyActiveVoiceSessionState,routeActiveVoiceTranscript,updateActiveVoiceActivity}'
         ' from "./voice-dock.mjs";\n'
+        'import {getSharedVoiceAudioStore} from "./voice-draft-persistence.mjs";\n'
         + code
     )
     is_0117 = 'Lg=[`diff`,`files`,`file`,`preview`,`device`,`terminal`,`pull-request`,`pull-requests`,`subagents`,`issue`,`thread`,`linked-thread`,`workflow-run`]' in code
@@ -205,7 +206,7 @@ def patch_right_panel_store(code: str) -> str:
         code = replace_once(
             code,
             'getRecordingHandler:()=>{let e=this.target,t=e?.attachRecording;return!e||!t?null:async(n,r)=>{',
-            'getRecordingHandler:()=>{let e=this.target,t=e?.attachRecording;return!e||!t||hasActiveVoiceSessionTarget(e.ownerKey)?null:async(n,r)=>{',
+            'getRecordingHandler:()=>{let e=this.target,t=e?.attachRecording;return!e||!t||hasActiveVoiceSessionTarget(e.ownerKey)?null:async(n,r)=>{void getSharedVoiceAudioStore().persistBlob(e.ownerKey,n);',
         )
         code = replace_once(
             code,
@@ -278,7 +279,7 @@ def patch_right_panel_store(code: str) -> str:
         code = replace_once(
             code,
             'getRecordingHandler:()=>{let e=this.target,t=e?.attachRecording;return!e||!t?null:async(n,r)=>{',
-            'getRecordingHandler:()=>{let e=this.target,t=e?.attachRecording;return!e||!t||hasActiveVoiceSessionTarget(e.ownerKey)?null:async(n,r)=>{',
+            'getRecordingHandler:()=>{let e=this.target,t=e?.attachRecording;return!e||!t||hasActiveVoiceSessionTarget(e.ownerKey)?null:async(n,r)=>{void getSharedVoiceAudioStore().persistBlob(e.ownerKey,n);',
         )
         code = replace_once(
             code,
@@ -626,12 +627,14 @@ def patch_chat(code: str) -> str:
             't[901]!==O||t[902]!==a||t[903]!==o||t[904]!==ys||t[905]!==po||t[906]!==qr||'
             't[907]!==yl||t[908]!==lp||t[909]!==vp||t[910]!==yp||t[911]!==gl?'
             '(Xv=(0,$.jsxs)(`div`,{ref:Tu,className:`relative z-10`,style:jv,children:['
-            '(0,$.jsx)(ComposerWidgetSlot,{React:Z,jsx:$.jsx,chatKey:O,environmentId:a,threadId:o,'
+            '(0,$.jsx)(ComposerWidgetSlot,{React:Z,jsx:$.jsx,createPortal:CE.createPortal,chatKey:O,environmentId:a,threadId:o,'
             'workspacePath:ys??qr?.worktreePath??po?.workspaceRoot??null,'
             'projectKey:po?.repositoryIdentity?.nameWithOwner??po?.repositoryIdentity?.slug??null,'
             'projectName:po?.title??null,threadTitle:qr?.title??null,'
             'pendingBackgroundTasks:yl,projectedSubagents:lp,childSubagentShells:vp,reopenedRemoteTaskIds:yp,isWorking:gl,'
             'currentActivity:qr?.currentActivity??qr?.latestRun?.currentActivity??qr?.latestRun?.activityLabel??null,'
+            'threadModel:qr?.modelSelection?.model??qr?.model??null,'
+            'threadProvider:qr?.modelSelection?.provider??qr?.modelSelection?.driver??qr?.modelSelection?.instanceId??qr?.provider??null,'
             'activeProject:po??null,projectsAtom:trialSlotProjects.projectsAtom,'
             'threadShellsAtom:trialSlotThreads.threadShellsAtom,useAtomValue:hu,'
             'faviconCache:trialSlotFaviconCache,faviconAtomFamily:trialSlotFaviconAtom,atomRegistry:Sa}),Mv,qv,Yv]}),'
@@ -659,7 +662,7 @@ def patch_chat(code: str) -> str:
             code,
             'let p0=ia?(0,$.jsx)(Tw,{surface:$a,',
             'let p0=ia?(0,$.jsx)(RightPanelErrorBoundary,{React:Z,jsx:$.jsx,jsxs:$.jsxs,Component:Tw,surface:$a,'
-            'customPanelContext:{chatKey:O,environmentId:a,threadId:o,'
+            'customPanelContext:{createPortal:CE.createPortal,chatKey:O,environmentId:a,threadId:o,'
             'workspacePath:ys??qr?.worktreePath??po?.workspaceRoot??null,'
             'projectKey:po?.repositoryIdentity?.nameWithOwner??po?.repositoryIdentity?.slug??null,'
             'projectName:po?.title??null,threadTitle:qr?.title??null,'
@@ -841,12 +844,14 @@ def patch_chat(code: str) -> str:
             'n[918]!==na||n[919]!==a||n[920]!==Gi||n[921]!==ds||n[922]!==oo||n[923]!==ri||'
             'n[924]!==gl||n[925]!==dp||n[926]!==yp||n[927]!==bp||n[928]!==dl?'
             '(iy=(0,$.jsxs)(`div`,{ref:Su,className:Uv,children:['
-            '(0,$.jsx)(ComposerWidgetSlot,{React:Z,jsx:$.jsx,chatKey:na,environmentId:a,threadId:Gi,'
+            '(0,$.jsx)(ComposerWidgetSlot,{React:Z,jsx:$.jsx,createPortal:uM.createPortal,chatKey:na,environmentId:a,threadId:Gi,'
             'workspacePath:ds??ri?.worktreePath??oo?.workspaceRoot??null,'
             'projectKey:oo?.repositoryIdentity?.nameWithOwner??oo?.repositoryIdentity?.slug??null,'
             'projectName:oo?.title??null,threadTitle:ri?.title??null,'
             'pendingBackgroundTasks:gl,projectedSubagents:dp,childSubagentShells:yp,reopenedRemoteTaskIds:bp,isWorking:dl,'
             'currentActivity:ri?.currentActivity??ri?.latestRun?.currentActivity??ri?.latestRun?.activityLabel??null,'
+            'threadModel:ri?.modelSelection?.model??ri?.model??null,'
+            'threadProvider:ri?.modelSelection?.provider??ri?.modelSelection?.driver??ri?.modelSelection?.instanceId??ri?.provider??null,'
             'activeProject:oo??null,projectsAtom:trialSlotProjects.projectsAtom,'
             'threadShellsAtom:trialSlotThreads.threadShellsAtom,useAtomValue:kr,'
             'faviconCache:trialSlotFaviconCache,faviconAtomFamily:trialSlotFaviconAtom,atomRegistry:cl}),Wv,ny,ry]}),'
@@ -872,7 +877,7 @@ def patch_chat(code: str) -> str:
             code,
             'let k0=ea?(0,$.jsx)(YL,{surface:Ga,',
             'let k0=ea?(0,$.jsx)(RightPanelErrorBoundary,{React:Z,jsx:$.jsx,jsxs:$.jsxs,Component:YL,surface:Ga,'
-            'customPanelContext:{chatKey:na,environmentId:a,threadId:Gi,'
+            'customPanelContext:{createPortal:uM.createPortal,chatKey:na,environmentId:a,threadId:Gi,'
             'workspacePath:ds??ri?.worktreePath??oo?.workspaceRoot??null,'
             'projectKey:oo?.repositoryIdentity?.nameWithOwner??oo?.repositoryIdentity?.slug??null,'
             'projectName:oo?.title??null,threadTitle:ri?.title??null,'
@@ -1004,6 +1009,7 @@ def apply_splits(dist: Path, write_changed) -> None:
         "html-render-thread-links.mjs",
         "theme-store.mjs",
         "momento-api-client.mjs",
+        "inbox-project-filter.mjs",
         "native-bottom-pill.mjs",
         "native-bottom-pill.css",
         "right-panel-slot.mjs",
@@ -1012,6 +1018,7 @@ def apply_splits(dist: Path, write_changed) -> None:
         "t3-composer-bridge.mjs",
         "widget-attention.mjs",
         "voice-dock.mjs",
+        "voice-draft-persistence.mjs",
         "transcript-cards.mjs",
         "transcript-cards.css",
         "status-view-renderer.mjs",
@@ -1031,9 +1038,11 @@ def apply_splits(dist: Path, write_changed) -> None:
         '    <link rel="stylesheet" href="/assets/transcript-rail.css">\n'
         '    <link rel="stylesheet" href="/assets/system-event-rows.css">\n'
         '    <link rel="stylesheet" href="/assets/runtime-versions.css">\n'
+        '    <link rel="stylesheet" href="/assets/watched-tasks.css">\n'
         '    <link rel="stylesheet" href="/assets/environments-drawer.css">\n'
         '    <link rel="stylesheet" href="/assets/transcript-cards.css">\n'
         '    <link rel="stylesheet" href="/assets/status-view-renderer.css">\n'
         '    <link rel="stylesheet" href="/assets/toast-upgrade.css">\n'
+        '    <link rel="stylesheet" href="/assets/popup-visible-items.css">\n'
         '  </head>',
     ))

@@ -1,0 +1,11 @@
+--- a/apps/mobile/app.config.ts
++++ b/apps/mobile/app.config.ts
+@@ -239,7 +239,7 @@
+     // Skip costly fingerprinting on dev launches; preview and production OTAs require matching native projects.
+     policy: runtimeVersionPolicy,
+   },
+-  orientation: "portrait",
++  orientation: "default",
+   icon: variant.assets.appIcon,
+   userInterfaceStyle: "automatic",
+   updates: { enabled: false, checkAutomatically: "NEVER" },

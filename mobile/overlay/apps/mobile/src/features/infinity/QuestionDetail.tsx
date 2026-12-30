@@ -1,21 +1,86 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Alert, Pressable, View } from "react-native";
+import {
+  Alert,
+  KeyboardAvoidingView,
+  Modal,
+  PanResponder,
+  Platform,
+  Pressable,
+  ScrollView,
+  StatusBar,
+  View,
+  type LayoutChangeEvent,
+} from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { AppText as Text, AppTextInput as Input } from "../../components/ui/AppText";
 import { uuidv4 } from "../../lib/uuid";
 import { File } from "expo-file-system";
 import { getDocumentAsync } from "expo-document-picker";
+import Storage from "expo-sqlite/kv-store";
 import { removeDocumentPickerCacheFiles } from "../../lib/composerImages";
-import { QuestionMedia } from "./QuestionMedia";
+import { QuestionText } from "./QuestionText";
+import { InlineAudioPlayer } from "./InlineAudioPlayer";
+import {
+  ImageGalleryLightbox,
+  OptionImagePreviewThumb,
+  QuestionMedia,
+  type ImageMeta,
+  type ResolvedImageItem,
+} from "./QuestionMedia";
+import {
+  formatBytes,
+  formatDurationShort,
+  formatExpiryCountdown,
+  parseApprovalCard,
+  parseDurationString,
+} from "./approvalCard";
+import { ReadyForTestIcon } from "./PillBar";
+import { getPromptPaginationState, stepNext, stepPrev } from "./pagination";
+import { useFormattingLocale } from "../../i18n/formattingLocale";
+import { getPillCopy } from "./pillI18n";
+import {
+  SLIDER_THUMB_SIZE,
+  formatBytesAsGibInput,
+  formatMillisAsCoresInput,
+  isIntermediateNumericDraft,
+  isResourceValueServerValid,
+  locationXToRatio,
+  nearestStopIndex,
+  pageXToRatio,
+  parseCoresInputToMillis,
+  parseGibInputToBytes,
+  shouldClaimSliderMove,
+  sliderRatioToValue,
+  snapResourceValueToServerRule,
+  valueToSliderRatio,
+} from "./resourceSlider";
 import {
   DEFAULT_DRAFT_SAVE_DEBOUNCE_MS,
   buildApprovalAnswerBody,
   buildPromptDraftPayload,
   buildStructuredAnswers,
+  canSyncApprovalReasonDraftToServer,
+  collectOptionImagePreviewCanonicalKeys,
+  collectOptionImagePreviewEntries,
+  extractOptionAudioPreview,
+  groupReadyForTestPrompts,
+  getGrantScopeHeading,
+  getGrantScopeHelper,
+  getGrantScopeOptionLabel,
   hydrateDraftsFromQuestion,
   isApprovalQuestion,
+  isFailedQuestionEnvelope,
+  isQuestionDetail,
+  isQuestionExpired as expired,
+  isReadyForTestQuestion,
   resolveApprovalOptions,
+  resolveCpuControlSpec,
   resolveDurationControlSpec,
+  resolveGrantScopeControlSpec,
+  resolveGrantScopeLocale,
+  resolveMemoryControlSpec,
   validateQuestionDrafts,
+  type ApprovalGrantScope,
   type Draft,
   type Uploaded,
   type Drafts,
@@ -41,51 +106,459 @@ export function Choice({
       accessibilityState={{ selected, disabled }}
       disabled={disabled}
       onPress={onPress}
-      className="min-h-11 max-w-full justify-center rounded-2xl bg-subtle px-3 py-2 active:opacity-70"
-      style={{ opacity: disabled ? 0.5 : 1, ...(selected ? { backgroundColor: "#3654bb" } : {}) }}
+      className={`min-h-10 min-w-0 max-w-full justify-center rounded-xl px-3 py-2 active:opacity-70 ${selected ? "bg-primary" : "bg-subtle"}`}
+      style={{ opacity: disabled ? 0.5 : 1 }}
     >
-      <Text style={selected ? { color: "white" } : undefined}>{label}</Text>
+      <Text
+        className={`text-center text-sm font-t3-medium ${selected ? "text-primary-foreground" : "text-foreground"}`}
+      >
+        {label}
+      </Text>
     </Pressable>
   );
 }
 
-export function expired(q: Question) {
-  const expiry =
-    q.approval?.expires_at ?? q.approval?.expiry ?? q.expires_at ?? q.expiresAt ?? q.expiry;
-  return Boolean(expiry && Date.parse(expiry) <= Date.now());
+interface SliderGestureState {
+  trackWidth: number;
+  trackPageX: number;
+  stops: readonly number[];
+  min: number;
+  max: number;
+  disabled: boolean;
+  onChange: (nextValue: number) => void;
+  didDrag: boolean;
+}
+
+export function createResourceSliderController() {
+  const s: SliderGestureState = {
+    trackWidth: 0,
+    trackPageX: 0,
+    stops: [],
+    min: 0,
+    max: 0,
+    disabled: false,
+    onChange: () => {},
+    didDrag: false,
+  };
+
+  const applyRatio = (ratio: number) => {
+    if (s.disabled || s.trackWidth <= 0) return;
+    const next = sliderRatioToValue(ratio, s.stops, s.min, s.max);
+    s.onChange(next);
+  };
+
+  const panResponder = PanResponder.create({
+    // Do not claim touch-down so parent ScrollView can scroll vertically.
+    onStartShouldSetPanResponder: () => false,
+    onMoveShouldSetPanResponder: (_, gs) =>
+      !s.disabled && shouldClaimSliderMove(gs.dx, gs.dy),
+    onPanResponderTerminationRequest: () => !s.didDrag,
+    onShouldBlockNativeResponder: () => s.didDrag,
+    onPanResponderGrant: (evt) => {
+      s.didDrag = true;
+      const { pageX, locationX } = evt.nativeEvent;
+      if (Number.isFinite(pageX) && Number.isFinite(locationX)) {
+        s.trackPageX = pageX - locationX;
+      }
+    },
+    onPanResponderMove: (evt, gs) => {
+      if (!s.didDrag && !shouldClaimSliderMove(gs.dx, gs.dy)) return;
+      s.didDrag = true;
+      const { pageX } = evt.nativeEvent;
+      const width = s.trackWidth;
+      if (width <= 0 || !Number.isFinite(pageX)) return;
+      applyRatio(pageXToRatio(pageX, s.trackPageX, width));
+    },
+    onPanResponderRelease: () => {
+      s.didDrag = false;
+    },
+    onPanResponderTerminate: () => {
+      s.didDrag = false;
+    },
+  });
+
+  return {
+    panHandlers: panResponder.panHandlers,
+    applyTap(locationX: number) {
+      if (s.disabled || s.trackWidth <= 0) return;
+      applyRatio(locationXToRatio(locationX, s.trackWidth));
+    },
+    update(next: Partial<SliderGestureState>) {
+      if (next.trackWidth !== undefined) s.trackWidth = next.trackWidth;
+      if (next.stops !== undefined) s.stops = next.stops;
+      if (next.min !== undefined) s.min = next.min;
+      if (next.max !== undefined) s.max = next.max;
+      if (next.disabled !== undefined) s.disabled = next.disabled;
+      if (next.onChange !== undefined) s.onChange = next.onChange;
+    },
+  };
+}
+
+function ResourceTrackSlider({
+  value,
+  stops,
+  min,
+  max,
+  disabled,
+  accessibilityLabel,
+  accessibilityValueText,
+  onChange,
+  onStep,
+}: {
+  value: number;
+  stops: readonly number[];
+  min: number;
+  max: number;
+  disabled?: boolean;
+  accessibilityLabel: string;
+  accessibilityValueText: string;
+  onChange: (nextValue: number) => void;
+  onStep: (delta: number) => void;
+}) {
+  const [trackWidth, setTrackWidth] = useState(0);
+  const [sliderController] = useState(createResourceSliderController);
+
+  useEffect(() => {
+    sliderController.update({
+      trackWidth,
+      stops,
+      min,
+      max,
+      disabled: Boolean(disabled),
+      onChange,
+    });
+  }, [sliderController, trackWidth, stops, min, max, disabled, onChange]);
+
+  const handleLayout = useCallback((e: LayoutChangeEvent) => {
+    const w = e.nativeEvent.layout.width;
+    if (w > 0) {
+      sliderController.update({ trackWidth: w });
+      setTrackWidth(w);
+    }
+  }, [sliderController]);
+
+  const ratio = valueToSliderRatio(value, stops);
+  const pct = Math.max(0, Math.min(100, ratio * 100));
+  const travel = Math.max(0, trackWidth - SLIDER_THUMB_SIZE);
+  const thumbLeft = trackWidth > 0 ? Math.max(0, Math.min(travel, ratio * travel)) : 0;
+
+  return (
+    <View
+      accessible
+      accessibilityRole="adjustable"
+      accessibilityLabel={accessibilityLabel}
+      accessibilityValue={{ text: accessibilityValueText }}
+      accessibilityActions={[{ name: "increment" }, { name: "decrement" }]}
+      onAccessibilityAction={(e) => {
+        if (e.nativeEvent.actionName === "increment") onStep(1);
+        if (e.nativeEvent.actionName === "decrement") onStep(-1);
+      }}
+      onLayout={handleLayout}
+      {...sliderController.panHandlers}
+      className={`h-8 min-w-0 flex-1 justify-center ${disabled ? "opacity-40" : ""}`}
+    >
+      <Pressable
+        disabled={disabled}
+        onPress={(evt) => {
+          sliderController.applyTap(evt.nativeEvent.locationX);
+        }}
+        className="h-8 w-full justify-center"
+      >
+        <View
+          pointerEvents="none"
+          className="h-1.5 w-full overflow-hidden rounded-full bg-subtle"
+        >
+          <View
+            className="h-full rounded-full bg-red-500/80"
+            style={{ width: `${Math.max(4, pct)}%` }}
+          />
+        </View>
+        <View
+          pointerEvents="none"
+          className="size-[18px] rounded-full border-2 border-red-400 bg-card"
+          style={{
+            position: "absolute",
+            left: thumbLeft,
+          }}
+        />
+      </Pressable>
+    </View>
+  );
+}
+
+export { expired };
+
+function ExpiryBadge({
+  expiresAt,
+  now,
+}: {
+  expiresAt: string | number | null;
+  now: number;
+}) {
+  const info = formatExpiryCountdown(expiresAt, now);
+  if (!info) return null;
+  const toneClass = info.expired
+    ? "bg-red-500/15 text-red-400"
+    : info.urgent
+      ? "bg-amber-500/20 text-amber-400"
+      : "bg-subtle text-foreground-muted";
+  return (
+    <View className={`rounded-full px-2 py-0.5 ${toneClass}`}>
+      <Text className={`text-[11px] font-t3-medium ${info.expired ? "text-red-400" : info.urgent ? "text-amber-400" : "text-foreground-muted"}`}>
+        {info.label}
+      </Text>
+    </View>
+  );
 }
 
 function PromptEditor({
   prompt,
   draft,
+  locale,
   update,
+  pillCopy,
 }: {
   prompt: Prompt;
   draft: Draft;
+  locale?: string | null;
   update: (next: Draft) => void;
+  pillCopy: ReturnType<typeof getPillCopy>;
 }) {
+  const insets = useSafeAreaInsets();
+  const mdrModalTopInset = Math.max(
+    insets.top,
+    Platform.OS === "android" ? (StatusBar.currentHeight ?? 0) : 0,
+  );
+  const mdrModalBottomInset = insets.bottom;
   const review = prompt.markdown_review;
+  const allowEdit = review ? review.allow_edit !== false : false;
+  const currentContent = review
+    ? (draft.markdownReview?.editedContent ?? review.content)
+    : "";
+  const isEdited = Boolean(
+    review &&
+      typeof draft.markdownReview?.editedContent === "string" &&
+      draft.markdownReview.editedContent !== review.content,
+  );
+  const reviewTitle =
+    review?.title && review.title.trim() ? review.title.trim() : pillCopy.mdrDefaultTitle;
+  const reviewFilename =
+    review?.filename && review.filename.trim() ? review.filename.trim() : null;
+  const [mdrModalOpen, setMdrModalOpen] = useState(false);
+  const [mdrSessionText, setMdrSessionText] = useState("");
+  const openMdrEditor = () => {
+    if (!review || !allowEdit) return;
+    setMdrSessionText(draft.markdownReview?.editedContent ?? review.content);
+    setMdrModalOpen(true);
+  };
+  const cancelMdrEditor = () => {
+    setMdrModalOpen(false);
+    setMdrSessionText("");
+  };
+  const commitMdrEditor = () => {
+    if (!review) {
+      setMdrModalOpen(false);
+      return;
+    }
+    const nextEdited = mdrSessionText === review.content ? undefined : mdrSessionText;
+    update({
+      ...draft,
+      markdownReview: {
+        ...draft.markdownReview,
+        editedContent: nextEdited,
+      },
+    });
+    setMdrModalOpen(false);
+    setMdrSessionText("");
+  };
   const comments = draft.markdownReview?.comments ?? [];
   const options = prompt.options ?? [];
   const selected = draft.selectedOptionIds;
+  const [resolvedOptionImages, setResolvedOptionImages] = useState<Record<string, ResolvedImageItem>>({});
+  const [optionLightboxKey, setOptionLightboxKey] = useState<string | null>(null);
+  const onRegisterOptionImage = useCallback((entryKey: string, item: ResolvedImageItem) => {
+    setResolvedOptionImages((prev) => {
+      const existing = prev[entryKey];
+      if (
+        existing
+        && existing.uri === item.uri
+        && existing.url === item.url
+        && existing.label === item.label
+        && existing.caption === item.caption
+        && existing.alt === item.alt
+      ) {
+        return prev;
+      }
+      return { ...prev, [entryKey]: item };
+    });
+  }, []);
+  const optionImageEntries = collectOptionImagePreviewEntries(prompt, client.origin);
+  const optionImageKeys = new Set(
+    optionImageEntries.map((entry) => entry.canonicalKey).filter(Boolean),
+  );
+  const optionImageMetaByOptionIndex = new Map<number, { meta: ImageMeta; index: number }>();
+  optionImageEntries.forEach((entry, idx) => {
+    const itemKey = `${entry.optionIndex}:${entry.optionId}`;
+    optionImageMetaByOptionIndex.set(entry.optionIndex, {
+      meta: {
+        itemKey,
+        url: entry.url,
+        label: entry.label,
+        caption: entry.caption,
+        alt: entry.alt,
+      },
+      index: idx,
+    });
+  });
+  const readyOptionLightboxItems = optionImageEntries
+    .map((entry) => {
+      const itemKey = `${entry.optionIndex}:${entry.optionId}`;
+      return resolvedOptionImages[itemKey] ?? {
+        itemKey,
+        url: entry.url,
+        label: entry.label,
+        caption: entry.caption,
+        alt: entry.alt,
+        uri: undefined,
+        retry: () => {},
+      };
+    })
+    .filter((item) => Boolean(item.uri));
+  const headerText =
+    prompt.header && prompt.header.trim() && prompt.header.trim() !== prompt.prompt?.trim()
+      ? prompt.header.trim()
+      : null;
+
   return (
-    <View className="gap-2">
-      <Text selectable className="font-t3-bold">
-        {prompt.prompt ?? prompt.header}
-      </Text>
+    <View className="min-w-0 gap-2.5">
+      {headerText && (
+        <Text className="text-xs font-t3-bold uppercase tracking-wide text-foreground-muted">
+          {headerText}
+        </Text>
+      )}
+      {prompt.prompt && (
+        <QuestionText
+          className="text-sm leading-5 text-foreground"
+          excludeImageKeys={optionImageKeys}
+          allowedOrigin={client.origin}
+        >
+          {prompt.prompt}
+        </QuestionText>
+      )}
       {review && (
-        <>
-          <Input
-            accessibilityLabel="Review document"
-            multiline
-            editable={review.allow_edit !== false}
-            value={draft.markdownReview?.editedContent ?? review.content}
-            onChangeText={(editedContent) =>
-              update({ ...draft, markdownReview: { ...draft.markdownReview, editedContent } })
-            }
-          />
+        <View className="min-w-0 overflow-hidden rounded-xl border border-input-border/60 bg-subtle/40">
+          <View className="min-w-0 flex-row flex-wrap items-center justify-between gap-2 border-b border-input-border/60 px-3 py-2">
+            <View className="min-w-0 flex-1 flex-row flex-wrap items-center gap-1.5">
+              <Text className="min-w-0 shrink text-xs font-t3-bold text-foreground">
+                {reviewTitle}
+              </Text>
+              {reviewFilename && (
+                <Text className="min-w-0 shrink rounded bg-card px-1.5 py-0.5 font-mono text-[10.5px] text-foreground-muted">
+                  {reviewFilename}
+                </Text>
+              )}
+              {isEdited && (
+                <View className="shrink-0 rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5">
+                  <Text className="text-[10.5px] font-t3-medium text-amber-400">
+                    {pillCopy.mdrEdited}
+                  </Text>
+                </View>
+              )}
+            </View>
+            {allowEdit && (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={pillCopy.mdrEdit}
+                onPress={openMdrEditor}
+                className="shrink-0 rounded-lg border border-input-border/70 bg-card px-2.5 py-1 active:opacity-75"
+              >
+                <Text className="text-xs font-t3-medium text-foreground">
+                  {pillCopy.mdrEdit}
+                </Text>
+              </Pressable>
+            )}
+          </View>
+          <View className="min-w-0 px-3 py-2.5">
+            {currentContent.trim() ? (
+              <QuestionText className="text-sm leading-5 text-foreground">
+                {currentContent}
+              </QuestionText>
+            ) : (
+              <Text className="text-xs italic text-foreground-muted">
+                {pillCopy.mdrEmptyPreview}
+              </Text>
+            )}
+          </View>
+          {allowEdit && mdrModalOpen && (
+            <Modal
+              visible={mdrModalOpen}
+              animationType="slide"
+              presentationStyle="pageSheet"
+              onRequestClose={cancelMdrEditor}
+            >
+              <KeyboardAvoidingView
+                behavior={Platform.OS === "ios" ? "padding" : "height"}
+                className="flex-1 bg-card"
+              >
+                <View
+                  className="flex-1 min-w-0 bg-card"
+                  style={{
+                    paddingTop: mdrModalTopInset,
+                    paddingBottom: mdrModalBottomInset,
+                    paddingLeft: insets.left,
+                    paddingRight: insets.right,
+                  }}
+                >
+                  <View className="min-w-0 flex-row items-center justify-between gap-2 border-b border-input-border/60 px-4 py-3">
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={pillCopy.mdrCancel}
+                      onPress={cancelMdrEditor}
+                      className="shrink-0 rounded-lg px-2 py-1.5 active:opacity-70"
+                    >
+                      <Text className="text-sm font-t3-medium text-foreground-muted">
+                        {pillCopy.mdrCancel}
+                      </Text>
+                    </Pressable>
+                    <Text
+                      numberOfLines={1}
+                      className="min-w-0 flex-1 text-center text-sm font-t3-bold text-foreground"
+                    >
+                      {reviewTitle}
+                    </Text>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={pillCopy.mdrDone}
+                      onPress={commitMdrEditor}
+                      className="shrink-0 rounded-lg bg-primary px-3 py-1.5 active:opacity-75"
+                    >
+                      <Text className="text-sm font-t3-medium text-primary-foreground">
+                        {pillCopy.mdrDone}
+                      </Text>
+                    </Pressable>
+                  </View>
+                  <ScrollView
+                    className="flex-1 min-w-0"
+                    contentContainerStyle={{ flexGrow: 1, padding: 16 }}
+                    keyboardShouldPersistTaps="handled"
+                  >
+                    <Input
+                      accessibilityLabel={pillCopy.mdrEditorLabel(reviewTitle)}
+                      multiline
+                      autoFocus
+                      scrollEnabled
+                      textAlignVertical="top"
+                      value={mdrSessionText}
+                      onChangeText={setMdrSessionText}
+                      className="min-h-[260px] flex-1 rounded-xl border border-input-border bg-subtle/40 p-3 font-mono text-sm leading-5 text-foreground"
+                    />
+                  </ScrollView>
+                </View>
+              </KeyboardAvoidingView>
+            </Modal>
+          )}
           {review.allow_comments !== false && (
-            <>
+            <View className="min-w-0 gap-2 border-t border-input-border/60 px-3 py-2">
               {comments.map((comment) => {
                 const edit = (change: Partial<typeof comment>) =>
                   update({
@@ -101,18 +574,18 @@ function PromptEditor({
                   <View key={comment.id} className="gap-1">
                     <Input
                       multiline
-                      placeholder="Quoted text"
+                      placeholder={pillCopy.mdrQuotedTextPlaceholder}
                       value={comment.quote}
                       onChangeText={(quote) => edit({ quote })}
                     />
                     <Input
                       multiline
-                      placeholder="Comment"
+                      placeholder={pillCopy.mdrCommentPlaceholder}
                       value={comment.comment}
                       onChangeText={(value) => edit({ comment: value })}
                     />
                     <Choice
-                      label="Remove comment"
+                      label={pillCopy.mdrRemoveComment}
                       onPress={() =>
                         update({
                           ...draft,
@@ -127,7 +600,7 @@ function PromptEditor({
                 );
               })}
               <Choice
-                label="Add comment"
+                label={pillCopy.mdrAddComment}
                 onPress={() =>
                   update({
                     ...draft,
@@ -138,38 +611,114 @@ function PromptEditor({
                   })
                 }
               />
-            </>
-          )}
-        </>
-      )}
-      {options.map((option) => (
-        <View key={option.id} className="gap-1">
-          <Choice
-            label={option.label + (option.recommended ? " · Recommended" : "")}
-            selected={selected.includes(option.id)}
-            onPress={() => {
-              const ids = selected.includes(option.id)
-                ? selected.filter((id) => id !== option.id)
-                : prompt.multi_select
-                  ? [...selected, option.id]
-                  : [option.id];
-              update({ ...draft, selectedOptionIds: ids });
-            }}
-          />
-          {option.description && <Text selectable>{option.description}</Text>}
-          {option.warning && (
-            <Text selectable className="font-t3-bold">
-              {option.warning}
-            </Text>
+            </View>
           )}
         </View>
-      ))}
+      )}
+      {options.length > 0 && (
+        <View className="min-w-0 gap-1.5">
+          {options.map((option, optionIndex) => {
+            const isSelected = selected.includes(option.id);
+            const audioPreview = extractOptionAudioPreview(option, client.origin);
+            const imagePreviewEntry = optionImageMetaByOptionIndex.get(optionIndex) ?? null;
+            const optionCard = (
+              <Pressable
+                key={option.id}
+                accessibilityRole="button"
+                accessibilityState={{ selected: isSelected }}
+                onPress={() => {
+                  const ids = isSelected
+                    ? selected.filter((id) => id !== option.id)
+                    : prompt.multi_select
+                      ? [...selected, option.id]
+                      : [option.id];
+                  update({ ...draft, selectedOptionIds: ids });
+                }}
+                className={`min-w-0 rounded-xl border px-3 py-2.5 active:opacity-75 ${
+                  isSelected
+                    ? "border-primary bg-primary/10"
+                    : "border-input-border/70 bg-subtle/70"
+                }`}
+              >
+                <View className="min-w-0 flex-row items-center gap-2">
+                  <View
+                    className={`size-4 shrink-0 items-center justify-center ${
+                      prompt.multi_select ? "rounded" : "rounded-full"
+                    } border ${
+                      isSelected ? "border-primary bg-primary" : "border-foreground-muted/60"
+                    }`}
+                  >
+                    {isSelected && <View className="size-1.5 rounded-full bg-primary-foreground" />}
+                  </View>
+                  <Text
+                    className={`min-w-0 flex-1 text-sm ${
+                      isSelected ? "font-t3-bold text-foreground" : "font-t3-medium text-foreground"
+                    }`}
+                  >
+                    {option.label}
+                  </Text>
+                  {option.recommended && (
+                    <View className="shrink-0 rounded-full bg-primary/15 px-2 py-0.5">
+                      <Text className="text-[11px] font-t3-medium text-primary-text">
+                        Recommended
+                      </Text>
+                    </View>
+                  )}
+                </View>
+                {imagePreviewEntry && (
+                  <OptionImagePreviewThumb
+                    meta={imagePreviewEntry.meta}
+                    index={imagePreviewEntry.index}
+                    total={optionImageEntries.length}
+                    pillCopy={pillCopy}
+                    onRegisterResolved={onRegisterOptionImage}
+                    onOpenLightbox={setOptionLightboxKey}
+                  />
+                )}
+                {option.description && (
+                  <View className="mt-1 pl-6">
+                    <QuestionText inline className="text-xs leading-4 text-foreground-muted">
+                      {option.description}
+                    </QuestionText>
+                  </View>
+                )}
+                {option.warning && (
+                  <View className="mt-1 pl-6">
+                    <QuestionText inline className="text-xs font-t3-medium leading-4 text-amber-400">
+                      {option.warning}
+                    </QuestionText>
+                  </View>
+                )}
+              </Pressable>
+            );
+            if (!audioPreview) return optionCard;
+            return (
+              <View key={option.id} className="min-w-0 gap-1.5">
+                {optionCard}
+                <InlineAudioPlayer
+                  id={`${prompt.id}:opt:${option.id}`}
+                  audio={audioPreview}
+                  locale={locale}
+                />
+              </View>
+            );
+          })}
+        </View>
+      )}
       {(prompt.allow_free_text !== false || options.length > 0) && (
         <Input
           multiline
           placeholder={options.length ? "Add a note" : "Your reply"}
           value={draft.freeText}
           onChangeText={(freeText) => update({ ...draft, freeText })}
+        />
+      )}
+      {optionLightboxKey && readyOptionLightboxItems.length > 0 && (
+        <ImageGalleryLightbox
+          items={readyOptionLightboxItems}
+          initialKey={optionLightboxKey}
+          pillCopy={pillCopy}
+          onClose={() => setOptionLightboxKey(null)}
         />
       )}
     </View>
@@ -207,19 +756,240 @@ async function updateFiles(questionId: string, files: Uploaded[], remove?: Uploa
 const saves = new Map<string, Promise<unknown>>();
 const edited = new Map<string, Drafts>();
 const uploads = new Map<string, Uploaded[]>();
-export function QuestionDetail({
-  question: q,
-  onResolved,
-}: {
-  question: Question;
-  onResolved: () => void;
-}) {
+const approvalReasonDraftKeyPrefix = "infinity.approvalReasonDraft.v1:";
+const approvalReasonDraftMaxAgeMs = 7 * 24 * 60 * 60 * 1000;
+const approvalReasonDraftMaxEntries = 100;
+const approvalReasonDrafts = new Map<string, string>();
+const approvalReasonDraftTimestamps = new Map<string, number>();
+const approvalReasonUnsyncedClears = new Set<string>();
+const approvalReasonSaveSeq = new Map<string, number>();
+const approvalReasonConfirmed = new Map<
+  string,
+  { text: string; staleServerText: string; confirmedAtMs: number }
+>();
+
+function parseServerDraftTimestampMs(question: Question): number {
+  const q = question as unknown as Record<string, unknown>;
+  for (const val of [q.draft_updated_at, q.draftUpdatedAt, q.updated_at, q.updatedAt]) {
+    if (typeof val === "number" && Number.isFinite(val) && val > 0) return val;
+    if (typeof val === "string" && val.trim()) {
+      const parsed = Date.parse(val);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+  }
+  return 0;
+}
+
+function isAlreadyResolvedError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const status = "status" in err && typeof err.status === "number" ? err.status : null;
+  if (status === 409) return true;
+  const message = "message" in err && typeof err.message === "string" ? err.message : "";
+  return /already (?:been )?(?:answered|closed|resolved|dismissed)|no longer open/i.test(message);
+}
+
+function readApprovalReasonDraft(question: Question): string {
+  // If a local clear has not yet been confirmed by the server, do not resurrect stale server text.
+  if (approvalReasonUnsyncedClears.has(question.id)) return "";
+  const canSync = canSyncApprovalReasonDraftToServer(question);
+  const cached = approvalReasonDrafts.get(question.id);
+  if (cached !== undefined) return cached;
+  try {
+    const raw = Storage.getItemSync(approvalReasonDraftKeyPrefix + question.id);
+    if (typeof raw === "string" && raw.trim()) {
+      approvalReasonDrafts.set(question.id, raw);
+      return raw;
+    }
+  } catch {
+    // Ignore storage read errors and fall back to server draft / empty string.
+  }
+  if (canSync) {
+    const resolved = resolveApprovalOptions(question);
+    const serverEntry = resolved?.promptId ? question.draft_answers?.[resolved.promptId] : null;
+    const serverText = typeof serverEntry?.free_text === "string" ? serverEntry.free_text : "";
+    const confirmed = approvalReasonConfirmed.get(question.id);
+    if (confirmed) {
+      const serverTs = parseServerDraftTimestampMs(question);
+      if (serverText.trim() === confirmed.text.trim()) {
+        // Server snapshot caught up with the confirmed save or clear.
+        approvalReasonConfirmed.delete(question.id);
+        return confirmed.text;
+      }
+      if (serverTs > confirmed.confirmedAtMs || serverText.trim() !== confirmed.staleServerText.trim()) {
+        // Server snapshot moved ahead (e.g. edited from another device).
+        approvalReasonConfirmed.delete(question.id);
+        return serverText.trim() ? serverText : "";
+      }
+      // Snapshot is still the stale pre-save copy; keep the confirmed value/clear on reopen.
+      return confirmed.text;
+    }
+    if (serverText.trim()) {
+      // Do not permanently cache server-synced text locally so newer changes/clears from
+      // another device win on reopen.
+      return serverText;
+    }
+  }
+  return "";
+}
+
+function writeApprovalReasonDraft(questionId: string, text: string, canSync = false): void {
+  const nowMs = Date.now();
+  approvalReasonSaveSeq.set(questionId, (approvalReasonSaveSeq.get(questionId) ?? 0) + 1);
+  if (!text.trim()) {
+    approvalReasonConfirmed.delete(questionId);
+    approvalReasonDrafts.set(questionId, "");
+    approvalReasonDraftTimestamps.set(questionId, nowMs);
+    if (canSync) {
+      approvalReasonUnsyncedClears.add(questionId);
+    } else {
+      approvalReasonUnsyncedClears.delete(questionId);
+    }
+    try {
+      Storage.removeItemSync(approvalReasonDraftKeyPrefix + questionId);
+    } catch {
+      // Ignore storage cleanup errors.
+    }
+    return;
+  }
+  approvalReasonUnsyncedClears.delete(questionId);
+  approvalReasonConfirmed.delete(questionId);
+  approvalReasonDrafts.set(questionId, text);
+  approvalReasonDraftTimestamps.set(questionId, nowMs);
+  try {
+    Storage.setItemSync(approvalReasonDraftKeyPrefix + questionId, text);
+  } catch {
+    // Ignore storage write errors; in-memory cache still preserves the draft.
+  }
+}
+
+export function clearApprovalReasonDraft(questionId: string): void {
+  approvalReasonSaveSeq.set(questionId, (approvalReasonSaveSeq.get(questionId) ?? 0) + 1);
+  approvalReasonDrafts.delete(questionId);
+  approvalReasonDraftTimestamps.delete(questionId);
+  approvalReasonUnsyncedClears.delete(questionId);
+  approvalReasonConfirmed.delete(questionId);
+  try {
+    Storage.removeItemSync(approvalReasonDraftKeyPrefix + questionId);
+  } catch {
+    // Ignore storage cleanup errors.
+  }
+}
+
+export function pruneApprovalReasonDrafts(
+  activeQuestionIds: Iterable<string>,
+  {
+    nowMs = Date.now(),
+    maxAgeMs = approvalReasonDraftMaxAgeMs,
+    maxEntries = approvalReasonDraftMaxEntries,
+  }: { nowMs?: number; maxAgeMs?: number; maxEntries?: number } = {},
+): void {
+  const active = activeQuestionIds instanceof Set ? activeQuestionIds : new Set(activeQuestionIds);
+  for (const id of [...approvalReasonDrafts.keys()]) {
+    const ts = approvalReasonDraftTimestamps.get(id) ?? 0;
+    const expiredByTtl = maxAgeMs > 0 && ts > 0 && nowMs - ts > maxAgeMs;
+    if (!active.has(id) || expiredByTtl) {
+      clearApprovalReasonDraft(id);
+    }
+  }
+  for (const id of [...approvalReasonUnsyncedClears]) {
+    if (!active.has(id)) {
+      clearApprovalReasonDraft(id);
+    }
+  }
+  for (const id of [...approvalReasonConfirmed.keys()]) {
+    if (!active.has(id)) {
+      approvalReasonConfirmed.delete(id);
+    }
+  }
+  try {
+    const storageWithKeys = Storage as typeof Storage & { getAllKeysSync?: () => string[] };
+    if (typeof storageWithKeys.getAllKeysSync === "function") {
+      const keys = storageWithKeys.getAllKeysSync();
+      for (const key of keys) {
+        if (typeof key !== "string" || !key.startsWith(approvalReasonDraftKeyPrefix)) continue;
+        const id = key.slice(approvalReasonDraftKeyPrefix.length);
+        if (!id || !active.has(id)) {
+          Storage.removeItemSync(key);
+        }
+      }
+    }
+  } catch {
+    // Ignore storage enumeration errors.
+  }
+  if (maxEntries >= 0 && approvalReasonDrafts.size > maxEntries) {
+    const sorted = [...approvalReasonDrafts.keys()].sort(
+      (a, b) => (approvalReasonDraftTimestamps.get(a) ?? 0) - (approvalReasonDraftTimestamps.get(b) ?? 0),
+    );
+    const excess = sorted.length - maxEntries;
+    for (let i = 0; i < excess; i += 1) {
+      const id = sorted[i];
+      if (id) clearApprovalReasonDraft(id);
+    }
+  }
+}
+type DetailProps = { question: Question; onResolved: () => void };
+
+export function QuestionDetail(props: DetailProps) {
+  const { question } = props;
+  if (isQuestionDetail(question, question.id)) return <Editor key={question.id} {...props} />;
+  return <LoadQuestion key={question.id} {...props} />;
+}
+
+function LoadQuestion({ question, onResolved }: DetailProps) {
+  const [loaded, setLoaded] = useState<Question>();
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    void client
+      .getQuestion(question.id, controller.signal)
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        if (isFailedQuestionEnvelope(data)) {
+          setFailed(true);
+          return;
+        }
+        const item = data && typeof data === "object" && "question" in data ? data.question : data;
+        if (!isQuestionDetail(item, question.id) || (expired(item) && !isApprovalQuestion(item)))
+          setFailed(true);
+        else setLoaded(item);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setFailed(true);
+      });
+    return () => controller.abort();
+  }, [question.id, attempt]);
+  // Recheck the combined props before any editor hooks or nested render paths run.
+  const detail = loaded && { ...question, ...loaded };
+  if (detail && isQuestionDetail(detail, question.id))
+    return <Editor question={detail} onResolved={onResolved} />;
+  if (failed || loaded)
+    return (
+      <Choice
+        label="Could not load question · Retry"
+        onPress={() => {
+          setLoaded(undefined);
+          setFailed(false);
+          setAttempt(attempt + 1);
+        }}
+      />
+    );
+  return <Text>Loading question…</Text>;
+}
+
+function Editor({ question: q, onResolved }: { question: Question; onResolved: () => void }) {
   const [drafts, setDrafts] = useState<Drafts>(
     () => edited.get(q.id) ?? hydrateDraftsFromQuestion(q),
   );
+  const [stepIndex, setStepIndex] = useState(0);
+  const [showTechDetails, setShowTechDetails] = useState(false);
   const pending = useRef<Record<string, unknown>>({});
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const [reason, setReason] = useState("");
+  const [reason, setReason] = useState(() => (isApprovalQuestion(q) ? readApprovalReasonDraft(q) : ""));
+  const reasonRef = useRef(reason);
+  useEffect(() => {
+    reasonRef.current = reason;
+  }, [reason]);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
@@ -240,33 +1010,206 @@ export function QuestionDetail({
     setBusy(false);
   }
   const approval = isApprovalQuestion(q);
+  const parsedApproval = approval ? parseApprovalCard(q) : null;
   const labels = resolveApprovalOptions(q);
+  const controls = q.approval?.controls;
+  const effectiveExpiresAt = parsedApproval?.expiresAt ?? null;
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!approval || effectiveExpiresAt === null) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [approval, effectiveExpiresAt]);
+  const isExpired =
+    expired(q, now) || Boolean(formatExpiryCountdown(effectiveExpiresAt, now)?.expired);
+  const formattingLocale = useFormattingLocale();
+  const uiLocale = resolveGrantScopeLocale(formattingLocale);
+  const pillCopy = getPillCopy(uiLocale);
   const spec = resolveDurationControlSpec(
-    q.approval?.controls?.find((c) => c.type === "duration_select"),
+    controls?.find((c) => c?.type === "duration_select"),
   );
-  const [duration, setDuration] = useState(String(spec?.requestedSecs ?? ""));
-  const seconds = Number(duration);
+  const memSpec = resolveMemoryControlSpec(
+    controls?.find((c) => c?.type === "memory_slider"),
+  );
+  const cpuSpec = resolveCpuControlSpec(
+    controls?.find((c) => c?.type === "cpu_slider"),
+  );
+  const grantScopeSpec = resolveGrantScopeControlSpec(
+    controls?.find((c) => c?.type === "grant_scope_select"),
+  );
+  const [durationText, setDurationText] = useState(
+    spec ? formatDurationShort(spec.requestedSecs) : "",
+  );
+  const [durationSecs, setDurationSecs] = useState<number>(spec?.requestedSecs ?? 0);
+  const [memory, setMemory] = useState(String(memSpec?.requestedBytes ?? ""));
+  const [memoryDraft, setMemoryDraft] = useState<string | null>(null);
+  const [cpu, setCpu] = useState(String(cpuSpec?.requestedMilli ?? ""));
+  const [cpuDraft, setCpuDraft] = useState<string | null>(null);
+  const [grantScope, setGrantScope] = useState<ApprovalGrantScope | "">(
+    grantScopeSpec?.defaultScope ?? "",
+  );
+  const selectedGrantScope: ApprovalGrantScope | null = grantScopeSpec
+    ? (grantScope && grantScopeSpec.options.includes(grantScope)
+      ? grantScope
+      : grantScopeSpec.defaultScope)
+    : null;
+  const grantScopeLabel = grantScopeSpec
+    ? (uiLocale === "th" && grantScopeSpec.label === "Grant scope"
+      ? getGrantScopeHeading(uiLocale)
+      : grantScopeSpec.label)
+    : "";
+  const grantScopeHelper = grantScopeSpec && selectedGrantScope
+    ? getGrantScopeHelper(selectedGrantScope, uiLocale)
+    : null;
+  const durationParsed = spec
+    ? parseDurationString(durationText, {
+        minSecs: spec.minSecs,
+        maxSecs: spec.maxSecs,
+        allowCustom: spec.allowCustom,
+        allowedSecs: spec.stops,
+        locale: uiLocale,
+      })
+    : null;
+  const seconds = durationParsed?.ok ? durationParsed.secs : durationSecs;
+  const memoryBytes = Number(memory);
+  const cpuMillis = Number(cpu);
+  const memoryText = memSpec ? (memoryDraft ?? formatBytesAsGibInput(memoryBytes)) : "";
+  const cpuText = cpuSpec ? (cpuDraft ?? formatMillisAsCoresInput(cpuMillis)) : "";
+  const memoryError = memSpec && memoryDraft !== null
+    ? (() => {
+        const trimmed = memoryDraft.trim();
+        if (!trimmed) return pillCopy.resourceNumberInvalid;
+        const parsed = parseGibInputToBytes(trimmed, {
+          minBytes: memSpec.minBytes,
+          maxBytes: memSpec.maxBytes,
+          stepBytes: memSpec.stepBytes,
+          requestedBytes: memSpec.requestedBytes,
+          stops: memSpec.stops,
+          hasOptions: memSpec.hasOptions,
+        });
+        if (!parsed.ok) {
+          if (parsed.reason === "range") {
+            const fmtMin = formatBytes(memSpec.minBytes) ?? `${memSpec.minBytes} B`;
+            const fmtMax = formatBytes(memSpec.maxBytes) ?? `${memSpec.maxBytes} B`;
+            return pillCopy.resourceRangeError(fmtMin, fmtMax);
+          }
+          return pillCopy.resourceNumberInvalid;
+        }
+        return null;
+      })()
+    : null;
+  const cpuError = cpuSpec && cpuDraft !== null
+    ? (() => {
+        const trimmed = cpuDraft.trim();
+        if (!trimmed) return pillCopy.resourceNumberInvalid;
+        const parsed = parseCoresInputToMillis(trimmed, {
+          minMilli: cpuSpec.minMilli,
+          maxMilli: cpuSpec.maxMilli,
+          stepMilli: cpuSpec.stepMilli,
+          requestedMilli: cpuSpec.requestedMilli,
+          stops: cpuSpec.stops,
+          hasOptions: cpuSpec.hasOptions,
+        });
+        if (!parsed.ok) {
+          if (parsed.reason === "range") {
+            const fmtMin = `${formatMillisAsCoresInput(cpuSpec.minMilli) || "0"} ${pillCopy.coresLabel}`;
+            const fmtMax = `${formatMillisAsCoresInput(cpuSpec.maxMilli) || "0"} ${pillCopy.coresLabel}`;
+            return pillCopy.resourceRangeError(fmtMin, fmtMax);
+          }
+          return pillCopy.resourceNumberInvalid;
+        }
+        return null;
+      })()
+    : null;
   const invalid =
-    spec &&
-    (!Number.isSafeInteger(seconds) ||
-      seconds < spec.minSecs ||
-      (spec.maxSecs !== null && seconds > spec.maxSecs) ||
-      (!spec.allowCustom && !spec.stops.includes(seconds)));
+    (spec && !durationParsed?.ok) ||
+    (memSpec &&
+      (Boolean(memoryError) ||
+        !isResourceValueServerValid(memoryBytes, {
+          min: memSpec.minBytes,
+          max: memSpec.maxBytes,
+          step: memSpec.stepBytes,
+          requested: memSpec.requestedBytes,
+          stops: memSpec.stops,
+          hasOptions: memSpec.hasOptions,
+        }))) ||
+    (cpuSpec &&
+      (Boolean(cpuError) ||
+        !isResourceValueServerValid(cpuMillis, {
+          min: cpuSpec.minMilli,
+          max: cpuSpec.maxMilli,
+          step: cpuSpec.stepMilli,
+          requested: cpuSpec.requestedMilli,
+          stops: cpuSpec.stops,
+          hasOptions: cpuSpec.hasOptions,
+        })));
+  const canSyncApproval = canSyncApprovalReasonDraftToServer(q);
+  const approvalPromptId = canSyncApproval ? (resolveApprovalOptions(q)?.promptId ?? null) : null;
+  const serverDraftEntry = approvalPromptId ? q.draft_answers?.[approvalPromptId] : null;
+  const serverDraftText =
+    typeof serverDraftEntry?.free_text === "string" ? serverDraftEntry.free_text : "";
+  const serverDraftTextRef = useRef(serverDraftText);
+  const approvalPromptIdRef = useRef(approvalPromptId);
+  useEffect(() => {
+    serverDraftTextRef.current = serverDraftText;
+    approvalPromptIdRef.current = approvalPromptId;
+  }, [serverDraftText, approvalPromptId]);
   const flush = useCallback(() => {
     clearTimeout(timer.current);
     const changes = pending.current;
     if (!Object.keys(changes).length) return;
     pending.current = {};
+    const saveSeqAtStart = approvalReasonSaveSeq.get(q.id) ?? 0;
+    const promptIdAtStart = approvalPromptIdRef.current;
+    const staleServerTextAtStart = serverDraftTextRef.current;
     const save = (saves.get(q.id) ?? Promise.resolve())
       .then(() => client.saveQuestionDraft(q.id, changes))
-      .catch(() => {
+      .then(() => {
+        if (
+          canSyncApproval
+          && (approvalReasonSaveSeq.get(q.id) ?? 0) === saveSeqAtStart
+        ) {
+          // Record the confirmed value/clear so reopening from the cached pre-save
+          // inbox snapshot does not restore the old note before the next poll.
+          const savedEntry = promptIdAtStart && Object.prototype.hasOwnProperty.call(changes, promptIdAtStart)
+            ? (changes[promptIdAtStart] as { free_text?: unknown } | null)
+            : undefined;
+          if (savedEntry !== undefined) {
+            const savedText = typeof savedEntry?.free_text === "string" ? savedEntry.free_text : "";
+            if (savedText.trim() !== staleServerTextAtStart.trim()) {
+              approvalReasonConfirmed.set(q.id, {
+                text: savedText,
+                staleServerText: staleServerTextAtStart,
+                confirmedAtMs: Date.now(),
+              });
+            } else {
+              approvalReasonConfirmed.delete(q.id);
+            }
+          }
+          // Server confirmed the approval note save/clear; remove local copy so
+          // newer server state from other devices wins once the snapshot refreshes.
+          approvalReasonDrafts.delete(q.id);
+          approvalReasonDraftTimestamps.delete(q.id);
+          approvalReasonUnsyncedClears.delete(q.id);
+          try {
+            Storage.removeItemSync(approvalReasonDraftKeyPrefix + q.id);
+          } catch {
+            // Ignore storage cleanup errors.
+          }
+        }
+      })
+      .catch((err) => {
+        if (isAlreadyResolvedError(err)) {
+          clearApprovalReasonDraft(q.id);
+          return;
+        }
         setError("Draft did not sync. Your edits are still here.");
       })
       .finally(() => {
         if (saves.get(q.id) === save) saves.delete(q.id);
       });
     saves.set(q.id, save);
-  }, [q.id]);
+  }, [q.id, canSyncApproval]);
   useEffect(() => flush, [flush]);
   function checkAnswer(action: string) {
     if (action === "answer") {
@@ -275,8 +1218,12 @@ export function QuestionDetail({
         files.length > 0 && q.prompts?.length === 1 && q.prompts[0]?.allow_free_text !== false;
       if (!validation.valid && !attachmentOnly) throw new Error(validation.error);
     }
-    if (action === "approved" && (invalid || expired(q))) {
-      throw new Error("Check the grant duration and expiry.");
+    if (action === "approved") {
+      const expiredNow =
+        expired(q) || Boolean(formatExpiryCountdown(effectiveExpiresAt)?.expired);
+      if (invalid || expiredNow) {
+        throw new Error(pillCopy.checkGrantControls);
+      }
     }
   }
   async function submit(action: "answer" | "dismiss" | "approved" | "denied") {
@@ -285,9 +1232,6 @@ export function QuestionDetail({
     setBusy(true);
     setError("");
     const attachments = files.length ? { attachments: files } : {};
-    const overrides = action === "approved" && spec
-      ? { grantedOverrides: { duration_seconds: seconds } }
-      : {};
     try {
       flush();
       await saves.get(q.id);
@@ -300,107 +1244,747 @@ export function QuestionDetail({
           ...attachments,
         });
       } else {
+        const grantedOverrides: {
+          duration_seconds?: number;
+          memory_bytes?: number;
+          cpu_millis?: number;
+          grant_scope?: ApprovalGrantScope;
+        } = {};
+        if (action === "approved") {
+          const adjustedNotices: string[] = [];
+          let resolvedMemoryBytes = memoryBytes;
+          if (memSpec && memoryDraft !== null) {
+            const parsedMem = parseGibInputToBytes(
+              memoryDraft,
+              {
+                minBytes: memSpec.minBytes,
+                maxBytes: memSpec.maxBytes,
+                stepBytes: memSpec.stepBytes,
+                requestedBytes: memSpec.requestedBytes,
+                stops: memSpec.stops,
+                hasOptions: memSpec.hasOptions,
+              },
+              { snap: true },
+            );
+            if (!parsedMem.ok) {
+              setError(pillCopy.checkGrantControls);
+              lock.current = false;
+              setBusy(false);
+              return;
+            }
+            resolvedMemoryBytes = parsedMem.value;
+            if (parsedMem.snapped) {
+              setMemory(String(parsedMem.value));
+              setMemoryDraft(null);
+              const fmtMem = formatBytes(parsedMem.value) ?? `${formatBytesAsGibInput(parsedMem.value)} GiB`;
+              adjustedNotices.push(pillCopy.resourceAdjustedNotice(pillCopy.memoryLabel, fmtMem));
+            }
+          }
+          let resolvedCpuMillis = cpuMillis;
+          if (cpuSpec && cpuDraft !== null) {
+            const parsedCpu = parseCoresInputToMillis(
+              cpuDraft,
+              {
+                minMilli: cpuSpec.minMilli,
+                maxMilli: cpuSpec.maxMilli,
+                stepMilli: cpuSpec.stepMilli,
+                requestedMilli: cpuSpec.requestedMilli,
+                stops: cpuSpec.stops,
+                hasOptions: cpuSpec.hasOptions,
+              },
+              { snap: true },
+            );
+            if (!parsedCpu.ok) {
+              setError(pillCopy.checkGrantControls);
+              lock.current = false;
+              setBusy(false);
+              return;
+            }
+            resolvedCpuMillis = parsedCpu.value;
+            if (parsedCpu.snapped) {
+              setCpu(String(parsedCpu.value));
+              setCpuDraft(null);
+              const fmtCpu = `${formatMillisAsCoresInput(parsedCpu.value)} ${pillCopy.coresLabel}`;
+              adjustedNotices.push(pillCopy.resourceAdjustedNotice(pillCopy.cpuLabel, fmtCpu));
+            }
+          }
+          if (adjustedNotices.length > 0) {
+            setError(adjustedNotices.join(" "));
+            lock.current = false;
+            setBusy(false);
+            return;
+          }
+          if (spec) grantedOverrides.duration_seconds = seconds;
+          if (memSpec) grantedOverrides.memory_bytes = resolvedMemoryBytes;
+          if (cpuSpec) grantedOverrides.cpu_millis = resolvedCpuMillis;
+          if (grantScopeSpec && selectedGrantScope) {
+            grantedOverrides.grant_scope = selectedGrantScope;
+          }
+        }
         await client.answerQuestion(
           q.id,
           buildApprovalAnswerBody(q, {
-            reason,
+            reason: reasonRef.current,
             decision: action,
-            ...overrides,
+            ...(Object.keys(grantedOverrides).length > 0 ? { grantedOverrides } : {}),
           }),
         );
       }
       uploads.delete(q.id);
       edited.delete(q.id);
+      clearApprovalReasonDraft(q.id);
       onResolved();
     } catch (e) {
+      if (isAlreadyResolvedError(e)) {
+        uploads.delete(q.id);
+        edited.delete(q.id);
+        clearApprovalReasonDraft(q.id);
+      }
       setError(e instanceof Error ? e.message : "Reply failed. Try again.");
       lock.current = false;
       setBusy(false);
     }
   }
+
+  const isRft = !approval && isReadyForTestQuestion(q);
+  const effectivePrompts = !approval ? groupReadyForTestPrompts(q) : [];
+  const pagination = !approval ? getPromptPaginationState(effectivePrompts, stepIndex, drafts) : null;
+
   return (
-    <View className="gap-3" pointerEvents={busy ? "none" : "auto"}>
-      {q.context && <Text selectable>{q.context}</Text>}
-      {approval ? (
+    <View className="min-w-0 gap-2.5" pointerEvents={busy ? "none" : "auto"}>
+      {approval && parsedApproval ? (
         <>
-          {q.prompts?.map((p, index) => (
-            <View key={p.id}>
-              <Text selectable>{p.prompt}</Text>
-              <QuestionMedia question={q} index={index} />
-              {p.options?.map((o) => (
-                <Text selectable key={o.id}>
-                  {[o.label, o.description, o.warning].filter(Boolean).join(" · ")}
+          <View className="min-w-0 flex-row flex-wrap items-center gap-1.5">
+            <View className="rounded-full bg-amber-500/20 px-2 py-0.5">
+              <Text className="text-[11px] font-t3-bold text-amber-400">
+                {parsedApproval.actionBadge}
+              </Text>
+            </View>
+            {(grantScopeSpec && selectedGrantScope
+              ? getGrantScopeOptionLabel(selectedGrantScope, uiLocale)
+              : parsedApproval.scopeBadge) && (
+              <View className="rounded-full bg-subtle px-2 py-0.5">
+                <Text className="text-[11px] font-t3-medium text-foreground-muted">
+                  {grantScopeSpec && selectedGrantScope
+                    ? getGrantScopeOptionLabel(selectedGrantScope, uiLocale)
+                    : parsedApproval.scopeBadge}
                 </Text>
+              </View>
+            )}
+            <ExpiryBadge expiresAt={effectiveExpiresAt} now={now} />
+          </View>
+
+          {!!parsedApproval.summary && (
+            <QuestionText className="text-sm leading-5 text-foreground">
+              {parsedApproval.summary}
+            </QuestionText>
+          )}
+          {!!parsedApproval.reason && (
+            <QuestionText className="text-xs leading-4 text-foreground-muted">
+              {parsedApproval.reason}
+            </QuestionText>
+          )}
+          {!!parsedApproval.promptText && (
+            <QuestionText className="text-sm leading-5 text-foreground">
+              {parsedApproval.promptText}
+            </QuestionText>
+          )}
+          {q.prompts?.map((p, index) => (
+            <QuestionMedia
+              key={p.id}
+              question={q}
+              index={index}
+              locale={uiLocale}
+              dedupOptionPreviews={false}
+            />
+          ))}
+
+          {parsedApproval.metadataRows.length > 0 && (
+            <View className="min-w-0 gap-1.5 rounded-xl border border-input-border/60 bg-subtle/50 px-3 py-2">
+              {parsedApproval.metadataRows.map((row, idx) => (
+                <View key={`${row.label}-${idx}`} className="min-w-0 flex-row items-start gap-2">
+                  <Text className="w-20 shrink-0 text-xs font-t3-medium text-foreground-muted">
+                    {row.label}
+                  </Text>
+                  <Text selectable className="min-w-0 flex-1 text-xs text-foreground">
+                    {row.value}
+                  </Text>
+                </View>
               ))}
             </View>
-          ))}
-          {q.approval && (
-            <Text selectable className="text-sm">
-              {JSON.stringify(q.approval, null, 2)}
-            </Text>
           )}
+
+          {parsedApproval.readOnlyControlRows.length > 0 && (
+            <View className="min-w-0 gap-1 rounded-xl border border-input-border/60 bg-subtle/40 px-3 py-2">
+              <Text className="text-[11px] font-t3-medium text-foreground-muted">
+                {pillCopy.requestedLimits}
+              </Text>
+              {parsedApproval.readOnlyControlRows.map((row, idx) => (
+                <View key={`${row.label}-${idx}`} className="min-w-0 flex-row items-start gap-2">
+                  <Text className="w-20 shrink-0 text-xs font-t3-medium text-foreground-muted">
+                    {row.label}
+                  </Text>
+                  <Text selectable className="min-w-0 flex-1 text-xs text-foreground">
+                    {row.value}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          )}
+
           {spec && (
-            <>
-              <Text>{spec.label} · seconds</Text>
-              <View className="flex-row flex-wrap gap-2">
-                {spec.stops.map((stop) => (
-                  <Choice
-                    key={stop}
-                    label={String(stop)}
-                    selected={stop === seconds}
-                    onPress={() => setDuration(String(stop))}
-                  />
-                ))}
+            <View className="min-w-0 gap-1.5 border-b border-input-border/60 pb-2.5">
+              <View className="min-w-0 flex-row items-center justify-between gap-2">
+                <Text className="min-w-0 shrink text-xs font-t3-medium text-foreground-muted">
+                  {spec.label}
+                </Text>
+                <Text className="font-mono text-xs font-t3-bold text-foreground">
+                  {formatDurationShort(seconds)}
+                </Text>
               </View>
-              {spec.allowCustom && (
-                <Input
-                  accessibilityLabel="Duration in seconds"
-                  keyboardType="number-pad"
-                  value={duration}
-                  onChangeText={setDuration}
-                />
+              <View className="min-w-0 flex-row flex-wrap items-center gap-1.5">
+                {spec.stops.map((stop) => {
+                  const active = stop === seconds;
+                  return (
+                    <Pressable
+                      key={stop}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      onPress={() => {
+                        setDurationSecs(stop);
+                        setDurationText(formatDurationShort(stop));
+                      }}
+                      className={`rounded-full border px-2.5 py-1 active:opacity-70 ${
+                        active
+                          ? "border-amber-500/60 bg-subtle"
+                          : "border-input-border/60 bg-transparent"
+                      }`}
+                    >
+                      <Text
+                        className={`font-mono text-[11px] ${
+                          active ? "font-t3-bold text-foreground" : "text-foreground-muted"
+                        }`}
+                      >
+                        {formatDurationShort(stop)}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+                {spec.allowCustom && (
+                  <Input
+                    accessibilityLabel={pillCopy.customDurationLabel}
+                    placeholder={pillCopy.customDurationPlaceholder}
+                    value={durationText}
+                    onChangeText={(text) => {
+                      setDurationText(text);
+                      const parsed = parseDurationString(text, {
+                        minSecs: spec.minSecs,
+                        maxSecs: spec.maxSecs,
+                        allowCustom: spec.allowCustom,
+                        allowedSecs: spec.stops,
+                        locale: uiLocale,
+                      });
+                      if (parsed.ok) setDurationSecs(parsed.secs);
+                    }}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    className="min-w-[76px] max-w-[110px] shrink border-b border-input-border px-2 py-1 font-mono text-xs text-foreground"
+                  />
+                )}
+              </View>
+              {durationParsed && !durationParsed.ok && (
+                <Text className="text-xs text-red-400">
+                  {durationParsed.error}
+                </Text>
               )}
-              {invalid && <Text>Enter a valid duration before approval.</Text>}
-            </>
+            </View>
           )}
+          {memSpec && (() => {
+            const formatMem = (bytes: number) =>
+              formatBytes(bytes) ?? `${Math.round(bytes / 1024 ** 2)} MiB`;
+            const memSnapSpec = {
+              min: memSpec.minBytes,
+              max: memSpec.maxBytes,
+              step: memSpec.stepBytes,
+              requested: memSpec.requestedBytes,
+              stops: memSpec.stops,
+              hasOptions: memSpec.hasOptions,
+            };
+            const memIdx = nearestStopIndex(memSpec.stops, memoryBytes);
+            const setMemValue = (nextBytes: number) => {
+              const snapped = snapResourceValueToServerRule(nextBytes, memSnapSpec);
+              setMemory(String(snapped));
+              setMemoryDraft(null);
+            };
+            const stepMem = (delta: number) => {
+              const next = memSpec.stops[Math.max(0, Math.min(memSpec.stops.length - 1, memIdx + delta))];
+              if (next !== undefined) setMemValue(next);
+            };
+            return (
+              <View className="min-w-0 gap-1.5 border-b border-input-border/60 pb-2.5">
+                <View className="min-w-0 flex-row items-center justify-between gap-2">
+                  <Text className="min-w-0 shrink text-xs font-t3-medium text-foreground-muted">
+                    {memSpec.label} · {pillCopy.memoryLabel}
+                  </Text>
+                  <View className="min-w-0 shrink-0 flex-row items-center gap-1.5">
+                    <Input
+                      accessibilityLabel={pillCopy.memoryInputLabel}
+                      keyboardType="decimal-pad"
+                      value={memoryText}
+                      onChangeText={(next) => {
+                        setMemoryDraft(next);
+                        if (isIntermediateNumericDraft(next) && next.trim() === "") return;
+                        const parsed = parseGibInputToBytes(
+                          next,
+                          {
+                            minBytes: memSpec.minBytes,
+                            maxBytes: memSpec.maxBytes,
+                            stepBytes: memSpec.stepBytes,
+                            requestedBytes: memSpec.requestedBytes,
+                            stops: memSpec.stops,
+                            hasOptions: memSpec.hasOptions,
+                          },
+                          { snap: true },
+                        );
+                        if (parsed.ok) {
+                          setMemory(String(parsed.value));
+                        }
+                      }}
+                      onBlur={() => {
+                        if (memoryDraft === null) return;
+                        const parsed = parseGibInputToBytes(
+                          memoryDraft,
+                          {
+                            minBytes: memSpec.minBytes,
+                            maxBytes: memSpec.maxBytes,
+                            stepBytes: memSpec.stepBytes,
+                            requestedBytes: memSpec.requestedBytes,
+                            stops: memSpec.stops,
+                            hasOptions: memSpec.hasOptions,
+                          },
+                          { clamp: true, snap: true },
+                        );
+                        if (parsed.ok) {
+                          setMemValue(parsed.value);
+                        } else {
+                          setMemValue(memoryBytes > 0 ? memoryBytes : memSpec.requestedBytes);
+                        }
+                      }}
+                      selectTextOnFocus
+                      className="min-w-[58px] max-w-[84px] border-b border-input-border px-1.5 py-0.5 text-right font-mono text-xs font-t3-bold text-foreground"
+                    />
+                    <Text className="font-mono text-xs text-foreground-muted">GiB</Text>
+                  </View>
+                </View>
+                <View className="min-w-0 flex-row items-center gap-2">
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={pillCopy.decrease(pillCopy.memoryLabel)}
+                    disabled={memIdx <= 0}
+                    onPress={() => stepMem(-1)}
+                    className={`size-7 items-center justify-center rounded-full border border-input-border/60 ${memIdx <= 0 ? "opacity-40" : "active:opacity-70"}`}
+                  >
+                    <Text className="font-mono text-sm font-t3-bold text-foreground">−</Text>
+                  </Pressable>
+                  <ResourceTrackSlider
+                    value={memoryBytes}
+                    stops={memSpec.stops}
+                    min={memSpec.sliderMinBytes}
+                    max={memSpec.sliderMaxBytes}
+                    accessibilityLabel={`${memSpec.label} ${pillCopy.memoryLabel}`}
+                    accessibilityValueText={formatMem(memoryBytes)}
+                    onChange={setMemValue}
+                    onStep={stepMem}
+                  />
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={pillCopy.increase(pillCopy.memoryLabel)}
+                    disabled={memIdx >= memSpec.stops.length - 1}
+                    onPress={() => stepMem(1)}
+                    className={`size-7 items-center justify-center rounded-full border border-input-border/60 ${memIdx >= memSpec.stops.length - 1 ? "opacity-40" : "active:opacity-70"}`}
+                  >
+                    <Text className="font-mono text-sm font-t3-bold text-foreground">+</Text>
+                  </Pressable>
+                </View>
+                <View className="min-w-0 flex-row items-center justify-between gap-2">
+                  <Text className="font-mono text-[10.5px] text-foreground-muted">
+                    {formatMem(memSpec.sliderMinBytes)}
+                  </Text>
+                  <Text className="shrink font-mono text-[10.5px] text-foreground-muted" numberOfLines={1}>
+                    {`${pillCopy.requestedPrefix}: ${formatMem(memSpec.requestedBytes)}`}
+                  </Text>
+                  <Text className="font-mono text-[10.5px] text-foreground-muted">
+                    {formatMem(memSpec.sliderMaxBytes)}
+                  </Text>
+                </View>
+                {memoryError && (
+                  <Text className="text-xs text-red-400">{memoryError}</Text>
+                )}
+              </View>
+            );
+          })()}
+          {cpuSpec && (() => {
+            const formatCpu = (milli: number) =>
+              `${(milli / 1000).toFixed(2).replace(/\.?0+$/, "")} CPU`;
+            const cpuSnapSpec = {
+              min: cpuSpec.minMilli,
+              max: cpuSpec.maxMilli,
+              step: cpuSpec.stepMilli,
+              requested: cpuSpec.requestedMilli,
+              stops: cpuSpec.stops,
+              hasOptions: cpuSpec.hasOptions,
+            };
+            const cpuIdx = nearestStopIndex(cpuSpec.stops, cpuMillis);
+            const setCpuValue = (nextMilli: number) => {
+              const snapped = snapResourceValueToServerRule(nextMilli, cpuSnapSpec);
+              setCpu(String(snapped));
+              setCpuDraft(null);
+            };
+            const stepCpu = (delta: number) => {
+              const next = cpuSpec.stops[Math.max(0, Math.min(cpuSpec.stops.length - 1, cpuIdx + delta))];
+              if (next !== undefined) setCpuValue(next);
+            };
+            return (
+              <View className="min-w-0 gap-1.5 border-b border-input-border/60 pb-2.5">
+                <View className="min-w-0 flex-row items-center justify-between gap-2">
+                  <Text className="min-w-0 shrink text-xs font-t3-medium text-foreground-muted">
+                    {cpuSpec.label} · {pillCopy.cpuLabel}
+                  </Text>
+                  <View className="min-w-0 shrink-0 flex-row items-center gap-1.5">
+                    <Input
+                      accessibilityLabel={pillCopy.cpuInputLabel}
+                      keyboardType="decimal-pad"
+                      value={cpuText}
+                      onChangeText={(next) => {
+                        setCpuDraft(next);
+                        if (isIntermediateNumericDraft(next) && next.trim() === "") return;
+                        const parsed = parseCoresInputToMillis(
+                          next,
+                          {
+                            minMilli: cpuSpec.minMilli,
+                            maxMilli: cpuSpec.maxMilli,
+                            stepMilli: cpuSpec.stepMilli,
+                            requestedMilli: cpuSpec.requestedMilli,
+                            stops: cpuSpec.stops,
+                            hasOptions: cpuSpec.hasOptions,
+                          },
+                          { snap: true },
+                        );
+                        if (parsed.ok) {
+                          setCpu(String(parsed.value));
+                        }
+                      }}
+                      onBlur={() => {
+                        if (cpuDraft === null) return;
+                        const parsed = parseCoresInputToMillis(
+                          cpuDraft,
+                          {
+                            minMilli: cpuSpec.minMilli,
+                            maxMilli: cpuSpec.maxMilli,
+                            stepMilli: cpuSpec.stepMilli,
+                            requestedMilli: cpuSpec.requestedMilli,
+                            stops: cpuSpec.stops,
+                            hasOptions: cpuSpec.hasOptions,
+                          },
+                          { clamp: true, snap: true },
+                        );
+                        if (parsed.ok) {
+                          setCpuValue(parsed.value);
+                        } else {
+                          setCpuValue(cpuMillis > 0 ? cpuMillis : cpuSpec.requestedMilli);
+                        }
+                      }}
+                      selectTextOnFocus
+                      className="min-w-[58px] max-w-[84px] border-b border-input-border px-1.5 py-0.5 text-right font-mono text-xs font-t3-bold text-foreground"
+                    />
+                    <Text className="font-mono text-xs text-foreground-muted">{pillCopy.coresLabel}</Text>
+                  </View>
+                </View>
+                <View className="min-w-0 flex-row items-center gap-2">
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={pillCopy.decrease(pillCopy.cpuLabel)}
+                    disabled={cpuIdx <= 0}
+                    onPress={() => stepCpu(-1)}
+                    className={`size-7 items-center justify-center rounded-full border border-input-border/60 ${cpuIdx <= 0 ? "opacity-40" : "active:opacity-70"}`}
+                  >
+                    <Text className="font-mono text-sm font-t3-bold text-foreground">−</Text>
+                  </Pressable>
+                  <ResourceTrackSlider
+                    value={cpuMillis}
+                    stops={cpuSpec.stops}
+                    min={cpuSpec.sliderMinMilli}
+                    max={cpuSpec.sliderMaxMilli}
+                    accessibilityLabel={`${cpuSpec.label} ${pillCopy.cpuLabel}`}
+                    accessibilityValueText={formatCpu(cpuMillis)}
+                    onChange={setCpuValue}
+                    onStep={stepCpu}
+                  />
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={pillCopy.increase(pillCopy.cpuLabel)}
+                    disabled={cpuIdx >= cpuSpec.stops.length - 1}
+                    onPress={() => stepCpu(1)}
+                    className={`size-7 items-center justify-center rounded-full border border-input-border/60 ${cpuIdx >= cpuSpec.stops.length - 1 ? "opacity-40" : "active:opacity-70"}`}
+                  >
+                    <Text className="font-mono text-sm font-t3-bold text-foreground">+</Text>
+                  </Pressable>
+                </View>
+                <View className="min-w-0 flex-row items-center justify-between gap-2">
+                  <Text className="font-mono text-[10.5px] text-foreground-muted">
+                    {formatCpu(cpuSpec.sliderMinMilli)}
+                  </Text>
+                  <Text className="shrink font-mono text-[10.5px] text-foreground-muted" numberOfLines={1}>
+                    {`${pillCopy.requestedPrefix}: ${formatCpu(cpuSpec.requestedMilli)}`}
+                  </Text>
+                  <Text className="font-mono text-[10.5px] text-foreground-muted">
+                    {formatCpu(cpuSpec.sliderMaxMilli)}
+                  </Text>
+                </View>
+                {cpuError && (
+                  <Text className="text-xs text-red-400">{cpuError}</Text>
+                )}
+              </View>
+            );
+          })()}
+
+          {(parsedApproval.technicalRows.length > 0 || parsedApproval.rawJson) && (
+            <View className="min-w-0 gap-1.5">
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ expanded: showTechDetails }}
+                onPress={() => setShowTechDetails((prev) => !prev)}
+                className="self-start rounded-lg px-1 py-0.5 active:opacity-70"
+              >
+                <Text className="text-xs font-t3-medium text-foreground-muted">
+                  {showTechDetails ? pillCopy.hideDetails : pillCopy.showDetails}
+                </Text>
+              </Pressable>
+              {showTechDetails && (
+                <View className="min-w-0 gap-1.5 rounded-xl border border-input-border/60 bg-subtle/40 px-2.5 py-2">
+                  {parsedApproval.technicalRows.map((row, idx) => (
+                    <View key={`${row.label}-${idx}`} className="min-w-0 flex-row items-start gap-2">
+                      <Text className="w-24 shrink-0 text-[11px] text-foreground-muted">
+                        {row.label}
+                      </Text>
+                      <Text selectable className="min-w-0 flex-1 font-mono text-[11px] text-foreground-muted">
+                        {row.value}
+                      </Text>
+                    </View>
+                  ))}
+                  {parsedApproval.rawJson && (
+                    <Text selectable className="mt-1 font-mono text-[10px] leading-4 text-foreground-muted">
+                      {parsedApproval.rawJson}
+                    </Text>
+                  )}
+                </View>
+              )}
+            </View>
+          )}
+
+          {labels &&
+            [labels.approveOption, labels.denyOption].map((option) => (
+              <View key={option.id} className="min-w-0 gap-1">
+                {!!option.description && (
+                  <QuestionText inline className="text-xs leading-4 text-foreground-muted">
+                    {`${option.label}: ${option.description}`}
+                  </QuestionText>
+                )}
+                {!!option.warning && (
+                  <View
+                    accessibilityRole="text"
+                    className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5"
+                  >
+                    <QuestionText
+                      inline
+                      className="text-xs font-t3-medium leading-4 text-amber-400"
+                    >
+                      {`${option.label}: ${option.warning}`}
+                    </QuestionText>
+                  </View>
+                )}
+              </View>
+            ))}
+
           <Input
             multiline
             placeholder="Reason (optional)"
             value={reason}
-            onChangeText={setReason}
+            onChangeText={(nextReason) => {
+              const canSync = canSyncApprovalReasonDraftToServer(q);
+              reasonRef.current = nextReason;
+              setReason(nextReason);
+              writeApprovalReasonDraft(q.id, nextReason, canSync);
+              if (canSync) {
+                const resolved = resolveApprovalOptions(q);
+                if (resolved?.promptId) {
+                  const trimmed = nextReason.trim();
+                  pending.current[resolved.promptId] = trimmed
+                    ? { selected_option_ids: [], selected_labels: [], free_text: trimmed }
+                    : null;
+                  clearTimeout(timer.current);
+                  timer.current = setTimeout(flush, DEFAULT_DRAFT_SAVE_DEBOUNCE_MS);
+                }
+              }
+            }}
           />
-          <View className="flex-row flex-wrap gap-2">
-            <Choice
-              label={labels?.denyOption.label ?? "Deny"}
-              onPress={() => void submit("denied")}
-            />
-            <Choice
-              label={labels?.approveOption.label ?? "Approve"}
-              disabled={Boolean(invalid || expired(q))}
-              selected
-              onPress={() => void submit("approved")}
-            />
+          {grantScopeSpec && selectedGrantScope && (
+            <View className="min-w-0 gap-1.5 overflow-hidden">
+              <View className="min-w-0 flex-row flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+                <Text className="shrink text-[11px] font-t3-semibold text-foreground-muted">
+                  {grantScopeLabel}
+                </Text>
+                <Text className="shrink font-mono text-[10.5px] text-foreground-muted">
+                  grant_scope_select
+                </Text>
+              </View>
+              <View
+                accessibilityRole="radiogroup"
+                accessibilityLabel={grantScopeLabel}
+                className="min-w-0 flex-row gap-1 overflow-hidden rounded-[9px] border border-input-border bg-subtle p-1"
+              >
+                {grantScopeSpec.options.map((scopeValue) => {
+                  const active = scopeValue === selectedGrantScope;
+                  return (
+                    <Pressable
+                      key={scopeValue}
+                      accessibilityRole="radio"
+                      accessibilityState={{ checked: active, disabled: busy }}
+                      disabled={busy}
+                      onPress={() => setGrantScope(scopeValue)}
+                      className={`min-w-0 flex-1 shrink items-center justify-center rounded-md border px-2 py-1.5 active:opacity-80 ${
+                        active
+                          ? "border-input-border bg-card"
+                          : "border-transparent bg-transparent"
+                      }`}
+                    >
+                      <Text
+                        className={`text-center text-[11.5px] leading-4 ${
+                          active
+                            ? "font-t3-semibold text-foreground"
+                            : "font-t3-medium text-foreground-muted"
+                        }`}
+                      >
+                        {getGrantScopeOptionLabel(scopeValue, uiLocale)}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              {grantScopeHelper && (
+                <Text className="min-w-0 text-[11px] leading-4 text-foreground-muted">
+                  <Text className="font-t3-medium text-foreground">{grantScopeHelper.title}</Text>
+                  {" · "}
+                  <Text className="font-mono text-[10.5px] text-foreground">{selectedGrantScope}</Text>
+                  {` — ${grantScopeHelper.description}`}
+                </Text>
+              )}
+            </View>
+          )}
+          <View className="flex-row gap-2">
+            <View className="min-w-0 flex-1">
+              <Choice
+                label={labels?.denyOption.label ?? "Deny"}
+                onPress={() => void submit("denied")}
+              />
+            </View>
+            <View className="min-w-0 flex-1">
+              <Choice
+                label={labels?.approveOption.label ?? "Approve"}
+                disabled={Boolean(invalid || isExpired)}
+                selected
+                onPress={() => void submit("approved")}
+              />
+            </View>
           </View>
         </>
       ) : (
         <>
-          {q.prompts?.map((p, index) => (
-            <View key={p.id} className="gap-2">
-              <QuestionMedia question={q} index={index} />
+          {isRft && (
+            <View className="min-w-0 flex-row items-center gap-1.5 border-b border-input-border/60 pb-2">
+              <ReadyForTestIcon size={13} />
+              <Text className="min-w-0 shrink text-xs font-t3-bold text-foreground-muted">
+                {pillCopy.readyForTestLabel}
+              </Text>
+            </View>
+          )}
+          {q.context && (
+            <QuestionText
+              excludeImageKeys={
+                pagination?.currentPrompt
+                  ? collectOptionImagePreviewCanonicalKeys(pagination.currentPrompt, client.origin)
+                  : null
+              }
+              allowedOrigin={client.origin}
+            >
+              {q.context}
+            </QuestionText>
+          )}
+          {pagination?.isMulti && (
+            <View className="min-w-0 flex-row items-center justify-between gap-2 border-b border-input-border/60 pb-2">
+              <Text className="text-xs font-t3-medium text-foreground-muted">
+                {isRft
+                  ? pillCopy.step(pagination.index + 1, pagination.total)
+                  : pillCopy.questionOf(pagination.index + 1, pagination.total)}
+              </Text>
+              <View className="flex-row flex-wrap items-center gap-1">
+                {pagination.answeredSteps.map((answered, idx) => {
+                  const isCurrent = idx === pagination.index;
+                  return (
+                    <Pressable
+                      key={idx}
+                      accessibilityRole="button"
+                      accessibilityLabel={pillCopy.questionNumber(idx + 1)}
+                      accessibilityState={{ selected: isCurrent }}
+                      onPress={() => {
+                        flush();
+                        setStepIndex(idx);
+                      }}
+                      className={`min-h-6 min-w-6 items-center justify-center rounded-full px-1.5 ${
+                        isCurrent
+                          ? "bg-primary"
+                          : answered
+                            ? "bg-primary/20"
+                            : "bg-subtle"
+                      }`}
+                    >
+                      <Text
+                        className={`text-[11px] font-t3-bold ${
+                          isCurrent
+                            ? "text-primary-foreground"
+                            : answered
+                              ? "text-primary-text"
+                              : "text-foreground-muted"
+                        }`}
+                      >
+                        {idx + 1}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+          )}
+          {pagination?.currentPrompt && (
+            <View key={pagination.currentPrompt.id} className="min-w-0 gap-2">
+              <QuestionMedia question={q} index={pagination.index} locale={uiLocale} />
               <PromptEditor
-                prompt={p}
-                draft={drafts[p.id] ?? { selectedOptionIds: [], freeText: "" }}
+                prompt={pagination.currentPrompt}
+                draft={drafts[pagination.currentPrompt.id] ?? { selectedOptionIds: [], freeText: "" }}
+                pillCopy={pillCopy}
+                locale={uiLocale}
                 update={(next) => {
-                  const changed = { ...drafts, [p.id]: next };
+                  const prompt = pagination.currentPrompt!;
+                  const changed = { ...drafts, [prompt.id]: next };
                   edited.set(q.id, changed);
                   setDrafts(changed);
-                  pending.current[p.id] = buildPromptDraftPayload(p, next);
+                  pending.current[prompt.id] = buildPromptDraftPayload(prompt, next);
                   clearTimeout(timer.current);
                   timer.current = setTimeout(flush, DEFAULT_DRAFT_SAVE_DEBOUNCE_MS);
                 }}
               />
             </View>
-          ))}
+          )}
           {files.map((file) => (
             <Choice
               key={file.id}
@@ -409,7 +1993,7 @@ export function QuestionDetail({
             />
           ))}
           <Choice label="Attach file" onPress={() => void changeFiles()} />
-          <View className="flex-row flex-wrap gap-2">
+          <View className="flex-row flex-wrap items-center justify-between gap-2">
             <Choice
               label="Dismiss"
               onPress={() =>
@@ -419,12 +2003,38 @@ export function QuestionDetail({
                 ])
               }
             />
-            <Choice label="Send answer" selected onPress={() => void submit("answer")} />
+            <View className="flex-row items-center gap-2">
+              {pagination?.isMulti && !pagination.isFirst && (
+                <Choice
+                  label="Prev"
+                  onPress={() => {
+                    flush();
+                    setStepIndex((prev) => stepPrev(prev, pagination.total));
+                  }}
+                />
+              )}
+              {pagination?.isMulti && !pagination.isLast ? (
+                <Choice
+                  label="Next"
+                  selected
+                  onPress={() => {
+                    flush();
+                    setStepIndex((prev) => stepNext(prev, pagination.total));
+                  }}
+                />
+              ) : (
+                <Choice label="Send answer" selected onPress={() => void submit("answer")} />
+              )}
+            </View>
           </View>
         </>
       )}
-      {busy && <Text>Working…</Text>}
-      {!!error && <Text accessibilityRole="alert">{error}</Text>}
+      {busy && <Text className="text-xs text-foreground-muted">Working…</Text>}
+      {!!error && (
+        <Text accessibilityRole="alert" className="text-xs text-red-400">
+          {error}
+        </Text>
+      )}
     </View>
   );
 }

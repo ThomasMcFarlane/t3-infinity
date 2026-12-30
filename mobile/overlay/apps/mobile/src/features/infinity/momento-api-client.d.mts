@@ -5,14 +5,42 @@ export interface Prompt {
   header?: string;
   multi_select?: boolean;
   allow_free_text?: boolean;
+  media?: Array<{
+    kind: "image" | "video" | "audio";
+    url: string;
+    poster_url?: string;
+    caption?: string;
+    alt?: string;
+    label?: string;
+    duration_seconds?: number;
+    aspect_ratio?: string;
+  }>;
   options?: Array<{
     id: string;
     label: string;
     description?: string;
     warning?: string;
     recommended?: boolean;
+    preview?: {
+      image_url?: string;
+      video_url?: string;
+      audio_url?: string;
+      poster_url?: string;
+      html?: string;
+      label?: string;
+      duration_seconds?: number;
+      caption?: string;
+      alt?: string;
+      aspect_ratio?: string;
+    };
   }>;
-  markdown_review?: { content: string; allow_edit?: boolean; allow_comments?: boolean };
+  markdown_review?: {
+    title?: string;
+    filename?: string;
+    content: string;
+    allow_edit?: boolean;
+    allow_comments?: boolean;
+  };
 }
 export interface Draft {
   selectedOptionIds: string[];
@@ -28,6 +56,10 @@ export interface Task {
   title: string;
   status?: string;
   project?: string;
+  project_key?: string;
+  project_name?: string;
+  project_icon_url?: string;
+  icon_url?: string;
   thread_key?: string;
   leaseThreadLink?: string;
   activityLabel?: string;
@@ -40,45 +72,185 @@ export interface Task {
   priority?: number;
   description?: string;
 }
-export type Media = { url: string; kind: "image" | "video" };
+export type Media = { url: string; kind: "image" | "video" | "audio" };
+export type AudioPreview = {
+  url: string;
+  needsAuth: boolean;
+  sourceKind: "attachment" | "external";
+  label: string | null;
+  durationSeconds: number | null;
+  caption: string | null;
+};
+export type AudioPlaybackCoordinator = {
+  requestPlay(id: string, pauseFn: () => void): void;
+  notifyStopped(id: string, pauseFn?: (() => void) | null): void;
+  pauseAll(): void;
+  getActiveId(): string | null;
+};
+export const ALLOWED_AUDIO_MIME_TYPES: ReadonlySet<string>;
+export const MAX_AUDIO_LABEL_CHARS: number;
+export const MAX_AUDIO_CAPTION_CHARS: number;
+export const MIN_AUDIO_DURATION_SECONDS: number;
+export const MAX_AUDIO_DURATION_SECONDS: number;
+export function sanitizeAudioUrl(
+  value: string,
+  allowedOrigin?: string | string[] | Set<string> | null,
+): { url: string; needsAuth: boolean; kind: "attachment" | "external" } | null;
+export function normalizeAudioDurationSeconds(value: unknown): number | null;
+export function extractOptionAudioPreview(
+  option: NonNullable<Prompt["options"]>[number] | null | undefined,
+  allowedOrigin?: string | string[] | Set<string> | null,
+): AudioPreview | null;
+export function extractPromptAudioMedia(
+  item: NonNullable<Prompt["media"]>[number] | null | undefined,
+  allowedOrigin?: string | string[] | Set<string> | null,
+): AudioPreview | null;
+export function formatAudioTimestamp(seconds: number): string;
+export function createAudioPlaybackCoordinator(): AudioPlaybackCoordinator;
 export type Uploaded = { id: string; filename: string; content_type: string; size_bytes: number };
 export function collectAuthorizedMediaEntries(
   q: Question,
   origin: string,
   options: { promptIndex: number },
 ): Media[];
-export interface Question extends Task {
-  expiresAt?: string;
+export type OrderedPromptMediaItem = {
+  kind: "image" | "video" | "audio";
+  url: string;
+  poster_url: string | null;
+  caption: string;
+  alt: string;
+  label: string;
+  aspect_ratio: string | null;
+  duration_seconds?: number;
+  raw: Record<string, unknown>;
+};
+export type OptionImagePreviewEntry = {
+  optionId: string;
+  optionIndex: number;
+  url: string;
+  needsAuth: boolean;
+  canonicalKey: string;
+  label: string;
+  caption: string;
+  alt: string;
+  aspectRatio: string | null;
+};
+export function canonicalizeMediaComparisonKey(
+  rawUrl: string,
+  allowedOrigin?: string | string[] | Set<string> | null,
+): string | null;
+export function collectOptionImagePreviewEntries(
+  prompt: Prompt | null | undefined,
+  allowedOrigin?: string | string[] | Set<string> | null,
+  options?: { allowExternalImages?: boolean },
+): OptionImagePreviewEntry[];
+export function collectOptionImagePreviewCanonicalKeys(
+  prompt: Prompt | null | undefined,
+  allowedOrigin?: string | string[] | Set<string> | null,
+  options?: { allowExternalImages?: boolean },
+): Set<string>;
+export function collectOrderedPromptMediaItems(
+  q: Question,
+  origin: string,
+  options?: {
+    promptIndex?: number | null;
+    allowExternalImages?: boolean;
+    excludeCanonicalKeys?: Set<string> | string[] | null;
+    dedupOptionPreviews?: boolean;
+  },
+): OrderedPromptMediaItem[];
+interface Expiry {
+  expiresAt?: string | number;
+  expires_at?: string | number;
+  expiry?: string | number;
+}
+export interface Question extends Task, Expiry {
   prompts?: Prompt[];
-  host_context?: { kind?: string; chat_key?: string };
-  approval?: {
-    expires_at?: string;
-    expiry?: string;
+  draft_answers?: Record<string, { selected_option_ids?: string[]; selected_labels?: string[]; free_text?: string } | null> | null;
+  draft_updated_at?: string | number | null;
+  draftUpdatedAt?: string | number | null;
+  host_context?: {
+    kind?: string;
+    chat_key?: string;
+    environment_id?: string;
+    environmentId?: string;
+  };
+  approval?: Expiry & {
     controls?: Array<{ type: string }>;
     action?: string;
     requested?: Record<string, unknown>;
   };
   severity?: string;
   context?: string;
-  expires_at?: string;
-  expiry?: string;
 }
+export function isQuestionDetail(row: unknown, id: string): boolean;
+export function isFailedQuestionEnvelope(value: unknown): boolean;
+export function isQuestionExpired(question: Question, now?: number): boolean;
 export interface Feed {
+  project?: string | null;
+  unavailable?: number;
+  allItems?: Task[];
+  scopedItems?: Task[];
   waitingTasks: Task[];
   activeTasks: Task[];
+  treeIssueIds?: string[];
   treeThreadKeys: string[];
   activeTreeIssueIds?: string[];
+  projectIconUrls?: Record<string, string>;
 }
+export const RUNNING_TASK_STATUSES: ReadonlySet<string>;
+export function selectFeedTasks(items?: ReadonlyArray<Task>): Task[];
+export function scopeItemsToThreadTree(
+  items?: ReadonlyArray<Task>,
+  options?: {
+    threadId?: string | null;
+    chatKey?: string | null;
+    environmentId?: string | null;
+    subtaskThreadKeys?: ReadonlyArray<string>;
+  },
+): {
+  items: Task[];
+  treeIssueIds: string[];
+  activeTreeIssueIds: string[];
+  treeThreadKeys: string[];
+};
+export interface WatchedIssue {
+  issue_id: string;
+  id?: string;
+  ref: string | null;
+  project: string | null;
+  title: string;
+  kind: string;
+  status: string;
+  priority: string | null;
+  parent_ref: string | null;
+  updated_at: string | null;
+  finished_at: string | null;
+  watched_at: string | null;
+  note: string | null;
+  open_question_count: number;
+  url: string | null;
+}
+export const WATCHED_ISSUES_DEFAULT_LIMIT: number;
+export const MAX_WATCHED_ISSUES_CACHE_ENTRIES: number;
+export function isWatchedIssueIgnoredEvent(evt: unknown, eventName?: string | null): boolean;
+export function isWatchedIssueRefreshEvent(evt: unknown, eventName?: string | null): boolean;
+export function isWatchedIssueCompleted(item: WatchedIssue | { status?: string } | null | undefined): boolean;
+export function partitionWatchedIssues(items: WatchedIssue[]): { active: WatchedIssue[]; completed: WatchedIssue[] };
+export function sanitizeWatchedIssueUrl(rawUrl: string | null | undefined, allowedOrigin?: string | null): string | null;
 export interface Context {
-  scope: "inbox" | "thread";
+  scope: "inbox" | "project" | "thread";
   environmentId?: string;
   threadId?: string;
   workspacePath?: string | null;
   chatKey?: string;
   projectKey?: string | null;
+  projectAliases?: string[];
+  subtaskThreadKeys?: string[];
 }
 export function createMomentoApiClient(options: { origin: string; fetchImpl: unknown }): {
   origin: string;
+  fetchProjectIconDataUri(rawUrl: string, signal?: AbortSignal): Promise<string | null>;
   fetchAttachmentBlob(
     url: string,
     options: { kind: Media["kind"]; signal: AbortSignal },
@@ -89,15 +261,40 @@ export function createMomentoApiClient(options: { origin: string; fetchImpl: unk
     name: string,
   ): Promise<Partial<Uploaded> & { attachment_id?: string }>;
   deleteQuestionAttachment(id: string, attachment: string): Promise<void>;
-  listQuestionsForThread(context: Context, signal: AbortSignal): Promise<Question[]>;
+  listQuestions(
+    options: { status: "open" },
+    signal: AbortSignal,
+  ): Promise<Question[] & { __fetchMeta?: { complete: boolean; truncated: boolean; failedCount: number } }>;
+  getQuestion(id: string, signal: AbortSignal): Promise<Question | { question: Question }>;
   loadPinnedFeedData(context: Context, signal: AbortSignal): Promise<Feed>;
-  startLiveUpdates(options: { onRefresh(): void; onOpen(): void }): () => void;
+  fetchWatchedIssues(
+    options: { threadKey: string; includeCompleted?: boolean; limit?: number },
+    signal?: AbortSignal,
+  ): Promise<WatchedIssue[]>;
+  watchIssue(
+    options: { issueId: string; threadKey: string; threadLink?: string | null; note?: string | null },
+    signal?: AbortSignal,
+  ): Promise<unknown>;
+  unwatchIssue(
+    options: { issueId: string; threadKey: string },
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; status: number }>;
+  getCachedWatchedIssues(threadKey: string): WatchedIssue[] | null;
+  startLiveUpdates(options: {
+    eventTypes?: string[] | string | null;
+    intervalMs?: number;
+    onEvent?(event: unknown, id?: string | null, eventName?: string | null): boolean | void;
+    onRefresh(source?: "poll"): void;
+    onOpen(): void;
+    onError(error: { status?: number }): void;
+  }): () => void;
   answerQuestion(id: string, body: unknown): Promise<unknown>;
   dismissQuestion(id: string): Promise<unknown>;
   saveQuestionDraft(id: string, body: unknown): Promise<unknown>;
   resetAuthBackoff(): void;
 };
 export function resolveProjectKey(context: Context): string | null;
+export function extractQuestionThreadCandidates(question: Question): string[];
 export function parseThreadRef(
   value?: string,
   env?: string,
@@ -105,9 +302,12 @@ export function parseThreadRef(
 export function extractThreadIdFromLink(link: string): string | null;
 export function filterQuestionsByScope(
   questions: Question[],
-  options: Context & { subtaskThreadKeys?: string[]; issueIds?: string[] },
+  options: Context & { subtaskThreadKeys?: string[]; issueIds?: string[]; requireValidRows?: boolean },
 ): Question[];
 export function isApprovalQuestion(question: Question): boolean;
+export function isReadyForTestQuestion(question: Question): boolean;
+export function groupReadyForTestPrompts(question: Question): Prompt[];
+export function hasConflictingQuestionEnvs(question: Question): boolean;
 export function isTransientMomentoSyncError(error: unknown): boolean;
 export function isMomentoAuthError(error: unknown): boolean;
 export function pickHighestSeverityMomentoError(errors: unknown[]): unknown;
@@ -126,15 +326,65 @@ export function resolveDurationControlSpec(control: unknown): {
   allowCustom: boolean;
   stops: number[];
 } | null;
+export function resolveMemoryControlSpec(control: unknown): {
+  label: string;
+  allowCustom: boolean;
+  requestedBytes: number;
+  minBytes: number;
+  maxBytes: number;
+  stepBytes: number;
+  hasOptions: boolean;
+  stops: number[];
+  sliderMinBytes: number;
+  sliderMaxBytes: number;
+} | null;
+export function resolveCpuControlSpec(control: unknown): {
+  label: string;
+  allowCustom: boolean;
+  requestedMilli: number;
+  minMilli: number;
+  maxMilli: number;
+  stepMilli: number;
+  hasOptions: boolean;
+  stops: number[];
+  sliderMinMilli: number;
+  sliderMaxMilli: number;
+} | null;
+export type ApprovalGrantScope = "one_shot" | "same_thread" | "thread_tree";
+export const APPROVAL_GRANT_SCOPES: readonly ApprovalGrantScope[];
+export function resolveGrantScopeLocale(locale?: string | null): "en-GB" | "th";
+export function getGrantScopeHeading(locale?: string | null): string;
+export function getGrantScopeOptionLabel(scope: string, locale?: string | null): string;
+export function getGrantScopeHelper(
+  scope: string,
+  locale?: string | null,
+): { title: string; description: string };
+export function resolveGrantScopeControlSpec(control: unknown): {
+  id: string;
+  label: string;
+  options: ApprovalGrantScope[];
+  defaultScope: ApprovalGrantScope;
+} | null;
 export function buildApprovalAnswerBody(
   question: Question,
   options: {
     decision: "approved" | "denied";
     reason: string;
-    grantedOverrides?: { duration_seconds: number };
+    grantedOverrides?: {
+      duration_seconds?: number;
+      memory_bytes?: number;
+      cpu_millis?: number;
+      grant_scope?: ApprovalGrantScope;
+    };
   },
 ): unknown;
 export const DEFAULT_DRAFT_SAVE_DEBOUNCE_MS: number;
+export function canSyncApprovalReasonDraftToServer(question: Question): boolean;
 export function resolveApprovalOptions(
   question: Question,
-): { approveOption: { label: string }; denyOption: { label: string } } | null;
+): {
+  promptId: string;
+  approveOption: NonNullable<Prompt["options"]>[number];
+  denyOption: NonNullable<Prompt["options"]>[number];
+} | null;
+export function extractQuestionDeclaredEnvs(question: Question): Set<string>;

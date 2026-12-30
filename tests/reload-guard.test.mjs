@@ -13,6 +13,7 @@ import {
   RELOAD_BANNER_ID,
   SIDEBAR_ANCHOR_INSET_PX,
   allowChunkReload,
+  collectComposerEditors,
   computeFloatingPlacement,
   createInfinityLogoElement,
   createReloadGuard,
@@ -2690,6 +2691,123 @@ test("mo-vavexl R5: version rollback marks deferred preload errors for silent ro
     await manualSettled;
     assert.equal(manualCaught, manualErr);
     assert.equal(guard.consumeRollbackClearedError(manualErr), false, "manual dismiss must not mark error as rollback-cleared");
+  } finally {
+    guard.uninstall();
+  }
+});
+
+test("mo-uiy4ok: collectComposerEditors and hasActiveVoiceDomIndicator coalesce DOM queries into a single querySelectorAll call", () => {
+  const queries = [];
+  const doc = {
+    querySelectorAll(selector) {
+      queries.push(selector);
+      return [];
+    },
+  };
+  assert.deepEqual(collectComposerEditors(doc), []);
+  assert.equal(queries.length, 1, "expected single combined querySelectorAll for composer editors");
+  assert.equal(hasActiveVoiceDomIndicator(doc), false);
+  assert.equal(queries.length, 2, "expected single combined querySelectorAll for voice indicators");
+});
+
+test("mo-uiy4ok: reload-guard MutationObserver ignores editable composer, timeline row, and banner mutations", () => {
+  const { documentImpl, windowImpl, body } = makeFakeDom();
+  const observers = [];
+  const rafQueue = [];
+  windowImpl.MutationObserver = class {
+    constructor(cb) {
+      this.cb = cb;
+      observers.push(this);
+    }
+    observe() {}
+    disconnect() {}
+  };
+  windowImpl.requestAnimationFrame = (cb) => {
+    rafQueue.push(cb);
+    return rafQueue.length;
+  };
+  windowImpl.cancelAnimationFrame = () => {};
+
+  const composer = {
+    nodeType: 1,
+    tagName: "DIV",
+    isContentEditable: true,
+    closest: () => composer,
+  };
+  const timelineNode = {
+    nodeType: 1,
+    tagName: "SPAN",
+    isContentEditable: false,
+    closest: (sel) => (sel === "[data-timeline-row-id]" ? {} : null),
+  };
+  const sidebarNode = {
+    nodeType: 1,
+    tagName: "DIV",
+    isContentEditable: false,
+    closest: () => null,
+  };
+
+  const guard = createReloadGuard({
+    windowImpl,
+    documentImpl,
+    isVoiceActive: () => false,
+  });
+  guard.install();
+  guard.requestReload(() => true, { reason: "new-version", autoReload: false, version: "9.9.9" });
+
+  assert.equal(observers.length, 1);
+  assert.equal(body.children.length, 1);
+  const banner = body.children[0];
+  const before = rafQueue.length;
+
+  observers[0].cb([{ target: composer }]);
+  observers[0].cb([{ target: timelineNode }]);
+  observers[0].cb([{ target: banner }]);
+  assert.equal(rafQueue.length, before, "composer, timeline, and banner mutations must not schedule layout");
+
+  observers[0].cb([{ target: sidebarNode }]);
+  assert.equal(rafQueue.length, before + 1, "sidebar mutation must still schedule banner layout");
+  guard.uninstall();
+});
+
+test("mo-uiy4ok: noteUserActivity switches banner message to voice active when voice starts while typing in composer", () => {
+  let voiceActive = false;
+  const composer = makeFakeElement({
+    tagName: "TEXTAREA",
+    value: "hello draft",
+    attrs: { "data-testid": "prompt-input" },
+  });
+  composer.closest = (selector) => (selector.includes("chat-composer") ? composer : null);
+  composer.matches = (selector) => selector.includes("textarea") || selector.includes("chat-composer");
+  const { documentImpl, windowImpl, body } = makeFakeDom({
+    editors: [composer],
+    activeElement: composer,
+  });
+
+  const guard = createReloadGuard({
+    windowImpl,
+    documentImpl,
+    isVoiceActive: () => voiceActive,
+  });
+  guard.install();
+  try {
+    guard.requestReload(() => true, { reason: "new-version", autoReload: false, version: "9.9.9" });
+    assert.equal(body.children.length, 1);
+    const banner = body.children[0];
+    assert.equal(
+      banner._messageEl.textContent,
+      "Draft saved in composer. Reload when ready.",
+      "initial banner should show composer draft message",
+    );
+
+    // Voice starts while user is still typing in the chat composer.
+    voiceActive = true;
+    documentImpl.dispatch("input", { target: composer });
+    assert.equal(
+      banner._messageEl.textContent,
+      "Voice input is active. Reload when ready.",
+      "banner must immediately switch to voice active message instead of staying stale",
+    );
   } finally {
     guard.uninstall();
   }

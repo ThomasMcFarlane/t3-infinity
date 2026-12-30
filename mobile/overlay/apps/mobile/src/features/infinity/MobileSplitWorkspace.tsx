@@ -56,6 +56,8 @@ function usePan(handlers: Parameters<typeof PanResponder.create>[0]) {
 function createPan(handlers: Parameters<typeof PanResponder.create>[0]) {
   const responder = PanResponder.create({
     onStartShouldSetPanResponder: () => true,
+    onPanResponderTerminationRequest: () => false,
+    onShouldBlockNativeResponder: () => true,
     onPanResponderGrant: (event, gesture) => handlers.onPanResponderGrant?.(event, gesture),
     onPanResponderMove: (event, gesture) => handlers.onPanResponderMove?.(event, gesture),
     onPanResponderRelease: (event, gesture) => handlers.onPanResponderRelease?.(event, gesture),
@@ -135,15 +137,18 @@ type Drag = (source: Thread, x: number, y: number, release: boolean) => void;
 function Handle({
   thread,
   color,
+  onStart,
   drag,
   cancel,
 }: {
   thread: Thread;
   color: string;
+  onStart?: () => void;
   drag: Drag;
   cancel: () => void;
 }) {
   const panHandlers = usePan({
+    onPanResponderGrant: () => onStart?.(),
     onPanResponderMove: (_, g) => drag(thread, g.moveX, g.moveY, false),
     onPanResponderRelease: (_, g) => {
       if (g.dx || g.dy) drag(thread, g.moveX, g.moveY, true);
@@ -167,6 +172,7 @@ function Picker({
   target,
   colors,
   dragging,
+  onDragStart,
   drag,
   cancel,
   open,
@@ -176,6 +182,7 @@ function Picker({
   target: Thread;
   colors: Colors;
   dragging: boolean;
+  onDragStart?: () => void;
   drag: Drag;
   cancel: () => void;
   open: (source: Thread, edge: Edge) => void;
@@ -226,7 +233,13 @@ function Picker({
               ))
             : available.map((thread) => (
                 <View key={keyOf(thread)} style={styles.row}>
-                  <Handle thread={thread} color={colors.primary} drag={drag} cancel={cancel} />
+                  <Handle
+                    thread={thread}
+                    color={colors.primary}
+                    onStart={onDragStart}
+                    drag={drag}
+                    cancel={cancel}
+                  />
                   <Pressable
                     style={[styles.flex, styles.row]}
                     accessibilityRole="button"
@@ -281,8 +294,15 @@ export function MobileSplitWorkspace({
   // Keep the same keyed preview routes mounted across folds, including inactive drafts.
   // A vertical stack needs room for each pane header, composer and a transcript line.
   // If the viewport cannot provide that, show the active pane while retaining the tree state.
-  const layoutTreeState = !expanded || size.width <= 0 || size.height <= 0 || canFitTree(tree, { left: 0, top: 0, ...size }) ? tree : state.current;
-  const { panes, dividers } = layoutTree(layoutTreeState, { left: 0, top: 0, ...size });
+  const { panes, dividers } = layoutTree(tree, { left: 0, top: 0, ...size });
+  const fits =
+    !expanded ||
+    size.width <= 0 ||
+    size.height <= 0 ||
+    canFitTree(tree, { left: 0, top: 0, ...size });
+  const display = fits
+    ? { panes, dividers }
+    : layoutTree(state.current, { left: 0, top: 0, ...size });
   const titles = new Map(choices.map((t) => [keyOf(t), t.title]));
   const multi = panes.length > 1;
   const cancel = () => setDragging(null);
@@ -291,9 +311,14 @@ export function MobileSplitWorkspace({
     setState({ tree: next, current: selected });
     if (!same(selected, active)) onSelect(selected);
   }
+  const measureOrigin = () => {
+    root.current?.measure((_x, _y, _w, _h, x, y) => {
+      origin.current = { x, y };
+    });
+  };
   const drag: Drag = (source, x, y, release) => {
     let drop: Drop | null = null;
-    for (const { thread, box } of panes) {
+    for (const { thread, box } of display.panes) {
       if (same(source, thread)) continue;
       const edge = edgeAt(box, x - origin.current.x, y - origin.current.y);
       if (edge) {
@@ -313,19 +338,18 @@ export function MobileSplitWorkspace({
       testID="mobile-split-workspace"
       style={[styles.flex, { backgroundColor: colors.background }]}
       onStartShouldSetResponderCapture={() => {
-        root.current?.measure((_x, _y, _w, _h, x, y) => {
-          origin.current = { x, y };
-        });
+        measureOrigin();
         return false;
       }}
       onLayout={({ nativeEvent: { layout } }) => {
         setSize({ width: layout.width, height: layout.height });
+        measureOrigin();
         cancel();
       }}
     >
       {panes.map(({ thread, box }) => {
         const selected = same(thread, active);
-        const visiblePane = expanded || selected;
+        const visiblePane = expanded ? fits || selected : selected;
         const edge =
           dragging?.drop && same(dragging.drop.target, thread) ? dragging.drop.edge : null;
         const title = titles.get(keyOf(thread)) ?? "Thread";
@@ -337,7 +361,7 @@ export function MobileSplitWorkspace({
             pointerEvents={visiblePane ? "auto" : "none"}
             style={[
               styles.absolute,
-              expanded ? box : StyleSheet.absoluteFill,
+              expanded && fits ? box : StyleSheet.absoluteFill,
               !visiblePane && styles.hiddenPane,
               { backgroundColor: colors.background },
             ]}
@@ -354,7 +378,13 @@ export function MobileSplitWorkspace({
                 ]}
               >
                 {multi && (
-                  <Handle thread={thread} color={colors.text} drag={drag} cancel={cancel} />
+                  <Handle
+                    thread={thread}
+                    color={colors.text}
+                    onStart={measureOrigin}
+                    drag={drag}
+                    cancel={cancel}
+                  />
                 )}
                 <Pressable
                   accessibilityRole="button"
@@ -423,6 +453,7 @@ export function MobileSplitWorkspace({
         );
       })}
       {expanded &&
+        fits &&
         dividers.map((line) => (
           <Separator
             key={line.path.join("/")}
@@ -439,6 +470,7 @@ export function MobileSplitWorkspace({
           target={picker}
           colors={colors}
           dragging={!!dragging}
+          onDragStart={measureOrigin}
           drag={drag}
           cancel={cancel}
           dismiss={() => setPicker(null)}

@@ -24,7 +24,14 @@ export function isMomentoAuthError(err) {
   return err?.code === "auth_backoff" || status === 401 || status === 403;
 }
 
+class InvalidQuestionPageError extends Error {
+  constructor() {
+    super("Invalid Momento questions page");
+  }
+}
+
 export function isTransientMomentoSyncError(err) {
+  if (err instanceof InvalidQuestionPageError) return false;
   if (!err || isMomentoAuthError(err) || err?.name === "AbortError") return false;
   const status = typeof err?.status === "number" ? err.status : null;
   if (status === null) return true;
@@ -100,6 +107,25 @@ export const ALLOWED_VIDEO_MIME_TYPES = Object.freeze(new Set([
   "video/mp4",
   "video/webm",
 ]));
+export const ALLOWED_AUDIO_MIME_TYPES = Object.freeze(new Set([
+  "audio/mpeg",
+  "audio/mp3",
+  "audio/mp4",
+  "audio/m4a",
+  "audio/x-m4a",
+  "audio/wav",
+  "audio/x-wav",
+  "audio/wave",
+  "audio/ogg",
+  "audio/webm",
+  "audio/aac",
+  "audio/flac",
+]));
+
+export const MAX_AUDIO_LABEL_CHARS = 200;
+export const MAX_AUDIO_CAPTION_CHARS = 500;
+export const MIN_AUDIO_DURATION_SECONDS = 1;
+export const MAX_AUDIO_DURATION_SECONDS = 86400;
 
 const SAFE_RASTER_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
 function isProjectAttachmentPath(path) {
@@ -119,30 +145,62 @@ const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
 const APPROVAL_HOST_CONTEXT_KINDS = new Set([
   "approval",
+  "approval_request",
   "permission",
   "permission_request",
   "secret_request",
   "access",
+  "access_approval",
   "access_request",
   "access_grant",
   "command_approval",
+  "host_approval",
+  "host_ssh",
+  "host_ssh_approval",
+  "host_raise",
   "mcp_approval",
   "mcp_permission",
+  "pod_raise",
   "resource",
+  "resource_raise",
+  "ssh_approval",
   "ssh_lease",
+  "ssh_request",
+  "keywarden",
+  "keywarden_approval",
 ]);
 
 const APPROVAL_SOURCES = new Set([
   "cloudwarden",
   "keywarden",
+  "keywarden-ssh",
+  "keywarden_ssh",
   "agent-resource",
   "agent_resource",
+  "agent-resource-broker",
+  "agent_resource_broker",
   "agent-ssh",
+  "agent_ssh",
   "agent-access",
+  "agent_access",
+  "host-ssh",
+  "host_ssh",
+  "ssh_approval",
+  "host_ssh_approval",
+  "access_approval",
+  "pod_raise",
 ]);
+
+const APPROVAL_TITLE_SIGNAL_RE =
+  /^\s*(?!.*\?\s*$)(?:(?:keywarden(?:\s+t3)?[_\s-]+ssh|keywarden|cloudwarden|agent[-_]resource|host[_\s-]?ssh|ssh|command|host|access|pod[_\s-]?raise|host[_\s-]?raise)[_\s-]+(?:approval|lease|request|grant)|cloudwarden[_\s-]+secret[_\s-]?request|secret[_\s-]?request|allow[_\s-]+access|permission[_\s-]+(?:request|prompt|approval)|approval[_\s-]+request)(?:\s+v\d+)?(?:\s*[:—–-].*|\s+(?:for|to|on)\b.*)?\s*$/i;
+
+const APPROVAL_PROMPT_ID_RE =
+  /^(?:ssh[_\s-]?(?:approval|lease|request)|host[_\s-]?ssh(?:[_\s-]?(?:approval|lease|request))?|keywarden[_\s-]?(?:approval|lease|request)|cloudwarden[_\s-]?(?:approval|request)|agent[-_]resource(?:[_\s-]?(?:approval|raise|request))?|command[_\s-]?approval|host[_\s-]?approval|access[_\s-]?(?:approval|request|grant)|secret[_\s-]?request|pod[_\s-]?raise|host[_\s-]?raise|permission[_\s-]?(?:request|approval)|approval[_\s-]?request)$/i;
 
 const APPROVE_LABEL_RE = /^\s*(?:always\s+)?(?:approve|allow|grant|permit|accept|yes)\b/i;
 const DENY_LABEL_RE = /^\s*(?:deny|refuse|decline|reject|block|cancel)\b|^\s*no(?:\s*$|[.,!?:;]|(?:\s+(?:thanks|way|don'?t|do\s+not|cancel|deny|refuse|reject|block|stop|keep|abort|skip))\b)/i;
+const EXPLICIT_APPROVE_LABEL_RE = /^\s*(?:always\s+)?(?:approve|allow|grant|permit|accept)\b/i;
+const EXPLICIT_DENY_LABEL_RE = /^\s*(?:deny|refuse|decline|reject|block)\b/i;
 
 const ACTIVE_ISSUE_STATUSES = new Set([
   "in_progress",
@@ -281,7 +339,7 @@ function isTruthyFlagOrPayload(value) {
  * routed to the normal Question view where every option label is explicitly
  * visible and selectable.
  */
-export function resolveApprovalOptions(question) {
+export function resolveApprovalOptions(question, { requireExplicitVerbs = false } = {}) {
   if (!question || typeof question !== "object") return null;
   if (question.approval != null) return null;
   const prompts = Array.isArray(question.prompts) ? question.prompts : [];
@@ -292,6 +350,8 @@ export function resolveApprovalOptions(question) {
   const options = Array.isArray(prompt.options) ? prompt.options : [];
   if (options.length !== 2) return null;
 
+  const approveRe = requireExplicitVerbs ? EXPLICIT_APPROVE_LABEL_RE : APPROVE_LABEL_RE;
+  const denyRe = requireExplicitVerbs ? EXPLICIT_DENY_LABEL_RE : DENY_LABEL_RE;
   const positives = [];
   const negatives = [];
   for (const opt of options) {
@@ -300,8 +360,8 @@ export function resolveApprovalOptions(question) {
     }
     const label = typeof opt.label === "string" ? opt.label.trim() : "";
     if (!label) return null;
-    const isPos = APPROVE_LABEL_RE.test(label);
-    const isNeg = DENY_LABEL_RE.test(label);
+    const isPos = approveRe.test(label);
+    const isNeg = denyRe.test(label);
     if (isPos && isNeg) return null;
     if (isPos) positives.push(opt);
     else if (isNeg) negatives.push(opt);
@@ -323,7 +383,12 @@ function hasApprovalHostContext(question) {
   if (ctx.approval === true || ctx.permission === true) return true;
   const kind = typeof ctx.kind === "string" ? ctx.kind.trim().toLowerCase() : "";
   const type = typeof ctx.type === "string" ? ctx.type.trim().toLowerCase() : "";
-  if (APPROVAL_HOST_CONTEXT_KINDS.has(kind) || APPROVAL_HOST_CONTEXT_KINDS.has(type)) {
+  const action = typeof ctx.action === "string" ? ctx.action.trim().toLowerCase() : "";
+  if (
+    APPROVAL_HOST_CONTEXT_KINDS.has(kind)
+    || APPROVAL_HOST_CONTEXT_KINDS.has(type)
+    || APPROVAL_HOST_CONTEXT_KINDS.has(action)
+  ) {
     return true;
   }
   const source = typeof ctx.source === "string" ? ctx.source.trim().toLowerCase() : "";
@@ -338,27 +403,62 @@ function hasApprovalHostContext(question) {
   ) {
     return true;
   }
-  if (isTruthyFlagOrPayload(ctx.secret_request) || isTruthyFlagOrPayload(ctx.access_request)) {
+  if (
+    isTruthyFlagOrPayload(ctx.secret_request)
+    || isTruthyFlagOrPayload(ctx.access_request)
+    || isTruthyFlagOrPayload(ctx.access_approval)
+    || isTruthyFlagOrPayload(ctx.ssh_approval)
+    || isTruthyFlagOrPayload(ctx.host_ssh_approval)
+    || isTruthyFlagOrPayload(ctx.ssh_lease)
+    || isTruthyFlagOrPayload(ctx.ssh_request)
+    || isTruthyFlagOrPayload(ctx.keywarden_approval)
+    || isTruthyFlagOrPayload(ctx.pod_raise)
+  ) {
     return true;
   }
   if (ctx.mcp_approval === true || ctx.mcp_permission === true) return true;
   return false;
 }
 
+function hasApprovalPromptSignal(question) {
+  if (!question || typeof question !== "object") return false;
+  if (typeof question.title === "string" && APPROVAL_TITLE_SIGNAL_RE.test(question.title)) {
+    return true;
+  }
+  const prompts = Array.isArray(question.prompts) ? question.prompts : [];
+  if (prompts.length !== 1) return false;
+  const prompt = prompts[0];
+  if (!prompt || typeof prompt !== "object") return false;
+  if (typeof prompt.id === "string" && APPROVAL_PROMPT_ID_RE.test(prompt.id.trim())) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Whether a Momento question should be rendered as a binary Approve/Deny approval card.
  * Structured approvals (`question.approval != null`) always render as approval cards.
- * Host-marked or `kind === "approval"` option-based questions render as binary approval
- * cards ONLY when `resolveApprovalOptions(question)` finds an unambiguous single positive
- * and single negative option; multi-scope/ambiguous option sets stay in the normal
- * Question view so the user explicitly sees and chooses every option label.
+ * Host-marked or approval-`kind` option-based questions render as binary approval cards
+ * when `resolveApprovalOptions(question)` finds an unambiguous single positive and single
+ * negative option. Unstructured title/`prompt.id` approval signals require explicit
+ * approval verbs (`approve`/`allow`/`grant`/`permit`/`accept` vs `deny`/`refuse`/`decline`/`reject`/`block`),
+ * not generic `Yes`/`No`, so ordinary product questions stay in Questions.
  */
 export function isApprovalQuestion(question) {
   if (!question || typeof question !== "object") return false;
   if (question.approval != null) return true;
-  const isMarkedApproval = question.kind === "approval" || hasApprovalHostContext(question);
-  if (!isMarkedApproval) return false;
-  return resolveApprovalOptions(question) !== null;
+  if (isReadyForTestQuestion(question)) return false;
+  const kind = typeof question.kind === "string" ? question.kind.trim().toLowerCase() : "";
+  const hasStructuredMark =
+    APPROVAL_HOST_CONTEXT_KINDS.has(kind)
+    || hasApprovalHostContext(question);
+  if (hasStructuredMark) {
+    return resolveApprovalOptions(question) !== null;
+  }
+  if (hasApprovalPromptSignal(question)) {
+    return resolveApprovalOptions(question, { requireExplicitVerbs: true }) !== null;
+  }
+  return false;
 }
 
 /**
@@ -979,6 +1079,164 @@ export function hasConflictingQuestionEnvs(q, candRefs = null) {
   return extractQuestionDeclaredEnvs(q, candRefs).size > 1;
 }
 
+// Compact list rows may omit detail fields. Validate supplied values before
+// scoping so that a broken row cannot disappear as if it had been answered.
+const QUESTION_STATUSES = new Set(["open", "answered", "cancelled_by_agent", "dismissed_by_user", "expired"]);
+const nonBlank = (value) => typeof value === "string" && value.trim().length > 0;
+const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const optionalText = (value) => value == null || typeof value === "string";
+const optionalBoolean = (value) => value === undefined || typeof value === "boolean";
+const optionalList = (value, valid) => value === undefined || (Array.isArray(value) && value.every(valid));
+
+// Check the envelope before unwrapping it, even when the HTTP status is 200.
+export function isFailedQuestionEnvelope(value) {
+  return value != null && typeof value === "object"
+    && (value.partial === true || value.truncated === true || "error" in value
+      || (Array.isArray(value.errors) && value.errors.length > 0));
+}
+
+function expiryMs(value) {
+  return typeof value === "string" ? Date.parse(value) : value;
+}
+
+function validExpiryFields(value) {
+  return [value.expires_at, value.expiresAt, value.expiry]
+    .every((field) => field == null || Number.isFinite(expiryMs(field)));
+}
+
+export function isQuestionExpired(question, now = Date.now()) {
+  const approval = question.approval;
+  const expiry = approval?.expires_at ?? approval?.expiresAt ?? approval?.expiry
+    ?? question.expires_at ?? question.expiresAt ?? question.expiry;
+  return expiry != null && expiryMs(expiry) <= now;
+}
+
+function validQuestionOption(option) {
+  return isRecord(option) && nonBlank(option.id) && nonBlank(option.label)
+    && optionalText(option.description) && optionalText(option.warning)
+    && optionalBoolean(option.recommended);
+}
+
+function validQuestionPrompt(prompt) {
+  if (!isRecord(prompt)) return false;
+  const review = prompt.markdown_review;
+  return nonBlank(prompt.id)
+    && (prompt.prompt === undefined || nonBlank(prompt.prompt))
+    && optionalText(prompt.header)
+    && optionalBoolean(prompt.multi_select) && optionalBoolean(prompt.allow_free_text)
+    && (review == null || (isRecord(review) && nonBlank(review.content)
+      && optionalBoolean(review.allow_edit) && optionalBoolean(review.allow_comments)))
+    && optionalList(prompt.options, validQuestionOption);
+}
+
+const positiveSafeInt = (value) => Number.isSafeInteger(value) && value > 0;
+const validMinutes = (value) => positiveSafeInt(value) && Number.isSafeInteger(value * 60);
+
+function validLegacyDurationItem(item) {
+  if (positiveSafeInt(item)) return true;
+  if (!isRecord(item)) return false;
+  const seconds = [item.secs, item.seconds, item.value];
+  return (seconds.some(positiveSafeInt) || validMinutes(item.minutes))
+    && seconds.every((value) => value === undefined || positiveSafeInt(value))
+    && (item.minutes === undefined || validMinutes(item.minutes));
+}
+
+function validResourceRequest(requested, min, max) {
+  // Resource sliders can start at zero. Older questions can omit the bounds.
+  return positiveSafeInt(requested)
+    && (min === undefined || (Number.isSafeInteger(min) && min >= 0 && min <= requested))
+    && (max === undefined || (Number.isSafeInteger(max) && requested <= max));
+}
+
+const READY_FOR_TEST_KINDS = new Set([
+  "ready_for_test",
+  "ready-for-test",
+  "sign_off",
+  "sign-off",
+  "signoff",
+  "test_sign_off",
+  "rft",
+]);
+
+/**
+ * Return true when a Momento question represents a Ready-for-Test / sign-off review item.
+ * Keeps RFT distinct from generic questions and security/resource approvals.
+ */
+export function isReadyForTestQuestion(question) {
+  if (!question || typeof question !== "object") return false;
+  const check = (val) => typeof val === "string" && READY_FOR_TEST_KINDS.has(val.trim().toLowerCase());
+  return (
+    check(question.kind)
+    || check(question.type)
+    || check(question.question_kind)
+    || check(question.host_context?.kind)
+    || check(question.host_context?.type)
+    || check(question.metadata?.kind)
+    || check(question.metadata?.type)
+  );
+}
+
+/**
+ * Return the real prompts array for a Ready-for-Test or regular Momento question.
+ * Momento's schema uses `question.prompts` directly (no synthetic `items`/`test_items` fallback).
+ */
+export function groupReadyForTestPrompts(question) {
+  return Array.isArray(question?.prompts) ? question.prompts.filter(Boolean) : [];
+}
+
+function validApprovalControl(control) {
+  if (control?.type === "duration_select") return resolveDurationControlSpec(control) !== null;
+  if (control?.type === "memory_slider") return resolveMemoryControlSpec(control) !== null;
+  if (control?.type === "cpu_slider") return resolveCpuControlSpec(control) !== null;
+  if (control?.type === "grant_scope_select") return resolveGrantScopeControlSpec(control) !== null;
+  return false;
+}
+
+function validDurationFields(control) {
+  return isRecord(control) && optionalText(control.id) && optionalText(control.label)
+    && optionalBoolean(control.allow_custom)
+    && optionalList(control.options_secs, positiveSafeInt)
+    && [control.requested_secs, control.default_secs, control.min_secs, control.max_secs]
+      .every((value) => value == null || positiveSafeInt(value))
+    && [control.requested_minutes, control.default_minutes, control.duration_minutes,
+      control.min_minutes, control.max_minutes].every((value) => value === undefined || validMinutes(value))
+    && optionalList(control.options, validLegacyDurationItem)
+    && optionalList(control.presets, validLegacyDurationItem);
+}
+
+function validQuestionApproval(approval) {
+  return isRecord(approval)
+    && [approval.action, approval.title, approval.summary].every(optionalText)
+    && validExpiryFields(approval)
+    && (approval.requested == null || isRecord(approval.requested))
+    && optionalList(approval.controls, validApprovalControl);
+}
+
+function validQuestionRow(row) {
+  return isRecord(row) && !isFailedQuestionEnvelope(row) && nonBlank(row.id)
+    && (row.status === undefined || QUESTION_STATUSES.has(row.status))
+    && (row.title === undefined || nonBlank(row.title))
+    && [row.project, row.issue_id, row.thread_key, row.thread_link, row.environment_id,
+      row.created_at, row.updated_at, row.context, row.severity, row.kind].every(optionalText)
+    && validExpiryFields(row)
+    && optionalList(row.prompts, validQuestionPrompt)
+    && (row.host_context == null || (isRecord(row.host_context)
+      && optionalText(row.host_context.chat_key) && optionalText(row.host_context.kind)))
+    && (row.approval == null || validQuestionApproval(row.approval));
+}
+
+export function isQuestionDetail(row, id) {
+  return validQuestionRow(row) && row.id === id && (row.status === undefined || row.status === "open")
+    && (row.approval != null || Boolean(row.prompts?.length));
+}
+
+function validateQuestionRows(items) {
+  if (!Array.isArray(items) || isFailedQuestionEnvelope(items)
+    || isFailedQuestionEnvelope(items.__fetchMeta) || !items.every(validQuestionRow)) {
+    throw new InvalidQuestionPageError();
+  }
+}
+
 /**
  * Fail-closed question scoping matching Momento's `filterQuestionsByScope`.
  * - `inbox` / `all`: returns all questions.
@@ -988,6 +1246,7 @@ export function hasConflictingQuestionEnvs(q, candRefs = null) {
  */
 export function filterQuestionsByScope(questions, {
   scope = "thread",
+  requireValidRows = false,
   projectKey = null,
   projectAliases = [],
   routedProjects = [],
@@ -998,6 +1257,7 @@ export function filterQuestionsByScope(questions, {
   subtaskThreadKeys = [],
   issueIds = undefined,
 } = {}) {
+  if (requireValidRows) validateQuestionRows(questions);
   if (!Array.isArray(questions) || questions.length === 0) return [];
   const normScope = typeof scope === "string" ? scope.trim().toLowerCase() : "thread";
   if (normScope === "inbox" || normScope === "all") {
@@ -1433,14 +1693,54 @@ export function normalizeMimeType(raw) {
   return raw.split(";")[0].trim().toLowerCase();
 }
 
+function isLoopbackOrPrivateHost(hostname) {
+  if (typeof hostname !== "string") return true;
+  let host = hostname.trim().toLowerCase();
+  if (!host) return true;
+  if (host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1);
+  }
+  host = host.replace(/\.+$/, "");
+  if (!host) return true;
+  if (LOOPBACK_HOSTS.has(host)) return true;
+  if (host.endsWith(".local") || host.endsWith(".localhost") || host.endsWith(".internal")) return true;
+  if (host === "::" || host === "0:0:0:0:0:0:0:0" || host === "0:0:0:0:0:0:0:1") return true;
+  if (host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe8") || host.startsWith("fe9") || host.startsWith("fea") || host.startsWith("feb")) {
+    if (host.includes(":")) return true;
+  }
+  if (host.startsWith("::ffff:")) {
+    const mapped = host.slice(7);
+    if (isLoopbackOrPrivateHost(mapped)) return true;
+    const hexParts = mapped.split(":");
+    if (hexParts.length === 2 && /^[0-9a-f]{1,4}$/.test(hexParts[0]) && /^[0-9a-f]{1,4}$/.test(hexParts[1])) {
+      const hi = Number.parseInt(hexParts[0], 16);
+      const lo = Number.parseInt(hexParts[1], 16);
+      const ipv4 = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+      return isLoopbackOrPrivateHost(ipv4);
+    }
+  }
+  const match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!match) return false;
+  const octets = match.slice(1).map((part) => Number(part));
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = octets;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
 /**
- * Strictly validate an attachment MIME type for the expected media kind (`"image"` or `"video"`).
+ * Strictly validate an attachment MIME type for the expected media kind (`"image"`, `"video"`, or `"audio"`).
  */
 export function isAllowedAttachmentMimeType(mimeType, kind) {
   const normalized = normalizeMimeType(mimeType);
   if (!normalized) return false;
   if (kind === "image") return ALLOWED_IMAGE_MIME_TYPES.has(normalized);
   if (kind === "video") return ALLOWED_VIDEO_MIME_TYPES.has(normalized);
+  if (kind === "audio") return ALLOWED_AUDIO_MIME_TYPES.has(normalized);
   return false;
 }
 
@@ -1576,10 +1876,438 @@ export function sanitizeMediaUrl(value, { allowedOrigin = null, allowDataImage =
   return resolveValidatedAttachmentUrl(trimmed, allowedOrigin);
 }
 
+export function sanitizeAudioUrl(value, allowedOrigin = null) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || hasControlOrBackslash(trimmed) || /\s/.test(trimmed)) return null;
+  if (trimmed.startsWith("//")) return null;
+  const lower = trimmed.toLowerCase();
+  if (
+    lower.startsWith("javascript:")
+    || lower.startsWith("vbscript:")
+    || lower.startsWith("data:")
+    || lower.startsWith("blob:")
+  ) {
+    return null;
+  }
+
+  const attachmentUrl = resolveValidatedAttachmentUrl(trimmed, allowedOrigin);
+  if (attachmentUrl) {
+    return { url: attachmentUrl, needsAuth: true, kind: "attachment" };
+  }
+
+  if (!lower.startsWith("https://")) return null;
+  const rawPathOnly = extractRawUrlPath(trimmed);
+  if (hasDotOrEncodedTraversalSegment(rawPathOnly)) return null;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:") return null;
+  if (parsed.username || parsed.password || !parsed.hostname) return null;
+  if (allowedOrigin && matchesAllowedOrigin(parsed.origin, allowedOrigin)) return null;
+  if (hasDotOrEncodedTraversalSegment(parsed.pathname)) return null;
+  if (isLoopbackOrPrivateHost(parsed.hostname)) return null;
+  return { url: parsed.href, needsAuth: false, kind: "external" };
+}
+
+function normalizeAudioText(value, maxChars) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || hasControlOrBackslash(trimmed)) return null;
+  return trimmed.length > maxChars ? trimmed.slice(0, maxChars) : trimmed;
+}
+
+export function normalizeAudioDurationSeconds(value) {
+  if (typeof value !== "number" || !Number.isInteger(value)) return null;
+  if (value < MIN_AUDIO_DURATION_SECONDS || value > MAX_AUDIO_DURATION_SECONDS) return null;
+  return value;
+}
+
+export function extractOptionAudioPreview(option, allowedOrigin = null) {
+  if (!option || typeof option !== "object") return null;
+  const preview = option.preview && typeof option.preview === "object" ? option.preview : null;
+  if (!preview) return null;
+  const hasOtherPreview = (typeof preview.video_url === "string" && preview.video_url.trim())
+    || (typeof preview.image_url === "string" && preview.image_url.trim())
+    || (typeof preview.html === "string" && preview.html.trim());
+  if (hasOtherPreview) return null;
+  const safe = sanitizeAudioUrl(preview.audio_url, allowedOrigin);
+  if (!safe) return null;
+  return {
+    url: safe.url,
+    needsAuth: safe.needsAuth,
+    sourceKind: safe.kind,
+    label: normalizeAudioText(preview.label, MAX_AUDIO_LABEL_CHARS),
+    durationSeconds: normalizeAudioDurationSeconds(preview.duration_seconds),
+    caption: normalizeAudioText(preview.caption, MAX_AUDIO_CAPTION_CHARS),
+  };
+}
+
+export function extractPromptAudioMedia(item, allowedOrigin = null) {
+  if (!item || typeof item !== "object" || item.kind !== "audio") return null;
+  const safe = sanitizeAudioUrl(item.url, allowedOrigin);
+  if (!safe) return null;
+  return {
+    url: safe.url,
+    needsAuth: safe.needsAuth,
+    sourceKind: safe.kind,
+    label: normalizeAudioText(item.label, MAX_AUDIO_LABEL_CHARS),
+    durationSeconds: normalizeAudioDurationSeconds(item.duration_seconds),
+    caption: normalizeAudioText(item.caption, MAX_AUDIO_CAPTION_CHARS),
+  };
+}
+
+export function formatAudioTimestamp(seconds) {
+  const safe = typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0
+    ? Math.floor(seconds)
+    : 0;
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+export function createAudioPlaybackCoordinator() {
+  let activeId = null;
+  let activePause = null;
+  return {
+    requestPlay(id, pauseFn) {
+      if (activeId !== null && activeId !== id && typeof activePause === "function") {
+        const prevPause = activePause;
+        activeId = null;
+        activePause = null;
+        try {
+          prevPause();
+        } catch {
+          // Ignore pause errors from stale/unmounted players.
+        }
+      }
+      activeId = id;
+      activePause = typeof pauseFn === "function" ? pauseFn : null;
+    },
+    notifyStopped(id, pauseFn = null) {
+      if (activeId === id && (pauseFn === null || activePause === pauseFn)) {
+        activeId = null;
+        activePause = null;
+      }
+    },
+    pauseAll() {
+      if (typeof activePause === "function") {
+        const prevPause = activePause;
+        activeId = null;
+        activePause = null;
+        try {
+          prevPause();
+        } catch {
+          // Ignore pause errors from stale/unmounted players.
+        }
+      } else {
+        activeId = null;
+        activePause = null;
+      }
+    },
+    getActiveId() {
+      return activeId;
+    },
+  };
+}
+
+/**
+ * Canonicalise an image URL or attachment reference strictly for deduplication comparison.
+ * Does NOT replace `sanitizeMediaUrl` / `resolveValidatedAttachmentUrl` for rendering or fetching.
+ *
+ * - Relative `/api/v1/projects/{org}/{repo}/attachments/{id}` (ignoring trailing query/hash)
+ *   and matching same-origin absolute URLs collapse to `attachment:/api/v1/projects/{org}/{repo}/attachments/{id}` (lowercased).
+ * - Safe raster `data:image/...` URIs compare by exact trimmed URI.
+ * - Safe external `https:` URLs collapse by lowercased origin + pathname + search (fragment stripped).
+ * - Unsafe, credentialed, malformed, or cross-origin attachment URLs return `null` (or non-colliding origin-scoped key).
+ */
+export function canonicalizeMediaComparisonKey(rawUrl, allowedOrigin = null) {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || hasControlOrBackslash(trimmed)) return null;
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("javascript:") || lower.startsWith("vbscript:") || lower.startsWith("blob:")) {
+    return null;
+  }
+  if (lower.startsWith("data:")) {
+    if (!SAFE_RASTER_DATA_IMAGE_RE.test(trimmed)) return null;
+    if (estimateBase64DecodedBytes(trimmed) > MAX_MEDIA_DATA_URI_BYTES) return null;
+    return `data:${trimmed}`;
+  }
+  if (trimmed.startsWith("/")) {
+    if (trimmed.startsWith("//") || /\s/.test(trimmed)) return null;
+    const pathOnly = trimmed.split("?")[0].split("#")[0];
+    if (hasDotOrEncodedTraversalSegment(pathOnly)) return null;
+    const baseOrigin = firstAllowedOrigin(allowedOrigin) ?? "https://momento.invalid";
+    let resolved;
+    try {
+      resolved = new URL(pathOnly, baseOrigin);
+    } catch {
+      return null;
+    }
+    if (hasDotOrEncodedTraversalSegment(resolved.pathname)) return null;
+    if (!isProjectAttachmentPath(resolved.pathname)) return null;
+    return `attachment:${resolved.pathname.toLowerCase()}`;
+  }
+  if (!lower.startsWith("https://") && !lower.startsWith("http://")) return null;
+  const rawPathOnly = extractRawUrlPath(trimmed);
+  if (hasDotOrEncodedTraversalSegment(rawPathOnly)) return null;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.username || parsed.password) return null;
+  if (hasDotOrEncodedTraversalSegment(parsed.pathname)) return null;
+  if (isProjectAttachmentPath(parsed.pathname) && allowedOrigin && matchesAllowedOrigin(parsed.origin, allowedOrigin)) {
+    return `attachment:${parsed.pathname.toLowerCase()}`;
+  }
+  if (parsed.protocol !== "https:") return null;
+  return `url:${parsed.origin.toLowerCase()}${parsed.pathname}${parsed.search}`;
+}
+
+/**
+ * Collect ordered image preview descriptors across `prompt.options[]`.
+ * Skips options without a valid image preview (or where `preview.video_url` takes precedence).
+ */
+export function collectOptionImagePreviewEntries(prompt, allowedOrigin = null, { allowExternalImages = false } = {}) {
+  if (!prompt || typeof prompt !== "object") return [];
+  const options = Array.isArray(prompt.options) ? prompt.options : [];
+  const entries = [];
+  for (let optionIndex = 0; optionIndex < options.length; optionIndex += 1) {
+    const opt = options[optionIndex];
+    if (!opt || typeof opt !== "object") continue;
+    const preview = opt.preview && typeof opt.preview === "object" ? opt.preview : null;
+    if (typeof preview?.video_url === "string" && preview.video_url.trim()) {
+      const safeVideoUrl = sanitizeMediaUrl(preview.video_url, { allowedOrigin, allowDataImage: false });
+      if (safeVideoUrl) continue;
+    }
+    const rawImageUrl = (typeof preview?.image_url === "string" && preview.image_url.trim())
+      || (typeof opt.image_url === "string" && opt.image_url.trim())
+      || null;
+    if (!rawImageUrl) continue;
+    let url = sanitizeMediaUrl(rawImageUrl, { allowedOrigin, allowDataImage: true });
+    let needsAuth = Boolean(url && !url.toLowerCase().startsWith("data:"));
+    if (!url && allowExternalImages) {
+      const trimmed = rawImageUrl.trim();
+      if (trimmed && !trimmed.startsWith("//") && !hasControlOrBackslash(trimmed) && /^https:\/\//i.test(trimmed)) {
+        try {
+          const parsed = new URL(trimmed);
+          if (parsed.protocol === "https:" && !parsed.username && !parsed.password) {
+            url = parsed.toString();
+            needsAuth = false;
+          }
+        } catch {
+          url = null;
+        }
+      }
+    }
+    if (!url) continue;
+    const label = typeof opt.label === "string" && opt.label.trim() ? opt.label.trim() : "";
+    const caption = (typeof preview?.caption === "string" && preview.caption.trim())
+      || (typeof opt.caption === "string" && opt.caption.trim())
+      || "";
+    const alt = (typeof preview?.alt === "string" && preview.alt.trim())
+      || (typeof opt.alt === "string" && opt.alt.trim())
+      || label;
+    const aspectRatio = sanitizeAspectRatio(preview?.aspect_ratio) ?? null;
+    const canonicalKey = canonicalizeMediaComparisonKey(url, allowedOrigin) ?? url;
+    entries.push({
+      optionId: typeof opt.id === "string" ? opt.id : String(optionIndex),
+      optionIndex,
+      url,
+      needsAuth,
+      canonicalKey,
+      label,
+      caption,
+      alt,
+      aspectRatio,
+    });
+  }
+  return entries;
+}
+
+/**
+ * Build a Set of canonical image comparison keys present in `prompt.options[].preview`.
+ */
+export function collectOptionImagePreviewCanonicalKeys(
+  prompt,
+  allowedOrigin = null,
+  { allowExternalImages = false } = {},
+) {
+  const keys = new Set();
+  const entries = collectOptionImagePreviewEntries(prompt, allowedOrigin, { allowExternalImages });
+  for (const entry of entries) {
+    if (entry.canonicalKey) keys.add(entry.canonicalKey);
+  }
+  return keys;
+}
+
+/**
+ * Collect ordered media items for a prompt (active prompt `media[]` first, then
+ * question-level `media[]`, then question-level image `attachments[]` when
+ * `promptIndex` is `null` or `0`), capped consistently at `MAX_PROMPT_MEDIA_ITEMS`
+ * per prompt and `MAX_QUESTION_MEDIA_ITEMS` across the question.
+ *
+ * When `allowExternalImages` is `true`, safe external `https:` image URLs are also
+ * preserved with `needsAuth: false` (so Desktop renders external HTTPS prompt media
+ * without attaching Bearer auth).
+ *
+ * When `dedupOptionPreviews` is `true` (default), images whose canonical key matches
+ * an option preview image in the active prompt are suppressed so they only render once
+ * on the selectable option. Duplicate URLs (including relative vs absolute attachment
+ * forms) within prompt/question media are also deduplicated.
+ */
+export function collectOrderedPromptMediaItems(
+  question,
+  allowedOrigin = null,
+  {
+    promptIndex = 0,
+    allowExternalImages = false,
+    excludeCanonicalKeys = null,
+    dedupOptionPreviews = true,
+  } = {},
+) {
+  if (!question || typeof question !== "object") return [];
+  const prompts = Array.isArray(question.prompts) ? question.prompts : [];
+  const items = [];
+  const seen = new Set();
+  const excludedKeys = new Set();
+  if (excludeCanonicalKeys instanceof Set || Array.isArray(excludeCanonicalKeys)) {
+    for (const k of excludeCanonicalKeys) {
+      if (typeof k === "string" && k) excludedKeys.add(k);
+    }
+  }
+  if (dedupOptionPreviews) {
+    const startIdx = promptIndex === null ? 0 : promptIndex;
+    const endIdx = promptIndex === null ? prompts.length : promptIndex + 1;
+    for (let pIdx = startIdx; pIdx < endIdx; pIdx += 1) {
+      const targetPrompt = prompts[pIdx];
+      if (!targetPrompt || typeof targetPrompt !== "object") continue;
+      for (const k of collectOptionImagePreviewCanonicalKeys(targetPrompt, allowedOrigin, { allowExternalImages })) {
+        excludedKeys.add(k);
+      }
+    }
+  }
+
+  const resolveItemUrl = (rawUrl, itemKind) => {
+    const allowDataImage = itemKind === "image";
+    const safeUrl = sanitizeMediaUrl(rawUrl, { allowedOrigin, allowDataImage });
+    if (safeUrl) return { url: safeUrl, needsAuth: !safeUrl.toLowerCase().startsWith("data:") };
+    if (allowExternalImages && itemKind === "image" && typeof rawUrl === "string") {
+      const trimmed = rawUrl.trim();
+      if (trimmed && !trimmed.startsWith("//") && /^https:\/\//i.test(trimmed)) {
+        try {
+          const parsed = new URL(trimmed);
+          if (parsed.protocol === "https:" && !parsed.username && !parsed.password) {
+            return { url: parsed.toString(), needsAuth: false };
+          }
+        } catch {
+          return null;
+        }
+      }
+    }
+    return null;
+  };
+
+  let promptMediaCount = 0;
+  for (let pIdx = 0; pIdx < prompts.length; pIdx += 1) {
+    const prompt = prompts[pIdx];
+    if (!prompt || typeof prompt !== "object") continue;
+    const isTarget = promptIndex === null || pIdx === promptIndex;
+    if (Array.isArray(prompt.media) && promptMediaCount < MAX_QUESTION_MEDIA_ITEMS) {
+      const perPromptLimit = Math.min(MAX_PROMPT_MEDIA_ITEMS, MAX_QUESTION_MEDIA_ITEMS - promptMediaCount);
+      let usedInPrompt = 0;
+      for (const item of prompt.media) {
+        if (usedInPrompt >= perPromptLimit || promptMediaCount >= MAX_QUESTION_MEDIA_ITEMS) break;
+        if (!item || typeof item !== "object") continue;
+        const itemKind = typeof item.kind === "string" ? item.kind.trim().toLowerCase() : "";
+        if (itemKind !== "image" && itemKind !== "video" && itemKind !== "audio") continue;
+        const resolved = resolveItemUrl(item.url, itemKind);
+        usedInPrompt += 1;
+        promptMediaCount += 1;
+        if (!isTarget || !resolved) continue;
+        const canonicalKey = canonicalizeMediaComparisonKey(resolved.url, allowedOrigin) ?? resolved.url;
+        if (itemKind === "image" && excludedKeys.has(canonicalKey)) continue;
+        const key = `${itemKind}:${canonicalKey}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const caption = typeof item.caption === "string" && item.caption.trim() ? item.caption.trim() : "";
+        const alt = typeof item.alt === "string" ? item.alt.trim() : caption;
+        const label = typeof item.label === "string" && item.label.trim() ? item.label.trim() : "";
+        items.push({
+          kind: itemKind,
+          url: resolved.url,
+          needsAuth: resolved.needsAuth,
+          poster_url: typeof item.poster_url === "string" ? item.poster_url : null,
+          caption,
+          alt,
+          label,
+          aspect_ratio: typeof item.aspect_ratio === "string" ? item.aspect_ratio : null,
+          duration_seconds: item.duration_seconds,
+          raw: item,
+        });
+      }
+    }
+  }
+
+  // Question-level media[] then image attachments[] (when promptIndex is null or 0).
+  if (promptIndex === null || promptIndex === 0) {
+    const questionLevelMedia = [
+      ...(Array.isArray(question.media) ? question.media : []),
+      ...(Array.isArray(question.attachments) ? question.attachments : []),
+    ];
+    for (const item of questionLevelMedia) {
+      if (promptMediaCount >= MAX_QUESTION_MEDIA_ITEMS) break;
+      if (!item || typeof item !== "object") continue;
+      let itemKind = typeof item.kind === "string" ? item.kind.trim().toLowerCase() : "";
+      if (itemKind !== "image" && itemKind !== "video" && itemKind !== "audio") {
+        if (typeof item.content_type === "string" && item.url) {
+          const mime = item.content_type.trim().toLowerCase();
+          if (mime.startsWith("image/")) itemKind = "image";
+        }
+      }
+      if (itemKind !== "image" && itemKind !== "video" && itemKind !== "audio") continue;
+      const resolved = resolveItemUrl(item.url, itemKind);
+      promptMediaCount += 1;
+      if (!resolved) continue;
+      const canonicalKey = canonicalizeMediaComparisonKey(resolved.url, allowedOrigin) ?? resolved.url;
+      if (itemKind === "image" && excludedKeys.has(canonicalKey)) continue;
+      const key = `${itemKind}:${canonicalKey}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const caption = typeof item.caption === "string" && item.caption.trim() ? item.caption.trim() : "";
+      const alt = typeof item.alt === "string" ? item.alt.trim() : caption;
+      const label = typeof item.label === "string" && item.label.trim() ? item.label.trim() : "";
+      items.push({
+        kind: itemKind,
+        url: resolved.url,
+        needsAuth: resolved.needsAuth,
+        poster_url: typeof item.poster_url === "string" ? item.poster_url : null,
+        caption,
+        alt,
+        label,
+        aspect_ratio: typeof item.aspect_ratio === "string" ? item.aspect_ratio : null,
+        duration_seconds: item.duration_seconds,
+        raw: item,
+      });
+    }
+  }
+
+  return items;
+}
+
 /**
  * Collect unique authenticated Momento attachment URLs with expected media kind
- * (`"image"` | `"video"`) referenced by a question's prompt-level `media` arrays
- * (max 8/prompt, 16/question) and option `preview` objects.
+ * (`"image"` | `"video"` | `"audio"`) referenced by a question's prompt-level `media` arrays
+ * (max 8/prompt, 16/question), question-level `media`/`attachments`, and option `preview` objects.
+ *
+ * Prioritises active prompt `media[]` first, then question-level `media[]`, then question-level
+ * image `attachments[]`, matching `collectOrderedPromptMediaItems`.
  *
  * When `promptIndex` is provided, only entries belonging to that prompt are returned
  * (while still honoring the question-wide `MAX_QUESTION_MEDIA_ITEMS` budget consumed
@@ -1620,6 +2348,10 @@ export function collectAuthorizedMediaEntries(question, allowedOrigin = null, { 
           if (item.poster_url) pushIfAuthed(item.poster_url, "image", true, emit);
           usedInPrompt += 1;
           promptMediaCount += 1;
+        } else if (item.kind === "audio") {
+          pushIfAuthed(item.url, "audio", false, emit);
+          usedInPrompt += 1;
+          promptMediaCount += 1;
         }
       }
     }
@@ -1632,6 +2364,38 @@ export function collectAuthorizedMediaEntries(question, allowedOrigin = null, { 
         if (preview.poster_url) pushIfAuthed(preview.poster_url, "image", true, emit);
       } else if (preview.image_url) {
         pushIfAuthed(preview.image_url, "image", true, emit);
+      } else if (!preview.html && preview.audio_url) {
+        pushIfAuthed(preview.audio_url, "audio", false, emit);
+      }
+    }
+  }
+
+  // Question-level media/attachments arrays (when promptIndex is null or 0).
+  const questionLevelMedia = [
+    ...(Array.isArray(question.media) ? question.media : []),
+    ...(Array.isArray(question.attachments) ? question.attachments : []),
+  ];
+  if (questionLevelMedia.length > 0 && (promptIndex === null || promptIndex === 0)) {
+    for (const item of questionLevelMedia) {
+      if (promptMediaCount >= MAX_QUESTION_MEDIA_ITEMS) break;
+      if (!item || typeof item !== "object") continue;
+      const itemKind = typeof item.kind === "string" ? item.kind.trim().toLowerCase() : "";
+      if (itemKind === "image") {
+        pushIfAuthed(item.url, "image", true, true);
+        promptMediaCount += 1;
+      } else if (itemKind === "video") {
+        pushIfAuthed(item.url, "video", false, true);
+        if (item.poster_url) pushIfAuthed(item.poster_url, "image", true, true);
+        promptMediaCount += 1;
+      } else if (itemKind === "audio") {
+        pushIfAuthed(item.url, "audio", false, true);
+        promptMediaCount += 1;
+      } else if (typeof item.content_type === "string" && item.url) {
+        const mime = item.content_type.trim().toLowerCase();
+        if (mime.startsWith("image/")) {
+          pushIfAuthed(item.url, "image", true, true);
+          promptMediaCount += 1;
+        }
       }
     }
   }
@@ -1650,59 +2414,194 @@ export function collectAuthorizedMediaUrls(question, allowedOrigin = null, optio
  * Resolve the best validated project icon URL for a given project key, matching
  * Momento's `resolveContextProjectIconUrl` (checking server icons, `context.projectIcons`,
  * legacy `context.projectIconUrls`, and `context.projectIconUrl`).
+ *
+ * Canonical `owner/repo` keys always match strictly. Bare basename keys only
+ * resolve when there is unambiguously a single repo with that basename across
+ * all available icon maps (never when multiple orgs share a repo name such as
+ * `DynacomSolutions/.cluster` and `ThomasMcFarlane/.cluster`).
  */
-export function resolveContextProjectIconUrl(projectKey, context, serverIconUrl = null, allowedOrigin = null) {
+const KNOWN_PROJECT_SLUG_ALIASES = Object.freeze({
+  "t3-custom-frontend": "t3-infinity",
+});
+
+export function canonicalizeKnownSlugAlias(slugLower) {
+  if (typeof slugLower !== "string" || !slugLower) return slugLower;
+  const slashIdx = slugLower.lastIndexOf("/");
+  if (slashIdx <= 0 || slashIdx >= slugLower.length - 1) return slugLower;
+  const owner = slugLower.slice(0, slashIdx);
+  const repo = slugLower.slice(slashIdx + 1);
+  const mappedRepo = KNOWN_PROJECT_SLUG_ALIASES[repo];
+  return mappedRepo ? `${owner}/${mappedRepo}` : slugLower;
+}
+
+export function resolveContextProjectIconUrl(
+  projectKey,
+  context,
+  serverIconUrl = null,
+  allowedOrigin = null,
+  serverProjectIcons = null,
+) {
   const safeServer = sanitizeProjectIconUrl(serverIconUrl, allowedOrigin);
   if (safeServer) return safeServer;
-  if (!context || typeof context !== "object") return null;
 
+  const ctx = context && typeof context === "object" ? context : {};
   const trimmedKey = typeof projectKey === "string" && projectKey.trim() ? projectKey.trim() : null;
-  const iconMaps = [context.projectIcons, context.projectIconUrls].filter(
+  const iconMaps = [serverProjectIcons, ctx.projectIcons, ctx.projectIconUrls].filter(
     (m) => m && typeof m === "object" && !Array.isArray(m),
   );
 
+  // Index all owner/repo keys across all icon maps so basename ambiguity is
+  // detected globally (even if a bare key lives in a different map than the
+  // conflicting owner/repo entries). Also include requested/context keys so a
+  // bare fallback can never cross org boundaries.
+  const canonicalsByBasename = new Map();
+  const addCanonical = (rawKey) => {
+    if (typeof rawKey !== "string") return;
+    const slashIdx = rawKey.lastIndexOf("/");
+    if (slashIdx <= 0 || slashIdx >= rawKey.length - 1) return;
+    const baseLower = rawKey.slice(slashIdx + 1).toLowerCase();
+    let set = canonicalsByBasename.get(baseLower);
+    if (!set) {
+      set = new Set();
+      canonicalsByBasename.set(baseLower, set);
+    }
+    set.add(rawKey.toLowerCase());
+  };
   for (const icons of iconMaps) {
-    if (trimmedKey) {
-      const exact = sanitizeProjectIconUrl(icons[trimmedKey], allowedOrigin);
-      if (exact) return exact;
+    for (const k of Object.keys(icons)) {
+      addCanonical(k);
+    }
+  }
+  const knownSlugs = ctx.knownProjectSlugs ?? ctx.knownSlugs ?? null;
+  if (knownSlugs && typeof knownSlugs !== "string" && typeof knownSlugs[Symbol.iterator] === "function") {
+    for (const slug of knownSlugs) {
+      if (typeof slug === "string" && slug.trim()) addCanonical(slug.trim());
+    }
+  }
+  const ambiguousNames = new Set();
+  const rawAmbiguous = ctx.ambiguousProjectNames;
+  if (rawAmbiguous && typeof rawAmbiguous !== "string" && typeof rawAmbiguous[Symbol.iterator] === "function") {
+    for (const name of rawAmbiguous) {
+      if (typeof name === "string" && name.trim()) ambiguousNames.add(name.trim().toLowerCase());
+    }
+  }
+  const bareOwners = ctx.bareNameOwners && typeof ctx.bareNameOwners === "object" && !Array.isArray(ctx.bareNameOwners)
+    ? ctx.bareNameOwners
+    : null;
+  const ctxKeyTrimmed = typeof ctx.projectKey === "string" && ctx.projectKey.trim() ? ctx.projectKey.trim() : null;
+  const ownerKeyTrimmed = typeof ctx.ownerProjectKey === "string" && ctx.ownerProjectKey.trim() ? ctx.ownerProjectKey.trim() : null;
+  if (trimmedKey) addCanonical(trimmedKey);
+  if (ctxKeyTrimmed) addCanonical(ctxKeyTrimmed);
+  if (ownerKeyTrimmed) addCanonical(ownerKeyTrimmed);
 
-      const lower = trimmedKey.toLowerCase();
-      for (const [k, v] of Object.entries(icons)) {
-        if (k.toLowerCase() === lower) {
-          const safe = sanitizeProjectIconUrl(v, allowedOrigin);
-          if (safe) return safe;
-        }
-      }
-
-      const slashIdx = trimmedKey.indexOf("/");
-      if (slashIdx > 0 && slashIdx < trimmedKey.length - 1) {
-        const shortName = trimmedKey.slice(slashIdx + 1).toLowerCase();
-        for (const [k, v] of Object.entries(icons)) {
-          if (k.toLowerCase() === shortName) {
-            const safe = sanitizeProjectIconUrl(v, allowedOrigin);
-            if (safe) return safe;
-          }
+  const slugMatchesBareOwner = (slugLower, bareLower) => {
+    const slugCanon = canonicalizeKnownSlugAlias(slugLower);
+    const matching = canonicalsByBasename.get(bareLower);
+    if (matching) {
+      for (const c of matching) {
+        if (canonicalizeKnownSlugAlias(c) !== slugCanon) {
+          return false;
         }
       }
     }
+    if (bareOwners && Object.prototype.hasOwnProperty.call(bareOwners, bareLower)) {
+      const recordedOwner = typeof bareOwners[bareLower] === "string"
+        ? bareOwners[bareLower].trim().toLowerCase()
+        : "";
+      if (recordedOwner && canonicalizeKnownSlugAlias(recordedOwner) !== slugCanon) {
+        return false;
+      }
+    }
+    return true;
+  };
 
-    if (context.projectName) {
-      const byContextName = sanitizeProjectIconUrl(icons[context.projectName], allowedOrigin);
-      if (
-        byContextName
-        && (!trimmedKey || trimmedKey === context.projectKey || trimmedKey === context.projectName)
-      ) {
-        return byContextName;
+  const lookupExactOrCI = (icons, key) => {
+    const exact = sanitizeProjectIconUrl(icons[key], allowedOrigin);
+    if (exact) return exact;
+    const lower = key.toLowerCase();
+    for (const [k, v] of Object.entries(icons)) {
+      if (k.toLowerCase() === lower) {
+        const safe = sanitizeProjectIconUrl(v, allowedOrigin);
+        if (safe) return safe;
+      }
+    }
+    return null;
+  };
+
+  if (trimmedKey) {
+    const lower = trimmedKey.toLowerCase();
+    const isSlug = trimmedKey.includes("/");
+    const reqBasename = isSlug
+      ? trimmedKey.slice(trimmedKey.lastIndexOf("/") + 1).toLowerCase()
+      : lower;
+    const matchingCanonicals = canonicalsByBasename.get(reqBasename) ?? null;
+
+    if (!isSlug && (ambiguousNames.has(lower) || (matchingCanonicals && matchingCanonicals.size > 1))) {
+      return null;
+    }
+    if (!isSlug && ownerKeyTrimmed?.includes("/") && !slugMatchesBareOwner(ownerKeyTrimmed.toLowerCase(), lower)) {
+      return null;
+    }
+
+    // Pass 1: exact or case-insensitive canonical key match across maps.
+    for (const icons of iconMaps) {
+      const matched = lookupExactOrCI(icons, trimmedKey);
+      if (matched) return matched;
+    }
+
+    // Pass 2: unambiguous basename fallback.
+    if (isSlug) {
+      // Never fall back to a bare basename if any owner/repo entry or recorded
+      // bare-name owner belongs to a different owner/repo (allowing known aliases).
+      if (!ambiguousNames.has(reqBasename) && slugMatchesBareOwner(lower, reqBasename)) {
+        for (const icons of iconMaps) {
+          const matched = lookupExactOrCI(icons, reqBasename);
+          if (matched) return matched;
+        }
+      }
+    } else if (matchingCanonicals && matchingCanonicals.size === 1) {
+      const [onlyCanonical] = matchingCanonicals;
+      for (const icons of iconMaps) {
+        const matched = lookupExactOrCI(icons, onlyCanonical);
+        if (matched) return matched;
       }
     }
   }
 
-  const single = sanitizeProjectIconUrl(context.projectIconUrl, allowedOrigin);
-  if (single) {
+  if (ctx.projectName && typeof ctx.projectName === "string") {
+    const ctxNameLower = ctx.projectName.trim().toLowerCase();
+    const ctxNameAmbiguous = !ctxNameLower.includes("/")
+      && (ambiguousNames.has(ctxNameLower) || (canonicalsByBasename.get(ctxNameLower)?.size ?? 0) > 1);
     if (
-      !trimmedKey
-      || (context.projectKey && trimmedKey.toLowerCase() === String(context.projectKey).toLowerCase())
-      || (context.projectName && trimmedKey.toLowerCase() === String(context.projectName).toLowerCase())
+      !ctxNameAmbiguous
+      && (!trimmedKey || trimmedKey === ctx.projectKey || trimmedKey === ctx.projectName)
+    ) {
+      for (const icons of iconMaps) {
+        const byContextName = sanitizeProjectIconUrl(icons[ctx.projectName], allowedOrigin);
+        if (byContextName) return byContextName;
+      }
+    }
+  }
+
+  const single = sanitizeProjectIconUrl(ctx.projectIconUrl, allowedOrigin);
+  if (single) {
+    const ctxKeyLower = ctx.projectKey ? String(ctx.projectKey).toLowerCase() : null;
+    const ctxNameLower = ctx.projectName ? String(ctx.projectName).toLowerCase() : null;
+    const trimmedLower = trimmedKey ? trimmedKey.toLowerCase() : null;
+    const ctxNameAmbiguous = Boolean(
+      ctxNameLower
+      && !ctxNameLower.includes("/")
+      && (ambiguousNames.has(ctxNameLower) || (canonicalsByBasename.get(ctxNameLower)?.size ?? 0) > 1),
+    );
+    const reqAmbiguous = Boolean(
+      trimmedLower
+      && !trimmedLower.includes("/")
+      && (ambiguousNames.has(trimmedLower) || (canonicalsByBasename.get(trimmedLower)?.size ?? 0) > 1),
+    );
+    if (
+      !trimmedLower
+      || (ctxKeyLower && trimmedLower === ctxKeyLower)
+      || (ctxNameLower && !ctxNameAmbiguous && !reqAmbiguous && trimmedLower === ctxNameLower)
     ) {
       return single;
     }
@@ -2913,7 +3812,7 @@ function toPositiveSafeInt(value) {
  * When `allow_custom === true`, `options_secs` are merged with `DEFAULT_DURATION_STOPS_SECS` and `requested_secs`.
  */
 export function resolveDurationControlSpec(control) {
-  if (!control || typeof control !== "object" || control.type !== "duration_select") return null;
+  if (control?.type !== "duration_select" || !validDurationFields(control)) return null;
 
   const allowCustom = control.allow_custom === true;
   const label = typeof control.label === "string" && control.label.trim()
@@ -2981,6 +3880,7 @@ export function resolveDurationControlSpec(control) {
   const sliderMaxSecs = uniqueSorted[uniqueSorted.length - 1];
   const minSecs = explicitMinSecs ?? (allowCustom ? Math.min(60, sliderMinSecs) : sliderMinSecs);
   const maxSecs = explicitMaxSecs ?? (allowCustom ? null : sliderMaxSecs);
+  if (maxSecs !== null && minSecs > maxSecs) return null;
 
   return {
     label,
@@ -2994,6 +3894,347 @@ export function resolveDurationControlSpec(control) {
   };
 }
 
+function deriveMemoryStepBytes(rangeBytes) {
+  const mib = 1024 ** 2;
+  const gib = 1024 ** 3;
+  if (rangeBytes >= 64 * gib) return gib;
+  if (rangeBytes >= 16 * gib) return 512 * mib;
+  if (rangeBytes >= 4 * gib) return 256 * mib;
+  if (rangeBytes >= 2 * gib) return 128 * mib;
+  if (rangeBytes >= 512 * mib) return 64 * mib;
+  if (rangeBytes >= 64 * mib) return 16 * mib;
+  if (rangeBytes >= mib) return mib;
+  if (rangeBytes >= 1024) return 1024;
+  return 1;
+}
+
+function deriveCpuStepMilli(rangeMilli) {
+  if (rangeMilli >= 8000) return 500;
+  if (rangeMilli >= 2000) return 250;
+  if (rangeMilli >= 500) return 100;
+  if (rangeMilli >= 100) return 50;
+  return 1;
+}
+
+function buildLinearRangeStops(minVal, maxVal, stepVal, requestedVal, maxStops = 512) {
+  const positiveMin = Math.max(1, minVal);
+  const stops = new Set();
+  if (requestedVal >= positiveMin && requestedVal <= maxVal) stops.add(requestedVal);
+  if (maxVal >= positiveMin) stops.add(maxVal);
+  if (minVal > 0 && minVal <= maxVal) stops.add(minVal);
+  const effectiveStep = stepVal > 0 ? stepVal : 1;
+  const span = Math.max(0, maxVal - positiveMin);
+  const count = span > 0 ? Math.ceil(span / effectiveStep) : 0;
+  const stride = count > maxStops ? Math.ceil(count / maxStops) : 1;
+  const actualStep = effectiveStep * stride;
+  if (span > 0) {
+    const origin = Math.max(0, minVal);
+    for (let v = origin + actualStep; v < maxVal; v += actualStep) {
+      if (v >= positiveMin && v > 0) stops.add(v);
+      if (stops.size > maxStops + 4) break;
+    }
+  }
+  const sorted = [...stops].filter((v) => Number.isSafeInteger(v) && v > 0 && v <= maxVal).sort((a, b) => a - b);
+  return sorted.length > 0 ? sorted : [requestedVal];
+}
+
+function parsePositiveOverrideInBounds(value, min, max) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
+  const rounded = Math.round(value);
+  if (!Number.isSafeInteger(rounded) || rounded <= 0) return null;
+  if (min != null && rounded < min) return null;
+  if (max != null && rounded > max) return null;
+  return rounded;
+}
+
+function validOptionalPositiveInt(value) {
+  return value === undefined || value === null || positiveSafeInt(value);
+}
+
+/**
+ * Resolve a Momento `memory_slider` approval control.
+ * Supports `{ id, type: "memory_slider", label, requested_bytes, min_bytes, max_bytes, step_bytes, options_bytes[], allow_custom }`.
+ */
+export function resolveMemoryControlSpec(control) {
+  if (control?.type !== "memory_slider" || !isRecord(control)) return null;
+  if (!optionalText(control.id) || !optionalText(control.label)) return null;
+  if (!optionalBoolean(control.allow_custom)) return null;
+  if (!validResourceRequest(control.requested_bytes, control.min_bytes, control.max_bytes)) return null;
+  if (!validOptionalPositiveInt(control.step_bytes)) return null;
+  if (!optionalList(control.options_bytes, positiveSafeInt)) return null;
+
+  const requestedBytes = control.requested_bytes;
+  const allowCustom = control.allow_custom === true;
+  const label = typeof control.label === "string" && control.label.trim()
+    ? control.label.trim()
+    : "Memory limit";
+
+  const rawOptionList = Array.isArray(control.options_bytes) ? control.options_bytes : [];
+  const optionMin = rawOptionList.length > 0 ? Math.min(...rawOptionList) : requestedBytes;
+  const optionMax = rawOptionList.length > 0 ? Math.max(...rawOptionList) : requestedBytes;
+  const hasExplicitMin = control.min_bytes !== undefined;
+  const hasExplicitMax = control.max_bytes !== undefined;
+  const minBytes = hasExplicitMin
+    ? control.min_bytes
+    : Math.max(1, Math.min(requestedBytes, optionMin, Math.floor(requestedBytes / 2)));
+  const maxBytes = hasExplicitMax
+    ? control.max_bytes
+    : Math.max(
+      optionMax,
+      Number.isSafeInteger(requestedBytes * 2) ? requestedBytes * 2 : Number.MAX_SAFE_INTEGER,
+    );
+  if (minBytes > maxBytes) return null;
+
+  const optionStops = rawOptionList.length > 0
+    ? [...new Set(rawOptionList.filter((v) => v >= minBytes && v <= maxBytes && v > 0))].sort((a, b) => a - b)
+    : [];
+
+  let stops;
+  let stepBytes;
+  if (optionStops.length > 0) {
+    const merged = allowCustom ? [...optionStops, requestedBytes] : optionStops;
+    stops = [...new Set(merged.filter((v) => v >= minBytes && v <= maxBytes && v > 0))].sort((a, b) => a - b);
+    stepBytes = control.step_bytes ?? deriveMemoryStepBytes(Math.max(0, maxBytes - minBytes));
+  } else {
+    stepBytes = control.step_bytes ?? deriveMemoryStepBytes(Math.max(0, maxBytes - minBytes));
+    stops = buildLinearRangeStops(minBytes, maxBytes, stepBytes, requestedBytes);
+  }
+  if (!stops.includes(requestedBytes) && optionStops.length === 0) {
+    stops = [...stops, requestedBytes].sort((a, b) => a - b);
+  }
+
+  return {
+    label,
+    allowCustom,
+    requestedBytes,
+    minBytes,
+    maxBytes,
+    stepBytes,
+    hasOptions: optionStops.length > 0,
+    stops,
+    sliderMinBytes: stops[0],
+    sliderMaxBytes: stops[stops.length - 1],
+  };
+}
+
+/**
+ * Resolve a Momento `cpu_slider` approval control.
+ * Supports `{ id, type: "cpu_slider", label, requested_milli, min_milli, max_milli, step_milli, options_milli[], allow_custom }`
+ * as well as legacy `requested_millis` / `min_millis` / `max_millis` / `step_millis` / `options_millis` aliases when consistent.
+ */
+export function resolveCpuControlSpec(control) {
+  if (control?.type !== "cpu_slider" || !isRecord(control)) return null;
+  if (!optionalText(control.id) || !optionalText(control.label)) return null;
+  if (!optionalBoolean(control.allow_custom)) return null;
+
+  const { min_milli: min = control.min_millis, max_milli: max = control.max_millis } = control;
+  if (control.requested_millis !== undefined && control.requested_millis !== control.requested_milli) return null;
+  if (control.min_millis !== undefined && control.min_millis !== min) return null;
+  if (control.max_millis !== undefined && control.max_millis !== max) return null;
+  if (!validResourceRequest(control.requested_milli, min, max)) return null;
+
+  const stepRaw = control.step_milli !== undefined ? control.step_milli : control.step_millis;
+  if (control.step_milli !== undefined && control.step_millis !== undefined && control.step_milli !== control.step_millis) {
+    return null;
+  }
+  if (!validOptionalPositiveInt(stepRaw)) return null;
+
+  const optsRaw = control.options_milli !== undefined ? control.options_milli : control.options_millis;
+  if (!optionalList(control.options_milli, positiveSafeInt) || !optionalList(control.options_millis, positiveSafeInt)) {
+    return null;
+  }
+
+  const requestedMilli = control.requested_milli;
+  const allowCustom = control.allow_custom === true;
+  const label = typeof control.label === "string" && control.label.trim()
+    ? control.label.trim()
+    : "CPU limit";
+
+  const rawOptionList = Array.isArray(optsRaw) ? optsRaw : [];
+  const optionMin = rawOptionList.length > 0 ? Math.min(...rawOptionList) : requestedMilli;
+  const optionMax = rawOptionList.length > 0 ? Math.max(...rawOptionList) : requestedMilli;
+  const hasExplicitMin = min !== undefined;
+  const hasExplicitMax = max !== undefined;
+  const minMilli = hasExplicitMin
+    ? min
+    : Math.max(1, Math.min(requestedMilli, optionMin, Math.floor(requestedMilli / 2)));
+  const maxMilli = hasExplicitMax
+    ? max
+    : Math.max(
+      optionMax,
+      Number.isSafeInteger(requestedMilli * 2) ? requestedMilli * 2 : Number.MAX_SAFE_INTEGER,
+    );
+  if (minMilli > maxMilli) return null;
+
+  const optionStops = rawOptionList.length > 0
+    ? [...new Set(rawOptionList.filter((v) => v >= minMilli && v <= maxMilli && v > 0))].sort((a, b) => a - b)
+    : [];
+
+  let stops;
+  let stepMilli;
+  if (optionStops.length > 0) {
+    const merged = allowCustom ? [...optionStops, requestedMilli] : optionStops;
+    stops = [...new Set(merged.filter((v) => v >= minMilli && v <= maxMilli && v > 0))].sort((a, b) => a - b);
+    stepMilli = stepRaw ?? deriveCpuStepMilli(Math.max(0, maxMilli - minMilli));
+  } else {
+    stepMilli = stepRaw ?? deriveCpuStepMilli(Math.max(0, maxMilli - minMilli));
+    stops = buildLinearRangeStops(minMilli, maxMilli, stepMilli, requestedMilli);
+  }
+  if (!stops.includes(requestedMilli) && optionStops.length === 0) {
+    stops = [...stops, requestedMilli].sort((a, b) => a - b);
+  }
+
+  return {
+    label,
+    allowCustom,
+    requestedMilli,
+    minMilli,
+    maxMilli,
+    stepMilli,
+    hasOptions: optionStops.length > 0,
+    stops,
+    sliderMinMilli: stops[0],
+    sliderMaxMilli: stops[stops.length - 1],
+  };
+}
+
+export const APPROVAL_GRANT_SCOPES = Object.freeze([
+  "one_shot",
+  "same_thread",
+  "thread_tree",
+]);
+
+const APPROVAL_GRANT_SCOPE_SET = new Set(APPROVAL_GRANT_SCOPES);
+
+const GRANT_SCOPE_COPY = Object.freeze({
+  "en-GB": Object.freeze({
+    heading: "Grant scope",
+    options: Object.freeze({
+      one_shot: Object.freeze({
+        label: "One-shot",
+        helperTitle: "One-shot",
+        helperDesc: "allows this single request only.",
+      }),
+      same_thread: Object.freeze({
+        label: "This thread",
+        helperTitle: "This thread (permanent)",
+        helperDesc: "allows access in this thread until revoked.",
+      }),
+      thread_tree: Object.freeze({
+        label: "Thread & children",
+        helperTitle: "Thread & children (permanent)",
+        helperDesc: "allows access in this thread and child threads until revoked.",
+      }),
+    }),
+  }),
+  th: Object.freeze({
+    heading: "ขอบเขตสิทธิ์",
+    options: Object.freeze({
+      one_shot: Object.freeze({
+        label: "ครั้งเดียว",
+        helperTitle: "ครั้งเดียว",
+        helperDesc: "อนุญาตเฉพาะคำขอนี้ครั้งเดียว",
+      }),
+      same_thread: Object.freeze({
+        label: "เธรดนี้",
+        helperTitle: "เธรดนี้ (ถาวร)",
+        helperDesc: "อนุญาตในเธรดนี้จนกว่าจะเพิกถอน",
+      }),
+      thread_tree: Object.freeze({
+        label: "เธรดนี้และเธรดลูก",
+        helperTitle: "เธรดนี้และเธรดลูก (ถาวร)",
+        helperDesc: "อนุญาตในเธรดนี้และเธรดลูกจนกว่าจะเพิกถอน",
+      }),
+    }),
+  }),
+});
+
+export function resolveGrantScopeLocale(locale) {
+  if (typeof locale !== "string") return "en-GB";
+  const normalized = locale.trim().toLowerCase().replaceAll("_", "-");
+  if (normalized === "th" || normalized.startsWith("th-")) return "th";
+  return "en-GB";
+}
+
+export function getGrantScopeHeading(locale) {
+  return GRANT_SCOPE_COPY[resolveGrantScopeLocale(locale)].heading;
+}
+
+export function getGrantScopeOptionLabel(scope, locale) {
+  const copy = GRANT_SCOPE_COPY[resolveGrantScopeLocale(locale)].options;
+  if (Object.hasOwn(copy, scope)) return copy[scope].label;
+  return String(scope ?? "");
+}
+
+export function getGrantScopeHelper(scope, locale) {
+  const copy = GRANT_SCOPE_COPY[resolveGrantScopeLocale(locale)].options;
+  if (Object.hasOwn(copy, scope)) {
+    return {
+      title: copy[scope].helperTitle,
+      description: copy[scope].helperDesc,
+    };
+  }
+  return {
+    title: String(scope ?? ""),
+    description: "",
+  };
+}
+
+/**
+ * Resolve a Momento `grant_scope_select` approval control against the real ADR 0031 contract:
+ * `{ id, type: "grant_scope_select", label, options[], default_scope }`.
+ */
+export function resolveGrantScopeControlSpec(control) {
+  if (control?.type !== "grant_scope_select" || !isRecord(control)) return null;
+  if (!optionalText(control.id) || !optionalText(control.label)) return null;
+  if (!Array.isArray(control.options) || control.options.length === 0) return null;
+
+  const options = [];
+  const seen = new Set();
+  for (const item of control.options) {
+    if (typeof item !== "string" || !APPROVAL_GRANT_SCOPE_SET.has(item)) return null;
+    if (!seen.has(item)) {
+      seen.add(item);
+      options.push(item);
+    }
+  }
+  if (options.length === 0) return null;
+
+  const defaultRaw = control.default_scope;
+  if (defaultRaw !== undefined && (typeof defaultRaw !== "string" || !seen.has(defaultRaw))) {
+    return null;
+  }
+
+  const id = typeof control.id === "string" && control.id.trim()
+    ? control.id.trim()
+    : "grant_scope";
+  const label = typeof control.label === "string" && control.label.trim()
+    ? control.label.trim()
+    : GRANT_SCOPE_COPY["en-GB"].heading;
+  const defaultScope = defaultRaw ?? options[0];
+
+  return {
+    id,
+    label,
+    options,
+    defaultScope,
+  };
+}
+
+/**
+ * True when an approval question is eligible for server-side draft sync via
+ * `PUT /api/v1/questions/{id}/draft`. Momento rejects drafts (HTTP 400
+ * `invalid_argument`) for structured approvals (`question.approval != null`)
+ * and `host_context.kind === "approval"`. Unstructured option-based approval
+ * questions remain regular questions on the server and accept `free_text` drafts.
+ */
+export function canSyncApprovalReasonDraftToServer(question) {
+  if (!question || typeof question !== "object") return false;
+  if (question.approval != null) return false;
+  if (question.host_context?.kind === "approval") return false;
+  return resolveApprovalOptions(question) !== null;
+}
+
 /**
  * Build the `POST /api/v1/questions/{id}/answer` body for a Momento approval question.
  * Supports structured `question.approval` requests (`approval_decision`, never `decision`)
@@ -3002,14 +4243,18 @@ export function resolveDurationControlSpec(control) {
  * silently grant a broader scope or submit an empty answer.
  */
 export function buildApprovalAnswerBody(question, { decision = "approved", reason = "", grantedOverrides = null } = {}) {
+  if (isFailedQuestionEnvelope(question)) throw new Error("Invalid Momento question detail.");
   const normDecision = decision === "approved" || decision === "accept" ? "approved" : "declined";
   const trimmedReason = typeof reason === "string" ? reason.trim() : "";
 
   if (question?.approval != null) {
+    if (!optionalList(question.approval.controls, validApprovalControl)) {
+      throw new Error("Invalid Momento approval controls.");
+    }
     const granted = {};
-    if (normDecision === "approved" && Array.isArray(question.approval.controls)) {
-      for (const control of question.approval.controls) {
-        if (control?.type === "duration_select") {
+    if (normDecision === "approved") {
+      for (const control of question.approval.controls ?? []) {
+        if (control.type === "duration_select") {
           const spec = resolveDurationControlSpec(control);
           if (spec) {
             const overrideSecs = grantedOverrides
@@ -3021,10 +4266,35 @@ export function buildApprovalAnswerBody(question, { decision = "approved", reaso
               : null;
             granted.duration_seconds = overrideSecs ?? spec.requestedSecs;
           }
-        } else if (control?.type === "memory_slider" && typeof control.requested_bytes === "number") {
-          granted.memory_bytes = control.requested_bytes;
-        } else if (control?.type === "cpu_slider" && typeof control.requested_milli === "number") {
-          granted.cpu_millis = control.requested_milli;
+        } else if (control.type === "memory_slider") {
+          const spec = resolveMemoryControlSpec(control);
+          if (spec) {
+            const overrideBytes = parsePositiveOverrideInBounds(
+              grantedOverrides?.memory_bytes,
+              spec.minBytes,
+              spec.maxBytes,
+            );
+            granted.memory_bytes = overrideBytes ?? spec.requestedBytes;
+          }
+        } else if (control.type === "cpu_slider") {
+          const spec = resolveCpuControlSpec(control);
+          if (spec) {
+            const overrideMillis = parsePositiveOverrideInBounds(
+              grantedOverrides?.cpu_millis,
+              spec.minMilli,
+              spec.maxMilli,
+            );
+            granted.cpu_millis = overrideMillis ?? spec.requestedMilli;
+          }
+        } else if (control.type === "grant_scope_select") {
+          const spec = resolveGrantScopeControlSpec(control);
+          if (spec) {
+            const overrideScope = typeof grantedOverrides?.grant_scope === "string"
+              && spec.options.includes(grantedOverrides.grant_scope)
+              ? grantedOverrides.grant_scope
+              : null;
+            granted.grant_scope = overrideScope ?? spec.defaultScope;
+          }
         }
       }
     }
@@ -3056,6 +4326,147 @@ export function buildApprovalAnswerBody(question, { decision = "approved", reaso
   return {
     answers: buildStructuredAnswers(question, drafts),
     answer_source: null,
+  };
+}
+
+export const WATCHED_ISSUES_DEFAULT_LIMIT = 100;
+export const MAX_WATCHED_ISSUES_CACHE_ENTRIES = 64;
+export const WATCHED_ISSUE_COMPLETED_STATUSES = Object.freeze(new Set(["done", "closed", "cancelled", "dropped", "superseded"]));
+export const WATCHED_ISSUE_REFRESH_EVENTS = Object.freeze(new Set([
+  "issue_watch_added",
+  "issue_watch_removed",
+  "issue.watch.added",
+  "issue.watch.removed",
+  "watch_added",
+  "watch_removed",
+  "issue_updated",
+  "issue.updated",
+  "fields_updated",
+  "issue.fields_updated",
+  "transitioned",
+  "issue_transitioned",
+  "issue.transitioned",
+  "issue_status_changed",
+  "issue.status_changed",
+  "issue_priority_changed",
+  "issue.priority_changed",
+  "issue_created",
+  "issue.created",
+  "comment_added",
+  "issue.comment_added",
+  "question_opened",
+  "question.opened",
+  "question_created",
+  "question.created",
+  "question_answered",
+  "question.answered",
+  "question_dismissed",
+  "question.dismissed",
+  "question_expired",
+  "question.expired",
+  "question_cancelled",
+  "question.cancelled",
+]));
+
+export const WATCHED_ISSUE_IGNORED_EVENTS = Object.freeze(new Set([
+  "lease.heartbeat",
+  "question.draft_updated",
+  "question_draft_updated",
+  "approval.expired",
+  "approval_expired",
+]));
+
+/**
+ * Return true if an SSE event frame is handled/ignored by watched-issues without
+ * triggering a refresh (so shared live-update streams do not force a pill refresh).
+ */
+export function isWatchedIssueIgnoredEvent(evt, eventName = null) {
+  const kind = String(evt?.kind || evt?.type || eventName || "").trim().toLowerCase();
+  if (!kind) return false;
+  return WATCHED_ISSUE_IGNORED_EVENTS.has(kind);
+}
+
+/**
+ * Return true if an SSE event frame should trigger a watched-issues refresh.
+ */
+export function isWatchedIssueRefreshEvent(evt, eventName = null) {
+  const kind = String(evt?.kind || evt?.type || eventName || "").trim().toLowerCase();
+  if (!kind) return false;
+  if (kind === "lease.heartbeat") return false;
+  return WATCHED_ISSUE_REFRESH_EVENTS.has(kind);
+}
+
+/**
+ * Return true when a watched issue is in a completed terminal state.
+ */
+export function isWatchedIssueCompleted(item) {
+  if (!item || typeof item !== "object") return false;
+  const status = String(item.status ?? "").trim().toLowerCase();
+  return WATCHED_ISSUE_COMPLETED_STATUSES.has(status);
+}
+
+/**
+ * Partition watched issues into active (kept visible at top) and completed
+ * (collapsed into Completed (N)).
+ */
+export function partitionWatchedIssues(items) {
+  const active = [];
+  const completed = [];
+  if (!Array.isArray(items)) return { active, completed };
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    if (isWatchedIssueCompleted(item)) completed.push(item);
+    else active.push(item);
+  }
+  return { active, completed };
+}
+
+/**
+ * Validate a Momento watched issue URL so only safe https: URLs on the allowed origin (when given) are clickable.
+ */
+export function sanitizeWatchedIssueUrl(rawUrl, allowedOrigin = null) {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:") return null;
+    if (allowedOrigin) {
+      const expected = new URL(String(allowedOrigin));
+      if (parsed.origin !== expected.origin) return null;
+    }
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeWatchedIssueItem(raw, allowedOrigin) {
+  if (!raw || typeof raw !== "object") return null;
+  const issueId = typeof raw.issue_id === "string" && raw.issue_id.trim()
+    ? raw.issue_id.trim()
+    : (typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : "");
+  if (!issueId) return null;
+  const ref = typeof raw.ref === "string" && raw.ref.trim() ? raw.ref.trim() : null;
+  const openCount = Number(raw.open_question_count);
+  return {
+    issue_id: issueId,
+    id: issueId,
+    ref,
+    project: typeof raw.project === "string" && raw.project.trim() ? raw.project.trim() : null,
+    title: typeof raw.title === "string" ? raw.title.trim() : "",
+    kind: typeof raw.kind === "string" && raw.kind.trim() ? raw.kind.trim() : "task",
+    status: typeof raw.status === "string" && raw.status.trim() ? raw.status.trim() : "unknown",
+    priority: typeof raw.priority === "string" && raw.priority.trim()
+      ? raw.priority.trim()
+      : (typeof raw.priority === "number" && Number.isFinite(raw.priority) ? `P${raw.priority}` : null),
+    parent_ref: typeof raw.parent_ref === "string" && raw.parent_ref.trim() ? raw.parent_ref.trim() : null,
+    updated_at: typeof raw.updated_at === "string" ? raw.updated_at : null,
+    finished_at: typeof raw.finished_at === "string" ? raw.finished_at : null,
+    watched_at: typeof raw.watched_at === "string" ? raw.watched_at : null,
+    note: typeof raw.note === "string" && raw.note.trim() ? raw.note.trim() : null,
+    open_question_count: Number.isFinite(openCount) && openCount > 0 ? Math.floor(openCount) : 0,
+    url: sanitizeWatchedIssueUrl(raw.url, allowedOrigin),
   };
 }
 
@@ -3219,6 +4630,7 @@ export function createMomentoApiClient({
   // only when the last subscriber leaves. Never cache question responses.
   const reads = new Map();
   const lastTasks = new Map();
+  const watchedIssuesCache = new Map();
   let inboxSnapshot = null;
   let projectDirectory = null;
   function sharedRead(key, signal, read, onEarlyError = null) {
@@ -3272,6 +4684,7 @@ export function createMomentoApiClient({
       inboxSnapshot = null;
       projectDirectory = null;
       lastTasks.clear();
+      watchedIssuesCache.clear();
       cachedToken = null;
       expiresAtMs = 0;
     }
@@ -3444,7 +4857,13 @@ export function createMomentoApiClient({
     return readJsonResponse(await authedFetch(path, options));
   }
 
-  async function readJsonResponse(response) {
+  async function readJsonResponse(response, expectedStatus) {
+    if (response.ok && expectedStatus !== undefined && response.status !== expectedStatus) {
+      const err = new Error(`HTTP ${response.status}`);
+      err.status = response.status;
+      try { await response.body?.cancel?.(); } catch { /* no usable response */ }
+      throw err;
+    }
     const raw = await response.text();
     let parsed = null;
     if (raw) {
@@ -3466,6 +4885,20 @@ export function createMomentoApiClient({
     return parsed ?? {};
   }
 
+  function questionPageItems(data) {
+    if (isFailedQuestionEnvelope(data)) throw new InvalidQuestionPageError();
+    const items = Array.isArray(data) ? data : data?.items;
+    validateQuestionRows(items);
+    if ([data.next_cursor, data.nextCursor].some((value) => value != null && !nonBlank(value))
+      || ![data.has_more, data.hasMore].every(optionalBoolean)
+      || (data.next_cursor !== undefined && data.nextCursor !== undefined && data.next_cursor !== data.nextCursor)
+      || (data.has_more !== undefined && data.hasMore !== undefined && data.has_more !== data.hasMore)
+      || (data.total !== undefined && (!Number.isSafeInteger(data.total) || data.total < 0))) {
+      throw new InvalidQuestionPageError();
+    }
+    return items;
+  }
+
   async function listQuestions({ status = "open", project = null, threadKey = null, limit = 100 } = {}, signal, onEarlyError = null) {
     const effectiveLimit = typeof limit === "number" && Number.isFinite(limit) && limit > 0
       ? Math.floor(limit)
@@ -3482,51 +4915,40 @@ export function createMomentoApiClient({
       const seenCursors = new Set();
       const collected = [];
       let cursor = null;
+      let total;
       let truncated = false;
 
       for (let page = 0; ; page += 1) {
         const params = new URLSearchParams(baseParams);
         if (cursor) params.set("cursor", cursor);
         const qs = params.toString();
-        const data = await authedJson(`/api/v1/questions${qs ? `?${qs}` : ""}`, {
+        const response = await authedFetch(`/api/v1/questions${qs ? `?${qs}` : ""}`, {
           method: "GET",
           signal: transport,
           onEarlyError: notifyEarlyError,
         });
-        const pageItems = Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
+        // Only a valid empty page can remove cached questions. Reject the
+        // whole read if even a later cursor returns a broken response.
+        const data = await readJsonResponse(response, 200);
+        const pageItems = questionPageItems(data);
+        total ??= data.total;
+        if (data.total !== undefined && data.total !== total) throw new InvalidQuestionPageError();
         let addedCount = 0;
         for (const item of pageItems) {
-          const id = item?.id;
-          if (id && seenIds.has(id)) continue;
-          if (id) seenIds.add(id);
+          if (seenIds.has(item.id)) continue;
+          seenIds.add(item.id);
           collected.push(normalizeMomentoQuestion(item));
           addedCount += 1;
         }
-        const nextCursor = typeof data?.next_cursor === "string" && data.next_cursor.trim()
-          ? data.next_cursor.trim()
-          : (typeof data?.nextCursor === "string" && data.nextCursor.trim() ? data.nextCursor.trim() : null);
-        const hasExplicitTotal = typeof data?.total === "number" && Number.isFinite(data.total) && data.total >= 0;
-        const serverIndicatesMore = Boolean(
-          data?.has_more === true
-          || data?.hasMore === true
-          || (hasExplicitTotal && collected.length < data.total),
-        );
-        const serverExplicitlyDone = Boolean(
-          !serverIndicatesMore
-          && (
-            data?.has_more === false
-            || data?.hasMore === false
-            || (hasExplicitTotal && collected.length >= data.total)
-          ),
-        );
-        if (pageItems.length === 0) {
-          if (nextCursor || serverIndicatesMore) {
-            truncated = true;
-          }
-          break;
+        const nextCursor = (data.next_cursor ?? data.nextCursor)?.trim();
+        const hasMore = data.has_more ?? data.hasMore;
+        if ((nextCursor && hasMore === false)
+          || (total !== undefined && (collected.length > total
+            || (collected.length === total && (nextCursor || hasMore))))) {
+          throw new InvalidQuestionPageError();
         }
         if (nextCursor) {
-          if (nextCursor === cursor || seenCursors.has(nextCursor) || addedCount === 0) {
+          if (seenCursors.has(nextCursor) || addedCount === 0) {
             truncated = true;
             break;
           }
@@ -3534,14 +4956,11 @@ export function createMomentoApiClient({
           cursor = nextCursor;
           continue;
         }
-        if (
-          serverIndicatesMore
-          || (!serverExplicitlyDone && page === 0 && !nextCursor && pageItems.length >= effectiveLimit)
-        ) {
-          truncated = true;
-        }
+        truncated = hasMore === true
+          || (total === undefined && hasMore === undefined && page === 0 && pageItems.length >= effectiveLimit);
         break;
       }
+      if (total !== undefined && collected.length !== total) throw new InvalidQuestionPageError();
       Object.defineProperty(collected, "__fetchMeta", {
         value: Object.freeze({
           complete: !truncated,
@@ -3842,6 +5261,117 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     }, signal, onEarlyError);
   }
 
+  function writeWatchedIssuesCache(threadKey, items) {
+    if (watchedIssuesCache.has(threadKey)) {
+      watchedIssuesCache.delete(threadKey);
+    }
+    watchedIssuesCache.set(threadKey, items);
+    while (watchedIssuesCache.size > MAX_WATCHED_ISSUES_CACHE_ENTRIES) {
+      const oldestKey = watchedIssuesCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      watchedIssuesCache.delete(oldestKey);
+    }
+  }
+
+  function getCachedWatchedIssues(threadKey) {
+    const cleanKey = typeof threadKey === "string" ? threadKey.trim() : "";
+    if (!cleanKey || !watchedIssuesCache.has(cleanKey)) return null;
+    const cached = watchedIssuesCache.get(cleanKey);
+    watchedIssuesCache.delete(cleanKey);
+    watchedIssuesCache.set(cleanKey, cached);
+    return cached;
+  }
+
+  async function fetchWatchedIssues({
+    threadKey,
+    includeCompleted = true,
+    limit = WATCHED_ISSUES_DEFAULT_LIMIT,
+  } = {}, signal = undefined, onEarlyError = null) {
+    const cleanKey = typeof threadKey === "string" ? threadKey.trim() : "";
+    if (!cleanKey) return [];
+    const params = new URLSearchParams();
+    params.set("thread_key", cleanKey);
+    params.set("include_completed", includeCompleted ? "true" : "false");
+    if (typeof limit === "number" && Number.isFinite(limit) && limit > 0) {
+      params.set("limit", String(Math.floor(limit)));
+    }
+    const response = await authedFetch(`/api/v1/watched-issues?${params.toString()}`, {
+      method: "GET",
+      signal,
+      onEarlyError,
+    });
+    if (response.status === 401 || response.status === 403) {
+      watchedIssuesCache.clear();
+    }
+    const data = await readJsonResponse(response);
+    const rawItems = Array.isArray(data?.items)
+      ? data.items
+      : (Array.isArray(data) ? data : null);
+    if (!rawItems) {
+      throw Object.assign(new Error("Invalid Momento watched-issues response."), {
+        code: "invalid_watched_issues_response",
+      });
+    }
+    const normalized = rawItems
+      .map((item) => normalizeWatchedIssueItem(item, validOrigin))
+      .filter(Boolean);
+    writeWatchedIssuesCache(cleanKey, normalized);
+    return normalized;
+  }
+
+  async function watchIssue({
+    issueId,
+    threadKey,
+    threadLink = null,
+    note = null,
+  } = {}, signal = undefined) {
+    const cleanIssueId = typeof issueId === "string" ? issueId.trim() : "";
+    const cleanThreadKey = typeof threadKey === "string" ? threadKey.trim() : "";
+    if (!cleanIssueId || !cleanThreadKey) {
+      throw new Error("issueId and threadKey are required.");
+    }
+    const body = {
+      issue_id: cleanIssueId,
+      thread_key: cleanThreadKey,
+    };
+    if (typeof threadLink === "string" && threadLink.trim()) {
+      body.thread_link = threadLink.trim();
+    }
+    if (typeof note === "string" && note.trim()) {
+      body.note = note.trim();
+    }
+    const data = await authedJson("/api/v1/watched-issues", {
+      method: "POST",
+      body,
+      signal,
+    });
+    return data ?? {};
+  }
+
+  async function unwatchIssue({ issueId, threadKey } = {}, signal = undefined) {
+    const cleanIssueId = typeof issueId === "string" ? issueId.trim() : "";
+    const cleanThreadKey = typeof threadKey === "string" ? threadKey.trim() : "";
+    if (!cleanIssueId || !cleanThreadKey) {
+      throw new Error("issueId and threadKey are required.");
+    }
+    const params = new URLSearchParams();
+    params.set("thread_key", cleanThreadKey);
+    const response = await authedFetch(
+      `/api/v1/watched-issues/${encodeURIComponent(cleanIssueId)}?${params.toString()}`,
+      {
+        method: "DELETE",
+        accept: "application/json",
+        signal,
+      },
+    );
+    if (!response.ok && response.status !== 404) {
+      const err = new Error(`Unwatch failed with status ${response.status}.`);
+      err.status = response.status;
+      throw err;
+    }
+    return { ok: true, status: response.status };
+  }
+
   function listProjects(signal, onEarlyError = null) {
     return sharedRead("projects", signal, readProjects, onEarlyError);
   }
@@ -3852,6 +5382,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       projectDirectory = null;
       inboxSnapshot = null;
       lastTasks.clear();
+      watchedIssuesCache.clear();
     }
     const data = await readJsonResponse(response);
     const projects = Array.isArray(data) ? data : data?.items;
@@ -3873,10 +5404,22 @@ function validateMarkdownReviewPayloadSize(answersMap) {
   }
 
   async function getQuestion(id, signal) {
-    if (typeof id !== "string" || !id.trim()) {
+    if (typeof id !== "string") {
       throw new Error("Question ID is required.");
     }
-    return normalizeMomentoQuestion(await authedJson(`/api/v1/questions/${encodeURIComponent(id.trim())}`, { method: "GET", signal }));
+    const cleanId = id.trim();
+    if (!cleanId || cleanId === "." || cleanId === ".." || cleanId.includes("/") || cleanId.includes("\\") || cleanId.includes("\0")) {
+      throw new Error("Question ID is required.");
+    }
+    const data = await readJsonResponse(
+      await authedFetch(`/api/v1/questions/${encodeURIComponent(cleanId)}`, { method: "GET", signal }),
+      200,
+    );
+    if (!isRecord(data) || isFailedQuestionEnvelope(data)
+      || !validQuestionRow("question" in data ? data.question : data)) {
+      throw new Error("Invalid Momento question detail.");
+    }
+    return normalizeMomentoQuestion(data);
   }
 
   async function uploadQuestionAttachment(id, file, filename = undefined, signal = undefined) {
@@ -3975,15 +5518,54 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     return Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
   }
 
+  const MAX_ICON_DATA_URI_ENTRIES = 128;
+  const MAX_ICON_DATA_URI_TOTAL_BYTES = 2 * 1024 * 1024;
+  const MAX_SINGLE_ICON_BYTES = 128 * 1024;
   const iconDataUriCache = new Map();
+  let iconDataUriCacheBytes = 0;
   const iconFetchInFlight = new Map();
+
+  function iconCacheEntryBytes(value) {
+    return typeof value === "string" ? value.length * 2 : 0;
+  }
+
+  function readIconDataUriCache(key) {
+    if (!iconDataUriCache.has(key)) return undefined;
+    const value = iconDataUriCache.get(key);
+    // Refresh LRU order on cache hit.
+    iconDataUriCache.delete(key);
+    iconDataUriCache.set(key, value);
+    return value;
+  }
+
+  function writeIconDataUriCache(key, value) {
+    const entryBytes = iconCacheEntryBytes(value);
+    if (entryBytes > MAX_SINGLE_ICON_BYTES * 3) {
+      return;
+    }
+    if (iconDataUriCache.has(key)) {
+      iconDataUriCacheBytes -= iconCacheEntryBytes(iconDataUriCache.get(key));
+      iconDataUriCache.delete(key);
+    }
+    iconDataUriCache.set(key, value);
+    iconDataUriCacheBytes += entryBytes;
+    while (
+      iconDataUriCache.size > MAX_ICON_DATA_URI_ENTRIES
+      || (iconDataUriCacheBytes > MAX_ICON_DATA_URI_TOTAL_BYTES && iconDataUriCache.size > 1)
+    ) {
+      const oldestKey = iconDataUriCache.keys().next().value;
+      if (oldestKey === undefined || oldestKey === key) break;
+      iconDataUriCacheBytes -= iconCacheEntryBytes(iconDataUriCache.get(oldestKey));
+      iconDataUriCache.delete(oldestKey);
+    }
+  }
 
   async function fetchProjectIconDataUri(rawUrl, signal = undefined) {
     const safeUrl = sanitizeProjectIconUrl(rawUrl, validOrigin);
     if (!safeUrl) return null;
     if (safeUrl.toLowerCase().startsWith("data:")) return safeUrl;
     if (iconDataUriCache.has(safeUrl)) {
-      return iconDataUriCache.get(safeUrl);
+      return readIconDataUriCache(safeUrl);
     }
     let promise = iconFetchInFlight.get(safeUrl);
     if (!promise) {
@@ -3995,7 +5577,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
             accept: "image/png,image/webp,image/svg+xml,image/x-icon,image/*;q=0.8",
           });
           if (!response.ok) {
-            if (response.status === 404) iconDataUriCache.set(safeUrl, null);
+            if (response.status === 404) writeIconDataUriCache(safeUrl, null);
             return null;
           }
           const rawCt = response.headers?.get?.("content-type")
@@ -4003,12 +5585,17 @@ function validateMarkdownReviewPayloadSize(answersMap) {
             ?? "";
           const mediaType = rawCt.split(";")[0]?.trim().toLowerCase() ?? "";
           if (!ALLOWED_ICON_MEDIA_TYPES.has(mediaType)) {
-            iconDataUriCache.set(safeUrl, null);
+            writeIconDataUriCache(safeUrl, null);
             return null;
           }
           let dataUri = null;
+          let rawByteLength = 0;
           if (typeof FileReader === "function" && typeof response.blob === "function") {
             const blob = await response.blob();
+            rawByteLength = typeof blob?.size === "number" && Number.isFinite(blob.size) ? blob.size : 0;
+            if (rawByteLength > MAX_SINGLE_ICON_BYTES) {
+              return null;
+            }
             dataUri = await new Promise((resolve, reject) => {
               const reader = new FileReader();
               reader.onload = () => {
@@ -4018,9 +5605,19 @@ function validateMarkdownReviewPayloadSize(answersMap) {
               reader.onerror = () => reject(reader.error ?? new Error("Icon could not be read."));
               reader.readAsDataURL(blob);
             });
+            if (typeof dataUri === "string" && /^data:[^;,]*;base64,/i.test(dataUri)) {
+              const uriMime = dataUri.slice(5, dataUri.indexOf(";")).trim().toLowerCase();
+              if (!ALLOWED_ICON_MEDIA_TYPES.has(uriMime)) {
+                dataUri = `data:${mediaType};base64,${dataUri.slice(dataUri.indexOf(",") + 1)}`;
+              }
+            }
           } else if (typeof response.arrayBuffer === "function") {
             const buf = await response.arrayBuffer();
             const bytes = new Uint8Array(buf);
+            rawByteLength = bytes.byteLength;
+            if (rawByteLength > MAX_SINGLE_ICON_BYTES) {
+              return null;
+            }
             let b64 = "";
             if (typeof Buffer !== "undefined") {
               b64 = Buffer.from(bytes).toString("base64");
@@ -4031,7 +5628,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
             }
             if (b64) dataUri = `data:${mediaType};base64,${b64}`;
           }
-          iconDataUriCache.set(safeUrl, dataUri);
+          writeIconDataUriCache(safeUrl, dataUri);
           return dataUri;
         } catch {
           return null;
@@ -4053,7 +5650,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     // so bearer tokens can never leak to cross-origin or unsafe URLs.
     const safeUrl = sanitizeMediaUrl(rawUrl, { allowedOrigin: validOrigin, allowDataImage: false });
     if (!safeUrl) return null;
-    if (kind !== "image" && kind !== "video") {
+    if (kind !== "image" && kind !== "video" && kind !== "audio") {
       throw new Error(`Invalid attachment media kind: ${String(kind)}`);
     }
 
@@ -4063,7 +5660,9 @@ function validateMarkdownReviewPayloadSize(answersMap) {
         method: "GET",
         accept: kind === "video"
           ? "video/mp4,video/webm"
-          : "image/png,image/jpeg,image/webp,image/gif",
+          : kind === "audio"
+            ? "audio/mpeg,audio/mp4,audio/m4a,audio/wav,audio/ogg,audio/webm,audio/aac,audio/flac"
+            : "image/png,image/jpeg,image/webp,image/gif",
         signal,
       });
     } catch {
@@ -4299,11 +5898,13 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     });
     if (!resolvedProject) return emptyFeed();
 
+    let unavailable = 0;
     const readStatus = async (key) => {
       try {
         return await getOrchestratorStatus(key, undefined, signal, onEarlyError);
       } catch (err) {
         if (signal?.aborted || (err?.status !== 404 && !isStatusFetchFailure(err))) throw err;
+        if (isStatusFetchFailure(err)) unavailable++;
         return undefined;
       }
     };
@@ -4332,6 +5933,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       hasCompleteCounts = listed.length < ISSUE_LIST_LIMIT;
     } catch (err) {
       if (isMomentoAuthError(err)) throw err;
+      if (isTransientMomentoSyncError(err)) unavailable++;
     }
 
     let projectLinks;
@@ -4339,6 +5941,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       projectLinks = await listProjectLinks(canonicalProject, signal, onEarlyError);
     } catch (err) {
       if (isMomentoAuthError(err)) throw err;
+      if (isTransientMomentoSyncError(err)) unavailable++;
     }
 
     const allItems = buildFeedItems(status?.issues, fullIssues, status?.workers, canonicalProject);
@@ -4367,6 +5970,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     return {
       project: canonicalProject,
       projectThreadLink,
+      ...(unavailable ? { unavailable } : {}),
       allItems,
       scopedItems,
       runningTasks,
@@ -4406,7 +6010,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
         eventTypes, intervalMs,
         onEvent: (...args) => notify("onEvent", ...args),
         onOpen: (...args) => notify("onOpen", ...args),
-        onRefresh: () => notify("onRefresh"),
+        onRefresh: (...args) => notify("onRefresh", ...args),
         onError: (error) => notify("onError", error),
       });
       group = { listeners, stop };
@@ -4563,7 +6167,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     if (typeof intervalMs === "number" && Number.isFinite(intervalMs) && intervalMs > 0) {
       pollTimer = setInterval(() => {
         if (!stopped) {
-          onRefresh?.();
+          onRefresh?.("poll");
         }
       }, intervalMs);
       pollTimer?.unref?.();
@@ -4609,6 +6213,10 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     deleteQuestionAttachment,
     listIssues,
     listActiveAndWaitingIssues,
+    fetchWatchedIssues,
+    watchIssue,
+    unwatchIssue,
+    getCachedWatchedIssues,
     listProjects,
     getOrchestratorStatus,
     listProjectLinks,

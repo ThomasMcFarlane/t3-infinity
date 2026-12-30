@@ -1,4 +1,5 @@
 import {
+  attentionExpiry,
   getWidgetAttentionStore,
   isAttentionEntryExpired,
   setHostThreadIdResolver,
@@ -31,7 +32,7 @@ const empty = Object.freeze([]);
 let selectedRequest = null;
 let latestRequests = empty;
 
-const millis = date => date?.epochMilliseconds ?? Date.parse(date);
+const millis = date => typeof date === "number" ? date : date?.epochMilliseconds ?? Date.parse(date);
 const keyFor = ({ environmentId, threadId }) => `${environmentId}:${threadId}`;
 const sortRequests = (a, b) => b.createdAt - a.createdAt || a.key.localeCompare(b.key);
 
@@ -64,7 +65,11 @@ const MCP_LAUNCH_HEX_RE = /^mcp:launch:([0-9a-f]{8,})$/i;
 const ORCHESTRATOR_TITLE_RE = /\bOrchestrator$/i;
 
 function isShellSettled(thread) {
-  return (thread?.settledOverride ?? thread?.source?.settledOverride) === "settled";
+  const override = thread?.settledOverride ?? thread?.source?.settledOverride ?? null;
+  if (override !== null) return override === "settled";
+  return thread?.settled === true
+    || thread?.source?.settled === true
+    || Boolean(thread?.settledAt ?? thread?.source?.settledAt);
 }
 
 function isShellOrchestrator(thread) {
@@ -356,6 +361,20 @@ function extractThreadMetadata(thread, projection = null) {
   };
 }
 
+const THREAD_METADATA_SHELL_CACHE = new WeakMap();
+
+function extractShellMetadataCached(thread) {
+  if (!thread || typeof thread !== "object") return extractThreadMetadata(thread);
+  const cached = THREAD_METADATA_SHELL_CACHE.get(thread);
+  if (cached) return cached;
+  const meta = extractThreadMetadata(thread);
+  THREAD_METADATA_SHELL_CACHE.set(thread, meta);
+  return meta;
+}
+
+const MAX_THREAD_METADATA_ENTRIES = 512;
+const MAX_REQUEST_HISTORY_ENTRIES = 512;
+
 function getThreadMetadataMap() {
   if (!(globalThis.__t3ThreadMetadata instanceof Map)) {
     globalThis.__t3ThreadMetadata = new Map();
@@ -363,10 +382,13 @@ function getThreadMetadataMap() {
   return globalThis.__t3ThreadMetadata;
 }
 
-function publishThreadMetadata(key, next) {
+function publishThreadMetadata(key, next, { maxEntries = MAX_THREAD_METADATA_ENTRIES, skipIfAtCap = false } = {}) {
   if (!key || !next) return false;
   const store = getThreadMetadataMap();
   const prev = store.get(key) ?? null;
+  if (!prev && skipIfAtCap && store.size >= maxEntries) {
+    return false;
+  }
   const merged = {
     title: next.title ?? prev?.title ?? null,
     projectId: next.projectId ?? prev?.projectId ?? null,
@@ -388,11 +410,37 @@ function publishThreadMetadata(key, next) {
   ) {
     return false;
   }
+  if (store.has(key)) {
+    store.delete(key);
+  }
   store.set(key, merged);
+  while (store.size > maxEntries) {
+    const oldest = store.keys().next().value;
+    if (oldest === undefined) break;
+    store.delete(oldest);
+  }
   return true;
 }
 
+function pruneThreadMetadataForConnected(shellByKey, connected) {
+  if (!(globalThis.__t3ThreadMetadata instanceof Map) || connected.size === 0) return false;
+  const store = globalThis.__t3ThreadMetadata;
+  let pruned = false;
+  for (const key of [...store.keys()]) {
+    if (shellByKey.has(key)) continue;
+    const colonIdx = typeof key === "string" ? key.indexOf(":") : -1;
+    if (colonIdx <= 0) continue;
+    const envId = key.slice(0, colonIdx);
+    if (connected.has(envId)) {
+      store.delete(key);
+      pruned = true;
+    }
+  }
+  return pruned;
+}
+
 let threadMetadataEventScheduled = false;
+let threadMetadataVersion = 0;
 
 function scheduleMicrotask(fn) {
   if (typeof globalThis.queueMicrotask === "function") {
@@ -403,6 +451,7 @@ function scheduleMicrotask(fn) {
 }
 
 function notifyThreadMetadataChanged() {
+  threadMetadataVersion += 1;
   if (threadMetadataEventScheduled) return;
   threadMetadataEventScheduled = true;
   scheduleMicrotask(() => {
@@ -415,8 +464,9 @@ function notifyThreadMetadataChanged() {
 
 function runtimeKind(summary) {
   if (internalKinds.has(summary.kind)) return null;
+  if (summary.kind === "approval") return "approval";
   if (summary.userOnly) return "input";
-  return summary.kind === "user_input" ? "question" : "approval";
+  return summary.kind === "user_input" || summary.kind === "question" ? "question" : "approval";
 }
 
 function optionalCardKind(item) {
@@ -436,20 +486,107 @@ function waitingCardKind(item, liveRunIds, lastUserAction) {
   return null;
 }
 
-function readThreadRequests(thread, projection) {
+function requestVersion(request, fallbackTime) {
+  return {
+    time: millis(request.resolvedAt ?? request.updatedAt ?? fallbackTime ?? request.createdAt),
+    revision: request.revision,
+  };
+}
+
+function newerRequest(a, b) {
+  if (Number.isFinite(a.revision) && Number.isFinite(b.revision)) return a.revision > b.revision;
+  return a.time > b.time;
+}
+
+function setRequestHistory(history, key, value) {
+  if (history.has(key)) {
+    history.delete(key);
+  }
+  history.set(key, value);
+  while (history.size > MAX_REQUEST_HISTORY_ENTRIES) {
+    let evicted = false;
+    for (const [candidateKey, entry] of history) {
+      if (!entry?.active) {
+        history.delete(candidateKey);
+        evicted = true;
+        break;
+      }
+    }
+    if (!evicted) {
+      const oldest = history.keys().next().value;
+      if (oldest === undefined) break;
+      history.delete(oldest);
+    }
+  }
+}
+
+// A thread refresh does not advance the version of a pending request.
+// Keep the closure even after a newer version appears, since either stream
+// can fall back to the old version again.
+function runtimeRequestOpen(history, key, version, closed, expiresAt, expired) {
+  const prior = history.get(key);
+  if (prior?.closed && !newerRequest(version, prior.closed)) return false;
+  if (closed) {
+    if (!prior?.active || !newerRequest(prior.active, version)) setRequestHistory(history, key, { closed: version });
+    return false;
+  }
+  const active = prior?.active && !newerRequest(version, prior.active) ? prior.active : null;
+  const deadline = active?.expiresAt ?? (active && newerRequest(active, version) ? null : expiresAt);
+  if (deadline != null && expired({ expiresAt: deadline })) {
+    setRequestHistory(history, key, { closed: { time: deadline, revision: active?.revision ?? version.revision } });
+    return false;
+  }
+  if ((prior || deadline != null) && (!active || active.expiresAt !== deadline)) {
+    setRequestHistory(history, key, { closed: prior?.closed, active: { ...(active ?? version), expiresAt: deadline } });
+  }
+  return true;
+}
+
+function readThreadRequests(thread, projection, expired, history, extracted) {
   const sources = new Map();
   const add = (id, kind, createdAt) => {
     if (kind) sources.set(id, { id, kind, createdAt: millis(createdAt) || 0 });
   };
-  if (!projection) {
-    // Keep the shell's leading request visible while the detail subscription starts.
-    const summary = thread.source?.pendingRuntimeRequest;
-    if (summary) add(summary.id, runtimeKind(summary), summary.createdAt);
-    return sources;
+  const summary = thread.source?.pendingRuntimeRequest;
+  const detailTime = projection?.updatedAt ?? projection?.thread?.updatedAt;
+  const deadlines = new Map();
+  for (const item of [...extracted.approvals, ...extracted.userInputs]) {
+    if (item.expiresAt != null) deadlines.set(item.requestId, attentionExpiry(item));
   }
-  for (const request of projection.runtimeRequests) {
-    if (request.status === "pending") add(request.id, runtimeKind(request), request.createdAt);
+  const observe = (request, version, closed, deadline) => {
+    const key = JSON.stringify([thread.ref.environmentId, thread.id, request.id]);
+    if (runtimeRequestOpen(history, key, version, closed, deadline, expired)) {
+      add(request.id, runtimeKind(request), request.createdAt);
+    }
+  };
+  const summaryVersion = summary?.id && requestVersion(summary);
+  const summaryClosed = summary?.status && summary.status !== "pending";
+  let matched = false;
+  for (const request of projection?.runtimeRequests ?? empty) {
+    if (!request.id) continue;
+    const closed = request.status !== "pending";
+    const version = requestVersion(request, closed ? detailTime : undefined);
+    let deadline = attentionExpiry(request) ?? deadlines.get(request.id);
+    if (summary?.id === request.id) {
+      matched = true;
+      if (newerRequest(summaryVersion, version)) {
+        // The response still closes its own version if the shell later rolls back.
+        if (closed) observe(request, version, true, null);
+        observe(summary, summaryVersion, summaryClosed, attentionExpiry(summary));
+        continue;
+      }
+      if (!newerRequest(version, summaryVersion)) deadline ??= attentionExpiry(summary);
+    }
+    observe(request, version, closed, deadline);
   }
+  if (summary?.id && !matched) {
+    // Only a detail snapshot that has caught up can close by omission.
+    const time = millis(summary.updatedAt ?? summary.createdAt ?? thread.updatedAt);
+    const omitted = projection && !(time > millis(detailTime));
+    const version = omitted && detailTime != null ? { ...summaryVersion, time: millis(detailTime) } : summaryVersion;
+    observe(summary, version, omitted || summaryClosed, attentionExpiry(summary));
+  }
+  if (!projection) return sources;
   const lastUserMessage = projection.messages.reduce((latest, message) =>
     message.role === "user" && message.createdBy === "user" && message.scheduledTaskId === undefined
       ? Math.max(latest, millis(message.updatedAt)) : latest, -Infinity);
@@ -459,8 +596,8 @@ function readThreadRequests(thread, projection) {
   for (const item of projection.turnItems) {
     // Forks can show inherited cards. The owning thread holds the response action.
     if (item.threadId !== thread.id) continue;
-    add(item.id, waitingCardKind(item, liveRunIds, Math.max(lastUserMessage, lastCompletedRun)),
-      item.startedAt ?? item.updatedAt);
+    const kind = waitingCardKind(item, liveRunIds, Math.max(lastUserMessage, lastCompletedRun));
+    if (kind && !expired(item)) add(item.id, kind, item.startedAt ?? item.updatedAt);
   }
   return sources;
 }
@@ -491,8 +628,29 @@ export function createTrialPendingAtom(
   const openCards = new Map();
   const openCardsAtom = makeAtom(empty);
   const widgetAttentionAtom = makeAtom(attentionStore?.getSnapshot?.() ?? empty);
+  // One deadline for all native requests. A quiet detail stream produces
+  // no event at expiry, so wake the derived atom even when the shell is idle.
+  const expiryAtom = makeAtom(0);
+  let expiryTimer = null;
+  let expiryDeadline = Infinity;
+  let expiryRevision = 0;
+  const scheduleExpiry = deadline => {
+    if (deadline === expiryDeadline) return;
+    clearTimeout(expiryTimer);
+    expiryDeadline = deadline;
+    if (!Number.isFinite(deadline)) return;
+    // Browsers store timer delays as signed 32-bit milliseconds.
+    const delay = Math.max(0, Math.min(2_147_483_647, deadline - Date.now()));
+    expiryTimer = setTimeout(() => {
+      expiryDeadline = Infinity;
+      expiryTimer = null;
+      registry.set(expiryAtom, ++expiryRevision);
+    }, delay);
+    expiryTimer?.unref?.();
+  };
   let unsubscribeAttention = null;
   const dispose = () => {
+    scheduleExpiry(Infinity);
     if (!unsubscribeAttention) return;
     const unsub = unsubscribeAttention;
     unsubscribeAttention = null;
@@ -566,6 +724,7 @@ export function createTrialPendingAtom(
       if (matchCount === 1 && matchedKey) return matchedKey;
     }
     if (allowWorktreeSlugs) {
+      ensureWorktreeSlugIndex();
       const slugKeys = worktreeSlugMatches.get(trimmed.toLowerCase());
       if (slugKeys) {
         const filtered = [...slugKeys].filter(matchesEnv);
@@ -599,133 +758,293 @@ export function createTrialPendingAtom(
       }
     });
   };
+  // List membership and detail streams can reset independently. Keep only
+  // request versions and deadlines, scoped to this atom's lifetime.
+  const requestHistory = new Map();
   let previous = [];
+  let cachedShellsRaw = null;
+  let cachedConnectedKey = null;
+  let cachedKnownKey = null;
+  let cachedShellSnapshot = null;
+  let cachedProjectsRaw = null;
+  let cachedProjectById = null;
+  let cachedProjectIndexState = null;
+  let cachedMetadataVersion = -1;
+  let worktreeSlugIndexDirty = true;
+  const projectionExtractionCache = new WeakMap();
+
+  const getExtractedProjection = (projection) => {
+    if (!projection || typeof projection !== "object") {
+      return extractProjectionApprovals(projection);
+    }
+    const hit = projectionExtractionCache.get(projection);
+    if (hit) return hit;
+    const extracted = extractProjectionApprovals(projection);
+    projectionExtractionCache.set(projection, extracted);
+    return extracted;
+  };
+
+  const ensureWorktreeSlugIndex = () => {
+    if (!worktreeSlugIndexDirty || !cachedShellSnapshot) return;
+    worktreeSlugMatches.clear();
+    for (const [key, thread] of cachedShellSnapshot.shellByKey) {
+      if (cachedShellSnapshot.archived.has(key)) continue;
+      const meta = extractShellMetadataCached(thread);
+      for (const slug of extractWorktreeTaskSlugs(thread, meta)) {
+        let set = worktreeSlugMatches.get(slug);
+        if (!set) {
+          set = new Set();
+          worktreeSlugMatches.set(slug, set);
+        }
+        set.add(key);
+      }
+    }
+    worktreeSlugIndexDirty = false;
+  };
+
+  const setKeySignature = (set) => {
+    if (set.size === 0) return "";
+    if (set.size === 1) {
+      for (const v of set) return String(v);
+    }
+    return [...set].sort().join("\0");
+  };
+
   const pendingAtom = makeAtom(get => {
+    get(expiryAtom);
+    const nowMs = Date.now();
+    let nextExpiry = Infinity;
+    const expired = entry => {
+      const deadline = attentionExpiry(entry);
+      if (deadline === null) return false;
+      if (deadline <= nowMs) return true;
+      nextExpiry = Math.min(nextExpiry, deadline);
+      return false;
+    };
     const connected = new Set(get(connectedIdsAtom));
     const known = new Set(get(knownIdsAtom));
     const visibleCards = get(openCardsAtom).filter(card => connected.has(card.ref.environmentId));
     const attentionEntries = get(widgetAttentionAtom) ?? empty;
     const requests = new Map();
-    const watched = new Map();
+    // Prior requests and mounted cards can request a detail subscription.
+    // Only the latest connected, unarchived shells can supply a row.
+    const watchKeys = new Set();
     for (const request of previous) {
       if (request.kind === "widget_attention" || request.kind === "widget_approval") continue;
-      const { ref, title, threadKey } = request;
-      // A reconnecting environment keeps its last known requests until its data returns.
-      if (!connected.has(ref.environmentId)) {
-        if (known.has(ref.environmentId)) requests.set(request.key, request);
-      } else watched.set(threadKey, { ref, title, id: ref.threadId });
+      watchKeys.add(request.threadKey);
     }
-    for (const { ref, title, threadKey } of visibleCards) {
-      watched.set(threadKey, { ref, title, id: ref.threadId });
-    }
-    // Archived threads stay out of Pending: T3 cannot open them until they are unarchived.
-    const archived = new Set();
-    const shellByKey = new Map();
-    latestShellKeys.clear();
-    latestShellKeyByThreadId.clear();
-    nonArchivedLaunchShells = [];
-    worktreeSlugMatches.clear();
-    let metadataChanged = false;
-    for (const thread of get(shellsAtom)) {
-      const ref = { environmentId: thread.environmentId, threadId: thread.id };
-      const key = keyFor(ref);
-      const isArchivedShell = (thread.source?.archivedAt ?? null) !== null;
-      shellByKey.set(key, thread);
-      latestShellKeys.add(key);
-      if (thread.id && !latestShellKeyByThreadId.has(thread.id)) {
-        latestShellKeyByThreadId.set(thread.id, key);
-      }
-      const meta = extractThreadMetadata(thread);
-      if (publishThreadMetadata(key, meta)) {
-        metadataChanged = true;
-      }
-      if (!isArchivedShell) {
-        const launchHex = extractLaunchHex(thread.id);
-        if (launchHex) {
-          nonArchivedLaunchShells.push({ hex: launchHex, key });
-        }
-        for (const slug of extractWorktreeTaskSlugs(thread, meta)) {
-          let set = worktreeSlugMatches.get(slug);
-          if (!set) {
-            set = new Set();
-            worktreeSlugMatches.set(slug, set);
-          }
-          set.add(key);
-        }
-      }
-      if (!connected.has(thread.environmentId)) continue;
-      if (isArchivedShell) {
-        archived.add(key);
-        continue;
-      }
+    for (const card of visibleCards) watchKeys.add(card.threadKey);
+    const rawShells = get(shellsAtom);
+    const connectedSig = setKeySignature(connected);
+    const knownSig = setKeySignature(known);
+
+    if (
+      !cachedShellSnapshot
+      || rawShells !== cachedShellsRaw
+      || connectedSig !== cachedConnectedKey
+      || knownSig !== cachedKnownKey
+    ) {
+      const prevShells = cachedShellSnapshot?.rawShells ?? null;
+      const canReuseMetadataScan = Boolean(
+        prevShells
+        && Array.isArray(rawShells)
+        && Array.isArray(prevShells)
+        && connectedSig === cachedConnectedKey
+        && knownSig === cachedKnownKey,
+      );
+      let fastIncrementalApplied = false;
       if (
-        thread.source?.pendingRuntimeRequest
-        || thread.hasPendingApprovals
-        || thread.hasPendingUserInput
-        || watched.has(key)
+        canReuseMetadataScan
+        && rawShells.length === prevShells.length
+        && !cachedShellSnapshot.hasDuplicateKeys
       ) {
-        watched.set(key, {
-          ref,
-          id: thread.id,
-          title: thread.title,
-          source: thread.source,
-          settledOverride: thread.settledOverride,
-          hasPendingApprovals: Boolean(thread.hasPendingApprovals),
-          hasPendingUserInput: Boolean(thread.hasPendingUserInput),
-        });
+        const changedIndices = [];
+        let structuralChange = false;
+        for (let i = 0; i < rawShells.length; i += 1) {
+          const nextThread = rawShells[i];
+          const prevThread = prevShells[i];
+          if (nextThread === prevThread) continue;
+          const nextArch = (nextThread.archivedAt ?? nextThread.source?.archivedAt ?? null) !== null;
+          const prevArch = (prevThread.archivedAt ?? prevThread.source?.archivedAt ?? null) !== null;
+          if (
+            nextThread.environmentId !== prevThread.environmentId
+            || nextThread.id !== prevThread.id
+            || nextArch !== prevArch
+          ) {
+            structuralChange = true;
+            break;
+          }
+          changedIndices.push(i);
+        }
+        if (!structuralChange) {
+          const { shellByKey, archived, flagWatched } = cachedShellSnapshot;
+          const overMetadataCap = shellByKey.size > MAX_THREAD_METADATA_ENTRIES;
+          const metadataStore = getThreadMetadataMap();
+          let metadataChanged = false;
+          for (let j = 0; j < changedIndices.length; j += 1) {
+            const thread = rawShells[changedIndices[j]];
+            const key = keyFor({ environmentId: thread.environmentId, threadId: thread.id });
+            shellByKey.set(key, thread);
+            const hasCapacity = metadataStore.size < MAX_THREAD_METADATA_ENTRIES;
+            const alreadyTracked = metadataStore.has(key);
+            if (!overMetadataCap || alreadyTracked || hasCapacity) {
+              const meta = extractShellMetadataCached(thread);
+              if (publishThreadMetadata(key, meta, { skipIfAtCap: overMetadataCap })) {
+                metadataChanged = true;
+              }
+            }
+            if (!archived.has(key) && connected.has(thread.environmentId)) {
+              if (
+                thread.source?.pendingRuntimeRequest
+                || thread.hasPendingApprovals
+                || thread.hasPendingUserInput
+              ) {
+                flagWatched.set(key, {
+                  ref: { environmentId: thread.environmentId, threadId: thread.id },
+                  id: thread.id,
+                  title: thread.title,
+                  source: thread.source,
+                  settledOverride: thread.settledOverride,
+                  updatedAt: thread.updatedAt ?? thread.source?.updatedAt,
+                });
+              } else {
+                flagWatched.delete(key);
+              }
+            }
+          }
+          if (metadataChanged) notifyThreadMetadataChanged();
+          worktreeSlugIndexDirty = true;
+          cachedShellsRaw = rawShells;
+          cachedShellSnapshot.rawShells = rawShells;
+          cachedProjectIndexState = null;
+          fastIncrementalApplied = true;
+        }
+      }
+
+      if (!fastIncrementalApplied) {
+        const changedShells = canReuseMetadataScan ? new Set() : null;
+        if (canReuseMetadataScan) {
+          const minLen = Math.min(rawShells.length, prevShells.length);
+          for (let i = 0; i < minLen; i += 1) {
+            if (rawShells[i] !== prevShells[i]) {
+              changedShells.add(rawShells[i]);
+            }
+          }
+          for (let i = minLen; i < rawShells.length; i += 1) {
+            changedShells.add(rawShells[i]);
+          }
+        }
+        // Archived threads stay out of Pending: T3 cannot open them until they are unarchived.
+        const archived = new Set();
+        const shellByKey = new Map();
+        const flagWatched = new Map();
+        latestShellKeys.clear();
+        latestShellKeyByThreadId.clear();
+        nonArchivedLaunchShells = [];
+        worktreeSlugIndexDirty = true;
+        let metadataChanged = false;
+        let hasDuplicateKeys = false;
+        for (const thread of rawShells) {
+          const k = keyFor({ environmentId: thread.environmentId, threadId: thread.id });
+          if (shellByKey.has(k)) hasDuplicateKeys = true;
+          shellByKey.set(k, thread);
+        }
+        // Prune removed threads on connected environments BEFORE syncing metadata so
+        // freed slots below MAX_THREAD_METADATA_ENTRIES can be populated cleanly.
+        if (pruneThreadMetadataForConnected(shellByKey, connected)) {
+          metadataChanged = true;
+        }
+        const overMetadataCap = shellByKey.size > MAX_THREAD_METADATA_ENTRIES;
+        const metadataStore = getThreadMetadataMap();
+        for (const [key, thread] of shellByKey) {
+          const isArchivedShell = (thread.archivedAt ?? thread.source?.archivedAt ?? null) !== null;
+          latestShellKeys.add(key);
+          if (thread.id && !isArchivedShell && (known.has(thread.environmentId) || connected.has(thread.environmentId))) {
+            const existing = latestShellKeyByThreadId.get(thread.id);
+            latestShellKeyByThreadId.set(thread.id, existing === undefined || existing === key ? key : null);
+          }
+          // Only publish metadata for shells that are new/changed, or when the store is
+          // still below its cap (avoids O(N) eviction thrashing + t3-thread-metadata event
+          // storms when shellByKey.size > MAX_THREAD_METADATA_ENTRIES).
+          const hasCapacity = metadataStore.size < MAX_THREAD_METADATA_ENTRIES;
+          const alreadyTracked = metadataStore.has(key);
+          const shouldSyncMetadata = !canReuseMetadataScan
+            ? (!overMetadataCap || alreadyTracked || hasCapacity)
+            : (
+              changedShells.has(thread)
+                ? (!overMetadataCap || alreadyTracked || hasCapacity)
+                : (!alreadyTracked && hasCapacity)
+            );
+          if (shouldSyncMetadata) {
+            const meta = extractShellMetadataCached(thread);
+            if (publishThreadMetadata(key, meta, { skipIfAtCap: overMetadataCap })) {
+              metadataChanged = true;
+            }
+          }
+          if (!isArchivedShell) {
+            const launchHex = extractLaunchHex(thread.id);
+            if (launchHex) {
+              nonArchivedLaunchShells.push({ hex: launchHex, key });
+            }
+          }
+          if (isArchivedShell) {
+            archived.add(key);
+            continue;
+          }
+          if (!connected.has(thread.environmentId)) continue;
+          if (
+            thread.source?.pendingRuntimeRequest
+            || thread.hasPendingApprovals
+            || thread.hasPendingUserInput
+          ) {
+            flagWatched.set(key, {
+              ref: { environmentId: thread.environmentId, threadId: thread.id },
+              id: thread.id,
+              title: thread.title,
+              source: thread.source,
+              settledOverride: thread.settledOverride,
+              updatedAt: thread.updatedAt ?? thread.source?.updatedAt,
+            });
+          }
+        }
+        if (metadataChanged) notifyThreadMetadataChanged();
+        cachedShellsRaw = rawShells;
+        cachedConnectedKey = connectedSig;
+        cachedKnownKey = knownSig;
+        cachedShellSnapshot = { rawShells, shellByKey, archived, flagWatched, hasDuplicateKeys };
+        cachedProjectIndexState = null;
       }
     }
-    if (metadataChanged) notifyThreadMetadataChanged();
-    for (const key of archived) watched.delete(key);
+
+    const { shellByKey, archived, flagWatched } = cachedShellSnapshot;
+    const watched = new Map(flagWatched);
+    for (const key of watchKeys) {
+      if (watched.has(key) || archived.has(key)) continue;
+      const thread = shellByKey.get(key);
+      if (!thread || !connected.has(thread.environmentId)) continue;
+      watched.set(key, {
+        ref: { environmentId: thread.environmentId, threadId: thread.id },
+        id: thread.id,
+        title: thread.title,
+        source: thread.source,
+        settledOverride: thread.settledOverride,
+        updatedAt: thread.updatedAt ?? thread.source?.updatedAt,
+      });
+    }
     const cardsByThread = Map.groupBy(visibleCards, card => card.threadKey);
-    const previousByThread = Map.groupBy(
-      previous.filter((request) => (
-        request.kind !== "widget_attention"
-        && request.kind !== "widget_approval"
-        && !request.synthetic
-        && !String(request.id ?? "").startsWith("shell-pending:")
-      )),
-      request => request.threadKey,
-    );
     const globalApprovalEntries = [];
     for (const [key, thread] of watched) {
+      if (isShellSettled(thread)) continue;
       const projection = get(detailAtom(thread.ref))?.projection;
-      const threadReqs = readThreadRequests(thread, projection);
+      const extracted = getExtractedProjection(projection);
+      const threadReqs = readThreadRequests(thread, projection, expired, requestHistory, extracted);
       if (!projection) {
-        for (const card of cardsByThread.get(key) ?? empty) requests.set(card.key, card);
-        // The thread data restarts after a reconnect. Keep the last known real requests
-        // while the thread still exists, until its data returns (never restore synthetic flags).
-        if (thread.source) {
-          for (const request of previousByThread.get(key) ?? empty) requests.set(request.key, request);
-        }
-        // If an unsettled shell advertises pending approval/input flags before its projection loads
-        // and no real request is present, synthesize a transient entry rebuilt purely from live flags.
-        // Skip internal runtime requests (e.g. auth_refresh, dynamic_tool_call) that are not user approvals.
-        const runtimeKind = thread.source?.pendingRuntimeRequest?.kind ?? null;
-        const isInternalRuntimeRequest = Boolean(runtimeKind && runtimeKind !== "approval" && runtimeKind !== "question");
-        const hasSyntheticApproval = Boolean(thread.hasPendingApprovals && !isInternalRuntimeRequest);
-        const hasFlagPending = Boolean(hasSyntheticApproval || thread.hasPendingUserInput);
-        if (
-          hasFlagPending
-          && !isShellSettled(thread)
-          && threadReqs.size === 0
-          && !(previousByThread.get(key)?.length)
-          && !(cardsByThread.get(key)?.length)
-        ) {
-          const fallbackKind = hasSyntheticApproval ? "approval" : "question";
-          const fallbackTs = shellTimestamp(thread) || 0;
-          const synthetic = {
-            ...scopedRequest(
-              { id: `shell-pending:${fallbackKind}`, kind: fallbackKind, createdAt: fallbackTs },
-              thread.ref,
-              thread.title ?? thread.id,
-            ),
-            synthetic: true,
-          };
-          requests.set(synthetic.key, synthetic);
+        // Flags start a detail subscription. Only a concrete request or a
+        // mounted actionable card can make the thread pending.
+        for (const card of cardsByThread.get(key) ?? empty) {
+          if (!expired(card)) requests.set(card.key, card);
         }
       } else {
-        const extracted = extractProjectionApprovals(projection);
         const threadTitle = projection?.thread?.title ?? thread.title ?? null;
         const baseMeta = {
           chatKey: key,
@@ -737,12 +1056,19 @@ export function createTrialPendingAtom(
           isResponding: false,
         };
         for (const approval of extracted.approvals) {
+          if (!threadReqs.has(approval.requestId)) continue;
           const item = serialiseHostApproval(approval, baseMeta);
           if (item) globalApprovalEntries.push({ item, bridged: null });
         }
         for (const userInput of extracted.userInputs) {
           const bridged = serialiseApprovalUserInput(userInput, baseMeta);
-          if (bridged) globalApprovalEntries.push({ item: bridged.item, bridged });
+          if (!threadReqs.has(userInput.requestId)) continue;
+          if (!bridged) continue;
+          // The pill bridges permission prompts into its Approvals tab.
+          // Keep the native request kind for navigation to the response.
+          const request = threadReqs.get(userInput.requestId);
+          if (request) request.isApproval = true;
+          globalApprovalEntries.push({ item: bridged.item, bridged });
         }
       }
       for (const request of threadReqs.values()) {
@@ -750,9 +1076,17 @@ export function createTrialPendingAtom(
         requests.set(scoped.key, scoped);
       }
     }
+    scheduleExpiry(nextExpiry);
     scheduleGlobalApprovalsPublish(globalApprovalEntries);
     const metadataMap = getThreadMetadataMap();
-    const projectById = buildProjectMap(projectsAtom ? get(projectsAtom) : null);
+    const rawProjects = projectsAtom ? get(projectsAtom) : null;
+    if (rawProjects !== cachedProjectsRaw || !cachedProjectById || threadMetadataVersion !== cachedMetadataVersion) {
+      cachedProjectsRaw = rawProjects;
+      cachedProjectById = buildProjectMap(rawProjects);
+      cachedMetadataVersion = threadMetadataVersion;
+      cachedProjectIndexState = null;
+    }
+    const projectById = cachedProjectById;
     const createProjectTargetIndex = () => ({
       byProjectId: new Map(),
       byOrgRepo: new Map(),
@@ -767,7 +1101,7 @@ export function createTrialPendingAtom(
           ?? null)
         : null;
       if (proj?.isScratch === true) return;
-      const tokens = collectShellProjectTokens(shell, projectById, metadataMap.get(key));
+      const tokens = collectShellProjectTokens(shell, projectById, metadataMap.get(key) ?? extractShellMetadataCached(shell));
       const orgRepoTokens = [];
       const bareTokens = [];
       for (const token of tokens) {
@@ -841,33 +1175,34 @@ export function createTrialPendingAtom(
       return null;
     };
 
-    const liveOrchestratorIndex = createProjectTargetIndex();
-    const settledOrchestratorIndex = createProjectTargetIndex();
-    const liveThreadIndex = createProjectTargetIndex();
-    const activeShellsNewestFirst = [];
-    for (const [k, shell] of shellByKey.entries()) {
-      const isArchived = archived.has(k) || (shell.source?.archivedAt ?? null) !== null;
-      const envKnownOrConnected = known.has(shell.environmentId) || connected.has(shell.environmentId);
-      if (isArchived || !envKnownOrConnected) continue;
-      activeShellsNewestFirst.push({
-        key: k,
-        shell,
-        settled: isShellSettled(shell),
-        ts: shellTimestamp(shell),
-      });
-    }
-    activeShellsNewestFirst.sort((a, b) => b.ts - a.ts || a.key.localeCompare(b.key));
-    for (const { key: k, shell, settled } of activeShellsNewestFirst) {
-      if (isShellOrchestrator(shell)) {
-        if (settled) {
-          registerShellInProjectIndex(settledOrchestratorIndex, shell, k);
-        } else {
-          registerShellInProjectIndex(liveOrchestratorIndex, shell, k);
-        }
-      } else if (!settled) {
-        registerShellInProjectIndex(liveThreadIndex, shell, k);
+    const getProjectIndexes = () => {
+      if (cachedProjectIndexState) return cachedProjectIndexState;
+      const liveOrchestratorIndex = createProjectTargetIndex();
+      const liveThreadIndex = createProjectTargetIndex();
+      const activeShellsNewestFirst = [];
+      for (const [k, shell] of shellByKey.entries()) {
+        const isArchived = archived.has(k) || (shell.source?.archivedAt ?? null) !== null;
+        const envKnownOrConnected = known.has(shell.environmentId) || connected.has(shell.environmentId);
+        if (isArchived || !envKnownOrConnected) continue;
+        activeShellsNewestFirst.push({
+          key: k,
+          shell,
+          settled: isShellSettled(shell),
+          ts: shellTimestamp(shell),
+        });
       }
-    }
+      activeShellsNewestFirst.sort((a, b) => b.ts - a.ts || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+      for (const { key: k, shell, settled } of activeShellsNewestFirst) {
+        if (settled) continue;
+        if (isShellOrchestrator(shell)) {
+          registerShellInProjectIndex(liveOrchestratorIndex, shell, k);
+        } else {
+          registerShellInProjectIndex(liveThreadIndex, shell, k);
+        }
+      }
+      cachedProjectIndexState = { liveOrchestratorIndex, liveThreadIndex };
+      return cachedProjectIndexState;
+    };
 
     const findLiveLineageAncestor = (startShell) => {
       let cursor = startShell;
@@ -900,7 +1235,7 @@ export function createTrialPendingAtom(
       const queryTokens = new Set();
       addProjectTokensFromString(projectString, queryTokens);
       if (queryTokens.size === 0) return false;
-      const shellTokens = collectShellProjectTokens(shell, projectById, metadataMap.get(shellKey));
+      const shellTokens = collectShellProjectTokens(shell, projectById, metadataMap.get(shellKey) ?? extractShellMetadataCached(shell));
       if (shellTokens.size === 0) return false;
       const queryOrgRepos = [];
       const queryBare = [];
@@ -924,13 +1259,16 @@ export function createTrialPendingAtom(
       return queryBare.some((token) => shellBareSet.has(token));
     };
 
-    const findLiveProjectTarget = (projectString, fallbackProjectId = null, extraTokens = null, requiredEnvironmentId = null) =>
-      lookupProjectIndex(liveOrchestratorIndex, projectString, fallbackProjectId, extraTokens, requiredEnvironmentId);
+    const findLiveProjectTarget = (projectString, fallbackProjectId = null, extraTokens = null, requiredEnvironmentId = null) => {
+      const { liveOrchestratorIndex } = getProjectIndexes();
+      return lookupProjectIndex(liveOrchestratorIndex, projectString, fallbackProjectId, extraTokens, requiredEnvironmentId);
+    };
 
-    const findProjectAttentionTarget = (projectString, fallbackProjectId = null, extraTokens = null, requiredEnvironmentId = null) =>
-      lookupProjectIndex(liveOrchestratorIndex, projectString, fallbackProjectId, extraTokens, requiredEnvironmentId)
-      ?? lookupProjectIndex(settledOrchestratorIndex, projectString, fallbackProjectId, extraTokens, requiredEnvironmentId)
-      ?? lookupProjectIndex(liveThreadIndex, projectString, fallbackProjectId, extraTokens, requiredEnvironmentId);
+    const findProjectAttentionTarget = (projectString, fallbackProjectId = null, extraTokens = null, requiredEnvironmentId = null) => {
+      const { liveOrchestratorIndex, liveThreadIndex } = getProjectIndexes();
+      return lookupProjectIndex(liveOrchestratorIndex, projectString, fallbackProjectId, extraTokens, requiredEnvironmentId)
+        ?? lookupProjectIndex(liveThreadIndex, projectString, fallbackProjectId, extraTokens, requiredEnvironmentId);
+    };
 
     const routedProjectsByThreadKey = new Map();
     const recordRoutedProject = (threadKey, projectString) => {
@@ -953,7 +1291,6 @@ export function createTrialPendingAtom(
       list.push(target);
     };
 
-    const nowMs = Date.now();
     for (const entry of attentionEntries) {
       if (!entry || (entry.state !== "needs_input" && entry.state !== "needs_approval" && entry.state !== "both")) continue;
       if (isAttentionEntryExpired(entry, nowMs)) continue;
@@ -1021,11 +1358,10 @@ export function createTrialPendingAtom(
           if (!isDirectArchived && !isDirectSettled && isDirectKnown) {
             targetShell = directShell;
             targetRef = { environmentId: directShell.environmentId, threadId: directShell.id };
-          } else {
-            // Originating child thread was settled, cancelled, archived, or from an unknown
-            // environment: roll up to its live parent/orchestrator, then project orchestrator,
+          } else if (isDirectKnown) {
+            // Route an open question from a settled or archived child to its live ancestor,
             // else keep non-archived settled thread visible in Pending while its environment is known.
-            const directTokens = collectShellProjectTokens(directShell, projectById, metadataMap.get(directKey));
+            const directTokens = collectShellProjectTokens(directShell, projectById, metadataMap.get(directKey) ?? extractShellMetadataCached(directShell));
             const rolledUp = findLiveLineageAncestor(directShell)
               ?? findLiveProjectTarget(
                 entry.project,
@@ -1044,6 +1380,12 @@ export function createTrialPendingAtom(
         }
       }
 
+      // Only unscoped external sources can use the project fallback. A
+      // scoped target cannot turn into a project-wide question just
+      // because its owner disappeared or a bare ID became ambiguous.
+      if (entry.threadId && !targetShell && (
+        entry.environmentId || latestShellKeyByThreadId.has(entry.threadId)
+      )) continue;
       const emitTargets = [];
       const seenTargetKeys = new Set();
       const pushTarget = (shell, tRef, { isProjectRouted = false } = {}) => {
@@ -1054,6 +1396,7 @@ export function createTrialPendingAtom(
           archived.has(tk)
           || (shell.source?.archivedAt ?? shell.archivedAt ?? null) !== null
         ) return;
+        if (isProjectRouted && isShellSettled(shell)) return;
         seenTargetKeys.add(tk);
         emitTargets.push({ shell, ref: tRef, key: tk, isProjectRouted });
       };
@@ -1062,9 +1405,9 @@ export function createTrialPendingAtom(
 
       // When a question specifies a project (e.g. "DynacomSolutions/AiSwitcher") alongside
       // an external thread such as Inbox or a thread in another project, also surface the
-      // attention badge on that project's sidebar row (live orchestrator -> settled unarchived
-      // orchestrator -> deterministic live thread) without double-counting threads that already
-      // belong to the same project (preserving subthread input toggles).
+      // attention badge on that project's sidebar row (live orchestrator -> deterministic live
+      // thread, never a settled thread) without double-counting threads that already belong to
+      // the same project (preserving subthread input toggles).
       if (entry.project) {
         const entryEnv = (typeof entry.environmentId === "string" && entry.environmentId.trim()
           ? entry.environmentId.trim()
@@ -1149,6 +1492,7 @@ export function createTrialPendingAtom(
       return old.key === request.key
         && old.title === request.title
         && old.kind === request.kind
+        && old.isApproval === request.isApproval
         && old.label === request.label
         && old.count === request.count
         && (old.itemId ?? null) === (request.itemId ?? null)
@@ -1172,8 +1516,8 @@ export function createTrialPendingAtom(
 // Opening a chat discovers cards absent from the shell. Keep watching while they are pending.
 export function watchTrialOpenCards(React, environmentId, threadId, projection) {
   const metadata = JSON.stringify((projection?.turnItems ?? []).flatMap(item => {
-    const kind = item.threadId === threadId ? optionalCardKind(item) : null;
-    return kind ? [{ kind, id: item.id, createdAt: millis(item.startedAt ?? item.updatedAt) || 0 }] : [];
+    const kind = item.threadId === threadId && !isAttentionEntryExpired(item) ? optionalCardKind(item) : null;
+    return kind ? [{ kind, id: item.id, expiresAt: attentionExpiry(item), createdAt: millis(item.startedAt ?? item.updatedAt) || 0 }] : [];
   }));
   const title = projection?.thread?.title;
   const threadMeta = extractThreadMetadata(projection?.thread, projection);

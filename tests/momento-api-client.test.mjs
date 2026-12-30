@@ -9,8 +9,26 @@ import {
   SSE_RETRY_BASE_MS,
   SSE_RETRY_JITTER_MS,
   SSE_RETRY_MAX_MS,
+  buildApprovalAnswerBody,
   buildFeedItems,
+  collectAuthorizedMediaEntries,
+  createAudioPlaybackCoordinator,
   createMomentoApiClient,
+  extractOptionAudioPreview,
+  extractPromptAudioMedia,
+  formatAudioTimestamp,
+  isAllowedAttachmentMimeType,
+  isApprovalQuestion,
+  isQuestionDetail,
+  sanitizeAudioUrl,
+  resolveCpuControlSpec,
+  resolveDurationControlSpec,
+  resolveGrantScopeControlSpec,
+  resolveGrantScopeLocale,
+  resolveMemoryControlSpec,
+  getGrantScopeHeading,
+  getGrantScopeHelper,
+  getGrantScopeOptionLabel,
   normalizeMomentoQuestion,
   extractThreadIdFromLink,
   parseScopedThreadId,
@@ -1260,4 +1278,1029 @@ test("mo-okc1oe: status-only CORS failure stays local and a real 403 still propa
   await assert.rejects(read("project"), { status: 403 });
   await assert.rejects(read("inbox"), { status: 403 });
   assert.equal(errors.at(-1).status, 403);
+});
+
+test("mo-b2j0lj: only well-formed question pages can complete an inbox read", async () => {
+  let page;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async (url) => {
+      if (new URL(url).searchParams.has("cursor")) return new Response("{");
+      return Response.json(page);
+    },
+  });
+  for (page of [
+    null, {}, { questions: [] }, { items: {} }, { error: "unavailable", items: [] }, { items: [null] },
+    [{ id: " " }], { items: [{ id: "one" }], next_cursor: "next" },
+    { items: [], next_cursor: 42 }, { items: [], nextCursor: {} }, { items: [], next_cursor: " " },
+    { items: [], has_more: "true" }, { items: [], hasMore: 0 }, { items: [], has_more: null },
+    { items: [], total: "2" }, { items: [], total: -1 }, { items: [], total: 0.5 },
+    ...[{}, null, 1, false, " ", "not-a-status"].map((status) => [{ id: "one", status }]),
+    ...[{}, null, 1, false, " "].map((title) => [{ id: "one", title }]),
+    ...[{ project: {} }, { thread_key: [] }, { created_at: 123 }, { prompts: {} },
+      { prompts: [{ id: "p", prompt: {} }] }, { prompts: [{ id: "p", options: [null] }] },
+      { approval: { controls: [null] } }].map((fields) => [{ id: "one", ...fields }]),
+  ]) {
+    await assert.rejects(client.listQuestions(), /Invalid Momento questions page/);
+  }
+  for (page of [[], { items: [] }, { items: [], nextCursor: null, hasMore: false, total: 0 }]) {
+    const questions = await client.listQuestions();
+    assert.deepEqual(questions, []);
+    assert.equal(questions.__fetchMeta.complete, true);
+  }
+});
+
+test("mo-b2j0lj: question pages accept epoch milliseconds and ISO approval deadlines", async () => {
+  const deadline = Date.now() + 60000;
+  let items;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async () => Response.json({ items }),
+  });
+  for (const value of [deadline, new Date(deadline).toISOString(), 0]) {
+    items = [
+      { id: "one", expiresAt: value },
+      { id: "two", approval: { action: "access_grant", expires_at: value } },
+    ];
+    assert.deepEqual(await client.listQuestions(), items);
+  }
+});
+
+test("mo-b2j0lj: malformed controls prevent both publication and approval decisions", async () => {
+  let items;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async () => Response.json({ items }),
+  });
+  const valid = {
+    id: "one",
+    status: "open",
+    approval: {
+      controls: [
+        { type: "memory_slider", requested_bytes: 4 * 1024 ** 3, min_bytes: 0, max_bytes: 4 * 1024 ** 3 },
+        { type: "cpu_slider", requested_milli: 4000, min_milli: 4000, max_milli: 4000 },
+        { type: "duration_select", requested_minutes: 20, presets: [{ minutes: 20 }, 1800],
+          min_minutes: 20, max_secs: 1800 },
+      ],
+    },
+  };
+  const second = { id: "two", status: "open", prompts: [{ id: "p", prompt: "Continue?" }] };
+  items = [valid, second];
+  assert.deepEqual((await client.listQuestions()).map(({ id }) => id), ["one", "two"]);
+  assert.ok(isQuestionDetail(valid, valid.id));
+  assert.deepEqual(buildApprovalAnswerBody(valid).approval_decision.granted, {
+    memory_bytes: 4 * 1024 ** 3, cpu_millis: 4000, duration_seconds: 1200,
+  });
+  const legacy = { ...valid, approval: { controls: [
+    { type: "cpu_slider", requested_milli: 1000, min_millis: 0, max_millis: 2000 },
+    { type: "duration_select", default_minutes: 1, min_secs: 60, max_minutes: 1 },
+  ] } };
+  assert.ok(isQuestionDetail(legacy, legacy.id));
+  assert.deepEqual(buildApprovalAnswerBody(legacy).approval_decision.granted, {
+    cpu_millis: 1000, duration_seconds: 60,
+  });
+
+  for (const control of [
+    { type: "invalid_control" },
+    { type: "memory_slider ", requested_bytes: {} },
+    { type: " cpu_slider", requested_milli: 1000 },
+    { type: "duration_select\t", requested_secs: 60 },
+    { type: "memory_slider", requested_bytes: 90, min_bytes: 120, max_bytes: 60 },
+    { type: "cpu_slider", requested_milli: 90, min_milli: 120, max_milli: 60 },
+    { type: "cpu_slider", requested_milli: 90, min_millis: 120, max_milli: 60 },
+    { type: "cpu_slider", requested_milli: 90, min_milli: 60, min_millis: 120 },
+    { type: "cpu_slider", requested_milli: 90, requested_millis: 91 },
+    { type: "memory_slider", requested_bytes: 90, min_bytes: 100, max_bytes: 120 },
+    { type: "cpu_slider", requested_milli: 90, min_milli: 10, max_milli: 80 },
+    { type: "duration_select", requested_secs: 90, min_secs: 120, max_secs: 60 },
+    { type: "duration_select", requested_secs: 90, min_minutes: 2, max_secs: 60 },
+    { type: "duration_select", requested_secs: 90, min_secs: 120, max_minutes: 1 },
+    { type: "duration_select", requested_minutes: 2, min_minutes: 3, max_minutes: 1 },
+    { type: "duration_select", requested_secs: 90, options_secs: [90], min_secs: 120 },
+    { type: "memory_slider", requested_bytes: {} },
+    { type: "memory_slider", requested_bytes: null },
+    { type: "memory_slider", requested_bytes: -1 },
+    { type: "cpu_slider", requested_milli: 1.5 },
+    { type: "cpu_slider" },
+    { type: "cpu_slider", requested_milli: [] },
+    { type: "duration_select", requested_minutes: {} },
+    { type: "duration_select", requested_minutes: null },
+    { type: "duration_select", requested_minutes: Number.MAX_SAFE_INTEGER },
+    { type: "duration_select", default_minutes: [] },
+    { type: "duration_select", duration_minutes: "15" },
+    { type: "duration_select", min_minutes: {} },
+    { type: "duration_select", max_minutes: [] },
+    { type: "duration_select", presets: [{}] },
+    { type: "duration_select", options: [{ minutes: "15" }] },
+  ]) {
+    const invalid = { ...valid, approval: { controls: [control] } };
+    items = [invalid];
+    await assert.rejects(client.listQuestions(), /Invalid Momento questions page/);
+    assert.equal(isQuestionDetail(invalid, invalid.id), false);
+    assert.equal(resolveDurationControlSpec(control), null);
+    assert.equal(resolveMemoryControlSpec(control), null);
+    assert.equal(resolveCpuControlSpec(control), null);
+    for (const decision of ["approved", "denied"]) {
+      assert.throws(() => buildApprovalAnswerBody(invalid, { decision }), /Invalid Momento approval controls/);
+    }
+  }
+});
+
+test("mo-b2j0lj R6: reject incomplete HTTP 200 pages, envelopes and individual questions", async () => {
+  const question = { id: "one", approval: { title: "Lease" } };
+  let payload;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async () => Response.json(payload),
+  });
+  for (const failure of [
+    { partial: true }, { truncated: true }, { errors: [{ message: "incomplete" }] },
+    { error: "" }, { error: null }, { error: false },
+  ]) {
+    const row = { ...question, ...failure };
+    for (payload of [{ ...failure, items: [] }, { items: [row] }, [row]]) {
+      await assert.rejects(client.listQuestions(), /Invalid Momento questions page/);
+    }
+    for (payload of [{ ...failure, question }, { question: row }, row]) {
+      await assert.rejects(client.getQuestion(question.id), /Invalid Momento question detail/);
+    }
+    assert.equal(isQuestionDetail(row, question.id), false);
+    assert.throws(() => buildApprovalAnswerBody(row), /Invalid Momento question detail/);
+  }
+  const complete = { partial: false, truncated: false, errors: [] };
+  payload = { ...complete, items: [] };
+  assert.deepEqual(await client.listQuestions(), []);
+  payload = { ...complete, question };
+  assert.deepEqual(await client.getQuestion(question.id), payload);
+});
+
+test("mo-b2j0lj R5: question detail rejects partial responses and error envelopes", async () => {
+  const question = { id: "one", approval: { title: "Lease" } };
+  let response;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async () => response,
+  });
+  for (const data of [{ question }, question]) {
+    for (const status of [201, 206]) {
+      response = Response.json(data, { status });
+      await assert.rejects(client.getQuestion("one"), { status });
+    }
+    response = Response.json({ ...data, error: { message: "partial read" } });
+    await assert.rejects(client.getQuestion("one"), /Invalid Momento question detail/);
+    response = Response.json(data);
+    assert.deepEqual(await client.getQuestion("one"), data);
+  }
+});
+
+test("mo-b2j0lj: question reads require HTTP 200 and a consistent total across distinct ids", async () => {
+  const one = { id: "one", title: "First", project: null, status: "open" };
+  const two = { id: "two", title: "Second", status: "answered" };
+  const first = { items: [one], next_cursor: "next", total: 2 };
+  let pages;
+  let status = 200;
+  const client = createMomentoApiClient({
+    origin: "https://momento.example",
+    tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+    fetchImpl: async () => Response.json(pages.shift(), { status: pages.length ? 200 : status }),
+  });
+  for (pages of [
+    [first, { items: [] }],
+    [first, { items: [one] }],
+    [first, { items: [two], total: 3 }],
+    [first, { items: [two], total: 1 }],
+    [{ items: [one], total: 0 }],
+    [{ items: [one], total: 2, has_more: false }],
+    [{ ...first, total: 1 }, { items: [] }],
+    [{ ...first, has_more: false }, { items: [two] }],
+  ]) {
+    await assert.rejects(client.listQuestions(), /Invalid Momento questions/);
+  }
+  for (status of [201, 206]) {
+    for (pages of [[{ items: [] }], [first, { items: [two] }]]) {
+      await assert.rejects(client.listQuestions(), { status });
+    }
+  }
+  status = 200;
+  pages = [first, { items: [one, two] }];
+  assert.deepEqual(await client.listQuestions(), [one, two]);
+  const terminal = ["answered", "cancelled_by_agent", "dismissed_by_user", "expired"]
+    .map((status) => ({ id: status, status }));
+  pages = [{ items: terminal }];
+  assert.deepEqual(await client.listQuestions(), terminal);
+});
+
+test("mo-b2j0lj: a busy stream cannot amplify question GET retries or erase mobile snapshots", async (t) => {
+  const { setImmediate: flush } = await import("node:timers/promises");
+  const { filterQuestionsByScope, isTransientMomentoSyncError } = await import("../src/momento-api-client.mjs");
+  const { createInbox } = await import("../mobile/overlay/apps/mobile/src/features/infinity/inbox.ts");
+  const { syncDelay } = await import("../mobile/overlay/apps/mobile/src/features/infinity/attention.ts");
+  t.mock.method(Math, "random", () => 0);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 100000 });
+  const rows = [{ id: "one", project: "org/a" }, { id: "two", project: "org/b" }];
+  for (const status of [429, 503]) {
+    const calls = [];
+    let stream;
+    let fail = false;
+    const client = createMomentoApiClient({
+      origin: "https://momento.example",
+      tokenExchangeImpl: async () => ({ token: "test", ttl_seconds: 3600 }),
+      fetchImpl: async (url, { signal }) => {
+        if (url.includes("/events/stream")) {
+          return new Response(new ReadableStream({
+            start(controller) {
+              stream = controller;
+              signal.addEventListener("abort", () => controller.close(), { once: true });
+            },
+          }));
+        }
+        if (!fail) return Response.json({ items: rows });
+        calls.push(Date.now() - start);
+        return Response.json({ error: "outage" }, { status });
+      },
+    });
+    const inbox = createInbox(client, filterQuestionsByScope, (error, attempt) =>
+      syncDelay(error, isTransientMomentoSyncError(error), attempt));
+    const stop = inbox.start();
+    const start = Date.now();
+    try {
+      await flush();
+      assert.deepEqual(inbox.getSnapshot().questions, rows);
+      fail = true;
+      async function advance(duration) {
+        for (let ms = 0; ms < duration; ms += 50) {
+          if (ms % 200 === 0) {
+            stream.enqueue(new TextEncoder().encode('event: task.updated\ndata: {"id":"task"}\n\n'));
+            await flush();
+          }
+          t.mock.timers.tick(50);
+          await flush();
+        }
+      }
+      await advance(3000);
+      // A 503 also takes the shared client's two transport retries.
+      assert.deepEqual(calls, status === 503
+        ? [150, 300, 600, 850, 1000, 1300, 1800, 1950, 2250]
+        : [150, 400, 900, 1900]);
+      assert.deepEqual(inbox.getSnapshot(), { questions: rows });
+      // After the last silent retry, only the fallback poll may start a read.
+      await advance(9000);
+      assert.match(inbox.getSnapshot().paused, new RegExp(String(status)));
+      await advance(20000);
+      assert.deepEqual(calls.filter((ms) => ms >= 12000), status === 503
+        ? [15000, 15150, 15450, 30000, 30150, 30450]
+        : [15000, 30000]);
+      assert.deepEqual(inbox.getSnapshot().questions, rows);
+      fail = false;
+      await advance(13000);
+      assert.deepEqual(inbox.getSnapshot(), { questions: rows });
+    } finally {
+      stop();
+    }
+  }
+});
+
+test("mo-f3t2jh: resolveMemoryControlSpec and resolveCpuControlSpec handle ranges, discrete options, and legacy CPU aliases", () => {
+  const gib = 1024 ** 3;
+  const memRange = resolveMemoryControlSpec({
+    type: "memory_slider",
+    label: "RAM limit",
+    requested_bytes: 4 * gib,
+    min_bytes: 1 * gib,
+    max_bytes: 16 * gib,
+    step_bytes: 1 * gib,
+  });
+  assert.ok(memRange);
+  assert.equal(memRange.label, "RAM limit");
+  assert.equal(memRange.requestedBytes, 4 * gib);
+  assert.equal(memRange.minBytes, 1 * gib);
+  assert.equal(memRange.maxBytes, 16 * gib);
+  assert.equal(memRange.stepBytes, 1 * gib);
+  assert.equal(memRange.hasOptions, false);
+  assert.ok(memRange.stops.includes(1 * gib));
+  assert.ok(memRange.stops.includes(4 * gib));
+  assert.ok(memRange.stops.includes(16 * gib));
+  assert.ok(memRange.stops.some((v) => v < 4 * gib), "allows sliding below requested_bytes");
+  assert.ok(memRange.stops.some((v) => v > 4 * gib), "allows sliding above requested_bytes");
+
+  const memNoBounds = resolveMemoryControlSpec({
+    type: "memory_slider",
+    requested_bytes: 4 * gib,
+  });
+  assert.ok(memNoBounds);
+  assert.ok(memNoBounds.sliderMinBytes < 4 * gib);
+  assert.ok(memNoBounds.sliderMaxBytes > 4 * gib);
+
+  const memDiscrete = resolveMemoryControlSpec({
+    type: "memory_slider",
+    requested_bytes: 4 * gib,
+    options_bytes: [2 * gib, 4 * gib, 8 * gib, 16 * gib],
+  });
+  assert.ok(memDiscrete);
+  assert.equal(memDiscrete.hasOptions, true);
+  assert.deepEqual(memDiscrete.stops, [2 * gib, 4 * gib, 8 * gib, 16 * gib]);
+
+  const cpuRange = resolveCpuControlSpec({
+    type: "cpu_slider",
+    label: "CPU cores",
+    requested_milli: 2000,
+    min_milli: 500,
+    max_milli: 8000,
+    step_milli: 500,
+  });
+  assert.ok(cpuRange);
+  assert.equal(cpuRange.label, "CPU cores");
+  assert.equal(cpuRange.requestedMilli, 2000);
+  assert.equal(cpuRange.minMilli, 500);
+  assert.equal(cpuRange.maxMilli, 8000);
+  assert.ok(cpuRange.stops.some((v) => v < 2000), "allows sliding below requested_milli");
+  assert.ok(cpuRange.stops.some((v) => v > 2000), "allows sliding above requested_milli");
+
+  const cpuLegacy = resolveCpuControlSpec({
+    type: "cpu_slider",
+    requested_milli: 2000,
+    min_millis: 500,
+    max_millis: 4000,
+    options_millis: [500, 1000, 2000, 4000],
+  });
+  assert.ok(cpuLegacy);
+  assert.deepEqual(cpuLegacy.stops, [500, 1000, 2000, 4000]);
+
+  assert.equal(resolveMemoryControlSpec({ type: "memory_slider", requested_bytes: 4 * gib, step_bytes: 0 }), null);
+  assert.equal(resolveMemoryControlSpec({ type: "memory_slider", requested_bytes: 4 * gib, options_bytes: [-1] }), null);
+  assert.equal(resolveCpuControlSpec({ type: "cpu_slider", requested_milli: 1000, step_milli: 100, step_millis: 200 }), null);
+});
+
+test("mo-w3xi0z: buildLinearRangeStops aligns stops to min + n * step, plus requested and max", () => {
+  const cpuAligned = resolveCpuControlSpec({
+    type: "cpu_slider",
+    requested_milli: 2250,
+    min_milli: 1000,
+    max_milli: 4300,
+    step_milli: 1000,
+  });
+  assert.ok(cpuAligned);
+  assert.deepEqual(cpuAligned.stops, [1000, 2000, 2250, 3000, 4000, 4300]);
+
+  const memDecimal = resolveMemoryControlSpec({
+    type: "memory_slider",
+    requested_bytes: 3_000_000_000,
+    min_bytes: 1_500_000_000,
+    max_bytes: 5_200_000_000,
+    step_bytes: 1_000_000_000,
+  });
+  assert.ok(memDecimal);
+  assert.deepEqual(memDecimal.stops, [
+    1_500_000_000,
+    2_500_000_000,
+    3_000_000_000,
+    3_500_000_000,
+    4_500_000_000,
+    5_200_000_000,
+  ]);
+});
+
+test("mo-f3t2jh: buildApprovalAnswerBody honours validated grantedOverrides for memory_bytes and cpu_millis", () => {
+  const gib = 1024 ** 3;
+  const question = {
+    id: "q-res-1",
+    status: "open",
+    approval: {
+      title: "Resize sandbox",
+      controls: [
+        { type: "memory_slider", requested_bytes: 4 * gib, min_bytes: 1 * gib, max_bytes: 16 * gib, step_bytes: gib },
+        { type: "cpu_slider", requested_milli: 2000, min_milli: 500, max_milli: 8000, step_milli: 500 },
+      ],
+    },
+  };
+
+  assert.deepEqual(buildApprovalAnswerBody(question, { decision: "approved" }).approval_decision.granted, {
+    memory_bytes: 4 * gib,
+    cpu_millis: 2000,
+  });
+
+  // Valid overrides both below and above requested
+  assert.deepEqual(
+    buildApprovalAnswerBody(question, {
+      decision: "approved",
+      grantedOverrides: { memory_bytes: 8 * gib, cpu_millis: 1000 },
+    }).approval_decision.granted,
+    { memory_bytes: 8 * gib, cpu_millis: 1000 },
+  );
+
+  assert.deepEqual(
+    buildApprovalAnswerBody(question, {
+      decision: "approved",
+      grantedOverrides: { memory_bytes: 2 * gib, cpu_millis: 6000 },
+    }).approval_decision.granted,
+    { memory_bytes: 2 * gib, cpu_millis: 6000 },
+  );
+
+  // Invalid / out-of-bounds overrides fall back to requested values
+  for (const badOverride of [
+    { memory_bytes: 0, cpu_millis: -500 },
+    { memory_bytes: 512 * 1024 ** 2, cpu_millis: 100 },
+    { memory_bytes: 32 * gib, cpu_millis: 16000 },
+    { memory_bytes: NaN, cpu_millis: Infinity },
+    { memory_bytes: "8589934592", cpu_millis: "4000" },
+  ]) {
+    assert.deepEqual(
+      buildApprovalAnswerBody(question, {
+        decision: "approved",
+        grantedOverrides: badOverride,
+      }).approval_decision.granted,
+      { memory_bytes: 4 * gib, cpu_millis: 2000 },
+    );
+  }
+
+  // Declining never grants resources even if overrides are passed
+  assert.deepEqual(
+    buildApprovalAnswerBody(question, {
+      decision: "declined",
+      grantedOverrides: { memory_bytes: 8 * gib, cpu_millis: 4000 },
+    }).approval_decision.granted,
+    {},
+  );
+});
+
+test("mo-tp7pn0, mo-2hpb78: grant_scope_select spec parsing, defaults, overrides, and i18n", () => {
+  const control = {
+    type: "grant_scope_select",
+    id: "grant_scope",
+    label: "Grant scope",
+    options: ["one_shot", "same_thread", "thread_tree"],
+    default_scope: "same_thread",
+  };
+
+  const spec = resolveGrantScopeControlSpec(control);
+  assert.deepEqual(spec, {
+    id: "grant_scope",
+    label: "Grant scope",
+    options: ["one_shot", "same_thread", "thread_tree"],
+    defaultScope: "same_thread",
+  });
+
+  // Deduplicates repeated options and validates defaults/types
+  assert.deepEqual(
+    resolveGrantScopeControlSpec({
+      ...control,
+      options: ["one_shot", "one_shot", "thread_tree"],
+      default_scope: "thread_tree",
+    }).options,
+    ["one_shot", "thread_tree"],
+  );
+  assert.equal(resolveGrantScopeControlSpec({ ...control, options: [] }), null);
+  assert.equal(resolveGrantScopeControlSpec({ ...control, options: ["invalid"] }), null);
+  assert.equal(resolveGrantScopeControlSpec({ ...control, default_scope: "one_shot", options: ["same_thread"] }), null);
+  assert.equal(resolveGrantScopeControlSpec({ ...control, default_scope: 123 }), null);
+
+  const question = {
+    id: "q-gws-1",
+    status: "open",
+    approval: {
+      title: "Allow Google Workspace Gmail read access?",
+      controls: [control],
+    },
+  };
+  assert.equal(isQuestionDetail(question, "q-gws-1"), true);
+
+  // Default scope submitted on approve when no override is passed
+  assert.deepEqual(
+    buildApprovalAnswerBody(question, { decision: "approved" }).approval_decision.granted,
+    { grant_scope: "same_thread" },
+  );
+
+  // Valid overrides
+  assert.deepEqual(
+    buildApprovalAnswerBody(question, {
+      decision: "approved",
+      grantedOverrides: { grant_scope: "one_shot" },
+    }).approval_decision.granted,
+    { grant_scope: "one_shot" },
+  );
+  assert.deepEqual(
+    buildApprovalAnswerBody(question, {
+      decision: "approved",
+      grantedOverrides: { grant_scope: "thread_tree" },
+    }).approval_decision.granted,
+    { grant_scope: "thread_tree" },
+  );
+
+  // Invalid / disallowed overrides fall back to default_scope
+  assert.deepEqual(
+    buildApprovalAnswerBody(question, {
+      decision: "approved",
+      grantedOverrides: { grant_scope: "global" },
+    }).approval_decision.granted,
+    { grant_scope: "same_thread" },
+  );
+
+  // Declining never grants a scope
+  assert.deepEqual(
+    buildApprovalAnswerBody(question, {
+      decision: "declined",
+      grantedOverrides: { grant_scope: "thread_tree" },
+    }).approval_decision.granted,
+    {},
+  );
+
+  // Malformed grant_scope_select rejects the question detail
+  assert.equal(
+    isQuestionDetail({
+      id: "q-gws-bad",
+      status: "open",
+      approval: {
+        controls: [{ type: "grant_scope_select", id: "grant_scope", options: ["bogus"] }],
+      },
+    }, "q-gws-bad"),
+    false,
+  );
+
+  // en-GB and th i18n labels & helpers
+  assert.equal(resolveGrantScopeLocale("en-GB"), "en-GB");
+  assert.equal(resolveGrantScopeLocale("th-TH"), "th");
+  assert.equal(resolveGrantScopeLocale("th"), "th");
+  assert.equal(getGrantScopeHeading("en-GB"), "Grant scope");
+  assert.equal(getGrantScopeHeading("th"), "ขอบเขตสิทธิ์");
+  assert.equal(getGrantScopeOptionLabel("one_shot", "en-GB"), "One-shot");
+  assert.equal(getGrantScopeOptionLabel("same_thread", "en-GB"), "This thread");
+  assert.equal(getGrantScopeOptionLabel("thread_tree", "en-GB"), "Thread & children");
+  assert.equal(getGrantScopeOptionLabel("one_shot", "th"), "ครั้งเดียว");
+  assert.equal(getGrantScopeOptionLabel("same_thread", "th"), "เธรดนี้");
+  assert.equal(getGrantScopeOptionLabel("thread_tree", "th"), "เธรดนี้และเธรดลูก");
+  assert.match(getGrantScopeHelper("same_thread", "en-GB").title, /This thread/);
+  assert.match(getGrantScopeHelper("thread_tree", "th").title, /เธรดนี้และเธรดลูก/);
+});
+
+test("mo-z8x8s9: SSH, Keywarden, pod_raise, and access_approval cards classify as approvals (never Questions)", () => {
+  const binaryOpts = [{
+    id: "p1",
+    allow_free_text: false,
+    options: [
+      { id: "allow", label: "Approve this exact SSH request" },
+      { id: "deny", label: "Refuse this exact SSH request" },
+    ],
+  }];
+
+  const approvalPayloads = [
+    { id: "q-kind-ssh", kind: "ssh_approval", prompts: binaryOpts },
+    { id: "q-kind-host-ssh", kind: "host_ssh_approval", prompts: binaryOpts },
+    { id: "q-kind-host-ssh-short", kind: "host_ssh", prompts: binaryOpts },
+    { id: "q-kind-access", kind: "access_approval", prompts: binaryOpts },
+    { id: "q-kind-pod-raise", kind: "pod_raise", prompts: binaryOpts },
+    { id: "q-ctx-action-ssh", host_context: { action: "host_ssh" }, prompts: binaryOpts },
+    { id: "q-ctx-action-pod", host_context: { action: "pod_raise" }, prompts: binaryOpts },
+    { id: "q-ctx-source-agent-ssh", host_context: { source: "agent_ssh" }, prompts: binaryOpts },
+    { id: "q-ctx-source-kw-ssh", host_context: { source: "keywarden_ssh" }, prompts: binaryOpts },
+    { id: "q-ctx-flag-ssh", host_context: { ssh_approval: true }, prompts: binaryOpts },
+    { id: "q-ctx-flag-host-ssh", host_context: { host_ssh_approval: { host: "hq0" } }, prompts: binaryOpts },
+    { id: "q-ctx-flag-access", host_context: { access_approval: true }, prompts: binaryOpts },
+    { id: "q-ctx-flag-pod", host_context: { pod_raise: true }, prompts: binaryOpts },
+    { id: "q-signal-title", title: "Keywarden T3 SSH approval v1", prompts: binaryOpts },
+    { id: "q-signal-legacy-ssh", title: "SSH approval", prompts: binaryOpts },
+    { id: "q-signal-host-ssh-approval", title: "Host SSH approval", prompts: binaryOpts },
+    { id: "q-signal-keywarden-approval", title: "Keywarden approval", prompts: binaryOpts },
+    { id: "q-signal-pod-raise-approval", title: "Pod raise approval", prompts: binaryOpts },
+    { id: "q-signal-access-approval", title: "Access approval", prompts: binaryOpts },
+    { id: "q-signal-secret-request-colon", title: "Secret request: read APP_SECRET", prompts: binaryOpts },
+    { id: "q-signal-permission-request-colon", title: "Permission request: mcp tools", prompts: binaryOpts },
+    { id: "q-signal-access-request-colon", title: "Access request: production DB", prompts: binaryOpts },
+    { id: "q-signal-ssh-for-hq0", title: "SSH approval for hq0", prompts: binaryOpts },
+    { id: "q-signal-ssh-to-hq0", title: "SSH approval to hq0", prompts: binaryOpts },
+    { id: "q-signal-ssh-on-hq0", title: "SSH approval on hq0", prompts: binaryOpts },
+    { id: "q-signal-ssh-dash-hq0", title: "SSH approval — hq0", prompts: binaryOpts },
+    { id: "q-ctx-source-broker", host_context: { source: "agent-resource-broker" }, prompts: binaryOpts },
+    {
+      id: "q-signal-prompt-id",
+      title: "Run uptime on hq0?",
+      prompts: [{
+        id: "ssh_approval",
+        prompt: "Allow command on hq0?",
+        allow_free_text: false,
+        options: [
+          { id: "yes", label: "Approve" },
+          { id: "no", label: "Deny" },
+        ],
+      }],
+    },
+    { id: "q-structured-ssh", approval: { action: "host_ssh" }, prompts: [] },
+    {
+      id: "q-broker-product-decision",
+      kind: "product_decision",
+      asked_by: "agent-resource-broker",
+      prompts: [],
+      approval: {
+        action: "host_ssh",
+        subject: { environment_id: "hq0", host: "hq0" },
+        controls: [],
+      },
+    },
+  ];
+
+  for (const payload of approvalPayloads) {
+    assert.equal(isApprovalQuestion(payload), true, `Expected ${payload.id} to classify as approval`);
+  }
+
+  // Non-approval product questions mentioning SSH, Keywarden, or pod raise must stay in Questions (?).
+  const nonApprovalPayloads = [
+    {
+      id: "q-normal-ssh-choice",
+      title: "Should we use SSH for git?",
+      prompts: [{
+        id: "git_proto",
+        prompt: "Pick transport",
+        allow_free_text: false,
+        options: [
+          { id: "ssh", label: "Use SSH" },
+          { id: "https", label: "Use HTTPS" },
+        ],
+      }],
+    },
+    {
+      id: "q-normal-ssh-yesno",
+      title: "Keep SSH key rotation manual?",
+      prompts: [{
+        id: "rotation",
+        prompt: "Keep SSH key rotation manual?",
+        allow_free_text: false,
+        options: [
+          { id: "yes", label: "Yes" },
+          { id: "no", label: "No" },
+        ],
+      }],
+    },
+    {
+      id: "q-keywarden-thai-yesno",
+      title: "Should Keywarden support Thai?",
+      prompts: [{
+        id: "i18n",
+        prompt: "Should Keywarden support Thai?",
+        allow_free_text: false,
+        options: [
+          { id: "yes", label: "Yes" },
+          { id: "no", label: "No" },
+        ],
+      }],
+    },
+    {
+      id: "q-pod-raise-redesign-approve-deny",
+      title: "Redesign the pod raise card?",
+      prompts: [{
+        id: "ui_redesign",
+        prompt: "Redesign the pod raise card?",
+        allow_free_text: false,
+        options: [
+          { id: "approve", label: "Approve" },
+          { id: "deny", label: "Deny" },
+        ],
+      }],
+    },
+    {
+      id: "q-pod-raise-redesign-yesno",
+      title: "Redesign the pod raise card?",
+      prompts: [{
+        id: "ui_redesign",
+        prompt: "Redesign the pod raise card?",
+        allow_free_text: false,
+        options: [
+          { id: "yes", label: "Yes" },
+          { id: "no", label: "No" },
+        ],
+      }],
+    },
+    {
+      id: "q-which-ssh-library",
+      title: "Which SSH library should we use?",
+      prompts: [{
+        id: "ssh_lib",
+        prompt: "Which SSH library should we use?",
+        allow_free_text: false,
+        options: [
+          { id: "russh", label: "russh" },
+          { id: "libssh2", label: "libssh2" },
+        ],
+      }],
+    },
+    {
+      id: "q-title-signal-generic-yesno",
+      title: "Keywarden approval",
+      prompts: [{
+        id: "decision",
+        prompt: "Proceed?",
+        allow_free_text: false,
+        options: [
+          { id: "yes", label: "Yes" },
+          { id: "no", label: "No" },
+        ],
+      }],
+    },
+    {
+      id: "q-r2-redesign-access-request",
+      title: "Redesign the access request card?",
+      prompts: [{
+        id: "decision",
+        prompt: "Redesign the access request card?",
+        allow_free_text: false,
+        options: [
+          { id: "approve", label: "Approve" },
+          { id: "reject", label: "Reject" },
+        ],
+      }],
+    },
+    {
+      id: "q-r2-approve-new-ssh-card",
+      title: "Approve the new SSH approval card design?",
+      prompts: [{
+        id: "decision",
+        prompt: "Approve the new SSH approval card design?",
+        allow_free_text: false,
+        options: [
+          { id: "approve", label: "Approve" },
+          { id: "reject", label: "Reject" },
+        ],
+      }],
+    },
+    {
+      id: "q-r2-ship-secret-request",
+      title: "Ship the secret request redesign?",
+      prompts: [{
+        id: "decision",
+        prompt: "Ship the secret request redesign?",
+        allow_free_text: false,
+        options: [
+          { id: "approve", label: "Approve" },
+          { id: "reject", label: "Reject" },
+        ],
+      }],
+    },
+    {
+      id: "q-r2-should-allow-access-beta",
+      title: "Should we allow access to the beta for all users?",
+      prompts: [{
+        id: "decision",
+        prompt: "Should we allow access to the beta for all users?",
+        allow_free_text: false,
+        options: [
+          { id: "approve", label: "Approve" },
+          { id: "reject", label: "Reject" },
+        ],
+      }],
+    },
+    {
+      id: "q-r2-should-site-host-request-logs",
+      title: "Should the site host request logs?",
+      prompts: [{
+        id: "decision",
+        prompt: "Should the site host request logs?",
+        allow_free_text: false,
+        options: [
+          { id: "approve", label: "Approve" },
+          { id: "reject", label: "Reject" },
+        ],
+      }],
+    },
+  ];
+
+  for (const payload of nonApprovalPayloads) {
+    assert.equal(isApprovalQuestion(payload), false, `Expected ${payload.id} to stay in Questions`);
+  }
+});
+
+test("mo-7idu9g: audio URL validation accepts Momento attachments and safe public https only", () => {
+  const origin = "https://momento.dynacom.dev";
+  const rel = "/api/v1/projects/DynacomSolutions/momento/attachments/att-audio-1";
+  const sameOrigin = `${origin}${rel}`;
+
+  assert.deepEqual(sanitizeAudioUrl(rel, origin), {
+    url: rel,
+    needsAuth: true,
+    kind: "attachment",
+  });
+  assert.deepEqual(sanitizeAudioUrl(sameOrigin, origin), {
+    url: sameOrigin,
+    needsAuth: true,
+    kind: "attachment",
+  });
+  assert.deepEqual(sanitizeAudioUrl("https://cdn.example.com/voices/miles.mp3", origin), {
+    url: "https://cdn.example.com/voices/miles.mp3",
+    needsAuth: false,
+    kind: "external",
+  });
+
+  const rejected = [
+    "javascript:alert(1)",
+    "vbscript:msgbox(1)",
+    "data:audio/mpeg;base64,AAAA",
+    "blob:https://momento.dynacom.dev/123",
+    "//cdn.example.com/a.mp3",
+    "http://cdn.example.com/a.mp3",
+    "https://user:pass@cdn.example.com/a.mp3",
+    "https://localhost/a.mp3",
+    "https://127.0.0.1/a.mp3",
+    "https://[::1]/a.mp3",
+    "https://10.0.0.1/a.mp3",
+    "https://192.168.1.5/a.mp3",
+    "https://172.16.0.9/a.mp3",
+    "https://169.254.169.254/latest/meta-data",
+    "https://100.64.0.1/a.mp3",
+    "https://service.local/a.mp3",
+    "https://internal.localhost/a.mp3",
+    "/api/v1/projects/DynacomSolutions/momento/attachments/../secret",
+    "/api/v1/projects/DynacomSolutions/momento/attachments/%2e%2e/secret",
+    "/api/v1/projects/DynacomSolutions/momento/attachments/a\\b",
+    "/api/v1/projects/DynacomSolutions/momento/attachments/a\u0000b",
+    `${origin}/api/v1/admin/users`,
+    `${origin}/api/v1/projects/DynacomSolutions/momento/attachments/att-1?foo=bar`,
+    `${origin}/api/v1/projects/DynacomSolutions/momento/attachments/att-1#frag`,
+    "https://cdn.example.com/voices/../secret.mp3",
+    "https://cdn.example.com/voices/%2e%2e/secret.mp3",
+    "https://localhost./a.mp3",
+    "https://internal.localhost./a.mp3",
+    "https://service.internal./a.mp3",
+    "https://service.local./a.mp3",
+    "https://127.0.0.1./a.mp3",
+  ];
+  for (const url of rejected) {
+    assert.equal(sanitizeAudioUrl(url, origin), null, `Expected audio URL to be rejected: ${url}`);
+  }
+});
+
+test("mo-7idu9g: audio preview normalization enforces limits, duration range, and mutual exclusivity", () => {
+  const origin = "https://momento.dynacom.dev";
+  const rel = "/api/v1/projects/DynacomSolutions/momento/attachments/voice-1";
+
+  const longLabel = "A".repeat(250);
+  const longCaption = "C".repeat(600);
+  const promptAudio = extractPromptAudioMedia({
+    kind: "audio",
+    url: rel,
+    label: longLabel,
+    duration_seconds: 12,
+    caption: longCaption,
+  }, origin);
+  assert.equal(promptAudio.url, rel);
+  assert.equal(promptAudio.needsAuth, true);
+  assert.equal(promptAudio.label.length, 200);
+  assert.equal(promptAudio.caption.length, 500);
+  assert.equal(promptAudio.durationSeconds, 12);
+
+  assert.equal(extractPromptAudioMedia({ kind: "audio", url: rel, duration_seconds: 0 }, origin).durationSeconds, null);
+  assert.equal(extractPromptAudioMedia({ kind: "audio", url: rel, duration_seconds: 86401 }, origin).durationSeconds, null);
+  assert.equal(extractPromptAudioMedia({ kind: "audio", url: rel, duration_seconds: 12.5 }, origin).durationSeconds, null);
+  assert.equal(extractPromptAudioMedia({ kind: "image", url: rel }, origin), null);
+
+  const optAudio = extractOptionAudioPreview({
+    id: "miles",
+    label: "Miles",
+    preview: {
+      audio_url: "https://cdn.example.com/miles.mp3",
+      label: "Miles — Warm British baritone",
+      duration_seconds: 42,
+      caption: "Sample line",
+    },
+  }, origin);
+  assert.deepEqual(optAudio, {
+    url: "https://cdn.example.com/miles.mp3",
+    needsAuth: false,
+    sourceKind: "external",
+    label: "Miles — Warm British baritone",
+    durationSeconds: 42,
+    caption: "Sample line",
+  });
+
+  // Mutual exclusivity with image_url, video_url, html
+  assert.equal(extractOptionAudioPreview({ preview: { audio_url: rel, image_url: rel } }, origin), null);
+  assert.equal(extractOptionAudioPreview({ preview: { audio_url: rel, video_url: rel } }, origin), null);
+  assert.equal(extractOptionAudioPreview({ preview: { audio_url: rel, html: "<div>hi</div>" } }, origin), null);
+});
+
+test("mo-7idu9g: collectAuthorizedMediaEntries includes Momento audio attachments only and skips external/exclusive", () => {
+  const origin = "https://momento.dynacom.dev";
+  const promptAudio = "/api/v1/projects/DynacomSolutions/momento/attachments/prompt-aud";
+  const optAudio = "/api/v1/projects/DynacomSolutions/momento/attachments/opt-aud";
+  const conflicted = "/api/v1/projects/DynacomSolutions/momento/attachments/conflicted-aud";
+  const question = {
+    prompts: [{
+      id: "p1",
+      media: [
+        { kind: "audio", url: promptAudio },
+        { kind: "audio", url: "https://cdn.example.com/external.mp3" },
+        { kind: "audio", url: `https://evil.example${promptAudio}` },
+      ],
+      options: [
+        { id: "o1", label: "One", preview: { audio_url: optAudio } },
+        { id: "o2", label: "Two", preview: { audio_url: conflicted, html: "<p>x</p>" } },
+        { id: "o3", label: "Three", preview: { audio_url: "https://cdn.example.com/opt.mp3" } },
+      ],
+    }],
+  };
+
+  assert.deepEqual(collectAuthorizedMediaEntries(question, origin, { promptIndex: 0 }), [
+    { url: promptAudio, kind: "audio" },
+    { url: optAudio, kind: "audio" },
+  ]);
+  assert.equal(isAllowedAttachmentMimeType("audio/mpeg; charset=binary", "audio"), true);
+  assert.equal(isAllowedAttachmentMimeType("audio/mp4", "audio"), true);
+  assert.equal(isAllowedAttachmentMimeType("audio/wav", "audio"), true);
+  assert.equal(isAllowedAttachmentMimeType("audio/ogg", "audio"), true);
+  assert.equal(isAllowedAttachmentMimeType("image/png", "audio"), false);
+});
+
+test("mo-7idu9g: fetchAttachmentBlob accepts Momento audio and never sends auth to external origins", async () => {
+  const origin = "https://momento.dynacom.dev";
+  const rel = "/api/v1/projects/DynacomSolutions/momento/attachments/aud-ok";
+  const calls = [];
+  const client = createMomentoApiClient({
+    origin,
+    tokenExchangeImpl: async () => ({ token: "secret-tok", expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+    fetchImpl: async (url, init) => {
+      calls.push({ url: String(url), auth: init?.headers?.Authorization ?? null });
+      return new Response(new Blob(["mp3"], { type: "audio/mpeg" }), {
+        status: 200,
+        headers: { "content-type": "audio/mpeg" },
+      });
+    },
+  });
+
+  const external = await client.fetchAttachmentBlob("https://cdn.example.com/miles.mp3", { kind: "audio" });
+  assert.equal(external, null);
+  assert.equal(calls.length, 0);
+
+  const internal = await client.fetchAttachmentBlob(rel, { kind: "audio" });
+  assert.ok(internal);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, `${origin}${rel}`);
+  assert.equal(calls[0].auth, "Bearer secret-tok");
+});
+
+test("mo-7idu9g: playback coordinator enforces exclusive playback and formatAudioTimestamp formats mm:ss", () => {
+  const coordinator = createAudioPlaybackCoordinator();
+  const pauses = [];
+  coordinator.requestPlay("clip-a", () => pauses.push("a"));
+  assert.equal(coordinator.getActiveId(), "clip-a");
+  coordinator.requestPlay("clip-b", () => pauses.push("b"));
+  assert.equal(coordinator.getActiveId(), "clip-b");
+  assert.deepEqual(pauses, ["a"]);
+  coordinator.notifyStopped("clip-a");
+  assert.equal(coordinator.getActiveId(), "clip-b");
+  coordinator.pauseAll();
+  assert.equal(coordinator.getActiveId(), null);
+  assert.deepEqual(pauses, ["a", "b"]);
+
+  assert.equal(formatAudioTimestamp(0), "0:00");
+  assert.equal(formatAudioTimestamp(4), "0:04");
+  assert.equal(formatAudioTimestamp(72.9), "1:12");
+  assert.equal(formatAudioTimestamp(Number.NaN), "0:00");
+});
+
+test("mo-2lajwd: sign_off items never leak into Approvals via title or host_context heuristics, while structured approvals stay", () => {
+  const signOffWithApprovalTitle = {
+    id: "q-signoff-title",
+    kind: "sign_off",
+    title: "Access approval: new flow",
+    prompts: [{
+      id: "decision",
+      prompt: "Sign off on the new flow?",
+      allow_free_text: false,
+      options: [
+        { id: "approve", label: "Approve" },
+        { id: "reject", label: "Reject" },
+      ],
+    }],
+  };
+  const signOffWithAgentAccessContext = {
+    id: "q-signoff-agent-access",
+    kind: "sign_off",
+    title: "Approval request: verify UI",
+    host_context: { source: "agent-access" },
+    prompts: [{
+      id: "decision",
+      prompt: "Verify the access UI",
+      allow_free_text: false,
+      options: [
+        { id: "approve", label: "Approve" },
+        { id: "reject", label: "Reject" },
+      ],
+    }],
+  };
+  const structuredApproval = {
+    id: "q-structured-approval",
+    kind: "sign_off",
+    title: "Approve production deploy",
+    approval: {
+      title: "Production deploy",
+      action: "deploy",
+      status: "pending",
+    },
+    prompts: [],
+  };
+
+  assert.equal(isApprovalQuestion(signOffWithApprovalTitle), false);
+  assert.equal(isApprovalQuestion(signOffWithAgentAccessContext), false);
+  assert.equal(isApprovalQuestion(structuredApproval), true);
 });

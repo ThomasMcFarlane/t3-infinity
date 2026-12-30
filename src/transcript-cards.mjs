@@ -438,12 +438,31 @@ export function subscribeOpenPillItem(listener) {
 
 export function requestOpenPillItem(payload) {
   if (!payload || typeof payload !== "object") return false;
-  const kind = payload.kind === "approval" ? "approval" : "question";
+  const tab = payload.tab === "approvals" || payload.tab === "approval" ? "approvals" : (payload.tab === "questions" || payload.tab === "question" ? "questions" : null);
+  const itemKind = payload.itemKind === "approval" ? "approval" : payload.itemKind === "sign_off" ? "sign_off" : (payload.itemKind === "question" ? "question" : null);
+  const kind =
+    payload.kind === "approval" || tab === "approvals" || itemKind === "approval"
+      ? "approval"
+      : "question";
+  const envPart = normaliseKeyPart(payload.environmentId);
+  const sourceThreadPart = normaliseKeyPart(payload.sourceThreadId) ?? normaliseKeyPart(payload.threadId);
+  const questionId = normaliseKeyPart(payload.questionId);
+  const approvalId = normaliseKeyPart(payload.approvalId);
+  const derivedChatKey =
+    normaliseKeyPart(payload.chatKey) ??
+    (envPart && sourceThreadPart ? `${envPart}:${sourceThreadPart}` : null);
   const normalized = {
     kind,
-    id: normaliseKeyPart(payload.id),
+    id: normaliseKeyPart(payload.id) ?? questionId ?? approvalId,
+    ...(questionId ? { questionId } : {}),
+    ...(approvalId ? { approvalId } : {}),
+    ...(tab ? { tab } : {}),
+    ...(itemKind ? { itemKind } : {}),
+    ...(envPart ? { environmentId: envPart } : {}),
+    ...(sourceThreadPart ? { sourceThreadId: sourceThreadPart } : {}),
+    ...(payload.allowInboxMatch === true ? { allowInboxMatch: true } : {}),
     entryKey: normaliseKeyPart(payload.entryKey),
-    chatKey: normaliseKeyPart(payload.chatKey),
+    chatKey: derivedChatKey,
     title: typeof payload.title === "string" ? payload.title : "",
   };
   let delivered = false;
@@ -1671,9 +1690,19 @@ function collectRowCandidates(root, rows) {
 
 const SOURCE_SELECTOR = CANDIDATE_SELECTOR + ", [data-t3-card-enhanced]";
 
+function isEditableTarget(node) {
+  if (!node) return false;
+  const el = node.nodeType === 1 ? node : node.parentElement ?? null;
+  if (!el) return false;
+  const tag = String(el.tagName ?? "").toUpperCase();
+  if (tag === "TEXTAREA" || tag === "INPUT") return true;
+  if (el.isContentEditable === true) return true;
+  return Boolean(el.closest?.('textarea, input, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]'));
+}
+
 function affectsTranscriptCards(record, target, row) {
   if (target.closest?.("[data-t3-card-host]") || target.closest?.("[data-t3-native-bottom-pill]")
-    || target.closest?.("[data-sidebar-row]")) return false;
+    || target.closest?.("[data-sidebar-row]") || isEditableTarget(target)) return false;
   if (record.type === "childList" && record.addedNodes.length === 1 && !record.removedNodes.length
     && record.addedNodes[0].matches?.("[data-t3-card-host]")) return false;
   if (target.matches?.(SOURCE_SELECTOR) || target.closest?.(SOURCE_SELECTOR)) return true;
@@ -1709,14 +1738,68 @@ export function startTranscriptCardObserver({
 } = {}) {
   if (!root || !doc) return () => {};
 
+  const collectLiveStateIds = (liveState) => {
+    const ids = new Set();
+    if (!liveState || typeof liveState !== "object") return ids;
+    const {
+      regularQuestions = [],
+      momentoApprovals = [],
+      hostApprovals = [],
+    } = liveState;
+    if (Array.isArray(regularQuestions)) {
+      for (const item of regularQuestions) {
+        const id = item?.id ?? item?.question_id;
+        if (typeof id === "string" && id) ids.add(`q:${id}`);
+      }
+    }
+    if (Array.isArray(momentoApprovals)) {
+      for (const item of momentoApprovals) {
+        const id = item?.id ?? item?.question_id;
+        if (typeof id === "string" && id) ids.add(`m:${id}`);
+      }
+    }
+    if (Array.isArray(hostApprovals)) {
+      for (const item of hostApprovals) {
+        const id = item?.requestId ?? item?.id;
+        if (typeof id === "string" && id) ids.add(`h:${id}`);
+      }
+    }
+    return ids;
+  };
   const runScan = () => {
     enhanceTranscriptContainer(root, { doc, liveState: getLiveState(), onOpenItem, chatKey });
+  };
+  const seenLiveStateIds = collectLiveStateIds(getLiveState());
+  const emptyDirtyRows = new Set();
+  const refreshLiveState = () => {
+    const liveState = getLiveState();
+    const currentIds = collectLiveStateIds(liveState);
+    let hasNewId = false;
+    for (const id of currentIds) {
+      if (!seenLiveStateIds.has(id)) {
+        seenLiveStateIds.add(id);
+        hasNewId = true;
+      }
+    }
+    // Live-state changes normally only affect already-mounted card statuses and stale host
+    // reconciliation. Passing an empty dirtyRows set skips full-pane CANDIDATE_SELECTOR
+    // Fiber and legacy-text scans while still retiring any stale host (which triggers a
+    // full rescan automatically if a host is retired). If a new question or approval ID
+    // appears, run a full scan so reused rows whose payload arrived via React props or
+    // text without an observed DOM mutation are mounted.
+    enhanceTranscriptContainer(root, {
+      doc,
+      liveState,
+      onOpenItem,
+      chatKey,
+      dirtyRows: hasNewId ? null : emptyDirtyRows,
+    });
   };
 
   runScan();
 
   const unsubLive = subscribeTranscriptCardsLiveState((changedChatKey) => {
-    if (!changedChatKey || !chatKey || changedChatKey === chatKey) runScan();
+    if (!changedChatKey || !chatKey || changedChatKey === chatKey) refreshLiveState();
   });
 
   const interactionEvents = ["pointerdown", "focusin", "click"];
@@ -1728,6 +1811,9 @@ export function startTranscriptCardObserver({
     // capture-phase click; doing so drops the first pointer click and keyboard focus.
     // The card's own handleClick runs cardReconcilers.get(button)() synchronously.
     if (targetCard && cardReconcilers.has(targetCard)) {
+      return;
+    }
+    if (isEditableTarget(event?.target)) {
       return;
     }
     runScan();
@@ -1796,7 +1882,6 @@ export function startTranscriptCardObserver({
   observer.observe(root, {
     childList: true,
     subtree: true,
-    characterData: true,
     attributes: true,
     attributeFilter: [
       "data-tool-name",

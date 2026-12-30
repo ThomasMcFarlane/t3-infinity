@@ -11,6 +11,14 @@
  */
 
 import { WIDGET_PROTOCOL } from "./t3-composer-bridge.mjs";
+import {
+  cancelPendingVoiceTranscript,
+  clearThreadVoiceRecovery,
+  flushVoiceTranscript,
+  isNonChatVoiceTarget,
+  persistVoiceTranscript,
+  schedulePersistVoiceTranscript,
+} from "./voice-draft-persistence.mjs";
 
 export const ALLOWED_VOICE_REQUEST_ACTIONS = Object.freeze(["toggle", "start", "stop"]);
 export const ALLOWED_VOICE_ACTIONS = Object.freeze([
@@ -22,6 +30,7 @@ export const ALLOWED_VOICE_ACTIONS = Object.freeze([
   "cancel_download",
 ]);
 export const VOICE_DOCK_PHASES = new Set([
+  "preparing",
   "recording",
   "transcribing",
   "post-processing",
@@ -361,6 +370,8 @@ export function createVoiceDockStore({
   const retryTargetByChat = new Map();
   const sessionPhaseByChat = new Map();
   const pendingRequestTargetByChat = new Map();
+  const activeStartTokenByChat = new Map();
+  let startTokenSeq = 0;
   let activeTarget = null;
   let recentlyBlurredTarget = null;
   const listeners = new Set();
@@ -631,24 +642,44 @@ export function createVoiceDockStore({
       Boolean(target?.isNative) && (!targetId || target.targetId === targetId)
     );
     if (!isBlur) {
+      const affectedChatKeys = new Set();
       for (const [key, target] of retryTargetByChat) {
-        if (matches(target)) retryTargetByChat.delete(key);
+        if (matches(target)) {
+          retryTargetByChat.delete(key);
+          affectedChatKeys.add(key);
+        }
       }
       for (const [sessionChatKey, bound] of sessionTargetByChat.entries()) {
         if (matches(bound)) {
           sessionTargetByChat.set(sessionChatKey, null);
           sessionPhaseByChat.delete(sessionChatKey);
+          affectedChatKeys.add(sessionChatKey);
           cleared = true;
         }
       }
       for (const [pendingChatKey, pending] of pendingRequestTargetByChat.entries()) {
         if (matches(pending?.target)) {
           pendingRequestTargetByChat.delete(pendingChatKey);
+          affectedChatKeys.add(pendingChatKey);
           cleared = true;
         }
       }
-      if (clearRecentlyBlurred(matches)) {
-        cleared = true;
+      if (recentlyBlurredTarget && matches(recentlyBlurredTarget.target)) {
+        if (recentlyBlurredTarget.target?.chatKey) {
+          affectedChatKeys.add(recentlyBlurredTarget.target.chatKey);
+        }
+        if (clearRecentlyBlurred(matches)) {
+          cleared = true;
+        }
+      }
+      if (matches(activeTarget) && activeTarget?.chatKey) {
+        affectedChatKeys.add(activeTarget.chatKey);
+      }
+      for (const affectedKey of affectedChatKeys) {
+        cancelPendingVoiceTranscript(affectedKey);
+        if (reason === "question-submitted" || reason === "cancelled" || reason === "completed") {
+          void clearThreadVoiceRecovery(affectedKey);
+        }
       }
     }
     if (matches(activeTarget)) {
@@ -871,6 +902,21 @@ export function createVoiceDockStore({
     return Boolean(getPendingRequestTarget(resolvedChatKey));
   }
 
+  function isNonChatSession(resolvedChatKey) {
+    if (!resolvedChatKey) return false;
+    if (sessionTargetByChat.has(resolvedChatKey)) {
+      const bound = sessionTargetByChat.get(resolvedChatKey);
+      if (isNonChatVoiceTarget(bound)) return true;
+    }
+    const active = getActiveVoiceTarget();
+    if (active && active.chatKey === resolvedChatKey && isNonChatVoiceTarget(active)) {
+      return true;
+    }
+    if (isNonChatVoiceTarget(getGraceBlurredTarget(resolvedChatKey))) return true;
+    if (isNonChatVoiceTarget(getPendingRequestTarget(resolvedChatKey))) return true;
+    return false;
+  }
+
   function endVoiceSession(chatOrOwnerKey, {
     phase = "idle",
     reason = "cancelled",
@@ -880,8 +926,20 @@ export function createVoiceDockStore({
     const resolvedChatKey = resolveChatKey(chatOrOwnerKey);
     if (!resolvedChatKey) return false;
     pendingRequestTargetByChat.delete(resolvedChatKey);
-    if (!sessionTargetByChat.has(resolvedChatKey)) return false;
-    const bound = sessionTargetByChat.get(resolvedChatKey);
+    activeStartTokenByChat.delete(resolvedChatKey);
+    const hasSessionTarget = sessionTargetByChat.has(resolvedChatKey);
+    const bound = hasSessionTarget ? sessionTargetByChat.get(resolvedChatKey) : null;
+    const nonChat = isNonChatVoiceTarget(bound) || isNonChatSession(resolvedChatKey);
+    if (reason === "completed" || reason === "cancelled") {
+      // Always cancel any pending 400 ms transcript save timer and clear recovery,
+      // even for main-chat sessions without an entry in sessionTargetByChat.
+      void clearThreadVoiceRecovery(resolvedChatKey);
+    } else if (nonChat) {
+      cancelPendingVoiceTranscript(resolvedChatKey);
+    } else {
+      flushVoiceTranscript(resolvedChatKey);
+    }
+    if (!hasSessionTarget) return false;
     sessionTargetByChat.delete(resolvedChatKey);
     sessionPhaseByChat.delete(resolvedChatKey);
     if (bound?.isNative && reason === "error" && errorCode === "transcription-failed") {
@@ -897,6 +955,68 @@ export function createVoiceDockStore({
       errorCode,
       error,
     });
+  }
+
+  function triggerOptimisticStart(resolvedChatKey, controller) {
+    const requestedTarget = getActiveVoiceTarget();
+    beginVoiceSession(resolvedChatKey);
+    if (requestedTarget) {
+      pendingRequestTargetByChat.set(resolvedChatKey, { target: requestedTarget, requestedAt: now() });
+      syncFocusGuard();
+    }
+    const startToken = ++startTokenSeq;
+    activeStartTokenByChat.set(resolvedChatKey, startToken);
+    // Optimistic 0ms feedback so the UI responds on the exact click tick
+    // before getUserMedia, AudioContext, or STT handshakes complete.
+    setVoiceStatus(resolvedChatKey, { active: true, phase: "preparing", chatKey: resolvedChatKey });
+    notifyVoiceSessionState(resolvedChatKey, { phase: "preparing", reason: "optimistic-start" });
+
+    const rollback = (reason = "start-declined", force = false) => {
+      // Never let a late resolve/reject from a cancelled or superseded start
+      // roll back or clear a newer active session.
+      if (activeStartTokenByChat.get(resolvedChatKey) !== startToken) return;
+      activeStartTokenByChat.delete(resolvedChatKey);
+      const bound = sessionTargetByChat.get(resolvedChatKey);
+      if (requestedTarget && bound && bound !== requestedTarget) return;
+      const currentPhase = typeof controller.getPhase === "function" ? controller.getPhase() : "idle";
+      const statusPhase = voiceStatusByChat.get(resolvedChatKey)?.phase;
+      // Preserve controller-reported error states (e.g. error / settings for
+      // mic permission denial) instead of overwriting them with idle / null.
+      if (currentPhase === "error" || statusPhase === "error") return;
+      if (!force && currentPhase !== "idle" && currentPhase !== "preparing") return;
+      setVoiceStatus(resolvedChatKey, { active: false, phase: "idle", chatKey: resolvedChatKey });
+      notifyVoiceSessionState(resolvedChatKey, { phase: "idle", reason });
+      if (pendingRequestTargetByChat.delete(resolvedChatKey)) {
+        syncFocusGuard();
+      }
+      if (sessionTargetByChat.has(resolvedChatKey)) {
+        sessionTargetByChat.delete(resolvedChatKey);
+        sessionPhaseByChat.delete(resolvedChatKey);
+      }
+      if (bound?.isNative && activeTarget?.isNative && bound.chatKey === activeTarget.chatKey
+          && bound.targetId === activeTarget.targetId) {
+        clearActiveVoiceTarget("completed");
+      }
+    };
+
+    let result;
+    try {
+      result = controller.start?.();
+    } catch (err) {
+      rollback("start-failed", true);
+      throw err;
+    }
+    if (result && typeof result.then === "function") {
+      // A different pane can own the global recorder (resolves with phase still "idle"),
+      // or start() can reject asynchronously. Always roll back without leaving an
+      // unhandled rejection or stuck "preparing" state.
+      result.then(
+        () => rollback("start-declined", false),
+        () => rollback("start-failed", true),
+      );
+    } else {
+      rollback("start-declined", false);
+    }
   }
 
   function handleVoiceRequestMessage(data, {
@@ -929,18 +1049,20 @@ export function createVoiceDockStore({
     if (!targetOk) return { handled: true, ok: false, error: "Invalid voice target" };
 
     const phase = typeof controller.getPhase === "function" ? controller.getPhase() : "idle";
+    if (
+      (parsed.action === "start" || parsed.action === "toggle")
+      && (phase === "idle" || phase === "error")
+      && activeStartTokenByChat.has(resolvedChatKey)
+    ) {
+      return { handled: true, ok: true, action: parsed.action, targetId: parsed.targetId, deduplicated: true };
+    }
     try {
       if (parsed.action === "start") {
         if (phase === "idle" || phase === "error") {
-          const requestedTarget = getActiveVoiceTarget();
-          beginVoiceSession(resolvedChatKey);
-          if (requestedTarget) {
-            pendingRequestTargetByChat.set(resolvedChatKey, { target: requestedTarget, requestedAt: now() });
-            syncFocusGuard();
-          }
-          void controller.start?.();
+          triggerOptimisticStart(resolvedChatKey, controller);
         }
       } else if (parsed.action === "stop") {
+        activeStartTokenByChat.delete(resolvedChatKey);
         if (phase === "recording") {
           void controller.stop?.();
         } else if (phase === "preparing") {
@@ -948,21 +1070,18 @@ export function createVoiceDockStore({
         }
       } else if (parsed.action === "toggle") {
         if (phase === "recording") {
+          activeStartTokenByChat.delete(resolvedChatKey);
           void controller.stop?.();
         } else if (phase === "preparing") {
+          activeStartTokenByChat.delete(resolvedChatKey);
           controller.cancel?.();
         } else if (phase === "idle" || phase === "error") {
-          const requestedTarget = getActiveVoiceTarget();
-          beginVoiceSession(resolvedChatKey);
-          if (requestedTarget) {
-            pendingRequestTargetByChat.set(resolvedChatKey, { target: requestedTarget, requestedAt: now() });
-            syncFocusGuard();
-          }
-          void controller.start?.();
+          triggerOptimisticStart(resolvedChatKey, controller);
         }
       }
       return { handled: true, ok: true, action: parsed.action, targetId: parsed.targetId };
     } catch (err) {
+      activeStartTokenByChat.delete(resolvedChatKey);
       return { handled: true, ok: false, error: err?.message || "Voice request failed" };
     }
   }
@@ -988,23 +1107,13 @@ export function createVoiceDockStore({
     if (action === "start" && phase !== "idle" && phase !== "error") {
       return { handled: true, ok: false, error: "Wait for dictation to finish." };
     }
-    const start = () => {
-      const target = getActiveVoiceTarget();
-      beginVoiceSession(resolvedChatKey);
-      pendingRequestTargetByChat.set(resolvedChatKey, { target, requestedAt: now() });
-      syncFocusGuard();
-      const result = controller.start?.();
-      // A different pane can own the global recorder. In that case upstream
-      // resolves start() without a phase change or an end notification.
-      if (result?.then) {
-        const reset = () => {
-          if (sessionTargetByChat.get(resolvedChatKey) === target && controller.getPhase?.() === "idle") {
-            endVoiceSession(resolvedChatKey, { phase: "idle", reason: "start-declined" });
-          }
-        };
-        result.then(reset, reset);
-      }
-    };
+    if (
+      (action === "start" || action === "toggle")
+      && (phase === "idle" || phase === "error")
+      && activeStartTokenByChat.has(resolvedChatKey)
+    ) {
+      return { handled: true, ok: true, action, targetId, deduplicated: true };
+    }
     const targetOk = setActiveVoiceTarget({
       targetId,
       label,
@@ -1020,9 +1129,10 @@ export function createVoiceDockStore({
     try {
       if (action === "start") {
         if (phase === "idle" || phase === "error") {
-          start();
+          triggerOptimisticStart(resolvedChatKey, controller);
         }
       } else if (action === "stop") {
+        activeStartTokenByChat.delete(resolvedChatKey);
         if (phase === "recording") {
           void controller.stop?.();
         } else if (phase === "preparing") {
@@ -1030,15 +1140,18 @@ export function createVoiceDockStore({
         }
       } else if (action === "toggle") {
         if (phase === "recording") {
+          activeStartTokenByChat.delete(resolvedChatKey);
           void controller.stop?.();
         } else if (phase === "preparing") {
+          activeStartTokenByChat.delete(resolvedChatKey);
           controller.cancel?.();
         } else if (phase === "idle" || phase === "error") {
-          start();
+          triggerOptimisticStart(resolvedChatKey, controller);
         }
       }
       return { handled: true, ok: true, action, targetId };
     } catch (err) {
+      activeStartTokenByChat.delete(resolvedChatKey);
       return { handled: true, ok: false, error: err?.message || "Voice request failed" };
     }
   }
@@ -1065,6 +1178,23 @@ export function createVoiceDockStore({
     if (typeof resolvedText !== "string") return false;
     const trimmed = final ? resolvedText.trim() : resolvedText;
     if (!trimmed) return false;
+    const targetIsNonChat = isNonChatVoiceTarget(target);
+    if (targetIsNonChat) {
+      // Never persist Momento question / embedded target voice notes under the
+      // main chat composer's recovery key (mo-2dh7pq).
+      cancelPendingVoiceTranscript(resolvedChatKey);
+    } else if (final) {
+      // Persist final main-chat transcripts immediately; debounce interim updates.
+      persistVoiceTranscript(resolvedChatKey, trimmed, {
+        phase: "transcribing",
+        now,
+      });
+    } else {
+      schedulePersistVoiceTranscript(resolvedChatKey, trimmed, {
+        phase: "recording",
+        now,
+      });
+    }
 
     if (target.isNative) {
       try {
@@ -1117,6 +1247,31 @@ export function createVoiceDockStore({
     return version;
   }
 
+  function touchVoiceDockMap(map, key, value, maxSize) {
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+    while (map.size > maxSize) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey === undefined) break;
+      map.delete(oldestKey);
+    }
+  }
+
+  function isPlainIdleVoiceSnapshot(snapshot) {
+    return (
+      !snapshot.active
+      && snapshot.phase === "idle"
+      && snapshot.transcript === null
+      && snapshot.level === null
+      && snapshot.error === null
+      && snapshot.errorCode === null
+      && snapshot.errorAction === null
+      && snapshot.download === null
+      && snapshot.recordingStartedAt === null
+      && snapshot.elapsedMs === null
+    );
+  }
+
   function setVoiceStatus(chatKey, status = null) {
     if (typeof chatKey !== "string" || !chatKey) return;
     const raw = status && typeof status === "object" ? status : {};
@@ -1136,12 +1291,21 @@ export function createVoiceDockStore({
       ...(raw.level === undefined && activity?.level !== undefined ? { level: activity.level } : {}),
     };
     const snapshot = serialiseHostVoiceStatus(merged);
-    const signature = JSON.stringify(snapshot);
     const prev = voiceStatusByChat.get(chatKey);
     const prevSettingsFallback = prev?.snapshot?.errorAction === "settings";
     const nextSettingsFallback = snapshot.errorAction === "settings";
+    if (isPlainIdleVoiceSnapshot(snapshot)) {
+      if (!prev) return;
+      voiceStatusByChat.delete(chatKey);
+      notifyVoiceStatus();
+      if (prevSettingsFallback !== nextSettingsFallback) {
+        notify();
+      }
+      return;
+    }
+    const signature = JSON.stringify(snapshot);
     if (prev && prev.signature === signature) return;
-    voiceStatusByChat.set(chatKey, { snapshot, signature });
+    touchVoiceDockMap(voiceStatusByChat, chatKey, { snapshot, signature }, 64);
     notifyVoiceStatus();
     if (prevSettingsFallback !== nextSettingsFallback) {
       notify();
@@ -1170,6 +1334,16 @@ export function createVoiceDockStore({
     const transcriptChanged = nextTranscript !== prevAct.transcript;
     const levelChanged = nextLevel !== prevAct.level;
     if (!transcriptChanged && !levelChanged) return;
+    if (transcriptChanged) {
+      if (nextTranscript && !isNonChatSession(resolvedChatKey)) {
+        schedulePersistVoiceTranscript(resolvedChatKey, nextTranscript, {
+          phase: voiceStatusByChat.get(resolvedChatKey)?.snapshot?.phase ?? "recording",
+          now,
+        });
+      } else {
+        cancelPendingVoiceTranscript(resolvedChatKey);
+      }
+    }
 
     const currentTime = now();
     const levelOnlyThrottled = !transcriptChanged && levelChanged && (currentTime - prevAct.lastLevelNotifyAt) < 50;
@@ -1181,7 +1355,7 @@ export function createVoiceDockStore({
     if (nextAct.transcript === null && nextAct.level === null) {
       voiceActivityByChat.delete(resolvedChatKey);
     } else {
-      voiceActivityByChat.set(resolvedChatKey, nextAct);
+      touchVoiceDockMap(voiceActivityByChat, resolvedChatKey, nextAct, 64);
     }
 
     if (levelOnlyThrottled) return;
@@ -1191,25 +1365,53 @@ export function createVoiceDockStore({
     const prevSnap = existing.snapshot;
     if (prevSnap.phase !== "recording" && prevSnap.phase !== "transcribing") return;
 
+    const nextElapsedMs = prevSnap.recordingStartedAt !== null
+      ? Math.max(0, Math.round(currentTime - prevSnap.recordingStartedAt))
+      : prevSnap.elapsedMs;
+    if (
+      prevSnap.transcript === nextTranscript
+      && prevSnap.level === nextLevel
+      && prevSnap.elapsedMs === nextElapsedMs
+    ) {
+      return;
+    }
+
     const updatedSnap = Object.freeze({
       ...prevSnap,
       transcript: nextTranscript,
       level: nextLevel,
-      elapsedMs: prevSnap.recordingStartedAt !== null
-        ? Math.max(0, Math.round(currentTime - prevSnap.recordingStartedAt))
-        : prevSnap.elapsedMs,
+      elapsedMs: nextElapsedMs,
     });
-    const nextSig = JSON.stringify(updatedSnap);
-    if (nextSig === existing.signature) return;
-    voiceStatusByChat.set(resolvedChatKey, { snapshot: updatedSnap, signature: nextSig });
-    notifyVoiceStatus();
+    touchVoiceDockMap(voiceStatusByChat, resolvedChatKey, { snapshot: updatedSnap, signature: null }, 64);
+    // Only notify voiceStatusListeners (e.g. LiveVoiceTranscriptPopover) when
+    // the transcript actually changes or when someone is actively subscribed.
+    // Level-only ticks from 60fps audio metering do not alter the transcript UI
+    // and previously forced React re-renders + layout reads 20x/sec during recording.
+    if (transcriptChanged && voiceStatusListeners.size > 0) {
+      notifyVoiceStatus();
+    }
+  }
+
+  const idleVoiceStatusCache = new Map();
+  const IDLE_VOICE_STATUS_CACHE_LIMIT = 64;
+
+  function getCachedIdleVoiceStatus(resolvedChatKey) {
+    let snap = idleVoiceStatusCache.get(resolvedChatKey);
+    if (snap) return snap;
+    snap = serialiseHostVoiceStatus({ chatKey: resolvedChatKey, now });
+    if (idleVoiceStatusCache.size >= IDLE_VOICE_STATUS_CACHE_LIMIT) {
+      const oldestKey = idleVoiceStatusCache.keys().next().value;
+      idleVoiceStatusCache.delete(oldestKey);
+    }
+    idleVoiceStatusCache.set(resolvedChatKey, snap);
+    return snap;
   }
 
   function getVoiceStatus(chatKey) {
     const resolvedChatKey = resolveChatKey(chatKey);
     if (!resolvedChatKey) return serialiseHostVoiceStatus({ chatKey: null, now });
     const entry = voiceStatusByChat.get(resolvedChatKey);
-    return entry ? entry.snapshot : serialiseHostVoiceStatus({ chatKey: resolvedChatKey, now });
+    return entry ? entry.snapshot : getCachedIdleVoiceStatus(resolvedChatKey);
   }
 
   function setInlineVoiceFrameStatus(frameId, { chatKey = null, ready = false, active = false } = {}) {
@@ -1288,6 +1490,7 @@ export function createVoiceDockStore({
     dockHostByChat.clear();
     activeDockByChat.clear();
     voiceStatusByChat.clear();
+    idleVoiceStatusCache.clear();
     voiceActivityByChat.clear();
     inlineVoiceFrames.clear();
     controllerByChat.clear();
@@ -1296,6 +1499,7 @@ export function createVoiceDockStore({
     sessionTargetByChat.clear();
     sessionPhaseByChat.clear();
     pendingRequestTargetByChat.clear();
+    activeStartTokenByChat.clear();
     recentlyBlurredTarget = null;
     clearActiveVoiceTarget("reset");
     syncFocusGuard();

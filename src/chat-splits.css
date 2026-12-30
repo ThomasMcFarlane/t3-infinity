@@ -46,8 +46,18 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
   flex: none;
   -webkit-app-region: drag;
 }
-.t3-split-chrome { pointer-events: none; z-index: 2; }
-[data-t3-split-dragging] .t3-split-chrome { pointer-events: auto; }
+.t3-split-chrome { pointer-events: none; z-index: 2; overflow: hidden; min-width: 0; }
+[data-t3-split-dragging] .t3-split-chrome,
+[data-t3-split-thread-dragging] .t3-split-chrome { pointer-events: auto; }
+[data-t3-split-thread-dragging] .t3-split-chrome:not([data-drop-zone])::after {
+  content: "";
+  position: absolute;
+  inset: 6px;
+  border: 1.5px dashed color-mix(in srgb, var(--ring) 45%, transparent);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--ring) 4%, transparent);
+  pointer-events: none;
+}
 .t3-split-divider {
   position: absolute;
   z-index: 3;
@@ -75,6 +85,33 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
 .t3-split-chrome[data-drop-zone="top"]::after { bottom: 50%; }
 .t3-split-chrome[data-drop-zone="bottom"]::after { top: 50%; }
 .t3-split-chrome[data-drop-zone="centre"]::after { inset: 25%; }
+.t3-split-drop-badge {
+  position: absolute;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  max-width: calc(100% - 24px);
+  padding: 5px 12px;
+  border: 1px solid var(--ring);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--popover, var(--background)) 92%, transparent);
+  color: var(--foreground);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-shadow: 0 8px 24px color-mix(in srgb, #000 35%, transparent);
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+}
+.t3-split-drop-badge[data-drop-zone="left"] { left: 25%; top: 50%; }
+.t3-split-drop-badge[data-drop-zone="right"] { left: 75%; top: 50%; }
+.t3-split-drop-badge[data-drop-zone="top"] { left: 50%; top: 25%; }
+.t3-split-drop-badge[data-drop-zone="bottom"] { left: 50%; top: 75%; }
+.t3-split-drop-badge[data-drop-zone="centre"] { left: 50%; top: 50%; }
 /* Breadcrumb pane controls. They show only inside the split workspace. */
 .t3-split-breadcrumb-controls { display: none; }
 .t3-split-chat .t3-split-breadcrumb-controls {
@@ -213,44 +250,35 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
 }
 
 .t3-section-actions {
-  /* Keep the buttons in the tab order without reserving a flex item or gap. */
+  /* Keep action buttons out of flex flow at rest so counts and chevrons sit flush right. */
   position: absolute;
-  inset-inline-end: 0;
+  inset-inline-end: 20px;
+  inset-block: 0;
   display: inline-flex;
   flex: none;
   align-items: center;
   gap: 2px;
+  padding-inline: 4px 2px;
+  background: linear-gradient(to right, transparent 0, var(--sidebar) 8px, var(--sidebar) 100%);
   opacity: 0;
   pointer-events: none;
-}
-/* Keep the entire header clickable for the reveal interval. Moving the buttons
-   into the flex row any earlier would leave a dead area over the old count. */
-@keyframes t3-section-actions-reveal {
-  from {
-    position: absolute;
-    opacity: 0;
-    pointer-events: none;
-  }
-}
-@media (hover: hover) {
-  .t3-section-drag:hover .t3-section-actions {
-    animation: t3-section-actions-reveal 120ms step-end;
-  }
-  .t3-section-drag:has(> button:active) .t3-section-actions {
-    animation-play-state: paused;
-  }
+  transition: opacity 120ms ease;
 }
 .t3-section-drag:hover .t3-section-actions,
 .t3-section-drag:focus-within:not([data-pointer-toggle]) .t3-section-actions,
 .t3-section-drag[data-menu-open="true"] .t3-section-actions,
 .t3-section-actions[data-menu-open="true"] {
-  position: static;
   opacity: 1;
   pointer-events: auto;
 }
-.t3-section-drag:focus-within:not([data-pointer-toggle]) .t3-section-actions,
-.t3-section-drag[data-menu-open="true"] .t3-section-actions {
-  animation: none;
+/* Hide the count visually when actions overlay it so digits never bleed through. */
+.t3-section-drag:hover > :first-child .tabular-nums,
+.t3-section-drag:focus-within:not([data-pointer-toggle]) > :first-child .tabular-nums,
+.t3-section-drag[data-menu-open="true"] > :first-child .tabular-nums {
+  opacity: 0;
+}
+.t3-section-drag > :first-child .tabular-nums {
+  transition: opacity 120ms ease;
 }
 .t3-section-drag,
 .t3-section-label {
@@ -939,7 +967,9 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
 }
 @media (prefers-reduced-motion: reduce) {
   .t3-orchestrator-toggle,
-  .t3-orchestrator-chevron {
+  .t3-orchestrator-chevron,
+  .t3-section-actions,
+  .t3-section-drag > :first-child .tabular-nums {
     transition: none;
   }
 }
@@ -957,8 +987,17 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
   }
   .t3-section-actions {
     position: static;
+    inset-inline-end: auto;
+    inset-block: auto;
+    padding-inline: 0;
+    background: none;
     opacity: 0.85;
     pointer-events: auto;
+  }
+  .t3-section-drag:hover > :first-child .tabular-nums,
+  .t3-section-drag:focus-within:not([data-pointer-toggle]) > :first-child .tabular-nums,
+  .t3-section-drag[data-menu-open="true"] > :first-child .tabular-nums {
+    opacity: 1;
   }
 }
 
@@ -1088,20 +1127,77 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
   height: 14px;
   flex-shrink: 0;
 }
-/* Dual attention icons rendered inside the native status slot (exact native shield + question icons side-by-side). */
+/* Keep both glyphs within a single status slot. The foreground shield
+   covers half the question mark's width and sits slightly higher. */
 .t3-attention-icons {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
-  min-width: 0;
+  display: inline-grid;
+  position: relative;
+  flex: none;
+  width: 14px;
+  height: 14px;
+  line-height: 0;
 }
 .t3-attention-icon {
+  position: absolute;
   display: inline-flex;
+  inset: auto auto 0 0;
+  width: 14px;
+  height: 14px;
+}
+.t3-attention-icon-approval {
+  color: light-dark(#a36a00, #ffce45);
+}
+.t3-attention-icon-input {
+  color: light-dark(#2563eb, #79baff);
+}
+.t3-attention-icons[data-t3-attention-kind="both"] {
+  width: 21px;
+  height: 18px;
+}
+.t3-attention-icons[data-t3-attention-kind="both"] .t3-attention-icon-approval {
+  inset: 0 0 auto auto;
+  z-index: 1;
+}
+/* Native hover actions normally replace the status. Give them their own
+   space when there is an unanswered request, including in compact rows and
+   when 0.1.19 omits data-t3-attention-kind or hides via
+   group-any-hover/sidebar-row or group-any-hover/thread-group.
+   Keep the status slot pinned flush right (margin-left: auto) and put the
+   attention icon after any hover actions (order: 2 vs order: 1) so the blue
+   `?` / approval shield never jumps left or gets pushed over on hover. */
+:is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons),
+:is(.group\/sidebar-row, .group\/thread-group):hover :is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons) {
+  margin-left: auto;
+  gap: 4px;
   align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  line-height: 0;
+  justify-content: flex-end;
+  opacity: 1 !important;
+}
+:is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons) > :first-child,
+:is(.group\/sidebar-row, .group\/thread-group):hover :is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons) > :first-child {
+  position: relative !important;
+  right: auto !important;
+  order: 2;
+  opacity: 1 !important;
+  pointer-events: auto;
+}
+:is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons) .t3-attention-icons,
+:is(.group\/sidebar-row, .group\/thread-group):hover :is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons) .t3-attention-icons,
+:is(.group\/sidebar-row, .group\/thread-group):hover :has(> .t3-attention-icons) {
+  opacity: 1 !important;
+}
+:is([data-thread-item], .t3-compact-row, .group\/sidebar-row):is(:hover, :has(:focus-visible)) :is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons) > :nth-child(2):not([data-jump-hint]),
+:is(.group\/sidebar-status-slot, [data-t3-native-status-slot]):has(.t3-attention-icons):is(:hover, :has(:focus-visible)) > :nth-child(2):not([data-jump-hint]) {
+  position: static !important;
+  order: 1;
+  opacity: 1 !important;
+  pointer-events: auto !important;
+}
+.t3-compact-row:is(:hover, :has(:focus-visible)) .group\/sidebar-status-slot:has(.t3-attention-icons) > :first-child {
+  position: relative !important;
+  right: auto !important;
+  order: 2;
+  opacity: 1 !important;
 }
 .t3-orchestrator-child[data-t3-active="true"] {
   border-radius: 6px;

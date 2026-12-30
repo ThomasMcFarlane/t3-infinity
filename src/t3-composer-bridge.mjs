@@ -1,3 +1,8 @@
+import {
+  clearThreadAllDraftRecovery,
+  installComposerDraftPersistence,
+} from "./voice-draft-persistence.mjs";
+
 export const WIDGET_PROTOCOL = "t3.widget.v1";
 export const RUNTIME_CONFIG_PATH = "/t3-infinity-config.json";
 export const DEFAULT_WIDGETS_STORAGE_KEY = "t3-infinity.defaultWidgets";
@@ -1319,6 +1324,11 @@ function waitForEnabledSubmitAndClick(
         } else {
           scheduleDraftRestore(composer, draftToRestore, windowImpl, 600, () => !isAttached() || hasPendingQueue());
         }
+      } else if (!shouldRestore) {
+        const paneKey = pane?.dataset?.t3SplitChat ?? pane?.getAttribute?.("data-t3-split-chat");
+        if (typeof paneKey === "string" && paneKey.trim()) {
+          void clearThreadAllDraftRecovery(paneKey.trim());
+        }
       }
       resolve({ ok: true, action: "send" });
     };
@@ -1795,8 +1805,19 @@ function waitForTargetComposer(targetChatKey, {
     const check = (records) => {
       // A transcript token cannot create or reveal a composer. Keep the
       // existing timeout and polling fallback for non-DOM readiness changes.
-      if (settled || (records?.length && records.every(record => record.type === "childList"
-        && !Array.from(record.addedNodes).some(node => node.nodeType === 1)))) return;
+      if (settled || (records?.length && records.every(record => {
+        if (record.type === "childList") {
+          const target = record.target;
+          const el = target?.nodeType === 1 ? target : target?.parentElement ?? null;
+          const tag = el?.tagName?.toUpperCase();
+          if (el && (tag === "TEXTAREA" || tag === "INPUT" || el.isContentEditable === true
+            || el.closest?.('textarea, input, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]'))) {
+            return true;
+          }
+          return !Array.from(record.addedNodes).some(node => node.nodeType === 1);
+        }
+        return false;
+      }))) return;
       const located = findComposerForChatKey(targetChatKey, documentImpl);
       if (located) finish(located);
     };
@@ -2298,14 +2319,22 @@ export function createComposerMessageListener({
 }
 
 let activeComposerListener = null;
+let activeDraftPersistenceCleanup = null;
 export function installComposerBridge(options = {}) {
   if (activeComposerListener) {
     activeComposerListener.stop();
   }
+  activeDraftPersistenceCleanup?.();
   activeComposerListener = createComposerMessageListener(options);
   activeComposerListener.start();
+  activeDraftPersistenceCleanup = installComposerDraftPersistence({
+    windowImpl: options.windowImpl ?? globalThis.window ?? null,
+    documentImpl: options.documentImpl ?? globalThis.document ?? null,
+  });
   return () => {
     activeComposerListener?.stop();
     activeComposerListener = null;
+    activeDraftPersistenceCleanup?.();
+    activeDraftPersistenceCleanup = null;
   };
 }

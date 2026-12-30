@@ -1,0 +1,77 @@
+--- a/apps/mobile/src/App.tsx
++++ b/apps/mobile/src/App.tsx
+@@ -70,6 +70,7 @@
+ } from "./state/threads";
+ import { environmentShell, shellCachesReadAtom } from "./state/shell";
+ import { OverlayPortalHost } from "./components/ui/OverlayPortal";
++import { startMomento } from "./features/infinity/useMomento";
+ import { useControlTheme } from "./components/ui/useControlTheme";
+ import { preloadWelcomeArt } from "./components/ui/WelcomeIntro";
+ import {
+@@ -414,6 +415,7 @@
+
+ function AppContent() {
++  useEffect(startMomento, []);
+   const { themeAppearance, themeMode, isReady } = useAppearancePreferences();
+   const navigationTheme = useMobileNavigationTheme();
+
+   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Android draws the next launch splash before JS can restore the saved theme.
+--- a/apps/mobile/src/features/threads/PendingUserInputCard.tsx
++++ b/apps/mobile/src/features/threads/PendingUserInputCard.tsx
+@@ -46,6 +46,7 @@
+ import type { PendingUserInput } from "@t3tools/client-runtime/work-log/thread-feed";
+
+ export interface PendingUserInputCardProps {
++  readonly embedded?: boolean;
+   readonly environmentId: EnvironmentId;
+   readonly threadId: ThreadId;
+   readonly workspaceRoot: string | null;
+@@ -231,12 +232,12 @@
+   );
+   const card = (
+     <Animated.View
+-      onLayout={handleCardLayout}
++      onLayout={props.embedded ? undefined : handleCardLayout}
+       pointerEvents={props.collapsed ? "none" : "auto"}
+       accessibilityElementsHidden={props.collapsed}
+       importantForAccessibility={props.collapsed ? "no-hide-descendants" : "auto"}
+       className="overflow-hidden gap-2.5 rounded-[20px] border border-border bg-card-alt p-4"
+-      style={cardAnimatedStyle}
++      style={props.embedded ? undefined : cardAnimatedStyle}
+     >
+       <ScrollView
+         bounces={false}
+@@ -376,11 +377,11 @@
+         })}
+       </ScrollView>
+       <View className="flex-row items-center gap-3">
+-        <ControlPill
++        {!props.embedded && <ControlPill
+           accessibilityLabel={gt`Collapse user input`}
+           icon="chevron.down"
+           onPress={props.onToggleCollapsed}
+-        />
++        />}
+         <View className="min-w-0 flex-1">
+           <Button
+             label={count === 1 ? gt`Submit answer` : gt`Submit answers`}
+@@ -407,6 +408,7 @@
+       ) : null}
+     </Animated.View>
+   );
++  if (props.embedded) return card;
+   return (
+     <Animated.View
+       className="relative"
+--- a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
++++ b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
+@@ -2240,7 +2240,8 @@
+                             canOperateThread={props.canOperateThread}
+                             pendingUserInput={props.activePendingUserInput}
+                             maxHeight={pendingUserInputMaxHeight}
+-                            collapsed={userInputCollapsed}
++                            embedded
++                            collapsed={false}
+                             onToggleCollapsed={handleToggleUserInputCollapsed}
+                             onStopThread={props.onStopThread}
+                             cardProgress={userInputCardProgress}

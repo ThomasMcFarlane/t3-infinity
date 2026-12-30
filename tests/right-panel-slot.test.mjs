@@ -21,6 +21,8 @@ import {
   registerRightPanelOpener,
   resolveRightPanelIconUrl,
   resolveRightPanelUrl,
+  sanitizeLightboxFilename,
+  sanitizeRightPanelLightboxPayload,
   validateRightPanelEntry,
 } from "../src/right-panel-slot.mjs";
 import {
@@ -3573,4 +3575,943 @@ test("loading right-panel iframe disables pointer events and visibility (mo-ra0r
   assert.match(block, /\bopacity\s*:\s*0\b/);
   assert.match(block, /\bpointer-events\s*:\s*none\b/);
   assert.match(block, /\bvisibility\s*:\s*hidden\b/);
+});
+
+test("mo-iljuv3: sanitizeRightPanelLightboxPayload validates URLs, HTML, and aspect ratio", () => {
+  const origin = "https://momento.dynacom.dev";
+  assert.deepEqual(
+    sanitizeRightPanelLightboxPayload(
+      { src: "https://momento.dynacom.dev/assets/shot.png", alt: "Screenshot", caption: "After fix" },
+      { expectedOrigin: origin },
+    ),
+    {
+      kind: "image",
+      src: "https://momento.dynacom.dev/assets/shot.png",
+      filename: "attachment.png",
+      alt: "Screenshot",
+      label: "",
+      caption: "After fix",
+    },
+  );
+  assert.equal(
+    sanitizeRightPanelLightboxPayload({ src: "/api/v1/attachments/abc.png" }, { expectedOrigin: origin })?.src,
+    "https://momento.dynacom.dev/api/v1/attachments/abc.png",
+  );
+  // Relative Momento project & question attachment paths MUST resolve against expectedOrigin.
+  assert.equal(
+    sanitizeRightPanelLightboxPayload({ src: "/api/v1/projects/org/repo/attachments/a.png" }, { expectedOrigin: origin })?.src,
+    "https://momento.dynacom.dev/api/v1/projects/org/repo/attachments/a.png",
+  );
+  assert.equal(
+    sanitizeRightPanelLightboxPayload({ src: "/api/v1/questions/q-1/attachments/b.png" }, { expectedOrigin: origin })?.src,
+    "https://momento.dynacom.dev/api/v1/questions/q-1/attachments/b.png",
+  );
+  // Without expectedOrigin, relative paths must be rejected (never hit T3 host).
+  assert.equal(
+    sanitizeRightPanelLightboxPayload({ src: "/api/v1/projects/org/repo/attachments/a.png" }, { expectedOrigin: null }),
+    null,
+  );
+  assert.equal(
+    sanitizeRightPanelLightboxPayload({ src: "data:image/png;base64,iVBORw0KGgo=" }, { expectedOrigin: origin })?.kind,
+    "image",
+  );
+  // Raster data URI > 256 KiB and <= 16 MiB is allowed for lightbox; > 16 MiB is rejected.
+  const mediumBase64 = "A".repeat(400_000);
+  assert.equal(
+    sanitizeRightPanelLightboxPayload({ src: `data:image/png;base64,${mediumBase64}` }, { expectedOrigin: origin })?.kind,
+    "image",
+  );
+  const oversizedBase64 = "A".repeat(23_000_000);
+  assert.equal(
+    sanitizeRightPanelLightboxPayload({ src: `data:image/png;base64,${oversizedBase64}` }, { expectedOrigin: origin }),
+    null,
+  );
+  // Oversized https URL rejected.
+  assert.equal(
+    sanitizeRightPanelLightboxPayload({ src: `https://momento.dynacom.dev/${"a".repeat(70_000)}.png` }, { expectedOrigin: origin }),
+    null,
+  );
+  assert.equal(sanitizeRightPanelLightboxPayload({ src: "javascript:alert(1)" }, { expectedOrigin: origin }), null);
+  assert.equal(sanitizeRightPanelLightboxPayload({ src: "vbscript:msgbox(1)" }, { expectedOrigin: origin }), null);
+  assert.equal(sanitizeRightPanelLightboxPayload({ src: "data:text/html,<script>alert(1)</script>" }, { expectedOrigin: origin }), null);
+  assert.equal(sanitizeRightPanelLightboxPayload({ src: "data:image/svg+xml;base64,PHN2Zz4=" }, { expectedOrigin: origin }), null);
+  assert.equal(sanitizeRightPanelLightboxPayload({ src: "blob:https://evil.example/123" }, { expectedOrigin: origin }), null);
+  // Video URL with explicit kind
+  assert.deepEqual(
+    sanitizeRightPanelLightboxPayload(
+      { kind: "video", src: "https://momento.dynacom.dev/media/demo.mp4", filename: "demo.mp4" },
+      { expectedOrigin: origin },
+    ),
+    {
+      kind: "video",
+      src: "https://momento.dynacom.dev/media/demo.mp4",
+      filename: "demo.mp4",
+      alt: "",
+      label: "",
+      caption: "",
+    },
+  );
+  // Data URI rejected for video kind
+  assert.equal(
+    sanitizeRightPanelLightboxPayload({ kind: "video", src: "data:image/png;base64,iVBORw0KGgo=" }, { expectedOrigin: origin }),
+    null,
+  );
+
+  const htmlPayload = sanitizeRightPanelLightboxPayload(
+    { kind: "html", html: "<div>Mock</div>", aspectRatio: "16/9", label: "Card" },
+    { expectedOrigin: origin },
+  );
+  assert.deepEqual(htmlPayload, {
+    kind: "html",
+    html: "<div>Mock</div>",
+    aspectRatio: "16 / 9",
+    alt: "",
+    label: "Card",
+    caption: "",
+  });
+  assert.equal(
+    sanitizeRightPanelLightboxPayload({ kind: "html", html: "x".repeat(300_000) }, { expectedOrigin: origin }),
+    null,
+  );
+});
+
+test("mo-iljuv3: sanitizeRightPanelLightboxPayload validates Blob attachments and filenames", () => {
+  const origin = "https://momento.dynacom.dev";
+  const pngBlob = new Blob([new Uint8Array([137, 80, 78, 71])], { type: "image/png" });
+  const parsedImg = sanitizeRightPanelLightboxPayload(
+    { blob: pngBlob, filename: "../../secret/shot.png", alt: "Auth shot" },
+    { expectedOrigin: origin },
+  );
+  assert.equal(parsedImg?.kind, "image");
+  assert.equal(parsedImg?.blob, pngBlob);
+  assert.equal(parsedImg?.mimeType, "image/png");
+  assert.equal(parsedImg?.filename, "shot.png");
+
+  const videoBlob = new Blob([new Uint8Array([0, 0, 0, 24])], { type: "video/mp4; codecs=avc1" });
+  const parsedVid = sanitizeRightPanelLightboxPayload({ blob: videoBlob }, { expectedOrigin: origin });
+  assert.equal(parsedVid?.kind, "video");
+  assert.equal(parsedVid?.mimeType, "video/mp4");
+  assert.equal(parsedVid?.filename, "attachment.mp4");
+
+  // Cross-realm duck-typed Blob
+  const duckBlob = { size: 128, type: "image/webp", async arrayBuffer() { return new ArrayBuffer(128); } };
+  assert.equal(sanitizeRightPanelLightboxPayload({ blob: duckBlob }, { expectedOrigin: origin })?.kind, "image");
+
+  // Rejected unsafe/invalid blobs
+  assert.equal(sanitizeRightPanelLightboxPayload({ blob: new Blob(["<svg/>"], { type: "image/svg+xml" }) }, { expectedOrigin: origin }), null);
+  assert.equal(sanitizeRightPanelLightboxPayload({ blob: new Blob(["<html/>"], { type: "text/html" }) }, { expectedOrigin: origin }), null);
+  assert.equal(sanitizeRightPanelLightboxPayload({ blob: new Blob([], { type: "image/png" }) }, { expectedOrigin: origin }), null);
+  assert.equal(sanitizeRightPanelLightboxPayload({ blob: { size: 100 * 1024 * 1024 + 1, type: "image/png", async arrayBuffer() { return new ArrayBuffer(0); } } }, { expectedOrigin: origin }), null);
+  assert.equal(sanitizeRightPanelLightboxPayload({ blob: pngBlob, kind: "video" }, { expectedOrigin: origin }), null);
+
+  // Filename sanitization
+  assert.equal(sanitizeLightboxFilename("..\\..\\etc\\passwd"), "passwd");
+  assert.equal(sanitizeLightboxFilename("...hidden\u0000name?.png"), "hiddenname.png");
+  assert.equal(sanitizeLightboxFilename("photo\u0085.png"), "photo.png");
+  assert.equal(sanitizeLightboxFilename("photo\u202Egnp.exe", { kind: "image", mimeType: "image/png" }), "photognp.png");
+  assert.equal(sanitizeLightboxFilename("run.exe", { kind: "image", mimeType: "image/png" }), "run.png");
+  assert.equal(sanitizeLightboxFilename("evil.html", { kind: "image", mimeType: "image/png" }), "evil.png");
+  assert.equal(sanitizeLightboxFilename("photo", { kind: "image", mimeType: "image/png" }), "photo.png");
+  assert.equal(sanitizeLightboxFilename("photo.jpeg", { kind: "image", mimeType: "image/jpeg" }), "photo.jpg");
+  assert.equal(sanitizeLightboxFilename("clip.exe", { kind: "video", mimeType: "video/ogg" }), "clip.ogv");
+  assert.equal(sanitizeLightboxFilename("evil.html", { kind: "image", src: "data:image/png;base64,AAAA" }), "evil.png");
+  assert.equal(sanitizeLightboxFilename("   ...   ", { kind: "image", mimeType: "image/webp" }), "attachment.webp");
+  assert.equal(sanitizeLightboxFilename("", { kind: "video", mimeType: "video/quicktime" }), "attachment.mov");
+  const longName = `${"x".repeat(200)}.png`;
+  const capped = sanitizeLightboxFilename(longName);
+  assert.ok(capped.length <= 128 && capped.endsWith(".png"));
+  const longBadExt = `${"x".repeat(200)}.exe`;
+  const cappedBadExt = sanitizeLightboxFilename(longBadExt, { kind: "image", mimeType: "image/png" });
+  assert.ok(cappedBadExt.length <= 128 && cappedBadExt.endsWith(".png"));
+  const dataPayload = sanitizeRightPanelLightboxPayload({
+    src: "data:image/png;base64,AAAA",
+    filename: "evil.html",
+  }, { expectedOrigin: origin });
+  assert.equal(dataPayload?.filename, "evil.png");
+});
+
+test("mo-iljuv3: handleRightPanelMessage bridges t3:open_lightbox and t3:close_lightbox with origin verification", async () => {
+  const posted = [];
+  const fakeWin = { postMessage(msg, origin) { posted.push({ msg, origin }); } };
+  const fakeIframe = { contentWindow: fakeWin };
+  let opened = null;
+  let closed = 0;
+
+  // Reject wrong origin
+  const badOrigin = await handleRightPanelMessage(
+    {
+      origin: "https://evil.example",
+      source: fakeWin,
+      data: { protocol: WIDGET_PROTOCOL, type: "t3:open_lightbox", src: "https://momento.dynacom.dev/a.png" },
+    },
+    {
+      iframe: fakeIframe,
+      expectedOrigin: "https://momento.dynacom.dev",
+      onOpenLightbox: (p) => { opened = p; },
+      onCloseLightbox: () => { closed += 1; },
+    },
+  );
+  assert.equal(badOrigin, false);
+  assert.equal(opened, null);
+
+  // Reject wrong source window
+  const badSource = await handleRightPanelMessage(
+    {
+      origin: "https://momento.dynacom.dev",
+      source: {},
+      data: { protocol: WIDGET_PROTOCOL, type: "t3:open_lightbox", src: "https://momento.dynacom.dev/a.png" },
+    },
+    {
+      iframe: fakeIframe,
+      expectedOrigin: "https://momento.dynacom.dev",
+      onOpenLightbox: (p) => { opened = p; },
+      onCloseLightbox: () => { closed += 1; },
+    },
+  );
+  assert.equal(badSource, false);
+  assert.equal(opened, null);
+
+  // Reject unsafe URL and report open: false
+  const badUrl = await handleRightPanelMessage(
+    {
+      origin: "https://momento.dynacom.dev",
+      source: fakeWin,
+      data: { protocol: WIDGET_PROTOCOL, type: "t3:open_lightbox", src: "javascript:alert(1)" },
+    },
+    {
+      iframe: fakeIframe,
+      expectedOrigin: "https://momento.dynacom.dev",
+      onOpenLightbox: (p) => { opened = p; },
+      onCloseLightbox: () => { closed += 1; },
+    },
+  );
+  assert.equal(badUrl, false);
+  assert.equal(opened, null);
+  assert.equal(posted.at(-1)?.msg?.type, "t3:lightbox_state");
+  assert.equal(posted.at(-1)?.msg?.open, false);
+
+  // Accept valid verified message
+  const okOpen = await handleRightPanelMessage(
+    {
+      origin: "https://momento.dynacom.dev",
+      source: fakeWin,
+      data: {
+        protocol: WIDGET_PROTOCOL,
+        type: "t3:open_lightbox",
+        src: "https://momento.dynacom.dev/a.png",
+        alt: "Preview",
+      },
+    },
+    {
+      iframe: fakeIframe,
+      expectedOrigin: "https://momento.dynacom.dev",
+      onOpenLightbox: (p) => { opened = p; },
+      onCloseLightbox: () => { closed += 1; },
+    },
+  );
+  assert.equal(okOpen, true);
+  assert.equal(opened?.src, "https://momento.dynacom.dev/a.png");
+  assert.equal(posted.at(-1)?.msg?.open, true);
+
+  // Reject hidden panel and reply open: false
+  opened = null;
+  const hiddenOpen = await handleRightPanelMessage(
+    {
+      origin: "https://momento.dynacom.dev",
+      source: fakeWin,
+      data: {
+        protocol: WIDGET_PROTOCOL,
+        type: "t3:open_lightbox",
+        src: "https://momento.dynacom.dev/a.png",
+      },
+    },
+    {
+      iframe: fakeIframe,
+      expectedOrigin: "https://momento.dynacom.dev",
+      visible: false,
+      onOpenLightbox: (p) => { opened = p; },
+      onCloseLightbox: () => { closed += 1; },
+    },
+  );
+  assert.equal(hiddenOpen, false);
+  assert.equal(opened, null);
+  assert.equal(posted.at(-1)?.msg?.type, "t3:lightbox_state");
+  assert.equal(posted.at(-1)?.msg?.open, false);
+
+  // Accept close
+  const okClose = await handleRightPanelMessage(
+    {
+      origin: "https://momento.dynacom.dev",
+      source: fakeWin,
+      data: { protocol: WIDGET_PROTOCOL, type: "t3:close_lightbox" },
+    },
+    {
+      iframe: fakeIframe,
+      expectedOrigin: "https://momento.dynacom.dev",
+      onOpenLightbox: (p) => { opened = p; },
+      onCloseLightbox: () => { closed += 1; },
+    },
+  );
+  assert.equal(okClose, true);
+  assert.equal(closed, 1);
+  assert.equal(posted.at(-1)?.msg?.open, false);
+});
+
+test("mo-iljuv3: RightPanelSurfaceFrame portals lightbox to document.body and dismisses on backdrop/Escape", async () => {
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+  const fakeBody = { nodeName: "BODY", nodeType: 1 };
+  const windowListeners = new Map();
+  const fakeIframeWin = { postMessage() {} };
+  const portalCalls = [];
+
+  globalThis.document = { body: fakeBody, activeElement: null };
+  globalThis.window = {
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+      windowListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      windowListeners.get(type)?.delete(fn);
+    },
+    __T3_INFINITY_CONFIG__: { momentoUrl: "https://momento.dynacom.dev" },
+  };
+
+  try {
+    const states = [];
+    const refs = [];
+    const effects = [];
+    const createReact = () => {
+      let stateIdx = 0;
+      let refIdx = 0;
+      let effectIdx = 0;
+      return {
+        reset() {
+          stateIdx = 0;
+          refIdx = 0;
+          effectIdx = 0;
+        },
+        React: {
+          useState(init) {
+            const idx = stateIdx++;
+            if (!(idx in states)) states[idx] = typeof init === "function" ? init() : init;
+            return [states[idx], (next) => { states[idx] = typeof next === "function" ? next(states[idx]) : next; }];
+          },
+          useRef(init) {
+            const idx = refIdx++;
+            if (!(idx in refs)) refs[idx] = { current: init };
+            return refs[idx];
+          },
+          useCallback(fn) { return fn; },
+          useMemo(fn) { return fn(); },
+          useSyncExternalStore(sub, get) { return get(); },
+          useEffect(fn, deps) {
+            const idx = effectIdx++;
+            const prev = effects[idx];
+            const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length
+              || deps.some((d, i) => !Object.is(d, prev.deps[i]));
+            if (changed) {
+              prev?.cleanup?.();
+              const cleanup = fn();
+              effects[idx] = { deps, cleanup: typeof cleanup === "function" ? cleanup : null };
+            }
+          },
+        },
+        cleanupAll() {
+          for (const e of effects) e?.cleanup?.();
+        },
+      };
+    };
+
+    const jsx = (type, props, key) => ({ type, props: props ?? {}, key });
+    const createPortal = (node, container) => {
+      portalCalls.push({ node, container });
+      return { type: "__PORTAL__", props: { node, container } };
+    };
+    const panel = {
+      id: "momento",
+      title: "Momento",
+      url: "https://momento.dynacom.dev/embed/panel",
+      widgetProtocol: true,
+    };
+    const hooks = createReact();
+    const render = () => {
+      hooks.reset();
+      return RightPanelSurfaceFrame({
+      React: hooks.React,
+      jsx,
+      createPortal,
+      surface: { id: "custom-panel:momento", kind: "custom-panel", panelId: "momento", title: "Momento" },
+      visible: true,
+      chatKey: "hq0:thr-1",
+      environmentId: "hq0",
+      threadId: "thr-1",
+      panels: [panel],
+      panelsLoaded: true,
+      theme: "dark",
+    });
+    };
+
+    let tree = render();
+    const children = Array.isArray(tree.props.children) ? tree.props.children : [tree.props.children];
+    const iframe = children.find((c) => c?.type === "iframe");
+    assert.ok(iframe, "expected right panel iframe");
+    iframe.props.ref({ contentWindow: fakeIframeWin });
+
+    // Deliver verified t3:open_lightbox message
+    for (const listener of windowListeners.get("message") ?? []) {
+      listener({
+        origin: "https://momento.dynacom.dev",
+        source: fakeIframeWin,
+        data: {
+          protocol: WIDGET_PROTOCOL,
+          type: "t3:open_lightbox",
+          src: "https://momento.dynacom.dev/img/zoom.png",
+          alt: "Zoomed image",
+        },
+      });
+    }
+    await Promise.resolve();
+    tree = render();
+
+    assert.equal(portalCalls.length, 1, "right panel lightbox must portal to document.body");
+    assert.equal(portalCalls[0].container, fakeBody, "portal target must be document.body");
+    const dlg = portalCalls[0].node;
+    assert.equal(dlg.props["data-t3-right-panel-lightbox"], "true");
+    assert.equal(dlg.props["data-t3-pill-lightbox"], "true");
+
+    // Backdrop click closes lightbox
+    dlg.props.onClick({ stopPropagation() {} });
+    tree = render();
+    assert.equal(portalCalls.length, 1, "no new portal after backdrop close");
+
+    // Reopen and close via Escape
+    for (const listener of windowListeners.get("message") ?? []) {
+      listener({
+        origin: "https://momento.dynacom.dev",
+        source: fakeIframeWin,
+        data: {
+          protocol: WIDGET_PROTOCOL,
+          type: "t3:open_lightbox",
+          src: "https://momento.dynacom.dev/img/zoom2.png",
+        },
+      });
+    }
+    await Promise.resolve();
+    tree = render();
+    assert.equal(portalCalls.length, 2, "lightbox reopened via postMessage");
+
+    for (const listener of [...(windowListeners.get("keydown") ?? [])]) {
+      listener({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+    }
+    tree = render();
+    assert.equal(portalCalls.length, 2, "Escape closed lightbox");
+
+    hooks.cleanupAll();
+  } finally {
+    globalThis.window = origWindow;
+    globalThis.document = origDocument;
+  }
+});
+
+test("mo-iljuv3: RightPanelSurfaceFrame keeps strict React hook order across loading/direct/removed transitions, closes on chatKey switch, and manages blob object URLs", async () => {
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+  const origCreateObjectURL = globalThis.URL.createObjectURL;
+  const origRevokeObjectURL = globalThis.URL.revokeObjectURL;
+
+  const fakeBody = { nodeName: "BODY", nodeType: 1 };
+  const windowListeners = new Map();
+  const fakeIframeWin = { postMessage() {} };
+  const createdUrls = [];
+  const revokedUrls = [];
+  let urlSeq = 0;
+
+  globalThis.URL.createObjectURL = (blob) => {
+    const u = `blob:host/${++urlSeq}`;
+    createdUrls.push({ url: u, blob });
+    return u;
+  };
+  globalThis.URL.revokeObjectURL = (u) => {
+    revokedUrls.push(u);
+  };
+  globalThis.document = { body: fakeBody, activeElement: null };
+  globalThis.window = {
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+      windowListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      windowListeners.get(type)?.delete(fn);
+    },
+    __T3_INFINITY_CONFIG__: { momentoUrl: "https://momento.dynacom.dev" },
+  };
+
+  try {
+    const states = [];
+    const refs = [];
+    const effects = [];
+    let expectedHookSequence = null;
+    const createStrictReact = () => {
+      let hookLog = [];
+      let stateIdx = 0;
+      let refIdx = 0;
+      let effectIdx = 0;
+      const record = (name) => {
+        hookLog.push(name);
+      };
+      return {
+        beginRender() {
+          hookLog = [];
+          stateIdx = 0;
+          refIdx = 0;
+          effectIdx = 0;
+        },
+        endRender(label) {
+          if (!expectedHookSequence) {
+            expectedHookSequence = [...hookLog];
+          } else {
+            assert.deepEqual(
+              hookLog,
+              expectedHookSequence,
+              `React hook order/count changed on transition "${label}"`,
+            );
+          }
+        },
+        React: {
+          useState(init) {
+            record("useState");
+            const idx = stateIdx++;
+            if (!(idx in states)) states[idx] = typeof init === "function" ? init() : init;
+            return [states[idx], (next) => { states[idx] = typeof next === "function" ? next(states[idx]) : next; }];
+          },
+          useRef(init) {
+            record("useRef");
+            const idx = refIdx++;
+            if (!(idx in refs)) refs[idx] = { current: init };
+            return refs[idx];
+          },
+          useCallback(fn) {
+            record("useCallback");
+            return fn;
+          },
+          useMemo(fn) {
+            record("useMemo");
+            return fn();
+          },
+          useSyncExternalStore(sub, get) {
+            record("useSyncExternalStore");
+            return get();
+          },
+          useEffect(fn, deps) {
+            record("useEffect");
+            const idx = effectIdx++;
+            const prev = effects[idx];
+            const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length
+              || deps.some((d, i) => !Object.is(d, prev.deps[i]));
+            if (changed) {
+              prev?.cleanup?.();
+              const cleanup = fn();
+              effects[idx] = { deps, cleanup: typeof cleanup === "function" ? cleanup : null };
+            }
+          },
+        },
+        cleanupAll() {
+          for (const e of effects) e?.cleanup?.();
+        },
+      };
+    };
+
+    const jsx = (type, props, key) => ({ type, props: props ?? {}, key });
+    const portalNodes = [];
+    const createPortal = (node, container) => {
+      portalNodes.push({ node, container });
+      return { type: "__PORTAL__", props: { node, container } };
+    };
+    const widgetPanel = {
+      id: "momento",
+      title: "Momento",
+      url: "https://momento.dynacom.dev/embed/panel",
+      widgetProtocol: true,
+    };
+    const directPanel = {
+      id: "momento",
+      title: "Momento",
+      url: "https://momento.dynacom.dev/direct",
+      mode: "direct",
+    };
+
+    const hooks = createStrictReact();
+    const render = (label, overrides = {}) => {
+      hooks.beginRender();
+      const tree = RightPanelSurfaceFrame({
+        React: hooks.React,
+        jsx,
+        createPortal,
+        surface: { id: "custom-panel:momento", kind: "custom-panel", panelId: "momento", title: "Momento" },
+        visible: true,
+        chatKey: "hq0:thr-1",
+        environmentId: "hq0",
+        threadId: "thr-1",
+        panels: [widgetPanel],
+        panelsLoaded: true,
+        theme: "dark",
+        ...overrides,
+      });
+      hooks.endRender(label);
+      return tree;
+    };
+
+    // 1. loading -> config arrives (widget panel)
+    render("loading", { panels: [], panelsLoaded: false });
+    let tree = render("config arrives", { panels: [widgetPanel], panelsLoaded: true });
+
+    // 2. restored url (direct mode) -> config arrives (widget panel)
+    render("restored direct url", { panels: [directPanel], panelsLoaded: true });
+    tree = render("widget config arrives", { panels: [widgetPanel], panelsLoaded: true });
+
+    const children = Array.isArray(tree.props.children) ? tree.props.children : [tree.props.children];
+    const iframe = children.find((c) => c?.type === "iframe");
+    assert.ok(iframe, "expected iframe");
+    iframe.props.ref({ contentWindow: fakeIframeWin });
+
+    // Open an image URL lightbox: verify referrerPolicy + cross-origin Open original vs same-origin Download
+    globalThis.window.location = { origin: "https://t3.dynacom.dev" };
+    for (const listener of windowListeners.get("message") ?? []) {
+      listener({
+        origin: "https://momento.dynacom.dev",
+        source: fakeIframeWin,
+        data: {
+          protocol: WIDGET_PROTOCOL,
+          type: "t3:open_lightbox",
+          src: "/api/v1/projects/org/repo/attachments/a.png",
+          filename: "shot.png",
+          caption: "Check",
+        },
+      });
+    }
+    await Promise.resolve();
+    portalNodes.length = 0;
+    render("open cross-origin image lightbox");
+    const imgDlg = portalNodes.at(-1)?.node;
+    assert.ok(imgDlg, "expected portaled dialog");
+    const imgCardKids = imgDlg.props.children.props.children;
+    const imgEl = imgCardKids.find((c) => c?.type === "img");
+    assert.equal(imgEl?.props?.src, "https://momento.dynacom.dev/api/v1/projects/org/repo/attachments/a.png");
+    assert.equal(imgEl?.props?.referrerPolicy, "no-referrer");
+    const footerEl = imgCardKids.find((c) => c?.props?.className === "mo-preview-lightbox-footer");
+    const crossOriginLink = footerEl?.props?.children?.find((c) => c?.type === "a");
+    assert.equal(crossOriginLink?.props?.children, "Open original");
+    assert.equal(crossOriginLink?.props?.target, "_blank");
+    assert.equal(crossOriginLink?.props?.rel, "noopener noreferrer");
+    assert.equal(crossOriginLink?.props?.download, undefined);
+    assert.equal(crossOriginLink?.props?.href, "https://momento.dynacom.dev/api/v1/projects/org/repo/attachments/a.png");
+
+    // Same-origin URL renders Download link with download attribute
+    globalThis.window.location = { origin: "https://momento.dynacom.dev" };
+    portalNodes.length = 0;
+    render("same-origin image lightbox");
+    const sameOriginFooter = portalNodes.at(-1)?.node?.props?.children?.props?.children?.find(
+      (c) => c?.props?.className === "mo-preview-lightbox-footer",
+    );
+    const dlLink = sameOriginFooter?.props?.children?.find((c) => c?.type === "a");
+    assert.equal(dlLink?.props?.children, "Download");
+    assert.equal(dlLink?.props?.download, "shot.png");
+    assert.equal(dlLink?.props?.target, undefined);
+    assert.equal(dlLink?.props?.href, "https://momento.dynacom.dev/api/v1/projects/org/repo/attachments/a.png");
+    globalThis.window.location = { origin: "https://t3.dynacom.dev" };
+
+    // Switching chatKey closes lightbox (effect schedules setLightbox(null) on commit, applied on next render)
+    render("switch chatKey", { chatKey: "hq0:thr-2", threadId: "thr-2" });
+    portalNodes.length = 0;
+    render("post switch chatKey", { chatKey: "hq0:thr-2", threadId: "thr-2" });
+    assert.equal(portalNodes.length, 0, "lightbox must close on chatKey switch");
+
+    // Open a video Blob lightbox -> verify object URL create, <video>, and Download
+    const videoBlob1 = new Blob([new Uint8Array([1, 2, 3])], { type: "video/mp4" });
+    for (const listener of windowListeners.get("message") ?? []) {
+      listener({
+        origin: "https://momento.dynacom.dev",
+        source: fakeIframeWin,
+        data: {
+          protocol: WIDGET_PROTOCOL,
+          type: "t3:open_lightbox",
+          blob: videoBlob1,
+          filename: "clip1.mp4",
+        },
+      });
+    }
+    await Promise.resolve();
+    render("open blob video 1", { chatKey: "hq0:thr-2", threadId: "thr-2" });
+    portalNodes.length = 0;
+    render("blob video 1 ready", { chatKey: "hq0:thr-2", threadId: "thr-2" });
+    assert.equal(createdUrls.length, 1);
+    const vidEl = portalNodes.at(-1)?.node?.props?.children?.props?.children?.find((c) => c?.type === "video");
+    assert.equal(vidEl?.props?.controls, true);
+    assert.equal(vidEl?.props?.playsInline, true);
+    assert.equal(vidEl?.props?.className, "mo-preview-lightbox-video");
+    assert.equal(vidEl?.props?.src, "blob:host/1");
+    const vidFooter = portalNodes.at(-1)?.node?.props?.children?.props?.children?.find(
+      (c) => c?.props?.className === "mo-preview-lightbox-footer",
+    );
+    const blobDlLink = vidFooter?.props?.children?.find((c) => c?.type === "a");
+    assert.equal(blobDlLink?.props?.children, "Download", "blob URL must render Download link even on different window origin");
+    assert.equal(blobDlLink?.props?.download, "clip1.mp4");
+    assert.equal(blobDlLink?.props?.href, "blob:host/1");
+
+    // Replace with second blob -> first object URL revoked
+    const imgBlob2 = new Blob([new Uint8Array([4, 5, 6])], { type: "image/png" });
+    for (const listener of windowListeners.get("message") ?? []) {
+      listener({
+        origin: "https://momento.dynacom.dev",
+        source: fakeIframeWin,
+        data: {
+          protocol: WIDGET_PROTOCOL,
+          type: "t3:open_lightbox",
+          blob: imgBlob2,
+        },
+      });
+    }
+    await Promise.resolve();
+    render("replace blob 2", { chatKey: "hq0:thr-2", threadId: "thr-2" });
+    assert.ok(revokedUrls.includes("blob:host/1"), "first blob URL must be revoked on replacement");
+    assert.equal(createdUrls.length, 2);
+
+    // 3. available -> removed (and verifies second blob URL is revoked)
+    render("available -> removed", { panels: [], panelsLoaded: true, chatKey: "hq0:thr-2", threadId: "thr-2" });
+    render("after removed", { panels: [], panelsLoaded: true, chatKey: "hq0:thr-2", threadId: "thr-2" });
+    assert.ok(revokedUrls.includes("blob:host/2"), "second blob URL must be revoked when panel removed");
+
+    // HTML lightbox must not show Download button
+    render("restore panel", { panels: [widgetPanel], panelsLoaded: true, chatKey: "hq0:thr-2", threadId: "thr-2" });
+    for (const listener of windowListeners.get("message") ?? []) {
+      listener({
+        origin: "https://momento.dynacom.dev",
+        source: fakeIframeWin,
+        data: {
+          protocol: WIDGET_PROTOCOL,
+          type: "t3:open_lightbox",
+          kind: "html",
+          html: "<div>Preview</div>",
+        },
+      });
+    }
+    await Promise.resolve();
+    portalNodes.length = 0;
+    render("open html lightbox", { panels: [widgetPanel], panelsLoaded: true, chatKey: "hq0:thr-2", threadId: "thr-2" });
+    const htmlFooter = portalNodes.at(-1)?.node?.props?.children?.props?.children?.find(
+      (c) => c?.props?.className === "mo-preview-lightbox-footer",
+    );
+    assert.equal(htmlFooter, undefined, "html lightbox must not render Download button");
+
+    hooks.cleanupAll();
+
+    // Verify CSS video styling exists
+    const css = fs.readFileSync(new URL("../src/native-bottom-pill.css", import.meta.url), "utf8");
+    assert.match(css, /\.mo-preview-lightbox-video[\s\S]*?max-width\s*:\s*100%/);
+    assert.match(css, /\.mo-preview-lightbox-video[\s\S]*?max-height\s*:/);
+  } finally {
+    globalThis.URL.createObjectURL = origCreateObjectURL;
+    globalThis.URL.revokeObjectURL = origRevokeObjectURL;
+    globalThis.window = origWindow;
+    globalThis.document = origDocument;
+  }
+});
+
+test("mo-iljuv3: lightbox keyboard navigation cycles Tab/Shift+Tab through Close, Video, and Download and allows Enter/Space on controls", async () => {
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+  const origCreateObjectURL = globalThis.URL.createObjectURL;
+  const origRevokeObjectURL = globalThis.URL.revokeObjectURL;
+
+  const fakeBody = { nodeName: "BODY", nodeType: 1 };
+  const windowListeners = new Map();
+  const fakeIframeWin = { postMessage() {} };
+  const portalNodes = [];
+
+  const makeEl = (tagName, attrs = {}) => {
+    const el = {
+      tagName: tagName.toUpperCase(),
+      disabled: Boolean(attrs.disabled),
+      tabIndex: attrs.tabIndex ?? 0,
+      href: attrs.href ?? "",
+      hasAttribute(name) {
+        return name in attrs && attrs[name] !== false && attrs[name] !== undefined && attrs[name] !== null;
+      },
+      focus() {
+        globalThis.document.activeElement = el;
+      },
+    };
+    return el;
+  };
+  const closeEl = makeEl("button");
+  const videoEl = makeEl("video", { controls: true });
+  const downloadEl = makeEl("a", { href: "blob:host/video-1" });
+  const backdropEl = makeEl("div");
+  const focusableList = [closeEl, videoEl, downloadEl];
+  const fakeDialog = {
+    open: false,
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+    querySelectorAll() { return focusableList; },
+    contains(target) { return focusableList.includes(target); },
+  };
+
+  globalThis.document = { body: fakeBody, activeElement: closeEl };
+  globalThis.URL.createObjectURL = () => "blob:host/video-1";
+  globalThis.URL.revokeObjectURL = () => {};
+  globalThis.window = {
+    location: { origin: "https://t3.dynacom.dev" },
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+      windowListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      windowListeners.get(type)?.delete(fn);
+    },
+    __T3_INFINITY_CONFIG__: { momentoUrl: "https://momento.dynacom.dev" },
+  };
+
+  try {
+    const states = [];
+    const refs = [];
+    const effects = [];
+    let stateIdx = 0;
+    let refIdx = 0;
+    let effectIdx = 0;
+    const React = {
+      useState(init) {
+        const idx = stateIdx++;
+        if (!(idx in states)) states[idx] = typeof init === "function" ? init() : init;
+        return [states[idx], (next) => { states[idx] = typeof next === "function" ? next(states[idx]) : next; }];
+      },
+      useRef(init) {
+        const idx = refIdx++;
+        if (!(idx in refs)) refs[idx] = { current: init };
+        return refs[idx];
+      },
+      useCallback(fn) { return fn; },
+      useMemo(fn) { return fn(); },
+      useSyncExternalStore(sub, get) { return get(); },
+      useEffect(fn, deps) {
+        const idx = effectIdx++;
+        const prev = effects[idx];
+        const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length
+          || deps.some((d, i) => !Object.is(d, prev.deps[i]));
+        if (changed) {
+          prev?.cleanup?.();
+          const cleanup = fn();
+          effects[idx] = { deps, cleanup: typeof cleanup === "function" ? cleanup : null };
+        }
+      },
+    };
+    const jsx = (type, props, key) => ({ type, props: props ?? {}, key });
+    const createPortal = (node, container) => {
+      portalNodes.push({ node, container });
+      return { type: "__PORTAL__", props: { node, container } };
+    };
+    const panel = {
+      id: "momento",
+      title: "Momento",
+      url: "https://momento.dynacom.dev/embed/panel",
+      widgetProtocol: true,
+    };
+    const render = () => {
+      stateIdx = 0;
+      refIdx = 0;
+      effectIdx = 0;
+      return RightPanelSurfaceFrame({
+        React,
+        jsx,
+        createPortal,
+        surface: { id: "custom-panel:momento", kind: "custom-panel", panelId: "momento", title: "Momento" },
+        visible: true,
+        chatKey: "hq0:thr-kbd",
+        environmentId: "hq0",
+        threadId: "thr-kbd",
+        panels: [panel],
+        panelsLoaded: true,
+        theme: "dark",
+      });
+    };
+
+    const tree = render();
+    const children = Array.isArray(tree.props.children) ? tree.props.children : [tree.props.children];
+    const iframe = children.find((c) => c?.type === "iframe");
+    iframe.props.ref({ contentWindow: fakeIframeWin });
+
+    for (const listener of windowListeners.get("message") ?? []) {
+      listener({
+        origin: "https://momento.dynacom.dev",
+        source: fakeIframeWin,
+        data: {
+          protocol: WIDGET_PROTOCOL,
+          type: "t3:open_lightbox",
+          blob: new Blob([new Uint8Array([1, 2, 3])], { type: "video/mp4" }),
+          filename: "clip.mp4",
+        },
+      });
+    }
+    await Promise.resolve();
+    render();
+    const dlgNode = portalNodes.at(-1)?.node;
+    assert.ok(dlgNode, "expected dialog node");
+    dlgNode.props.ref.current = fakeDialog;
+    const closeBtnNode = dlgNode.props.children.props.children.find((c) => c?.type === "button");
+    closeBtnNode.props.ref.current = closeEl;
+    render();
+
+    const dispatchKey = (key, target, opts = {}) => {
+      let prevented = false;
+      let stopped = false;
+      for (const listener of [...(windowListeners.get("keydown") ?? [])]) {
+        listener({
+          key,
+          target,
+          shiftKey: Boolean(opts.shiftKey),
+          preventDefault() { prevented = true; },
+          stopPropagation() { stopped = true; },
+        });
+      }
+      return { prevented, stopped };
+    };
+
+    // (a) Tab cycles Close -> Video -> Download -> Close
+    globalThis.document.activeElement = closeEl;
+    assert.equal(dispatchKey("Tab", closeEl).prevented, true);
+    assert.equal(globalThis.document.activeElement, videoEl);
+    assert.equal(dispatchKey("Tab", videoEl).prevented, true);
+    assert.equal(globalThis.document.activeElement, downloadEl);
+    assert.equal(dispatchKey("Tab", downloadEl).prevented, true);
+    assert.equal(globalThis.document.activeElement, closeEl);
+
+    // Shift+Tab cycles backward: Close -> Download -> Video -> Close
+    assert.equal(dispatchKey("Tab", closeEl, { shiftKey: true }).prevented, true);
+    assert.equal(globalThis.document.activeElement, downloadEl);
+    assert.equal(dispatchKey("Tab", downloadEl, { shiftKey: true }).prevented, true);
+    assert.equal(globalThis.document.activeElement, videoEl);
+    assert.equal(dispatchKey("Tab", videoEl, { shiftKey: true }).prevented, true);
+    assert.equal(globalThis.document.activeElement, closeEl);
+
+    // (b) Enter on Download link is not cancelled
+    const enterDownload = dispatchKey("Enter", downloadEl);
+    assert.equal(enterDownload.prevented, false, "Enter on Download link must not be cancelled");
+    assert.equal(enterDownload.stopped, false);
+
+    // (c) Space on <video> is not cancelled
+    const spaceVideo = dispatchKey(" ", videoEl);
+    assert.equal(spaceVideo.prevented, false, "Space on <video> must not be cancelled");
+    assert.equal(spaceVideo.stopped, false);
+
+    // Space/Enter on non-focusable backdrop is still cancelled
+    const spaceBackdrop = dispatchKey(" ", backdropEl);
+    assert.equal(spaceBackdrop.prevented, true, "Space on backdrop must be cancelled");
+
+    for (const e of effects) e?.cleanup?.();
+  } finally {
+    globalThis.URL.createObjectURL = origCreateObjectURL;
+    globalThis.URL.revokeObjectURL = origRevokeObjectURL;
+    globalThis.window = origWindow;
+    globalThis.document = origDocument;
+  }
 });

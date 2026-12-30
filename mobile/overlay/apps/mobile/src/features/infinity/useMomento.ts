@@ -1,22 +1,39 @@
 import { useIsFocused } from "@react-navigation/native";
 import { fetch as nativeFetch } from "expo/fetch";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { AppState } from "react-native";
+import { useThreadShells } from "../../state/entities";
 import { DEFAULT_MOMENTO_BASE_URL } from "./momento-bridge.mjs";
 import {
+  RUNNING_TASK_STATUSES,
   createMomentoApiClient,
+  extractThreadIdFromLink,
   filterQuestionsByScope,
-  isMomentoAuthError,
+  hasConflictingQuestionEnvs,
+  isApprovalQuestion,
+  isQuestionExpired,
   isTransientMomentoSyncError,
-  pickHighestSeverityMomentoError,
+  parseThreadRef,
   resolveProjectKey,
+  scopeItemsToThreadTree,
+  selectFeedTasks,
   type Context,
   type Feed,
-  type Question,
 } from "./momento-api-client.mjs";
+import { deriveWidgetScope, parseT3ThreadHref } from "./t3-composer-bridge.mjs";
+import {
+  collectDescendantThreadKeys,
+  createInbox,
+  deriveThreadFeedFromSource,
+  makeFeedScopeKey,
+  mergeThreadKeys,
+  selectScopedQuestions,
+} from "./inbox";
 import { syncDelay } from "./attention";
+import { buildThreadAttentionMap, type ThreadAttentionCandidate } from "./rowAttention";
 
-const origin = process.env.EXPO_PUBLIC_MOMENTO_ORIGIN || DEFAULT_MOMENTO_BASE_URL;
+export const MOMENTO_ORIGIN = process.env.EXPO_PUBLIC_MOMENTO_ORIGIN || DEFAULT_MOMENTO_BASE_URL;
+const origin = MOMENTO_ORIGIN;
 export const client = createMomentoApiClient({
   origin,
   // expo/fetch supports streaming bodies. Spread reconnects across phones after a rollout.
@@ -28,100 +45,434 @@ export const client = createMomentoApiClient({
   },
 });
 
-type Snapshot = { questions: Question[]; feed?: Feed; paused?: boolean };
-export function useMomento({ threadId, environmentId, workspacePath }: Partial<Context>) {
+const inbox = createInbox(client, filterQuestionsByScope, (error, attempt) =>
+  syncDelay(error, isTransientMomentoSyncError(error), attempt),
+);
+
+export const subscribeMomento = inbox.subscribe;
+export const getMomentoSnapshot = inbox.getSnapshot;
+export const hasMomentoSynced = inbox.hasSynced;
+export const subscribeMomentoFeed = inbox.subscribeFeed;
+export const getMomentoFeed = inbox.getFeed;
+export const findMomentoProjectFeed = inbox.findProjectFeed;
+export const setMomentoFeed = inbox.setFeed;
+export const clearMomentoFeeds = inbox.clearFeeds;
+export const isMomentoFeedStale = inbox.isFeedStale;
+export const upsertMomentoQuestion = inbox.upsertQuestion;
+export const refreshMomento = inbox.refresh;
+export { makeFeedScopeKey };
+
+const ICON_FETCH_CONCURRENCY = 4;
+const MAX_ICON_CACHE_ENTRIES = 64;
+const MAX_ICON_ATTEMPTED_ENTRIES = 128;
+
+export function isMomentoApiIconUrl(url: unknown, baseOrigin: string = origin): boolean {
+  if (typeof url !== "string") return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith("/api/")) return true;
+  try {
+    const base = new URL(baseOrigin);
+    const parsed = new URL(trimmed);
+    return parsed.origin === base.origin && parsed.pathname.startsWith("/api/");
+  } catch {
+    return false;
+  }
+}
+
+function resolveRawIconUri(rawUrl: unknown, baseOrigin: string): string | null {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("/")) {
+    if (trimmed.startsWith("//") || /[\u0000-\u001f\u007f\\\s]/.test(trimmed)) return null;
+    try {
+      const base = new URL(baseOrigin);
+      if (base.protocol !== "https:") return null;
+      const resolved = new URL(trimmed, base.origin);
+      if (resolved.origin !== base.origin || resolved.username || resolved.password) return null;
+      return resolved.href;
+    } catch {
+      return null;
+    }
+  }
+  return trimmed;
+}
+
+function isAuthError(error: unknown): boolean {
+  const status = error && typeof error === "object" && "status" in error ? error.status : null;
+  return status === 401 || status === 403;
+}
+
+export async function prefetchMomentoFeed(context: Partial<Context>, signal?: AbortSignal) {
+  const fullContext: Context = context.threadId
+    ? {
+        scope: "thread",
+        threadId: context.threadId,
+        environmentId: context.environmentId,
+        workspacePath: context.workspacePath,
+        chatKey: context.chatKey ?? (context.environmentId ? `${context.environmentId}:${context.threadId}` : context.threadId),
+      }
+    : { scope: "inbox" };
+  if (fullContext.scope === "thread") {
+    fullContext.projectKey = context.projectKey ?? resolveProjectKey(fullContext);
+    if (!fullContext.projectKey) return undefined;
+  }
+  const feedKey = makeFeedScopeKey({
+    scope: fullContext.scope,
+    environmentId: fullContext.environmentId,
+    threadId: fullContext.threadId,
+  });
+  const effectiveSignal = signal ?? new AbortController().signal;
+  try {
+    const data = await client.loadPinnedFeedData(fullContext, effectiveSignal);
+    if (effectiveSignal.aborted) return undefined;
+    inbox.setFeed(feedKey, data);
+    return data;
+  } catch (error) {
+    if (!effectiveSignal.aborted && isAuthError(error)) {
+      inbox.clearFeeds();
+    }
+    throw error;
+  }
+}
+
+const rowAttentionDeps = {
+  extractThreadIdFromLink,
+  hasConflictingQuestionEnvs,
+  isApprovalQuestion,
+  isQuestionExpired,
+  parseThreadRef,
+  parseT3ThreadHref,
+};
+
+const getQuestionsSnapshot = () => inbox.getSnapshot().questions;
+
+export function useMomentoQuestions() {
+  return useSyncExternalStore(inbox.subscribe, getQuestionsSnapshot);
+}
+
+export function useMomentoThreadAttentionMap(threads: ReadonlyArray<ThreadAttentionCandidate>) {
+  const questions = useMomentoQuestions();
+  return useMemo(
+    () => buildThreadAttentionMap(questions, threads, rowAttentionDeps),
+    [questions, threads],
+  );
+}
+
+export function startMomento() {
+  let stop = AppState.currentState === "active" ? inbox.start() : undefined;
+  const subscription = AppState.addEventListener("change", (state) => {
+    if (state === "active") stop ??= inbox.start();
+    else {
+      stop?.();
+      stop = undefined;
+    }
+  });
+  return () => {
+    subscription.remove();
+    stop?.();
+  };
+}
+
+type UseMomentoInput = Partial<Context> & {
+  threadTitle?: string | null;
+};
+
+export function useMomento({
+  scope: explicitScope,
+  threadId,
+  threadTitle,
+  environmentId,
+  workspacePath,
+  projectKey: explicitProjectKey,
+  projectAliases: explicitProjectAliases,
+}: UseMomentoInput) {
   const focused = useIsFocused();
-  const [snapshot, setSnapshot] = useState<Snapshot>({ questions: [] });
-  const request = useRef<() => void>(() => {});
-  useEffect(() => {
-    if (!focused) return;
-    const context: Context = threadId
-      ? {
-          scope: "thread",
+  const threadShells = useThreadShells();
+  const snapshot = useSyncExternalStore(inbox.subscribe, inbox.getSnapshot);
+  const derivedScope = deriveWidgetScope({ scope: explicitScope, threadTitle });
+  const chatKey = environmentId && threadId ? environmentId + ":" + threadId : undefined;
+  const feedKey = makeFeedScopeKey({
+    scope: derivedScope === "inbox" ? "inbox" : derivedScope,
+    environmentId,
+    threadId,
+  });
+  const getFeedSnapshot = useCallback(
+    () => inbox.getFeed<Feed>(feedKey),
+    [feedKey],
+  );
+  const directFeed = useSyncExternalStore(
+    inbox.subscribeFeed,
+    getFeedSnapshot,
+  );
+  const hostDescendantThreadKeysSig =
+    derivedScope === "inbox"
+      ? ""
+      : collectDescendantThreadKeys(threadShells, {
           threadId,
           environmentId,
-          workspacePath,
-          chatKey: environmentId + ":" + threadId,
-        }
-      : { scope: "inbox" };
-    context.projectKey = resolveProjectKey(context);
-    function start() {
-      const controller = new AbortController();
-      const { signal } = controller;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let attempt = 0;
-      let inFlight = false;
-      let queued = false;
-      async function refresh() {
-        if (signal.aborted) return;
-        if (inFlight) {
-          queued = true;
-          return;
-        }
-        inFlight = true;
-        clearTimeout(timer);
-        const [questions, tasks] = await Promise.allSettled([
-          client.listQuestionsForThread(context, signal),
-          client.loadPinnedFeedData(context, signal),
-        ]);
-        if (signal.aborted) return;
-        const errors = [questions, tasks].flatMap((r) =>
-          r.status === "rejected" ? [r.reason] : [],
-        );
-        const error = pickHighestSeverityMomentoError(errors);
-        const failed = questions.status === "rejected" || isMomentoAuthError(error);
-        const delay = failed
-          ? syncDelay(error, isTransientMomentoSyncError(error), attempt)
-          : null;
-        attempt = failed ? attempt + 1 : 0;
-        setSnapshot((previous) => {
-          const feed = tasks.status === "fulfilled" ? tasks.value : previous.feed;
-          return {
-            feed,
-            questions:
-              questions.status === "fulfilled"
-                ? filterQuestionsByScope(questions.value, {
-                    ...context,
-                    subtaskThreadKeys: feed?.treeThreadKeys,
-                    issueIds: feed?.activeTreeIssueIds,
-                  })
-                : previous.questions,
-            paused: failed && (delay === null || previous.paused),
-          };
-        });
-        inFlight = false;
-        if (queued) {
-          queued = false;
-          void refresh();
-        } else if (delay !== null) timer = setTimeout(refresh, delay);
+          chatKey,
+        }).join("\0");
+  const hostDescendantThreadKeys = useMemo(
+    () => (hostDescendantThreadKeysSig ? hostDescendantThreadKeysSig.split("\0") : []),
+    [hostDescendantThreadKeysSig],
+  );
+  const resolvedProjectKey = useMemo(
+    () =>
+      derivedScope === "inbox"
+        ? null
+        : resolveProjectKey({
+            scope: derivedScope,
+            projectKey: explicitProjectKey,
+            workspacePath,
+          }),
+    [derivedScope, explicitProjectKey, workspacePath],
+  );
+  const getFallbackFeedSourceSnapshot = useCallback(
+    () => (derivedScope === "thread" ? inbox.findProjectFeed<Feed>(resolvedProjectKey) : undefined),
+    [derivedScope, resolvedProjectKey],
+  );
+  const fallbackFeedSource = useSyncExternalStore(
+    inbox.subscribeFeed,
+    getFallbackFeedSourceSnapshot,
+  );
+  const feed = useMemo(() => {
+    if (directFeed) return directFeed;
+    if (derivedScope !== "thread" || !fallbackFeedSource) return undefined;
+    return deriveThreadFeedFromSource(
+      fallbackFeedSource,
+      {
+        scopeItemsToThreadTree,
+        selectFeedTasks,
+        runningStatuses: RUNNING_TASK_STATUSES,
+      },
+      {
+        threadId,
+        chatKey,
+        environmentId,
+        projectKey: resolvedProjectKey,
+        subtaskThreadKeys: hostDescendantThreadKeys,
+      },
+    ) as Feed | undefined;
+  }, [
+    directFeed,
+    derivedScope,
+    fallbackFeedSource,
+    threadId,
+    chatKey,
+    environmentId,
+    resolvedProjectKey,
+    hostDescendantThreadKeys,
+  ]);
+  const projectKey = feed?.project ?? resolvedProjectKey;
+  const projectAliases = useMemo(() => {
+    const aliases = new Set<string>();
+    if (explicitProjectAliases) {
+      for (const alias of explicitProjectAliases) {
+        if (typeof alias === "string" && alias.trim()) aliases.add(alias.trim());
       }
-      request.current = () => {
-        client.resetAuthBackoff();
-        attempt = 0;
-        void refresh();
-      };
-      void refresh();
-      const stop = client.startLiveUpdates({ onRefresh: refresh, onOpen: refresh });
-      return () => {
-        controller.abort();
-        stop();
-        clearTimeout(timer);
-        request.current = () => {};
-      };
     }
-    let stop = AppState.currentState === "active" ? start() : undefined;
-    const subscription = AppState.addEventListener("change", (state) => {
-      if (state === "active") {
-        if (!stop) stop = start();
-      } else {
-        stop?.();
-        stop = undefined;
-      }
+    if (resolvedProjectKey && resolvedProjectKey.trim()) aliases.add(resolvedProjectKey.trim());
+    return aliases.size ? [...aliases] : undefined;
+  }, [explicitProjectAliases, resolvedProjectKey]);
+  const combinedSubtaskThreadKeys = useMemo(
+    () => mergeThreadKeys(feed?.treeThreadKeys, hostDescendantThreadKeys),
+    [feed?.treeThreadKeys, hostDescendantThreadKeys],
+  );
+  const questions = useMemo(
+    () =>
+      selectScopedQuestions(snapshot.questions, filterQuestionsByScope, {
+        scope: derivedScope,
+        threadId,
+        environmentId,
+        chatKey,
+        projectKey,
+        projectAliases,
+        subtaskThreadKeys: combinedSubtaskThreadKeys,
+        issueIds: derivedScope === "thread" ? feed?.activeTreeIssueIds : undefined,
+      }),
+    [
+      snapshot.questions,
+      derivedScope,
+      threadId,
+      environmentId,
+      chatKey,
+      projectKey,
+      projectAliases,
+      combinedSubtaskThreadKeys,
+      feed?.activeTreeIssueIds,
+    ],
+  );
+  useEffect(() => {
+    if (!focused) return;
+    const context: Context =
+      derivedScope === "inbox"
+        ? { scope: "inbox" }
+        : {
+            scope: derivedScope,
+            threadId,
+            environmentId,
+            workspacePath,
+            chatKey,
+            projectKey: resolvedProjectKey,
+            subtaskThreadKeys: hostDescendantThreadKeys,
+          };
+    if (context.scope !== "inbox" && !context.projectKey) return;
+    return inbox.watchFeed(async (signal) => {
+      const data = await client.loadPinnedFeedData(context, signal);
+      if (signal.aborted) return;
+      // Publish healthy projects and cached fallbacks into the shared global store
+      // in-place before scheduling a retry, so switching threads never flashes empty.
+      inbox.setFeed(feedKey, data);
+      if (data.unavailable) throw new Error("Some Momento tasks are unavailable.");
     });
-    return () => {
-      subscription.remove();
-      stop?.();
+  }, [
+    focused,
+    derivedScope,
+    threadId,
+    environmentId,
+    chatKey,
+    workspacePath,
+    resolvedProjectKey,
+    hostDescendantThreadKeys,
+    feedKey,
+  ]);
+  const rawProjectIcons = useMemo(() => {
+    const map: Record<string, string> = {};
+    const addIcon = (key?: string | null, url?: string | null) => {
+      if (typeof key !== "string" || !key.trim()) return;
+      const resolvedUrl = resolveRawIconUri(url, origin);
+      if (!resolvedUrl) return;
+      if (!Object.prototype.hasOwnProperty.call(map, key.trim())) {
+        map[key.trim()] = resolvedUrl;
+      }
     };
-  }, [focused, threadId, environmentId, workspacePath]);
-  return { ...snapshot, refresh: () => request.current() };
+    if (feed?.projectIconUrls && typeof feed.projectIconUrls === "object") {
+      for (const [key, url] of Object.entries(feed.projectIconUrls)) {
+        addIcon(key, url);
+      }
+    }
+    for (const q of snapshot.questions ?? []) {
+      addIcon(q?.project_key ?? q?.project, q?.project_icon_url ?? q?.icon_url);
+    }
+    for (const task of feed?.activeTasks ?? []) {
+      addIcon(task?.project_key ?? task?.project, task?.project_icon_url ?? task?.icon_url);
+    }
+    for (const task of feed?.waitingTasks ?? []) {
+      addIcon(task?.project_key ?? task?.project, task?.project_icon_url ?? task?.icon_url);
+    }
+    return map;
+  }, [snapshot.questions, feed]);
+  const [resolvedIconDataUris, setResolvedIconDataUris] = useState<Record<string, string | null>>({});
+  const fetchedIconAttemptedRef = useRef<Set<string>>(new Set());
+  const wasPausedRef = useRef(false);
+  const currentIsPaused = Boolean(snapshot.paused);
+  useEffect(() => {
+    if (currentIsPaused && !wasPausedRef.current) {
+      fetchedIconAttemptedRef.current.clear();
+      setResolvedIconDataUris((prev) => (Object.keys(prev).length ? {} : prev));
+    }
+    wasPausedRef.current = currentIsPaused;
+  }, [currentIsPaused]);
+  const neededApiIconUrlsSig = useMemo(() => {
+    const urls = new Set<string>();
+    for (const rawUrl of Object.values(rawProjectIcons)) {
+      if (isMomentoApiIconUrl(rawUrl, origin)) urls.add(rawUrl);
+    }
+    return [...urls].sort().join("\0");
+  }, [rawProjectIcons]);
+  useEffect(() => {
+    if (!focused || currentIsPaused || !neededApiIconUrlsSig) return undefined;
+    if (typeof client?.fetchProjectIconDataUri !== "function") return undefined;
+    const needed = neededApiIconUrlsSig
+      .split("\0")
+      .filter((url) => url && !fetchedIconAttemptedRef.current.has(url));
+    if (needed.length === 0) return undefined;
+
+    const ac = new AbortController();
+    const startedUrls: string[] = [];
+    const completedUrls = new Set<string>();
+    for (const url of needed) {
+      fetchedIconAttemptedRef.current.add(url);
+      while (fetchedIconAttemptedRef.current.size > MAX_ICON_ATTEMPTED_ENTRIES) {
+        const oldest = fetchedIconAttemptedRef.current.values().next().value;
+        if (oldest === undefined) break;
+        fetchedIconAttemptedRef.current.delete(oldest);
+      }
+      startedUrls.push(url);
+    }
+
+    const writeEntry = (url: string, dataUri: string | null) => {
+      completedUrls.add(url);
+      setResolvedIconDataUris((prev) => {
+        if (prev[url] === dataUri) return prev;
+        const next: Record<string, string | null> = { ...prev, [url]: dataUri };
+        const keys = Object.keys(next);
+        if (keys.length > MAX_ICON_CACHE_ENTRIES) {
+          const trimmed: Record<string, string | null> = {};
+          for (const k of keys.slice(keys.length - MAX_ICON_CACHE_ENTRIES)) {
+            trimmed[k] = next[k] ?? null;
+          }
+          return trimmed;
+        }
+        return next;
+      });
+    };
+
+    let cursor = 0;
+    const runWorker = async () => {
+      while (!ac.signal.aborted) {
+        const index = cursor;
+        cursor += 1;
+        if (index >= startedUrls.length) return;
+        const url = startedUrls[index];
+        if (!url) continue;
+        try {
+          const dataUri = await client.fetchProjectIconDataUri(url, ac.signal);
+          if (ac.signal.aborted) {
+            fetchedIconAttemptedRef.current.delete(url);
+            return;
+          }
+          writeEntry(url, typeof dataUri === "string" && dataUri.trim() ? dataUri.trim() : null);
+        } catch {
+          if (ac.signal.aborted) {
+            fetchedIconAttemptedRef.current.delete(url);
+            return;
+          }
+          writeEntry(url, null);
+        }
+      }
+    };
+
+    const workerCount = Math.min(ICON_FETCH_CONCURRENCY, startedUrls.length);
+    for (let i = 0; i < workerCount; i += 1) {
+      void runWorker();
+    }
+
+    return () => {
+      ac.abort();
+      for (const url of startedUrls) {
+        if (!completedUrls.has(url)) {
+          fetchedIconAttemptedRef.current.delete(url);
+        }
+      }
+    };
+  }, [focused, currentIsPaused, neededApiIconUrlsSig]);
+  const projectIcons = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const [key, rawUrl] of Object.entries(rawProjectIcons)) {
+      if (isMomentoApiIconUrl(rawUrl, origin)) {
+        const dataUri = resolvedIconDataUris[rawUrl];
+        if (typeof dataUri === "string" && dataUri.trim()) {
+          map[key] = dataUri.trim();
+        }
+        // Never expose raw unauthenticated Momento /api/... icon URLs to <Image>.
+        continue;
+      }
+      map[key] = rawUrl;
+    }
+    return map;
+  }, [rawProjectIcons, resolvedIconDataUris]);
+  return { ...snapshot, questions, feed, focused, refresh: inbox.retry, resolve: inbox.resolve, projectIcons };
 }

@@ -246,7 +246,7 @@ class PatcherTests(unittest.TestCase):
         self.assertNotIn("orchestrator-shelf-header", build_assets)
         self.assertNotIn("trialExpanded", build_assets)
         self.assertIn(
-            "trialCustomVisible=trialSections.customGroups.groups.flatMap(g=>{const entries=trialCustomGroupThreads.get(g.id)??[];return getVisibleCustomGroupEntries(entries,g,{routeKey:trialRouteKey,orchestratorGroupsByKey:trialOrchestratorGroupsByKey,pendingKeys:trialPendingThreadKeys(trialPendingRequests),draftKeys:trialDraftKeys}).flatMap(({thread})=>trialExpandOrch(thread));})",
+            "trialCustomVisible=trialSections.customGroups.groups.flatMap(g=>{const entries=trialCustomGroupThreads.get(g.id)??[];return getVisibleCustomGroupEntries(entries,g,{routeKey:trialRouteKey,orchestratorGroupsByKey:trialOrchestratorGroupsByKey,pendingKeys:trialPendingKeys,draftKeys:trialDraftKeys}).flatMap(({thread})=>trialExpandOrch(thread));})",
             build_assets,
         )
         self.assertIn("routeRowThreadKey:nn,trialRouteThreadKey:Vt,", build_assets)
@@ -1678,8 +1678,11 @@ assert.equal(toggles, 2);
         self.assertIn("q.add(C_(", patch_pending_src)
 
         build_assets_src = (SRC / "build-assets.py").read_text()
-        self.assertIn("trialSections.multiSelectMode", build_assets_src)
-        self.assertIn("trialSections.selectedThreadKeys", build_assets_src)
+        sidebar_sections_src = (SRC / "sidebar-sections.js").read_text()
+        self.assertIn("getTrialLayoutSignature(trialSections,trialDraftKeys,trialOrchestratorGroupsByKey)", build_assets_src)
+        self.assertIn("getTrialLayoutAnimateSignature(trialSections,trialDraftKeys)", build_assets_src)
+        self.assertIn("trialSections.multiSelectMode", sidebar_sections_src)
+        self.assertIn("trialSections.selectedThreadKeys", sidebar_sections_src)
         self.assertIn('inTrialShelf!=="inbox"&&isMultiSelectMode()', build_assets_src)
         self.assertIn("pruneSelectedThreadKeys(trialRenderedThreadKeys)", build_assets_src)
 
@@ -1896,6 +1899,7 @@ assert.equal(toggles, 2);
             # Execute patched snippet against real voice-dock.mjs to prove raw-audio bypass is fixed.
             harness = (
                 patched_store.replace('./voice-dock.mjs', str(SRC / 'voice-dock.mjs'))
+                .replace('./voice-draft-persistence.mjs', str(SRC / 'voice-draft-persistence.mjs'))
                 .replace('./chat-splits.mjs', str(SRC / 'chat-splits.mjs'))
                 + '\nimport assert from "node:assert/strict";\n'
                 + f'import {{ getVoiceDockStore }} from {json.dumps(str(SRC / "voice-dock.mjs"))};\n'
@@ -1970,8 +1974,10 @@ store.reset();
         self.assertIn("getVisibleCustomGroupEntries", patch_pending)
 
         build_assets = (SRC / "build-assets.py").read_text()
+        sidebar_sections = (SRC / "sidebar-sections.js").read_text()
         self.assertIn("getVisibleCustomGroupEntries(entries,customGroup,{", build_assets)
-        self.assertIn("JSON.stringify(trialSections.hideWhenEmpty)", build_assets)
+        self.assertIn("getTrialLayoutAnimateSignature(trialSections,trialDraftKeys)", build_assets)
+        self.assertIn("JSON.stringify(trialSections.hideWhenEmpty)", sidebar_sections)
         self.assertIn("trialSections.pinnedThreads,trialSections.hideWhenEmpty", build_assets)
         self.assertIn('"data-t3-section-count":count', build_assets)
         self.assertIn("customGroup.keepPendingInGroup", build_assets)
@@ -2319,16 +2325,47 @@ console.log("ok");
         patch_pending = (SRC / "patch-pending.py").read_text()
         css = (SRC / "chat-splits.css").read_text()
 
+        # A 21px slot with opposite-aligned 14px icons gives 7px of overlap.
+        self.assertRegex(css, r"\.t3-attention-icon\s*\{[^}]*width: 14px;[^}]*height: 14px;")
+        self.assertRegex(css, r'\.t3-attention-icons\[data-t3-attention-kind="both"\]\s*\{[^}]*width: 21px;[^}]*height: 18px;')
+        self.assertRegex(css, r'\.t3-attention-icon-approval\s*\{[^}]*inset: 0 0 auto auto;[^}]*z-index: 1;')
+        self.assertIn(":has(.t3-attention-icons) > :first-child", css)
+        # mo-kmqbl4: keep attention icons visible on row and thread-group hover even when 0.1.19
+        # omits data-t3-attention-kind or hides via group-any-hover/sidebar-row:opacity-0 or
+        # not-any-pointer-coarse:group-any-hover/thread-group:opacity-0.
+        self.assertRegex(
+            css,
+            r":is\(\.group\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\),\s*:is\(\.group\\/sidebar-row, \.group\\/thread-group\):hover :is\(\.group\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\)\s*\{[^}]*margin-left:\s*auto;[^}]*justify-content:\s*flex-end;[^}]*opacity:\s*1 !important;",
+        )
+        self.assertRegex(
+            css,
+            r":is\(\.group\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\) > :first-child,\s*:is\(\.group\\/sidebar-row, \.group\\/thread-group\):hover :is\(\.group\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\) > :first-child\s*\{[^}]*position:\s*relative !important;[^}]*right:\s*auto !important;[^}]*order:\s*2;[^}]*opacity:\s*1 !important;",
+        )
+        self.assertRegex(
+            css,
+            r":is\(\.group\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\) \.t3-attention-icons,\s*:is\(\.group\\/sidebar-row, \.group\\/thread-group\):hover :is\(\.group\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\) \.t3-attention-icons,\s*:is\(\.group\\/sidebar-row, \.group\\/thread-group\):hover :has\(> \.t3-attention-icons\)\s*\{[^}]*opacity:\s*1 !important;",
+        )
+        self.assertRegex(
+            css,
+            r":is\(\[data-thread-item\], \.t3-compact-row, \.group\\/sidebar-row\):is\(:hover, :has\(:focus-visible\)\) :is\(\.group\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\) > :nth-child\(2\):not\(\[data-jump-hint\]\),\s*:is\(\.group\\/sidebar-status-slot, \[data-t3-native-status-slot\]\):has\(\.t3-attention-icons\):is\(:hover, :has\(:focus-visible\)\) > :nth-child\(2\):not\(\[data-jump-hint\]\)\s*\{[^}]*position:\s*static !important;[^}]*order:\s*1;[^}]*opacity:\s*1 !important;[^}]*pointer-events:\s*auto !important;",
+        )
+        # Ensure hover override does NOT require [data-t3-attention-kind] on [data-thread-item]
+        # and does NOT retain hover controls via :focus-within after a pointer click.
+        self.assertNotIn("[data-thread-item][data-t3-attention-kind] :is(.group\\/sidebar-status-slot", css)
+        self.assertNotRegex(css, r":has\(\.t3-attention-icons\) > :nth-child\(2\):not\(\[data-jump-hint\]\)\s*\{[^}]*\}")
+        self.assertNotRegex(css, r"\.group\\/sidebar-row\):is\([^)]*:focus-within[^)]*\) :is\(\.group\\/sidebar-status-slot")
+        self.assertNotRegex(css, r":has\(\.t3-attention-icons\):is\([^)]*:focus-within[^)]*\) > :nth-child\(2\)")
+
         # patch-pending imports renderSidebarAttentionIcons into main bundle
         self.assertIn("renderSidebarAttentionIcons", patch_pending)
 
         # Both 0.1.17 (In/Ee/C/bY/_Y) and 0.1.19 (Bn/Te/S/tK/QG) wire dual icons via native _Y/QG + icon-only labels + native status slot marker
         self.assertIn(
-            'In=N?(0,Q.jsx)(nY,{}):(Boolean(e.trialNeedsApproval||C.hasPendingApprovals)&&Boolean(e.trialNeedsInput||C.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0,renderIcon:icon=>(0,Q.jsx)(_Y,{icon})}):Ee?(0,Q.jsx)(bY,{topStatus:(Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`)?{...Ee,label:null,tooltip:Ee.label}:Ee,status:we,thread:C}):null',
+            'In=N?(0,Q.jsx)(nY,{}):(e.trialNeedsApproval||e.trialNeedsInput)?renderSidebarAttentionIcons(Q.jsx,{hasApproval:e.trialNeedsApproval,hasInput:e.trialNeedsInput,renderIcon:icon=>(0,Q.jsx)(_Y,{icon})}):Ee?(0,Q.jsx)(bY,{topStatus:(Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`)?{...Ee,label:null,tooltip:Ee.label}:Ee,status:we,thread:C}):null',
             build_assets,
         )
         self.assertIn(
-            'Bn=N?(0,Q.jsx)(SG,{}):(Boolean(e.trialNeedsApproval||S.hasPendingApprovals)&&Boolean(e.trialNeedsInput||S.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0,renderIcon:icon=>(0,Q.jsx)(QG,{icon})}):Te?(0,Q.jsx)(tK,{topStatus:(Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`)?{...Te,label:null,tooltip:Te.label}:Te,status:Ce,thread:S}):null',
+            'Bn=N?(0,Q.jsx)(SG,{}):(e.trialNeedsApproval||e.trialNeedsInput)?renderSidebarAttentionIcons(Q.jsx,{hasApproval:e.trialNeedsApproval,hasInput:e.trialNeedsInput,renderIcon:icon=>(0,Q.jsx)(QG,{icon})}):Te?(0,Q.jsx)(tK,{topStatus:(Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`)?{...Te,label:null,tooltip:Te.label}:Te,status:Ce,thread:S}):null',
             build_assets,
         )
         self.assertIn(
@@ -2372,11 +2409,11 @@ const QG = _Y;
 
 function eval0117Card(e, C, Ee) {
   const N = false, we = "waiting";
-  return N?(0,Q.jsx)(nY,{}):(Boolean(e.trialNeedsApproval||C.hasPendingApprovals)&&Boolean(e.trialNeedsInput||C.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0,renderIcon:icon=>(0,Q.jsx)(_Y,{icon})}):Ee?(0,Q.jsx)(bY,{topStatus:(Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`)?{...Ee,label:null,tooltip:Ee.label}:Ee,status:we,thread:C}):null;
+  return N?(0,Q.jsx)(nY,{}):(e.trialNeedsApproval||e.trialNeedsInput)?renderSidebarAttentionIcons(Q.jsx,{hasApproval:e.trialNeedsApproval,hasInput:e.trialNeedsInput,renderIcon:icon=>(0,Q.jsx)(_Y,{icon})}):Ee?(0,Q.jsx)(bY,{topStatus:(Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`)?{...Ee,label:null,tooltip:Ee.label}:Ee,status:we,thread:C}):null;
 }
 
 function eval0119Slim(e, S, Te, { o = false, De = false, r = false } = {}) {
-  return (Boolean(e.trialNeedsApproval||S.hasPendingApprovals)&&Boolean(e.trialNeedsInput||S.hasPendingUserInput))?renderSidebarAttentionIcons(Q.jsx,{hasApproval:!0,hasInput:!0,renderIcon:icon=>(0,Q.jsx)(QG,{icon})}):(o||De||(Te&&(Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`)))&&Te?(0,Q.jsxs)(`span`,{className:Y(`inline-flex items-center gap-1 text-xs font-medium`,Te.className),title:Te.label||void 0,"aria-label":Te.label||void 0,children:[(0,Q.jsx)(QG,{icon:Te.icon}),r||e.trialRowIcon===null||Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`?null:Te.label]}):null;
+  return (e.trialNeedsApproval||e.trialNeedsInput)?renderSidebarAttentionIcons(Q.jsx,{hasApproval:e.trialNeedsApproval,hasInput:e.trialNeedsInput,renderIcon:icon=>(0,Q.jsx)(QG,{icon})}):(o||De||(Te&&(Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`)))&&Te?(0,Q.jsxs)(`span`,{className:Y(`inline-flex items-center gap-1 text-xs font-medium`,Te.className),title:Te.label||void 0,"aria-label":Te.label||void 0,children:[(0,Q.jsx)(QG,{icon:Te.icon}),r||e.trialRowIcon===null||Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`?null:Te.label]}):null;
 }
 
 const apprStatus = { icon: "approval", label: "Approval", className: "text-warning-foreground" };
@@ -2384,30 +2421,15 @@ const inputStatus = { icon: "input", label: "Input", className: "text-indigo-600
 const workingStatus = { icon: "working", label: "Working", className: "text-info-foreground" };
 
 // (a) Ordinary thread: approval-only -> icon-only native approval badge with tooltip in both card and slim (even when o=false, De=false)
-const ordApprCard = eval0117Card({ trialNeedsApproval: true, trialNeedsInput: false }, { hasPendingApprovals: true, hasPendingUserInput: false }, apprStatus);
-assert.equal(ordApprCard.type, bY);
-assert.equal(ordApprCard.props.topStatus.icon, "approval");
-assert.equal(ordApprCard.props.topStatus.label, null);
-assert.equal(ordApprCard.props.topStatus.tooltip, "Approval");
-
-const ordApprSlim = eval0119Slim({ trialNeedsApproval: true, trialNeedsInput: false }, { hasPendingApprovals: true, hasPendingUserInput: false }, apprStatus);
-assert.equal(ordApprSlim.props.children[0].props.icon, "approval");
-assert.equal(ordApprSlim.props.children[1], null);
-assert.equal(ordApprSlim.props.title, "Approval");
-assert.equal(ordApprSlim.props["aria-label"], "Approval");
-
-// (b) Ordinary thread: input-only -> icon-only native input badge with tooltip in both card and slim (even when o=false, De=false)
-const ordInputCard = eval0117Card({ trialNeedsApproval: false, trialNeedsInput: true }, { hasPendingApprovals: false, hasPendingUserInput: true }, inputStatus);
-assert.equal(ordInputCard.type, bY);
-assert.equal(ordInputCard.props.topStatus.icon, "input");
-assert.equal(ordInputCard.props.topStatus.label, null);
-assert.equal(ordInputCard.props.topStatus.tooltip, "Input");
-
-const ordInputSlim = eval0119Slim({ trialNeedsApproval: false, trialNeedsInput: true }, { hasPendingApprovals: false, hasPendingUserInput: true }, inputStatus);
-assert.equal(ordInputSlim.props.children[0].props.icon, "input");
-assert.equal(ordInputSlim.props.children[1], null);
-assert.equal(ordInputSlim.props.title, "Input");
-assert.equal(ordInputSlim.props["aria-label"], "Input");
+for (const renderer of [eval0117Card, eval0119Slim]) {
+  for (const approval of [false, true]) {
+    const row = renderer({ trialNeedsApproval: approval, trialNeedsInput: !approval }, {}, null);
+    assert.equal(row.props.children.length, 1);
+    assert.equal(row.props.children[0].props.children.props.icon, approval ? "approval" : "input");
+    assert.equal(row.props["aria-label"], approval ? "Pending approval" : "Needs input");
+  }
+  assert.equal(renderer({trialNeedsInput:false, trialNeedsApproval:false}, {hasPendingApprovals:true,hasPendingUserInput:true}, null), null);
+}
 
 // Non-attention status (e.g. Working) keeps its label on top-level rows
 const ordWorkingCard = eval0117Card({ trialNeedsApproval: false, trialNeedsInput: false }, { hasPendingApprovals: false, hasPendingUserInput: false }, workingStatus);
@@ -2422,7 +2444,7 @@ assert.deepEqual(ordBothCard.props.children.map((c) => c.props["data-t3-attentio
 assert.equal(ordBothCard.props.children[0].props.children.type, _Y);
 assert.equal(ordBothCard.props.children[1].props.children.type, _Y);
 
-const ordBothSlim = eval0119Slim({ trialNeedsApproval: false, trialNeedsInput: false }, { hasPendingApprovals: true, hasPendingUserInput: true }, apprStatus);
+const ordBothSlim = eval0119Slim({ trialNeedsApproval: true, trialNeedsInput: true }, { hasPendingApprovals: true, hasPendingUserInput: true }, apprStatus);
 assert.equal(ordBothSlim.props["data-t3-attention-kind"], "both");
 assert.deepEqual(ordBothSlim.props.children.map((c) => c.props["data-t3-attention-icon"]), ["approval", "input"]);
 assert.equal(ordBothSlim.props.children[0].props.children.type, QG);
@@ -2430,10 +2452,10 @@ assert.equal(ordBothSlim.props.children[1].props.children.type, QG);
 
 // (d) Sub-thread (trialRowIcon === null): strips "Approval" / "Input" text labels in both 0.1.17 card and 0.1.19 slim, and renders native dual icons inside status slot when both pending
 const subApprCard = eval0117Card({ trialRowIcon: null, trialNeedsApproval: true, trialNeedsInput: false }, { hasPendingApprovals: true, hasPendingUserInput: false }, apprStatus);
-assert.equal(subApprCard.props.topStatus.label, null);
+assert.equal(subApprCard.props["aria-label"], "Pending approval");
 
 const subInputSlim = eval0119Slim({ trialRowIcon: null, trialNeedsApproval: false, trialNeedsInput: true }, { hasPendingApprovals: false, hasPendingUserInput: true }, inputStatus);
-assert.equal(subInputSlim.props.children[1], null);
+assert.equal(subInputSlim.props["aria-label"], "Needs input");
 
 const subBothCard = eval0117Card({ trialRowIcon: null, trialNeedsApproval: true, trialNeedsInput: true }, { hasPendingApprovals: true, hasPendingUserInput: true }, apprStatus);
 assert.equal(subBothCard.props["data-t3-attention-kind"], "both");

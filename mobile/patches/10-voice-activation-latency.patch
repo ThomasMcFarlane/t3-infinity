@@ -1,0 +1,232 @@
+diff -u -r -N a/apps/mobile/src/features/voice-input/VoiceInputProvider.tsx b/apps/mobile/src/features/voice-input/VoiceInputProvider.tsx
+--- a/apps/mobile/src/features/voice-input/VoiceInputProvider.tsx	2026-12-30 06:10:42.703546497 +0700
++++ b/apps/mobile/src/features/voice-input/VoiceInputProvider.tsx	2026-12-30 06:10:56.990866517 +0700
+@@ -185,16 +185,17 @@
+       audioToken = token;
+       try {
+         const current = registry.get(mobilePreferencesAtom);
+-        const preferences = AsyncResult.isSuccess(current)
+-          ? current.value
+-          : await Effect.runPromise(
+-              AtomRegistry.getResult(registry, mobilePreferencesAtom).pipe(
+-                Effect.orElseSucceed(() => null),
+-              ),
+-            );
+-        recordingMicrophoneOrder = preferences
+-          ? deviceMicrophoneOrder(preferences.microphones)
+-          : null;
++        if (AsyncResult.isSuccess(current)) {
++          recordingMicrophoneOrder = deviceMicrophoneOrder(current.value.microphones);
++        } else {
++          // Never block tap activation waiting on disk/AsyncStorage preferences.
++          recordingMicrophoneOrder = null;
++          void Effect.runPromise(
++            AtomRegistry.getResult(registry, mobilePreferencesAtom).pipe(
++              Effect.orElseSucceed(() => null),
++            ),
++          );
++        }
+         const builtInMicFirst =
+           Platform.OS === "ios" && recordingMicrophoneOrder?.[0]?.kind === "builtIn";
+         // iOS doNotMix adds ~800 ms to AVAudioSession.setActive(true) even when idle.
+diff -u -r -N a/apps/mobile/src/features/voice-input/lazyVoiceRecorder.ts b/apps/mobile/src/features/voice-input/lazyVoiceRecorder.ts
+--- a/apps/mobile/src/features/voice-input/lazyVoiceRecorder.ts	2026-12-30 06:10:42.722640727 +0700
++++ b/apps/mobile/src/features/voice-input/lazyVoiceRecorder.ts	2026-12-30 06:10:57.112875458 +0700
+@@ -93,9 +93,12 @@
+         prepared.prepareToRecordAsync().then(async () => {
+           if (signal) throwIfVoiceTranscriptionAborted(signal);
+           if (!input.selectInput) return;
++          let inputs: ReadonlyArray<VoiceRecordingInput>;
+           let selected: VoiceRecordingInput | null;
+           try {
+-            selected = input.selectInput(prepared.getAvailableInputs());
++            inputs = prepared.getAvailableInputs();
++            if (inputs.length <= 1) return;
++            selected = input.selectInput(inputs);
+           } catch {
+             return;
+           }
+diff -u -r -N a/packages/client-runtime/src/voice-input/controller.ts b/packages/client-runtime/src/voice-input/controller.ts
+--- a/packages/client-runtime/src/voice-input/controller.ts	2026-12-30 06:10:42.681496578 +0700
++++ b/packages/client-runtime/src/voice-input/controller.ts	2026-12-30 07:26:36.640892441 +0700
+@@ -392,6 +392,9 @@
+   private operationToken = 0;
+   private sessionToken: VoiceInputSession | null = null;
+   private transcription: PreparedVoiceTranscription | null = null;
++  private pendingPrepare: Promise<PreparedVoiceTranscription | null> | null = null;
++  private pendingPrepareError: unknown = null;
++  private liveTranscriptionStarted = false;
+   private recordingHandler: VoiceRecordingHandler | null = null;
+   private liveTranscription: Promise<{ text: string | null } | { error: unknown }> | null = null;
+   private transcriptionAbortController: AbortController | null = null;
+@@ -483,16 +486,57 @@
+         return;
+       }
+ 
+-      try {
+-        if (transcriber)
+-          this.transcription = await runTranscriptionOperation(() =>
+-            transcriber.prepare({ signal: abortController.signal }),
+-          );
+-      } catch (error) {
+-        if (this.isCurrent(operationToken)) this.setFailure(preparationFailure(error), "retry");
+-        return;
++      this.pendingPrepare = null;
++      this.pendingPrepareError = null;
++      this.liveTranscriptionStarted = false;
++      const transcriberIsWarm =
++        transcriber !== null &&
++        "isPrepared" in transcriber &&
++        typeof (transcriber as { isPrepared?: () => boolean }).isPrepared === "function" &&
++        (transcriber as { isPrepared: () => boolean }).isPrepared() === true;
++      let prepareSettled = false;
++      let preparePromise: Promise<PreparedVoiceTranscription | null> | null = null;
++
++      if (transcriber && transcriberIsWarm) {
++        // Model is already prepared/available (warm cache hit): overlap prepare()
++        // with audio session setup and recorder start to remove tap latency.
++        preparePromise = runTranscriptionOperation(() =>
++          transcriber.prepare({ signal: abortController.signal }),
++        ).then(
++          (prepared) => {
++            prepareSettled = true;
++            if (this.isCurrent(operationToken)) {
++              this.transcription = prepared;
++            }
++            return prepared;
++          },
++          (error: unknown) => {
++            prepareSettled = true;
++            if (this.isCurrent(operationToken)) {
++              this.pendingPrepareError = error;
++            }
++            if (this.isCurrent(operationToken) && this.state.phase === "recording") {
++              void this.discardRecording(preparationFailure(error));
++            }
++            return null;
++          },
++        );
++        this.pendingPrepare = preparePromise;
++      } else {
++        // Model is unready or transcriber gates capture on consent/preparation:
++        // keep optimistic "preparing" UI state and await prepare() before starting capture
++        // so we preserve actionable errors (e.g. storage) and never overflow PcmPipe.
++        try {
++          if (transcriber)
++            this.transcription = await runTranscriptionOperation(() =>
++              transcriber.prepare({ signal: abortController.signal }),
++            );
++        } catch (error) {
++          if (this.isCurrent(operationToken)) this.setFailure(preparationFailure(error), "retry");
++          return;
++        }
++        if (!this.isCurrent(operationToken)) return;
+       }
+-      if (!this.isCurrent(operationToken)) return;
+ 
+       await this.dependencies.configureRecording();
+       this.recordingConfigured = true;
+@@ -500,6 +544,10 @@
+       await this.dependencies.recorder.prepareToRecordAsync(abortController.signal);
+       if (!this.isCurrent(operationToken)) return;
+       if (this.dependencies.canStart?.() === false) return this.cancel();
++      if (prepareSettled && this.pendingPrepareError !== null) {
++        this.setFailure(preparationFailure(this.pendingPrepareError), "retry");
++        return;
++      }
+       this.recordingUri = this.dependencies.recorder.uri;
+       this.rememberRecordingUri(this.recordingUri);
+ 
+@@ -509,8 +557,17 @@
+         return;
+       }
+       this.capturedDraft = capturedDraft;
+-      if (this.transcription?.start && this.recordingUri) {
+-        const start = this.transcription.start;
++      const startLiveIfReady = (prepared: PreparedVoiceTranscription | null) => {
++        if (
++          !prepared?.start ||
++          !this.recordingUri ||
++          !this.isCurrent(operationToken) ||
++          this.liveTranscriptionStarted
++        ) {
++          return;
++        }
++        this.liveTranscriptionStarted = true;
++        const start = prepared.start;
+         const uri = this.recordingUri;
+         this.liveTranscription = runTranscriptionOperation(() =>
+           start(uri, { signal: abortController.signal }),
+@@ -523,6 +580,15 @@
+             return { error };
+           },
+         );
++      };
++      if (this.transcription) {
++        startLiveIfReady(this.transcription);
++      } else if (preparePromise) {
++        void preparePromise.then((prepared) => {
++          if (this.isCurrent(operationToken) && this.state.phase === "recording") {
++            startLiveIfReady(prepared);
++          }
++        });
+       }
+       this.dependencies.recorder.record();
+       this.setState({ phase: "recording", error: null, errorAction: null });
+@@ -672,6 +738,15 @@
+       this.recordingUri = completedUri ?? this.dependencies.recorder.uri ?? this.recordingUri;
+       this.rememberRecordingUri(this.recordingUri);
+       if (!this.isCurrent(operationToken)) return;
++      if (!this.transcription && this.pendingPrepare && !this.recordingHandler) {
++        const prepared = await this.pendingPrepare;
++        if (!this.isCurrent(operationToken)) return;
++        this.transcription = prepared;
++        if (!this.transcription && this.pendingPrepareError !== null) {
++          this.setFailure(preparationFailure(this.pendingPrepareError), "retry");
++          return;
++        }
++      }
+       const transcription = this.transcription;
+       const recordingUri = this.recordingUri;
+       if (this.recordingHandler && recordingUri && this.transcriptionAbortController) {
+@@ -704,6 +779,24 @@
+       // A live start that resolved without text leaves the recorded file as the only source.
+       let fromFile = false;
+       try {
++        if (
++          !this.liveTranscriptionStarted &&
++          !this.liveTranscription &&
++          transcription.start &&
++          recordingUri
++        ) {
++          // Android 12+ on-device dictation writes headerless .pcm that only
++          // prepared.start(uri) can decode; MediaExtractor-based transcribe(uri)
++          // fails on raw PCM files.
++          this.liveTranscriptionStarted = true;
++          const start = transcription.start;
++          this.liveTranscription = runTranscriptionOperation(() =>
++            start(recordingUri, { signal }),
++          ).then(
++            (text) => ({ text }),
++            (error: unknown) => ({ error }),
++          );
++        }
+         const live = this.liveTranscription ? await this.liveTranscription : null;
+         if (live && "error" in live) throw live.error;
+         fromFile = live?.text == null && !transcription.streaming;
+@@ -835,6 +928,15 @@
+     }
+     await this.liveTranscription;
+     this.liveTranscription = null;
++    if (this.pendingPrepare) {
++      // Wait for an aborted/failed prepare() holding the transcription lock to
++      // settle before releasing the active session so the next tap succeeds.
++      const pendingPrepare = this.pendingPrepare;
++      this.pendingPrepare = null;
++      await pendingPrepare.catch(() => null);
++    }
++    this.pendingPrepareError = null;
++    this.liveTranscriptionStarted = false;
+     this.recordingUri = null;
+     this.deleteOwnedRecordings();
+     await this.releaseAudioSession();

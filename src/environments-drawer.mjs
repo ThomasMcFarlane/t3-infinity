@@ -23,9 +23,21 @@
  */
 
 import {
+  createRuntimeVersionsStore,
   getRuntimeVersionsStore,
+  httpOrigin,
+  isLoopbackHost,
   getResourceBarState,
   formatResourcePercent,
+  formatDiskSummary,
+  formatDiskUsage,
+  formatMemoryUsage,
+  formatBytes,
+  normalizeNodeDisks,
+  resolveNodeT3Version,
+  resolveNodeT3Image,
+  resolveNodeBrokerVersion,
+  resolveNodeBrokerImage,
 } from "./runtime-versions.mjs";
 
 export const STORAGE_KEY_OPEN = "t3-infinity:environments-drawer:open";
@@ -91,11 +103,87 @@ function isLoopbackOrEmptyUrl(urlStr) {
   } catch {
     return true;
   }
-  if (!host) return true;
-  if (host === "localhost" || host.endsWith(".localhost")) return true;
-  if (host === "::1" || host === "[::1]" || host === "0.0.0.0") return true;
-  if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
-  return false;
+  return isLoopbackHost(host);
+}
+
+function wsToHttpUrl(value) {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  if (/^wss:\/\//i.test(trimmed)) return `https://${trimmed.slice(6)}`;
+  if (/^ws:\/\//i.test(trimmed)) return `http://${trimmed.slice(5)}`;
+  return "";
+}
+
+function unwrapOption(value) {
+  if (!value || typeof value !== "object") return null;
+  if (value._tag === "None") return null;
+  if (value._tag === "Some") return value.value && typeof value.value === "object" ? value.value : null;
+  if ("value" in value && value.value && typeof value.value === "object") return value.value;
+  return value;
+}
+
+function collectAlternateRouteUrls(env) {
+  const routes = Array.isArray(env?.entry?.alternateRoutes)
+    ? env.entry.alternateRoutes
+    : Array.isArray(env?.alternateRoutes)
+      ? env.alternateRoutes
+      : [];
+  const urls = [];
+  for (const route of routes) {
+    if (!route || typeof route !== "object") continue;
+    const routeTarget = route.target && typeof route.target === "object" ? route.target : null;
+    const routeProfile = unwrapOption(route.profile);
+    urls.push(
+      routeTarget?.httpBaseUrl,
+      routeProfile?.httpBaseUrl,
+      route.httpBaseUrl,
+      wsToHttpUrl(routeTarget?.wsBaseUrl),
+      wsToHttpUrl(routeProfile?.wsBaseUrl),
+      wsToHttpUrl(route.wsBaseUrl),
+    );
+  }
+  return urls;
+}
+
+export function resolveEnvironmentHttpUrl(env, getPreparedConnection = null) {
+  if (!env || typeof env !== "object") return "";
+  const target = env.entry?.target ?? env.target ?? null;
+  const profile = unwrapOption(env.entry?.profile ?? env.profile);
+  const envId = env.environmentId ?? env.id ?? env.entry?.environmentId ?? null;
+  let prepared = null;
+  if (envId && typeof getPreparedConnection === "function") {
+    try {
+      prepared = getPreparedConnection(envId);
+    } catch {
+      prepared = null;
+    }
+  }
+  const candidates = [
+    target?.httpBaseUrl,
+    env.httpBaseUrl,
+    env.entry?.httpBaseUrl,
+    profile?.httpBaseUrl,
+    prepared?.httpBaseUrl,
+    wsToHttpUrl(target?.wsBaseUrl),
+    wsToHttpUrl(env.wsBaseUrl),
+    wsToHttpUrl(env.entry?.wsBaseUrl),
+    wsToHttpUrl(profile?.wsBaseUrl),
+    wsToHttpUrl(prepared?.wsBaseUrl),
+    ...collectAlternateRouteUrls(env),
+    env.displayUrl,
+    target?.url,
+  ];
+  let firstNonEmpty = "";
+  for (const candidate of candidates) {
+    if (typeof candidate !== "string") continue;
+    const trimmed = candidate.trim();
+    if (!trimmed) continue;
+    if (!firstNonEmpty) firstNonEmpty = trimmed;
+    if (httpOrigin(trimmed)) {
+      return trimmed;
+    }
+  }
+  return firstNonEmpty;
 }
 
 /**
@@ -113,13 +201,7 @@ export function isLocalEnvironmentEntry(env, primaryEnvironmentId = null) {
   if (env.isLocal === true) return true;
 
   const target = env.entry?.target ?? env.target ?? null;
-  const candidateUrl = typeof env.displayUrl === "string" && env.displayUrl.trim()
-    ? env.displayUrl
-    : typeof target?.httpBaseUrl === "string" && target.httpBaseUrl.trim()
-      ? target.httpBaseUrl
-      : typeof target?.url === "string" && target.url.trim()
-        ? target.url
-        : "";
+  const candidateUrl = resolveEnvironmentHttpUrl(env);
   const isRemotePrimary =
     target && typeof target === "object"
     && target._tag === "PrimaryConnectionTarget"
@@ -310,6 +392,11 @@ function toFiniteNumber(value) {
   return null;
 }
 
+function toFiniteNonNegative(value) {
+  const n = toFiniteNumber(value);
+  return n !== null && n >= 0 ? n : null;
+}
+
 function clampPercent(value) {
   const n = toFiniteNumber(value);
   if (n === null || n < 0) return null;
@@ -323,37 +410,193 @@ function computePercent(used, total) {
   return clampPercent((u / t) * 100);
 }
 
+const NODE_BYTES_PER_TIB = 1024 * 1024 * 1024 * 1024;
+
+function trimFixed(value, maxDecimals) {
+  const fixed = value.toFixed(maxDecimals);
+  return maxDecimals > 0 ? fixed.replace(/\.?0+$/, "") : fixed;
+}
+
+function formatCoreCount(millicores) {
+  const cores = millicores / 1000;
+  if (millicores > 0 && millicores < 10) {
+    return trimFixed(cores, 3);
+  }
+  return trimFixed(cores, cores >= 10 ? 1 : 2);
+}
+
 /**
- * Extract normalized CPU/RAM usage metrics from a single node/environment telemetry record.
+ * Format node CPU usage vs total capacity (e.g. "31.3 / 128 cores").
+ * Returns null when total capacity is absent.
+ */
+export function formatNodeCpuDetail(telemetry) {
+  if (!telemetry || typeof telemetry !== "object") return null;
+  const limit = toFiniteNonNegative(telemetry.cpuLimitMillicores);
+  if (limit === null || limit <= 0) return null;
+  let used = toFiniteNonNegative(telemetry.cpuUsedMillicores);
+  if (used === null) {
+    const pct = clampPercent(telemetry.cpuPercent);
+    if (pct !== null) {
+      used = (pct / 100) * limit;
+    }
+  }
+  const unit = limit === 1000 ? "core" : "cores";
+  const limitText = formatCoreCount(limit);
+  if (used === null) return `— / ${limitText} ${unit}`;
+  return `${formatCoreCount(used)} / ${limitText} ${unit}`;
+}
+
+/**
+ * Format node RAM usage vs total capacity (e.g. "93.8 / 251.5 GiB").
+ * Returns null when total capacity is absent.
+ */
+export function formatNodeMemoryDetail(telemetry) {
+  if (!telemetry || typeof telemetry !== "object") return null;
+  const limit = toFiniteNonNegative(telemetry.memoryLimitBytes);
+  if (limit === null || limit <= 0) return null;
+  let used = toFiniteNonNegative(telemetry.memoryUsedBytes);
+  if (used === null) {
+    const pct = clampPercent(telemetry.memoryPercent);
+    if (pct !== null) {
+      used = (pct / 100) * limit;
+    }
+  }
+  if (used !== null && limit >= NODE_BYTES_PER_TIB && used >= NODE_BYTES_PER_TIB) {
+    const u = used / NODE_BYTES_PER_TIB;
+    const t = limit / NODE_BYTES_PER_TIB;
+    return `${trimFixed(u, u >= 10 ? 1 : 2)} / ${trimFixed(t, t >= 10 ? 1 : 2)} TiB`;
+  }
+  return formatMemoryUsage(used, limit);
+}
+
+/**
+ * Extract normalized CPU/RAM/Disk/version metrics from a single node/environment telemetry record.
+ * Omits optional raw/disk/version keys when absent to keep legacy CPU/RAM-only records minimal.
  */
 export function normalizeNodeTelemetry(raw) {
   if (!raw || typeof raw !== "object") return null;
+
+  const rawCpuUsedMillicores =
+    toFiniteNonNegative(raw.cpuUsedMillicores) ??
+    toFiniteNonNegative(raw.cpu?.usedMillicores) ??
+    (() => {
+      const usedCores = toFiniteNonNegative(raw.cpuUsedCores ?? raw.cpu?.usedCores);
+      return usedCores !== null ? Math.round(usedCores * 1000) : null;
+    })();
+
+  const rawCpuLimitMillicores =
+    toFiniteNonNegative(raw.cpuLimitMillicores) ??
+    toFiniteNonNegative(raw.cpuTotalMillicores) ??
+    toFiniteNonNegative(raw.cpuCapacityMillicores) ??
+    toFiniteNonNegative(raw.cpu?.limitMillicores) ??
+    toFiniteNonNegative(raw.cpu?.totalMillicores) ??
+    toFiniteNonNegative(raw.cpu?.capacityMillicores) ??
+    (() => {
+      const totalCores = toFiniteNonNegative(
+        raw.cpuTotalCores ??
+        raw.cpuCores ??
+        raw.cpuCapacityCores ??
+        raw.cpuLimitCores ??
+        raw.cpu?.totalCores ??
+        raw.cpu?.cores ??
+        raw.cpu?.capacityCores ??
+        raw.cpu?.limitCores,
+      );
+      return totalCores !== null ? Math.round(totalCores * 1000) : null;
+    })();
 
   const cpuPercent =
     clampPercent(raw.cpuPercent) ??
     clampPercent(raw.cpuUsedPercent) ??
     clampPercent(raw.cpu?.percent) ??
-    computePercent(raw.cpuUsedMillicores, raw.cpuLimitMillicores) ??
-    computePercent(raw.cpu?.usedMillicores, raw.cpu?.limitMillicores) ??
-    computePercent(raw.cpuUsedCores, raw.cpuTotalCores);
+    computePercent(rawCpuUsedMillicores, rawCpuLimitMillicores);
+
+  const rawMemoryUsedBytes =
+    toFiniteNonNegative(raw.memoryUsedBytes) ??
+    toFiniteNonNegative(raw.ramUsedBytes) ??
+    toFiniteNonNegative(raw.memory?.usedBytes) ??
+    toFiniteNonNegative(raw.ram?.usedBytes);
+
+  const rawMemoryLimitBytes =
+    toFiniteNonNegative(raw.memoryLimitBytes) ??
+    toFiniteNonNegative(raw.memoryTotalBytes) ??
+    toFiniteNonNegative(raw.ramLimitBytes) ??
+    toFiniteNonNegative(raw.ramTotalBytes) ??
+    toFiniteNonNegative(raw.memoryCapacityBytes) ??
+    toFiniteNonNegative(raw.ramCapacityBytes) ??
+    toFiniteNonNegative(raw.memory?.limitBytes) ??
+    toFiniteNonNegative(raw.memory?.totalBytes) ??
+    toFiniteNonNegative(raw.ram?.limitBytes) ??
+    toFiniteNonNegative(raw.ram?.totalBytes);
 
   const memoryPercent =
     clampPercent(raw.memoryPercent) ??
     clampPercent(raw.ramPercent) ??
     clampPercent(raw.memory?.percent) ??
     clampPercent(raw.ram?.percent) ??
-    computePercent(raw.memoryUsedBytes, raw.memoryLimitBytes) ??
-    computePercent(raw.memoryUsedBytes, raw.memoryTotalBytes) ??
-    computePercent(raw.ramUsedBytes, raw.ramTotalBytes) ??
-    computePercent(raw.memory?.usedBytes, raw.memory?.totalBytes) ??
-    computePercent(raw.ram?.usedBytes, raw.ram?.totalBytes);
+    computePercent(rawMemoryUsedBytes, rawMemoryLimitBytes);
 
-  if (cpuPercent === null && memoryPercent === null) return null;
+  const cpuUsedMillicores =
+    rawCpuUsedMillicores !== null
+      ? rawCpuUsedMillicores
+      : rawCpuLimitMillicores !== null && rawCpuLimitMillicores > 0 && cpuPercent !== null
+        ? Math.round((cpuPercent / 100) * rawCpuLimitMillicores)
+        : null;
 
-  return {
+  const memoryUsedBytes =
+    rawMemoryUsedBytes !== null
+      ? rawMemoryUsedBytes
+      : rawMemoryLimitBytes !== null && rawMemoryLimitBytes > 0 && memoryPercent !== null
+        ? Math.round((memoryPercent / 100) * rawMemoryLimitBytes)
+        : null;
+
+  const disks = normalizeNodeDisks(raw);
+  const t3Version = resolveNodeT3Version(raw);
+  const t3Image = resolveNodeT3Image(raw);
+  const brokerVersion = resolveNodeBrokerVersion(raw);
+  const brokerImage = resolveNodeBrokerImage(raw);
+
+  if (
+    cpuPercent === null &&
+    memoryPercent === null &&
+    rawCpuLimitMillicores === null &&
+    rawMemoryLimitBytes === null &&
+    disks.length === 0 &&
+    !t3Version &&
+    !t3Image &&
+    !brokerVersion &&
+    !brokerImage
+  ) {
+    return null;
+  }
+
+  const result = {
     cpuPercent,
     memoryPercent,
   };
+  if (cpuUsedMillicores !== null) result.cpuUsedMillicores = cpuUsedMillicores;
+  if (rawCpuLimitMillicores !== null && rawCpuLimitMillicores > 0) {
+    result.cpuLimitMillicores = rawCpuLimitMillicores;
+  }
+  if (memoryUsedBytes !== null) result.memoryUsedBytes = memoryUsedBytes;
+  if (rawMemoryLimitBytes !== null && rawMemoryLimitBytes > 0) {
+    result.memoryLimitBytes = rawMemoryLimitBytes;
+  }
+  if (disks.length > 0) {
+    result.disks = disks;
+    const agentDisk = disks.find((d) =>
+      d.id === "agent-disk" || /agent/i.test(d.id) || /agent/i.test(d.label),
+    ) ?? null;
+    result.disk = disks.find((d) => d !== agentDisk) ?? disks[0] ?? null;
+    if (agentDisk) {
+      result.agentDisk = agentDisk;
+    }
+  }
+  if (t3Version) result.t3Version = t3Version;
+  if (t3Image) result.t3Image = t3Image;
+  if (brokerVersion) result.brokerVersion = brokerVersion;
+  if (brokerImage) result.brokerImage = brokerImage;
+  return result;
 }
 
 /**
@@ -394,8 +637,7 @@ export function extractEnvironmentTelemetryMap(payload) {
   const map = new Map();
   if (!payload || typeof payload !== "object") return map;
 
-  const sources = [payload.nodes, payload.environments];
-  for (const source of sources) {
+  for (const source of [payload.nodes, payload.environments]) {
     if (!source || typeof source !== "object") continue;
     if (Array.isArray(source)) {
       for (const entry of source) {
@@ -517,6 +759,7 @@ export function filterPersistentEnvironments(environments, options = {}) {
     nowMs = Date.now(),
     filterDismissed = null,
     formatConnectionError = null,
+    getPreparedConnection = null,
   } = options;
   if (!Array.isArray(environments)) return [];
 
@@ -559,8 +802,9 @@ export function filterPersistentEnvironments(environments, options = {}) {
       env.label ?? env.environmentLabel ?? env.entry?.target?.label ?? envId;
     const label = String(rawLabel || envId).trim() || envId;
     const displayUrl = typeof env.displayUrl === "string" ? env.displayUrl : "";
+    const telemetryLookupUrl = displayUrl || resolveEnvironmentHttpUrl(env, getPreparedConnection);
     const pinned = Boolean(env.pinned ?? env.isPinned ?? env.entry?.pinned);
-    const telemetry = lookupEnvironmentTelemetry(telemetryMap, envId, label, displayUrl);
+    const telemetry = lookupEnvironmentTelemetry(telemetryMap, envId, label, telemetryLookupUrl);
     const canDismissUntilClear = Boolean(overloaded && pressure?.severeSince !== undefined);
     const disconnectError = status.connected
       ? ""
@@ -691,95 +935,69 @@ export function createDrawerStateController(storage = null, key = STORAGE_KEY_OP
   };
 }
 
-/**
- * Lightweight optional telemetry store reading `environments` / `nodes` from
- * `GET /api/runtime-versions`. Gracefully returns empty Map if unavailable.
- */
-export function createEnvironmentTelemetryStore({
-  fetchImpl = typeof globalThis.fetch === "function"
-    ? (...args) => globalThis.fetch(...args)
-    : null,
-  url = "/api/runtime-versions",
-  pollIntervalMs = 60_000,
-  timeoutMs = 12_000,
-} = {}) {
-  let telemetryMap = new Map();
-  let timer = null;
-  let inFlight = null;
-  let listeners = new Set();
-
-  function notify() {
-    for (const listener of listeners) {
-      try {
-        listener(telemetryMap);
-      } catch {
-        // Isolate subscriber errors.
-      }
+function collectEnvironmentNodeCandidates(env, value) {
+  const target = env.entry?.target ?? env.target;
+  const label = env.label ?? env.environmentLabel ?? target?.label;
+  const nodeCandidates = new Set();
+  if (typeof label === "string" && label.trim()) {
+    nodeCandidates.add(label.trim().toLowerCase());
+  }
+  for (const candidate of extractHostnameNodeCandidates(value)) {
+    nodeCandidates.add(candidate);
+  }
+  if (typeof env.displayUrl === "string" && env.displayUrl.trim() && env.displayUrl.trim() !== value) {
+    for (const candidate of extractHostnameNodeCandidates(env.displayUrl)) {
+      nodeCandidates.add(candidate);
     }
   }
-
-  async function refresh() {
-    if (!fetchImpl || inFlight) return inFlight;
-    const controller =
-      typeof AbortController === "function" ? new AbortController() : null;
-    const timeoutId =
-      controller && timeoutMs > 0
-        ? setTimeout(() => controller.abort(), timeoutMs)
-        : null;
-
-    inFlight = (async () => {
-      try {
-        const res = await fetchImpl(url, {
-          method: "GET",
-          headers: { Accept: "application/json" },
-          signal: controller ? controller.signal : undefined,
-        });
-        if (!res || !res.ok) return telemetryMap;
-        const json = await res.json();
-        telemetryMap = extractEnvironmentTelemetryMap(json);
-        notify();
-      } catch {
-        // Telemetry is optional; degrade gracefully without spamming errors.
-      } finally {
-        if (timeoutId !== null) clearTimeout(timeoutId);
-        inFlight = null;
-      }
-      return telemetryMap;
-    })();
-    return inFlight;
-  }
-
-  function start() {
-    if (timer !== null || !fetchImpl) return;
-    void refresh();
-    if (pollIntervalMs > 0) {
-      timer = setInterval(() => {
-        void refresh();
-      }, pollIntervalMs);
+  for (const altUrl of collectAlternateRouteUrls(env)) {
+    for (const candidate of extractHostnameNodeCandidates(altUrl)) {
+      nodeCandidates.add(candidate);
     }
   }
-
-  function stop() {
-    if (timer !== null) {
-      clearInterval(timer);
-      timer = null;
+  if (typeof target?.host === "string" && target.host.trim()) {
+    for (const candidate of extractHostnameNodeCandidates(target.host)) {
+      nodeCandidates.add(candidate);
     }
   }
+  return [...nodeCandidates];
+}
 
-  return {
-    getSnapshot() {
-      return telemetryMap;
-    },
-    refresh,
-    subscribe(listener) {
-      listeners.add(listener);
-      if (listeners.size === 1) start();
-      return () => {
-        listeners.delete(listener);
-        if (listeners.size === 0) stop();
-      };
-    },
-  };
+// Collect enabled environments (including local/primary) so cluster-wide
+// payloads can map idle threads on any enabled environment to its owner node.
+export function knownEnvironmentEntries(environments, getPreparedConnection = null) {
+  const entries = [];
+  for (const env of Array.isArray(environments) ? environments : []) {
+    if (!isEnvironmentEnabled(env)) continue;
+    const value = resolveEnvironmentHttpUrl(env, getPreparedConnection);
+    const environmentId = env.environmentId ?? env.id ?? env.entry?.environmentId;
+    if (!environmentId) continue;
+    entries.push({
+      environmentId,
+      nodes: collectEnvironmentNodeCandidates(env, value),
+    });
+  }
+  return entries;
+}
+
+// Collect enabled remote environments for the runtime-versions store.
+// Connected HTTP origins are polled directly; Relay/SSH and disconnected
+// enabled remote environments still register `{ environmentId, nodes }` so
+// cluster-wide payloads preserve `nodeOwners` mapping.
+export function connectedOrigins(environments, primaryEnvironmentId, getPreparedConnection = null) {
+  const origins = [];
+  for (const env of Array.isArray(environments) ? environments : []) {
+    if (!isEnvironmentEnabled(env) || isLocalEnvironmentEntry(env, primaryEnvironmentId)) continue;
+    const connected = getEnvironmentConnectionStatus(env).connected;
+    const value = resolveEnvironmentHttpUrl(env, getPreparedConnection);
+    const environmentId = env.environmentId ?? env.id ?? env.entry?.environmentId;
+    origins.push({
+      origin: connected ? value : "",
+      environmentId,
+      nodes: collectEnvironmentNodeCandidates(env, value),
+    });
+  }
+  return origins;
 }
 
 let sharedController = null;
@@ -792,23 +1010,78 @@ function getSharedController() {
   return sharedController;
 }
 
-export function createRuntimeVersionsTelemetryAdapter(rtStore = getRuntimeVersionsStore()) {
+const DEFAULT_TELEMETRY_STATUS = Object.freeze({
+  stale: false,
+  consecutiveFailures: 0,
+  lastError: null,
+  lastSuccessAt: 0,
+});
+
+function readStoreStatus(store) {
+  if (store && typeof store.getStatus === "function") {
+    const status = store.getStatus();
+    if (status && typeof status === "object") {
+      return {
+        stale: Boolean(status.stale),
+        consecutiveFailures: Number(status.consecutiveFailures) || 0,
+        lastError: typeof status.lastError === "string" && status.lastError ? status.lastError : null,
+        lastSuccessAt: Number(status.lastSuccessAt) || 0,
+      };
+    }
+  }
+  return DEFAULT_TELEMETRY_STATUS;
+}
+
+export function createRuntimeVersionsTelemetryAdapter(
+  rtStore = getRuntimeVersionsStore(),
+  { getPreparedConnection = null } = {},
+) {
   return {
+    async refresh() {
+      return extractEnvironmentTelemetryMap(await rtStore.refresh());
+    },
+    setEnvironments(environments, primaryEnvironmentId, getPreparedConnectionOverride = undefined) {
+      const preparedFn = getPreparedConnectionOverride !== undefined
+        ? getPreparedConnectionOverride
+        : getPreparedConnection;
+      const entries = connectedOrigins(environments, primaryEnvironmentId, preparedFn);
+      const knownEntries = knownEnvironmentEntries(environments, preparedFn);
+      if (typeof rtStore.setRemoteOrigins === "function") {
+        rtStore.setRemoteOrigins(entries, knownEntries);
+      } else if (typeof rtStore.setKnownEnvironments === "function") {
+        rtStore.setKnownEnvironments(knownEntries);
+      }
+    },
     getSnapshot() {
       return extractEnvironmentTelemetryMap(rtStore.getSnapshot());
     },
+    getStatus() {
+      return readStoreStatus(rtStore);
+    },
     subscribe(listener) {
       return rtStore.subscribe(() => {
-        listener(extractEnvironmentTelemetryMap(rtStore.getSnapshot()));
+        listener(extractEnvironmentTelemetryMap(rtStore.getSnapshot()), readStoreStatus(rtStore));
       });
     },
   };
 }
 
-function getSharedTelemetryStore() {
-  if (!sharedTelemetryStore) {
-    sharedTelemetryStore = createRuntimeVersionsTelemetryAdapter(getRuntimeVersionsStore());
+// Use the shared poller by default. Explicit test/standalone options still
+// create an isolated store and use the same desktop resolution and failover.
+export function createEnvironmentTelemetryStore({ url, timeoutMs, ...options } = {}) {
+  if (!url && timeoutMs === undefined && !Object.keys(options).length) {
+    return createRuntimeVersionsTelemetryAdapter();
   }
+  const store = createRuntimeVersionsStore({
+    ...options,
+    fetchTimeoutMs: timeoutMs,
+    ...(url ? { candidateUrls: [String(url)] } : {}),
+  });
+  return createRuntimeVersionsTelemetryAdapter(store);
+}
+
+function getSharedTelemetryStore() {
+  if (!sharedTelemetryStore) sharedTelemetryStore = createEnvironmentTelemetryStore();
   return sharedTelemetryStore;
 }
 
@@ -836,12 +1109,23 @@ function useSharedDrawerOpen(React, controller) {
 }
 
 function useSharedTelemetry(React, store) {
-  const [telemetryMap, setTelemetryMap] = React.useState(() => store.getSnapshot());
+  const [state, setState] = React.useState(() => ({
+    telemetryMap: store.getSnapshot(),
+    telemetryStatus: readStoreStatus(store),
+  }));
   React.useEffect(() => {
-    setTelemetryMap(store.getSnapshot());
-    return store.subscribe(setTelemetryMap);
+    const sync = (nextMap, nextStatus) => {
+      setState({
+        telemetryMap: nextMap !== undefined ? nextMap : store.getSnapshot(),
+        telemetryStatus: nextStatus !== undefined ? nextStatus : readStoreStatus(store),
+      });
+    };
+    sync(store.getSnapshot(), readStoreStatus(store));
+    return store.subscribe((nextMap, nextStatus) => {
+      sync(nextMap, nextStatus);
+    });
   }, [store]);
-  return telemetryMap;
+  return state;
 }
 
 /**
@@ -862,6 +1146,7 @@ export function createEnvironmentsDrawerComponents({
   formatConnectionError = null,
   HeaviestAgentsComp = null,
   FooterButtonComp = null,
+  getPreparedConnection = null,
   controller = null,
   telemetryStore = null,
 }) {
@@ -887,7 +1172,10 @@ export function createEnvironmentsDrawerComponents({
       typeof dismissalState?.[1] === "function" ? dismissalState[1] : null;
     const retryNowFn =
       typeof useRetryConnection === "function" ? useRetryConnection() : null;
-    const telemetryMap = useSharedTelemetry(React, resolvedTelemetry);
+    React.useEffect(() => {
+      resolvedTelemetry.setEnvironments?.(rawEnvironments, primaryEnvironmentId, getPreparedConnection);
+    }, [rawEnvironments, primaryEnvironmentId]);
+    const { telemetryMap, telemetryStatus } = useSharedTelemetry(React, resolvedTelemetry);
     const [clockTick, setClockTick] = React.useState(() => Date.now());
     React.useEffect(() => {
       const id = setInterval(() => {
@@ -906,6 +1194,7 @@ export function createEnvironmentsDrawerComponents({
           nowMs: Math.max(clockTick, Date.now()),
           filterDismissed,
           formatConnectionError,
+          getPreparedConnection,
         }),
       [rawEnvironments, primaryEnvironmentId, telemetryMap, pressureByEnv, dismissals, clockTick],
     );
@@ -949,6 +1238,7 @@ export function createEnvironmentsDrawerComponents({
     return {
       items,
       summary,
+      telemetryStatus,
       dismissOverload,
       hasDismissAction: Boolean(setDismissals && applyDismissal),
       retryEnvironment,
@@ -1093,32 +1383,77 @@ export function createEnvironmentsDrawerComponents({
     });
   }
 
-  function renderMetricBar(labelText, percent, testId) {
+  function renderMetricBar(labelText, percent, testId, { detailText = null, title = undefined, compactLabel = false, inlineDetail = false } = {}) {
     const tone = getMetricBarTone(percent);
     const pctText = formatMetricPercent(percent);
     const widthPct = percent === null ? 0 : Math.min(100, Math.max(0, Math.round(percent)));
+    const hasInlineDetail = Boolean(inlineDetail && detailText);
+    const hasStackedDetail = Boolean(!inlineDetail && detailText);
     return jsxs("div", {
-      className: "t3i-env-drawer__metric",
+      className: `t3i-env-drawer__metric-group${detailText ? " t3i-env-drawer__metric-group--detailed" : ""}${hasInlineDetail ? " t3i-env-drawer__metric-group--inline" : ""}`,
       "data-t3i-env-metric": testId,
+      tabIndex: hasInlineDetail ? 0 : undefined,
+      title,
       children: [
-        jsx("span", { className: "t3i-env-drawer__metric-label", children: labelText }),
-        jsx("span", {
-          className: "t3i-env-drawer__metric-track",
-          role: percent === null ? undefined : "progressbar",
-          "aria-label": percent === null ? undefined : `${labelText} usage`,
-          "aria-valuenow": percent === null ? undefined : widthPct,
-          "aria-valuemin": percent === null ? undefined : 0,
-          "aria-valuemax": percent === null ? undefined : 100,
-          children: jsx("span", {
-            className: `t3i-env-drawer__metric-fill t3i-env-drawer__metric-fill--${tone}`,
-            style: { width: `${widthPct}%` },
-          }),
+        jsxs("div", {
+          className: "t3i-env-drawer__metric",
+          children: [
+            jsx("span", {
+              className: `t3i-env-drawer__metric-label${compactLabel ? " t3i-env-drawer__metric-label--wide" : ""}`,
+              children: labelText,
+            }),
+            jsx("span", {
+              className: "t3i-env-drawer__metric-track",
+              role: percent === null ? undefined : "progressbar",
+              "aria-label": percent === null ? undefined : `${labelText} usage`,
+              "aria-valuenow": percent === null ? undefined : widthPct,
+              "aria-valuemin": percent === null ? undefined : 0,
+              "aria-valuemax": percent === null ? undefined : 100,
+              children: jsx("span", {
+                className: `t3i-env-drawer__metric-fill t3i-env-drawer__metric-fill--${tone}`,
+                style: { width: `${widthPct}%` },
+              }),
+            }),
+            hasInlineDetail
+              ? jsx("span", {
+                  className: "t3i-env-drawer__metric-inline-detail",
+                  "data-t3i-env-metric-detail": testId,
+                  children: detailText,
+                })
+              : null,
+            jsx("span", {
+              className: "t3i-env-drawer__metric-value",
+              children: pctText,
+            }),
+          ],
         }),
-        jsx("span", {
-          className: "t3i-env-drawer__metric-value",
-          children: pctText,
-        }),
+        hasStackedDetail
+          ? jsx("div", {
+              className: "t3i-env-drawer__metric-detail",
+              children: detailText,
+            })
+          : null,
       ],
+    });
+  }
+
+  function renderDiskMetricBars(disks) {
+    if (!Array.isArray(disks) || disks.length === 0) return [];
+    return disks.map((disk) => {
+      const label = disk.label || "Disk";
+      const shortLabel = /^agent disk$/i.test(label) ? "Agent" : (label.length > 8 ? label.slice(0, 8) : label);
+      const detailText = formatDiskSummary(disk, { compact: false });
+      const usageStr = formatDiskUsage(disk);
+      const freeStr = disk.freeBytes !== null ? `${formatBytes(disk.freeBytes)} free` : null;
+      const pctStr = disk.percent !== null ? `${Math.round(disk.percent)}%` : "unknown";
+      const mountPart = disk.mount ? ` [${disk.mount}]` : "";
+      const titleParts = [usageStr, freeStr].filter(Boolean).join(", ");
+      const title = `${label}${mountPart}: ${titleParts || "unknown"} (${pctStr})`;
+      return renderMetricBar(shortLabel, disk.percent, `disk-${disk.id}`, {
+        detailText,
+        title,
+        compactLabel: shortLabel.length > 3,
+      });
     });
   }
 
@@ -1157,6 +1492,7 @@ export function createEnvironmentsDrawerComponents({
     const open = useSharedDrawerOpen(React, resolvedController);
     const {
       items,
+      telemetryStatus,
       dismissOverload,
       hasDismissAction,
       retryEnvironment,
@@ -1170,12 +1506,18 @@ export function createEnvironmentsDrawerComponents({
 
     if (!open) return null;
 
+    const isTelemetryStale = Boolean(telemetryStatus?.stale);
+    const staleTooltip = isTelemetryStale
+      ? `Telemetry connection issue${telemetryStatus?.lastError ? ` (${telemetryStatus.lastError})` : ""}. Showing last-known-good metrics.`
+      : "";
+
     return jsxs("section", {
       id: panelId,
       role: "region",
       className: "t3i-env-drawer t3i-env-drawer--open",
       "data-t3i-env-drawer": "true",
       "data-open": "true",
+      "data-t3i-env-telemetry-stale": isTelemetryStale ? "true" : undefined,
       "aria-label": "Enabled remote environments",
       children: [
         jsxs("div", {
@@ -1185,6 +1527,23 @@ export function createEnvironmentsDrawerComponents({
               className: "t3i-env-drawer__title",
               children: "Environments",
             }),
+            isTelemetryStale
+              ? jsxs("span", {
+                  className: "t3i-env-drawer__stale-badge",
+                  "data-t3i-env-stale-badge": "true",
+                  role: "status",
+                  title: staleTooltip,
+                  "aria-label": staleTooltip,
+                  children: [
+                    renderWarningTriangleIcon({
+                      size: 11,
+                      className: "t3i-env-drawer__stale-icon",
+                      dataAttr: "data-t3i-env-stale-icon",
+                    }),
+                    jsx("span", { children: "Stale" }),
+                  ],
+                })
+              : null,
             jsx("button", {
               type: "button",
               className: "t3i-env-drawer__close",
@@ -1251,6 +1610,23 @@ export function createEnvironmentsDrawerComponents({
                                 className: "t3i-env-drawer__label",
                                 children: item.label,
                               }),
+                              item.connected && item.telemetry?.t3Version
+                                ? jsx("span", {
+                                    className: "t3i-env-drawer__version",
+                                    "data-t3i-env-version": item.environmentId,
+                                    title: [
+                                      item.telemetry.t3Image
+                                        ? `T3 server ${item.telemetry.t3Version} (${item.telemetry.t3Image})`
+                                        : `T3 server ${item.telemetry.t3Version}`,
+                                      item.telemetry.brokerVersion
+                                        ? item.telemetry.brokerImage
+                                          ? `Broker ${item.telemetry.brokerVersion} (${item.telemetry.brokerImage})`
+                                          : `Broker ${item.telemetry.brokerVersion}`
+                                        : null,
+                                    ].filter(Boolean).join(" · "),
+                                    children: item.telemetry.t3Version,
+                                  })
+                                : null,
                               showRetryLink
                                 ? jsx("button", {
                                     type: "button",
@@ -1266,13 +1642,32 @@ export function createEnvironmentsDrawerComponents({
                             ],
                           }),
                           item.connected && item.telemetry
-                            ? jsxs("div", {
-                                className: "t3i-env-drawer__metrics",
-                                children: [
-                                  renderMetricBar("CPU", item.telemetry.cpuPercent, "cpu"),
-                                  renderMetricBar("RAM", item.telemetry.memoryPercent, "ram"),
-                                ],
-                              })
+                            ? (() => {
+                                const cpuDetail = formatNodeCpuDetail(item.telemetry);
+                                const ramDetail = formatNodeMemoryDetail(item.telemetry);
+                                const cpuPctText = formatMetricPercent(item.telemetry.cpuPercent);
+                                const ramPctText = formatMetricPercent(item.telemetry.memoryPercent);
+                                return jsxs("div", {
+                                  className: "t3i-env-drawer__metrics",
+                                  children: [
+                                    item.telemetry.cpuPercent !== null || cpuDetail !== null
+                                      ? renderMetricBar("CPU", item.telemetry.cpuPercent, "cpu", {
+                                          detailText: cpuDetail,
+                                          title: cpuDetail ? `CPU: ${cpuDetail} (${cpuPctText})` : `CPU: ${cpuPctText}`,
+                                          inlineDetail: true,
+                                        })
+                                      : null,
+                                    item.telemetry.memoryPercent !== null || ramDetail !== null
+                                      ? renderMetricBar("RAM", item.telemetry.memoryPercent, "ram", {
+                                          detailText: ramDetail,
+                                          title: ramDetail ? `RAM: ${ramDetail} (${ramPctText})` : `RAM: ${ramPctText}`,
+                                          inlineDetail: true,
+                                        })
+                                      : null,
+                                    ...renderDiskMetricBars(item.telemetry.disks),
+                                  ],
+                                });
+                              })()
                             : null,
                           item.overloaded && (hasDismissAction || (HeaviestAgentsComp && item.pressure))
                             ? jsxs("div", {

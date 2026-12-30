@@ -2440,7 +2440,7 @@ test("mo-kk423f R3: orchestrator/parent node disconnect preserves rolled-up and 
   assert.equal(largeProjectEntry?.count, 1505, "project-only sums are not arbitrarily capped at 999");
 });
 
-test("mo-6do47f: pending atom preserves shell hasPendingUserInput/hasPendingApprovals before projection loads and parses nested delegatedFrom", () => {
+test("mo-6do47f: pending atom treats shell flags as subscription hints and parses nested delegatedFrom", () => {
   const atomStore = new Map();
   const makeAtom = (val) => {
     const token = { val };
@@ -2457,44 +2457,44 @@ test("mo-6do47f: pending atom preserves shell hasPendingUserInput/hasPendingAppr
   const attention = createWidgetAttentionStore({ storage: makeMemoryStorage() });
   const shellsAtom = makeAtom([
     {
-      environmentId: "hq1",
+      environmentId: "env-beta",
       id: "orch-gamma",
       title: "Gamma Orchestrator",
-      projectId: "proj-gamma-hq1",
+      projectId: "proj-gamma-env-beta",
       updatedAt: 1000,
       source: { archivedAt: null },
     },
     {
-      environmentId: "hq0",
+      environmentId: "env-alpha",
       id: "mcp:launch:g-1",
       title: "Gamma remote worker",
-      projectId: "proj-gamma-hq0",
+      projectId: "proj-gamma-env-alpha",
       hasPendingUserInput: true,
       updatedAt: 2000,
       source: {
         archivedAt: null,
-        metadata: { delegatedFrom: { parentEnvironmentId: "hq1", parentThreadId: "orch-gamma" } },
+        metadata: { delegatedFrom: { parentEnvironmentId: "env-beta", parentThreadId: "orch-gamma" } },
       },
     },
     {
-      environmentId: "hq0",
+      environmentId: "env-alpha",
       id: "mcp:launch:g-2",
       title: "Gamma settled child",
-      projectId: "proj-gamma-hq0",
+      projectId: "proj-gamma-env-alpha",
       updatedAt: 3000,
       source: {
         archivedAt: null,
         settledOverride: "settled",
-        lineage: { delegatedFrom: "hq1:orch-gamma" },
+        lineage: { delegatedFrom: "env-beta:orch-gamma" },
       },
     },
   ]);
-  const connectedAtom = makeAtom(["hq0", "hq1"]);
-  const knownAtom = makeAtom(["hq0", "hq1"]);
+  const connectedAtom = makeAtom(["env-alpha", "env-beta"]);
+  const knownAtom = makeAtom(["env-alpha", "env-beta"]);
   const detailAtom = () => makeAtom(null);
   const projectsAtom = makeAtom([
-    { id: "proj-gamma-hq1", environmentId: "hq1", name: "Gamma", workspaceRoot: "/home/Storage/Projects/repositories/ExampleOrg/Gamma" },
-    { id: "proj-gamma-hq0", environmentId: "hq0", name: "Gamma", workspaceRoot: "/home/Storage/Projects/repositories/ExampleOrg/Gamma" },
+    { id: "proj-gamma-env-beta", environmentId: "env-beta", name: "Gamma", workspaceRoot: "/repos/ExampleOrg/Gamma" },
+    { id: "proj-gamma-env-alpha", environmentId: "env-alpha", name: "Gamma", workspaceRoot: "/repos/ExampleOrg/Gamma" },
   ]);
 
   const pendingAtom = createTrialPendingAtom(
@@ -2508,18 +2508,18 @@ test("mo-6do47f: pending atom preserves shell hasPendingUserInput/hasPendingAppr
     projectsAtom,
   );
 
-  // Worker g-1 has hasPendingUserInput=true with no loaded projection yet -> must appear in Pending.
+  // The flag alone does not identify a request the user can answer.
   const first = registry.get(pendingAtom);
-  assert.equal(first.some((r) => r.threadKey === "hq0:mcp:launch:g-1" && r.kind === "question"), true);
+  assert.equal(first.some((r) => r.threadKey === "env-alpha:mcp:launch:g-1" && r.kind === "question"), false);
 
-  // Open Momento question on settled worker g-2 with lineage.delegatedFrom string -> rolls up to hq1:orch-gamma.
+  // Open Momento question on settled worker g-2 with lineage.delegatedFrom string -> rolls up to env-beta:orch-gamma.
   attention.applyMessage("feed:mo-6do47f", {
     protocol: WIDGET_PROTOCOL,
     type: "t3:widget_attention",
     mode: "replace",
     items: [
       {
-        chatKey: "hq0:mcp:launch:g-2",
+        chatKey: "env-alpha:mcp:launch:g-2",
         state: "needs_input",
         count: 1,
         label: "Question on settled child",
@@ -2527,14 +2527,14 @@ test("mo-6do47f: pending atom preserves shell hasPendingUserInput/hasPendingAppr
     ],
   });
   const second = registry.get(pendingAtom);
-  assert.equal(second.some((r) => r.threadKey === "hq1:orch-gamma" && r.kind === "widget_attention"), true);
-  assert.equal(second.some((r) => r.threadKey === "hq0:mcp:launch:g-1" && r.kind === "question"), true);
+  assert.equal(second.some((r) => r.threadKey === "env-beta:orch-gamma" && r.kind === "widget_attention"), true);
+  assert.equal(second.some((r) => r.threadKey === "env-alpha:mcp:launch:g-1" && r.kind === "question"), false);
 
   // M2: Synthetic shell-pending entry must NOT trigger hasOpenPendingQuestion (never blocks settle).
-  assert.equal(hasOpenPendingQuestion("hq0:mcp:launch:g-1"), false);
-  assert.equal(hasOpenPendingQuestion({ environmentId: "hq0", threadId: "mcp:launch:g-1" }), false);
-  // Real widget_attention rolled up to hq1:orch-gamma DOES block settle.
-  assert.equal(hasOpenPendingQuestion("hq1:orch-gamma"), true);
+  assert.equal(hasOpenPendingQuestion("env-alpha:mcp:launch:g-1"), false);
+  assert.equal(hasOpenPendingQuestion({ environmentId: "env-alpha", threadId: "mcp:launch:g-1" }), false);
+  // Real widget_attention rolled up to env-beta:orch-gamma DOES block settle.
+  assert.equal(hasOpenPendingQuestion("env-beta:orch-gamma"), true);
 
   // M2: Flipping hasPendingUserInput from true -> false clears synthetic entry immediately (no ghost).
   registry.set(shellsAtom, [
@@ -2543,10 +2543,10 @@ test("mo-6do47f: pending atom preserves shell hasPendingUserInput/hasPendingAppr
     )),
     // Settled thread with stale hasPendingUserInput flag must NOT get a synthetic entry.
     {
-      environmentId: "hq0",
+      environmentId: "env-alpha",
       id: "mcp:launch:g-settled-flag",
       title: "Settled with stale flag",
-      projectId: "proj-gamma-hq0",
+      projectId: "proj-gamma-env-alpha",
       hasPendingUserInput: true,
       settledOverride: "settled",
       updatedAt: 4000,
@@ -2554,8 +2554,8 @@ test("mo-6do47f: pending atom preserves shell hasPendingUserInput/hasPendingAppr
     },
   ]);
   const third = registry.get(pendingAtom);
-  assert.equal(third.some((r) => r.threadKey === "hq0:mcp:launch:g-1"), false, "synthetic flag entry clears when flag flips off");
-  assert.equal(third.some((r) => r.threadKey === "hq0:mcp:launch:g-settled-flag"), false, "settled thread gets no synthetic entry");
+  assert.equal(third.some((r) => r.threadKey === "env-alpha:mcp:launch:g-1"), false, "synthetic flag entry clears when flag flips off");
+  assert.equal(third.some((r) => r.threadKey === "env-alpha:mcp:launch:g-settled-flag"), false, "settled thread gets no synthetic entry");
   pendingAtom.dispose?.();
 });
 
@@ -2989,7 +2989,7 @@ test("mo-rks9me R1: multiple projects on the same thread (Inbox) preserve distin
   assert.equal(pending.length, 0);
 
   // Fallback when project has NO live orchestrator:
-  // 1) Settled unarchived orchestrator (Ergon)
+  // 1) Never fall back to a settled unarchived orchestrator (Ergon; mo-oi63dv)
   // 2) Deterministic live worker thread (WaltAi, no orchestrator at all)
   store.applyMessage("momento-global", {
     protocol: WIDGET_PROTOCOL,
@@ -3013,8 +3013,266 @@ test("mo-rks9me R1: multiple projects on the same thread (Inbox) preserve distin
     ],
   });
   pending = get(pendingAtom);
-  assert.equal(pending.find((r) => r.threadKey === `hq0:${ergonSettledOrch.id}`)?.count, 1, "falls back to settled unarchived orchestrator");
+  assert.equal(pending.some((r) => r.threadKey === `hq0:${ergonSettledOrch.id}`), false, "never falls back to settled unarchived orchestrator");
   assert.equal(pending.find((r) => r.threadKey === `hq0:${waltLiveWorker.id}`)?.count, 2, "falls back to live thread when no orchestrator exists");
+
+  pendingAtom.dispose?.();
+});
+
+test("mo-oi63dv: settled Cluster Orchestrator thread with zero own questions never enters Pending despite project-level questions on another thread", () => {
+  const atoms = new Map();
+  const makeAtom = (initial) => (typeof initial === "function" ? { read: initial } : { value: initial });
+  const get = (atom) => (atom.read ? atom.read(get) : atoms.has(atom) ? atoms.get(atom) : atom.value);
+  const registry = { set(atom, value) { atoms.set(atom, value); } };
+
+  const clusterProject = {
+    id: "proj-cluster",
+    environmentId: "hq",
+    slug: "DynacomSolutions/.cluster",
+    name: ".cluster",
+    workspaceRoot: "/home/Storage/Projects/repositories/DynacomSolutions/.cluster",
+  };
+  const clusterProjectHq0 = {
+    id: "proj-cluster-hq0",
+    environmentId: "hq0",
+    slug: "DynacomSolutions/.cluster",
+    name: ".cluster",
+    workspaceRoot: "/home/Storage/Projects/repositories/DynacomSolutions/.cluster",
+  };
+  const settledOldWorker = {
+    environmentId: "hq",
+    id: "mcp:launch:e4f29ee12451303302880511d22332b9eabb6eb8b20a9072c1a9fc313a05ffd3",
+    title: "Cluster Orchestrator",
+    projectId: "proj-cluster",
+    status: "completed",
+    settled: true,
+    settledAt: "2026-12-06T10:42:02Z",
+    archivedAt: null,
+    pendingRequestCount: 0,
+    updatedAt: "2026-12-06T10:42:02Z",
+    source: {
+      archivedAt: null,
+      settled: true,
+      settledAt: "2026-12-06T10:42:02Z",
+    },
+  };
+  const activeClusterOrch = {
+    environmentId: "hq0",
+    id: "mcp:launch:active-cluster-orch",
+    title: ".cluster Orchestrator",
+    projectId: "proj-cluster-hq0",
+    status: "running",
+    settled: false,
+    settledOverride: null,
+    archivedAt: null,
+    updatedAt: "2026-12-29T10:00:00Z",
+    source: { archivedAt: null, settledOverride: null },
+  };
+  const otherClusterThread = {
+    environmentId: "hq",
+    id: "mcp:launch:other-cluster-worker",
+    title: "Active .cluster worker",
+    projectId: "proj-cluster",
+    status: "running",
+    settled: false,
+    settledOverride: null,
+    archivedAt: null,
+    updatedAt: "2026-12-29T10:05:00Z",
+    source: { archivedAt: null, settledOverride: null },
+  };
+  const inboxThread = {
+    environmentId: "hq",
+    id: "inbox-hq",
+    title: "Inbox",
+    projectId: null,
+    settledOverride: null,
+    archivedAt: null,
+    updatedAt: "2026-12-29T10:06:00Z",
+    source: { archivedAt: null },
+  };
+
+  const shells = [settledOldWorker, activeClusterOrch, otherClusterThread, inboxThread];
+  const store = createWidgetAttentionStore({ storage: null });
+  store.applyMessage("momento-global", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      {
+        environmentId: "hq",
+        threadId: otherClusterThread.id,
+        project: "DynacomSolutions/.cluster",
+        state: "needs_input",
+        count: 1,
+        label: "Open question on worker",
+      },
+      {
+        environmentId: "hq",
+        threadId: inboxThread.id,
+        project: "DynacomSolutions/.cluster",
+        state: "needs_approval",
+        count: 1,
+        label: "Project-level approval from Inbox",
+      },
+    ],
+  });
+
+  const pendingAtom = createTrialPendingAtom(
+    makeAtom,
+    registry,
+    makeAtom(shells),
+    makeAtom(new Set(["hq", "hq0"])),
+    () => makeAtom(null),
+    makeAtom(new Set(["hq", "hq0"])),
+    store,
+    makeAtom([clusterProject, clusterProjectHq0]),
+  );
+
+  const pending = get(pendingAtom);
+  const settledOldKey = `hq:${settledOldWorker.id}`;
+  assert.equal(
+    pending.some((r) => r.threadKey === settledOldKey),
+    false,
+    "settled Cluster Orchestrator must never receive project-level questions/approvals",
+  );
+  assert.equal(
+    pending.some((r) => r.threadKey === `hq:${otherClusterThread.id}`),
+    true,
+    "open question stays on its own live worker thread",
+  );
+
+  const pendingKeys = new Set(pending.map((r) => r.threadKey));
+  const openQuestionKeys = new Set(
+    pending
+      .filter((r) => r.kind === "widget_attention" || r.kind === "widget_approval" || r.kind === "question")
+      .map((r) => r.threadKey),
+  );
+  const part = partitionSidebarThreads({
+    active: [activeClusterOrch, otherClusterThread],
+    settled: [settledOldWorker],
+    allThreads: shells,
+    projects: [clusterProject, clusterProjectHq0],
+    connectedEnvironmentIds: ["hq", "hq0"],
+    pendingKeys,
+    openQuestionKeys,
+    sectionOrder: ["pending", "everything", "working", "snoozed", "settled"],
+  });
+  assert.equal(part.pendingKeys.has(settledOldKey), false, "settled thread must never appear in Pending");
+  assert.deepEqual(part.settled.map((t) => t.id), [settledOldWorker.id], "settled thread remains in Settled");
+
+  pendingAtom.dispose?.();
+});
+
+test("mo-oi63dv: settledOverride active overrides stale settledAt and settled true on desktop", () => {
+  const atoms = new Map();
+  const makeAtom = (initial) => (typeof initial === "function" ? { read: initial } : { value: initial });
+  const get = (atom) => (atom.read ? atom.read(get) : atoms.has(atom) ? atoms.get(atom) : atom.value);
+  const registry = { set(atom, value) { atoms.set(atom, value); } };
+
+  const projectAlpha = { id: "proj-alpha", environmentId: "hq0", slug: "DynacomSolutions/alpha", name: "alpha" };
+  const projectBeta = { id: "proj-beta", environmentId: "hq0", slug: "DynacomSolutions/beta", name: "beta" };
+  const activeWithSettledAt = {
+    environmentId: "hq0",
+    id: "orch-active-settled-at",
+    title: "Alpha Orchestrator",
+    projectId: "proj-alpha",
+    status: "idle",
+    settledOverride: "active",
+    settledAt: "2026-12-06T10:42:02Z",
+    archivedAt: null,
+    updatedAt: "2026-12-29T10:00:00Z",
+    source: { archivedAt: null, settledOverride: "active", settledAt: "2026-12-06T10:42:02Z" },
+  };
+  const activeWithSettledTrue = {
+    environmentId: "hq0",
+    id: "orch-active-settled-true",
+    title: "Beta Orchestrator",
+    projectId: "proj-beta",
+    status: "idle",
+    settledOverride: "active",
+    settled: true,
+    archivedAt: null,
+    updatedAt: "2026-12-29T10:00:00Z",
+    source: { archivedAt: null, settledOverride: "active", settled: true },
+  };
+  const inbox = {
+    environmentId: "hq0",
+    id: "inbox-hq0",
+    title: "Inbox",
+    projectId: null,
+    archivedAt: null,
+    updatedAt: "2026-12-29T10:06:00Z",
+    source: { archivedAt: null },
+  };
+
+  const shells = [activeWithSettledAt, activeWithSettledTrue, inbox];
+  const store = createWidgetAttentionStore({ storage: null });
+  store.applyMessage("momento-global", {
+    protocol: WIDGET_PROTOCOL,
+    type: "t3:widget_attention",
+    mode: "replace",
+    items: [
+      {
+        environmentId: "hq0",
+        threadId: inbox.id,
+        project: "DynacomSolutions/alpha",
+        state: "needs_input",
+        count: 1,
+        label: "Alpha question",
+      },
+      {
+        environmentId: "hq0",
+        threadId: inbox.id,
+        project: "DynacomSolutions/beta",
+        state: "needs_input",
+        count: 1,
+        label: "Beta question",
+      },
+    ],
+  });
+
+  const pendingAtom = createTrialPendingAtom(
+    makeAtom,
+    registry,
+    makeAtom(shells),
+    makeAtom(new Set(["hq0"])),
+    () => makeAtom(null),
+    makeAtom(new Set(["hq0"])),
+    store,
+    makeAtom([projectAlpha, projectBeta]),
+  );
+
+  const pending = get(pendingAtom);
+  assert.equal(
+    pending.some((r) => r.threadKey === `hq0:${activeWithSettledAt.id}`),
+    true,
+    "settledOverride: active must override stale settledAt in isShellSettled",
+  );
+  assert.equal(
+    pending.some((r) => r.threadKey === `hq0:${activeWithSettledTrue.id}`),
+    true,
+    "settledOverride: active must override stale settled: true in isShellSettled",
+  );
+
+  const pendingKeys = new Set(pending.map((r) => r.threadKey));
+  const openQuestionKeys = new Set(
+    pending
+      .filter((r) => r.kind === "widget_attention" || r.kind === "widget_approval" || r.kind === "question")
+      .map((r) => r.threadKey),
+  );
+  const part = partitionSidebarThreads({
+    active: [activeWithSettledAt, activeWithSettledTrue],
+    settled: [],
+    allThreads: shells,
+    projects: [projectAlpha, projectBeta],
+    connectedEnvironmentIds: ["hq0"],
+    pendingKeys,
+    openQuestionKeys,
+    sectionOrder: ["pending", "everything", "working", "snoozed", "settled"],
+  });
+  assert.equal(part.pendingKeys.has(`hq0:${activeWithSettledAt.id}`), true, "active override with settledAt stays in Pending");
+  assert.equal(part.pendingKeys.has(`hq0:${activeWithSettledTrue.id}`), true, "active override with settled: true stays in Pending");
+  assert.equal(part.settled.length, 0, "neither active-overridden thread is classified as Settled");
 
   pendingAtom.dispose?.();
 });

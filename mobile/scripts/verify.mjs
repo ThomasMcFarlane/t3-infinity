@@ -14,21 +14,19 @@ for (const { from, to } of json("shared.json").shared) {
   assert.deepEqual(readFileSync(join(repo, from)), readFileSync(join(out, to)), from);
 }
 const config = source("app.config.ts");
-assert.match(config, /package: "dev\.dynacom\.t3infinity"/);
 assert.match(config, /platforms: \["ios", "android"\]/);
 assert.match(config, /orientation: "default"/);
 assert.match(config, /supportsTablet: true/);
-assert.match(config, /appleTeamId: "[A-Z0-9]+"/);
-assert.match(config, /associatedDomains: \[/);
 assert.match(source("src/Stack.tsx"), /screen: SplitThreadRoute,/);
+assert.doesNotMatch(config, /appleTeamId:|associatedDomains:/);
+assert.ok(config.includes(': "dev.dynacom.t3infinity";'));
+assert.match(config, /package: "dev\.dynacom\.t3infinity"/);
 assert.match(config, /scheme: "t3infinity"/);
 assert.ok(
   config.includes('const androidAdaptiveForeground = "./assets/infinity/monochrome-mark.png";'),
 );
 assert.match(config, /updates: \{ enabled: false/);
-assert.match(config, /autoVerify: true/);
-assert.match(config, /intentFilters: \[/);
-assert.doesNotMatch(config, /updateUrl:/);
+assert.doesNotMatch(config, /autoVerify: true|updateUrl:|intentFilters:/);
 assert.doesNotMatch(config, /observeEndpointUrl|eas:\s*\{|owner:\s*"pingdotgg"/);
 const mobilePkg = JSON.parse(source("package.json"));
 assert.ok(
@@ -38,8 +36,25 @@ assert.ok(
 assert.doesNotMatch(source("src/features/observability/observe.ts"), /from\s+["']expo-observe["']/);
 assert.doesNotMatch(source("src/components/RenderErrorBoundary.tsx"), /from\s+["']expo-observe["']/);
 assert.match(source("src/features/home/HomeRouteScreen.tsx"), /<UnofficialNotice dismissible/);
+assert.doesNotMatch(source("src/features/home/HomeRouteScreen.tsx"), /<InfinityPill\b/);
 assert.match(source("src/features/settings/SettingsAboutRouteScreen.tsx"), /<UnofficialNotice/);
-assert.match(source("src/features/threads/ThreadDetailScreen.tsx"), /<InfinityPill/);
+assert.match(source("src/features/threads/ThreadDetailScreen.tsx"), /<InfinityPill\b/);
+assert.match(source("src/features/home/HomeScreen.tsx"), /useMomentoThreadAttentionMap/);
+assert.match(source("src/features/threads/thread-list-items.tsx"), /<ThreadRowAttentionBadges/);
+assert.match(config, /permissions:\s*\["android\.permission\.POST_NOTIFICATIONS"\]/);
+assert.match(source("src/App.tsx"), /useEffect\(startInfinityNotifications,\s*\[\]\)/);
+assert.match(source("src/features/settings/SettingsNotificationsRouteScreen.tsx"), /<InfinityNotificationsSettings\s*\/>/);
+assert.match(source("src/features/settings/SettingsRouteScreen.tsx"), /function LocalSettingsRouteScreen[\s\S]*SettingsNotifications/);
+assert.match(source("src/features/threads/ThreadAgentsSheet.tsx"), /<WatchedTasksPanel\b/);
+assert.match(source("src/features/threads/ThreadAgentsSheet.tsx"), /Agents & Tasks/);
+const threadDetail = source("src/features/threads/ThreadDetailScreen.tsx");
+assert.doesNotMatch(threadDetail, /const agentsSegment = hasSubagents \?/);
+assert.match(threadDetail, /props\.draftMode \|\| !props\.selectedThreadDetailRef[\s\S]{0,40}\? null/);
+assert.match(threadDetail, /label: watchedTasksCopy\.tasksPillLabel/);
+assert.match(threadDetail, /accessibilityLabel: watchedTasksCopy\.tasksPillAccessibilityLabel/);
+assert.doesNotMatch(threadDetail, /label: "Tasks"/);
+assert.match(threadDetail, /onOpenAgents: hasSubagents\s*\?/);
+assert.match(threadDetail, /agents=\{agentsSegment\}[\s\S]{0,120}onOpenAgents=\{\(\) => \{/);
 const api = await import(
   pathToFileURL(join(out, "apps/mobile/src/features/infinity/momento-api-client.mjs"))
 );
@@ -84,4 +99,4 @@ assert.deepEqual(
 );
 assert.deepEqual(api.collectAuthorizedMediaEntries(media, origin, { promptIndex: 1 }), []);
 
-console.log("Verified Expo identity and split route, native screens and shared Momento payloads");
+console.log("Verified Android and iOS identity, native screens and shared Momento payloads");

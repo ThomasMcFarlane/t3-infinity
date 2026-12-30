@@ -1,4 +1,4 @@
-export type Tab = "own" | "waiting" | "input" | "approval";
+export type Tab = "own" | "waiting" | "ready_for_test" | "input" | "approval";
 export type Row = {
   id: string;
   tab: Tab;
@@ -21,6 +21,16 @@ export function filterRows<T extends Row>(rows: T[], filters: Filters, seen: See
 }
 
 export type Drawer = { tab: Tab; selected?: string; all?: boolean } | null;
+
+const DEFAULT_TAB_PRIORITY: readonly Tab[] = ["approval", "ready_for_test", "input", "own", "waiting"];
+
+export function selectDefaultTab(counts: Record<Tab, number>, currentTab?: Tab | null): Tab | null {
+  if (currentTab && counts[currentTab] > 0) return currentTab;
+  for (const tab of DEFAULT_TAB_PRIORITY) {
+    if (counts[tab] > 0) return tab;
+  }
+  return null;
+}
 
 export function selectTab(drawer: Drawer, tab: Tab): Drawer {
   if (drawer?.tab === tab && !drawer.all) return drawer.selected ? { tab } : null;
@@ -60,4 +70,55 @@ export function elapsed(start: string, now: number) {
   if (seconds < 60) return seconds + "s";
   if (seconds < 3600) return Math.floor(seconds / 60) + "m " + (seconds % 60) + "s";
   return Math.floor(seconds / 3600) + "h " + Math.floor((seconds % 3600) / 60) + "m";
+}
+
+export type ThreadWorkingLatch = {
+  key: string | null;
+  provider?: string;
+  startedAt?: string | null;
+};
+
+// Keep the resolved provider logo and turn start time stable across transient
+// stream/config updates for the entire duration of an active turn.
+export function latchWorkingIdentity(
+  prev: ThreadWorkingLatch,
+  next: { key: string | null; provider?: string; running?: boolean; startedAt?: string | null; nowIso?: string | null },
+): ThreadWorkingLatch {
+  const sameThread = next.key !== null && prev.key === next.key;
+  const incomingProvider = typeof next.provider === "string" && next.provider.trim() ? next.provider.trim() : undefined;
+  const provider = incomingProvider ?? (sameThread ? prev.provider : undefined);
+  let startedAt: string | null | undefined;
+  if (next.running) {
+    startedAt = next.startedAt || (sameThread && prev.startedAt ? prev.startedAt : next.nowIso ?? null);
+  } else {
+    startedAt = null;
+  }
+  return { key: next.key, provider, startedAt };
+}
+
+export type PillChoreographyStage = "closed" | "opening-x" | "opening-y" | "open" | "closing-y" | "closing-x";
+export const PILL_STAGE_DURATION_MS = 120;
+
+export function nextPillChoreographyStage(
+  stage: PillChoreographyStage,
+  direction: "open" | "close",
+): PillChoreographyStage {
+  if (direction === "open") {
+    if (stage === "opening-x") return "opening-y";
+    if (stage === "opening-y") return "open";
+    return "opening-x";
+  }
+  if (stage === "opening-x") return "closing-x";
+  if (stage === "closing-y") return "closing-x";
+  if (stage === "closing-x") return "closed";
+  return "closing-y";
+}
+
+export function countActiveFilters(filters: Filters): number {
+  let count = 0;
+  if (filters.severity) count++;
+  if (filters.project) count++;
+  if (filters.type) count++;
+  if (filters.read) count++;
+  return count;
 }

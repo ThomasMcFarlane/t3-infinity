@@ -33,23 +33,33 @@ import {
   buildApprovalAnswerBody,
   buildPromptDraftPayload,
   buildStructuredAnswers,
+  canSyncApprovalReasonDraftToServer,
+  canonicalizeMediaComparisonKey,
   collectAuthorizedMediaEntries,
+  collectOptionImagePreviewCanonicalKeys,
+  collectOptionImagePreviewEntries,
+  collectOrderedPromptMediaItems,
   collectParsedThreadRefs,
   collectThreadIdentifiers,
   computeTaskDurationMs,
+  createAudioPlaybackCoordinator,
   createMomentoApiClient,
   extractHostChatKey,
+  extractOptionAudioPreview,
+  extractPromptAudioMedia,
   extractQuestionDeclaredEnvs,
   extractQuestionThreadCandidates,
   filterIssuesByScope,
   filterQuestionsByScope,
+  formatAudioTimestamp,
   formatElapsedDurationMs,
-  formatProjectShortName,
+  groupReadyForTestPrompts,
   hasMarkdownReviewDraftContent,
   hydrateDraftsFromQuestion,
   isApprovalQuestion,
   isMomentoAuthError,
   isOpaqueThreadId,
+  isReadyForTestQuestion,
   isTransientMomentoSyncError,
   parseScopedThreadId,
   partitionScopedIssues,
@@ -60,11 +70,20 @@ import {
   resolveAgentDisplayLabel,
   resolveApprovalOptions,
   resolveContextProjectIconUrl,
+  resolveCpuControlSpec,
   resolveDurationControlSpec,
+  resolveGrantScopeControlSpec,
+  resolveGrantScopeLocale,
+  resolveMemoryControlSpec,
+  getGrantScopeHeading,
+  getGrantScopeHelper,
+  getGrantScopeOptionLabel,
   sanitizeAspectRatio,
   sanitizeMarkdownReviewCommentOffsets,
   sanitizeMediaUrl,
   sanitizeProjectIconUrl,
+  scopeItemsToThreadTree,
+  selectFeedTasks,
   sliceUnicodeChars,
   subscribeHostQuestionSync,
   unicodeCharCount,
@@ -88,6 +107,7 @@ import {
   WIDGET_PROTOCOL,
   getHostThreadIdResolver,
   getWidgetAttentionStore,
+  normaliseAttentionItemId,
 } from "./widget-attention.mjs";
 import {
   consumeTranscriptJump,
@@ -99,8 +119,45 @@ import {
   subscribeOpenPillItem,
   subscribeTranscriptJump,
 } from "./transcript-cards.mjs";
+import {
+  INBOX_FILTER_LOCALE_OPTIONS,
+  buildInboxProjectCatalog,
+  filterInboxProjectsByQuery,
+  getInboxFilterStrings,
+  isInboxFilterScope,
+  matchesSelectedProjects,
+  readPersistedInboxFilterLocale,
+  readPersistedInboxProjectFilter,
+  resolveInboxFilterLocale,
+  resolveStrictCanonicalProjectIconUrl,
+  toggleSelectedProjectKey,
+  writePersistedInboxFilterLocale,
+  writePersistedInboxProjectFilter,
+} from "./inbox-project-filter.mjs";
+import {
+  buildAvailableHeightCssVars,
+  buildPopupHeightCssVars,
+  collectPopupResizeTargets,
+  measureAvailablePopupPanelHeightPx,
+  measurePopupSheetChromeHeightPx,
+  readPopupVisibleItemsConfig,
+  shouldUseShortPaneScroll,
+  subscribePopupVisibleItemsConfig,
+} from "./popup-visible-items.mjs";
 
-export { DEFAULT_DURATION_STOPS_SECS, resolveDurationControlSpec };
+export {
+  DEFAULT_DURATION_STOPS_SECS,
+  groupReadyForTestPrompts,
+  isReadyForTestQuestion,
+  resolveCpuControlSpec,
+  resolveDurationControlSpec,
+  resolveGrantScopeControlSpec,
+  resolveGrantScopeLocale,
+  resolveMemoryControlSpec,
+  getGrantScopeHeading,
+  getGrantScopeHelper,
+  getGrantScopeOptionLabel,
+};
 
 const QUESTION_TIME_MINUTE_MS = 60_000;
 const QUESTION_TIME_HOUR_MS = 3_600_000;
@@ -389,7 +446,152 @@ function parseServerDraftTimestampMs(question) {
   return 0;
 }
 
-export const PILL_TABS = Object.freeze(["own", "waiting", "input", "approval"]);
+const LOCAL_APPROVAL_REASON_STORAGE_PREFIX = "t3.pill.approvalReason.v1:";
+const LOCAL_APPROVAL_REASON_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const LOCAL_APPROVAL_REASON_MAX_ENTRIES = 100;
+
+function makeLocalApprovalReasonKey(questionId) {
+  return `${LOCAL_APPROVAL_REASON_STORAGE_PREFIX}${questionId}`;
+}
+
+function writeLocalApprovalReasonDraft(questionId, reason, savedAtMs = Date.now(), { cleared = false } = {}) {
+  if (!questionId) return false;
+  const text = typeof reason === "string" ? reason : "";
+  const ts = typeof savedAtMs === "number" && Number.isFinite(savedAtMs) ? savedAtMs : Date.now();
+  if (!cleared && !text.trim()) {
+    clearLocalApprovalReasonDraft(questionId);
+    return false;
+  }
+  const storage = getDraftFallbackStorage();
+  if (!storage || typeof storage.setItem !== "function") return false;
+  try {
+    storage.setItem(
+      makeLocalApprovalReasonKey(questionId),
+      JSON.stringify({
+        questionId,
+        savedAtMs: ts,
+        reason: cleared ? "" : text,
+        ...(cleared ? { cleared: true } : {}),
+      }),
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readLocalApprovalReasonDraft(questionId) {
+  if (!questionId) return null;
+  const storage = getDraftFallbackStorage();
+  if (!storage || typeof storage.getItem !== "function") return null;
+  try {
+    const raw = storage.getItem(makeLocalApprovalReasonKey(questionId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    const savedAtMs = typeof parsed.savedAtMs === "number" && Number.isFinite(parsed.savedAtMs)
+      ? parsed.savedAtMs
+      : 0;
+    if (parsed.cleared === true) {
+      return { savedAtMs, reason: "", cleared: true };
+    }
+    if (typeof parsed.reason !== "string" || !parsed.reason.trim()) {
+      return null;
+    }
+    return { savedAtMs, reason: parsed.reason, cleared: false };
+  } catch {
+    return null;
+  }
+}
+
+function clearLocalApprovalReasonDraft(questionId) {
+  if (!questionId) return;
+  const storage = getDraftFallbackStorage();
+  if (!storage || typeof storage.removeItem !== "function") return;
+  try {
+    storage.removeItem(makeLocalApprovalReasonKey(questionId));
+  } catch {
+    // Ignore storage cleanup errors.
+  }
+}
+
+function pruneLocalApprovalReasonDrafts({
+  activeIds = null,
+  nowMs = Date.now(),
+  maxAgeMs = LOCAL_APPROVAL_REASON_MAX_AGE_MS,
+  maxEntries = LOCAL_APPROVAL_REASON_MAX_ENTRIES,
+} = {}) {
+  const storage = getDraftFallbackStorage();
+  if (
+    !storage
+    || typeof storage.length !== "number"
+    || typeof storage.key !== "function"
+    || typeof storage.getItem !== "function"
+    || typeof storage.removeItem !== "function"
+  ) {
+    return 0;
+  }
+  const keys = [];
+  try {
+    for (let i = 0; i < storage.length; i += 1) {
+      const key = storage.key(i);
+      if (typeof key === "string" && key.startsWith(LOCAL_APPROVAL_REASON_STORAGE_PREFIX)) {
+        keys.push(key);
+      }
+    }
+  } catch {
+    return 0;
+  }
+  const kept = [];
+  let removed = 0;
+  const hasAuthoritativeIds = activeIds instanceof Set;
+  for (const key of keys) {
+    const keyQuestionId = key.slice(LOCAL_APPROVAL_REASON_STORAGE_PREFIX.length);
+    let parsed = null;
+    try {
+      const raw = storage.getItem(key);
+      parsed = raw ? JSON.parse(raw) : null;
+    } catch {
+      parsed = null;
+    }
+    const entryQuestionId = parsed && typeof parsed.questionId === "string" && parsed.questionId
+      ? parsed.questionId
+      : keyQuestionId;
+    const savedAtMs = parsed && typeof parsed.savedAtMs === "number" && Number.isFinite(parsed.savedAtMs)
+      ? parsed.savedAtMs
+      : 0;
+    const isCleared = parsed?.cleared === true;
+    const hasReason = typeof parsed?.reason === "string" && Boolean(parsed.reason.trim());
+    const expiredByTtl = maxAgeMs > 0 && savedAtMs > 0 && (nowMs - savedAtMs) > maxAgeMs;
+    const invalidEntry = !parsed || typeof parsed !== "object" || !entryQuestionId || (!isCleared && !hasReason);
+    const missingFromActive = hasAuthoritativeIds && !activeIds.has(entryQuestionId);
+    if (invalidEntry || expiredByTtl || missingFromActive) {
+      try {
+        storage.removeItem(key);
+        removed += 1;
+      } catch {
+        // Ignore storage cleanup errors.
+      }
+      continue;
+    }
+    kept.push({ key, savedAtMs });
+  }
+  if (maxEntries >= 0 && kept.length > maxEntries) {
+    kept.sort((a, b) => a.savedAtMs - b.savedAtMs);
+    const excess = kept.length - maxEntries;
+    for (let i = 0; i < excess; i += 1) {
+      try {
+        storage.removeItem(kept[i].key);
+        removed += 1;
+      } catch {
+        // Ignore storage cleanup errors.
+      }
+    }
+  }
+  return removed;
+}
+
+export const PILL_TABS = Object.freeze(["own", "waiting", "ready_for_test", "input", "approval"]);
 
 /* ---- Exact Momento SVG path constants (ProviderIcon.tsx & ModelIcons.tsx) ---- */
 const CODEX_PATH = "M252.794 108.802C289.191 99.0484 326.265 110.305 351.148 135.135C385.113 126.072 422.85 134.862 449.492 161.505C476.136 188.149 484.925 225.888 475.862 259.85V259.854C500.696 284.735 511.95 321.81 502.198 358.207C492.447 394.602 464.161 421.084 430.215 430.217C421.083 464.162 394.603 492.448 358.206 502.199C321.812 511.951 284.734 500.693 259.852 475.864C225.887 484.927 188.15 476.137 161.507 449.495C134.864 422.851 126.073 385.111 135.136 351.149C110.304 326.266 99.0496 289.192 108.801 252.795C118.552 216.4 146.84 189.918 180.784 180.785C189.917 146.841 216.396 118.553 252.794 108.802ZM374.292 407.145C374.292 411.271 372.092 415.086 368.517 417.148L283.723 466.102C302.487 480.585 327.555 486.459 352.217 479.852C386.997 470.532 410.068 439.312 410.555 405.006V317.717C410.555 315.08 409.125 312.621 406.843 311.303L374.292 292.509V407.145ZM251.868 415.897C248.296 417.959 243.893 417.959 240.317 415.897L155.526 366.942C152.366 390.436 159.811 415.08 177.866 433.136H177.863C203.325 458.594 241.896 462.962 271.85 446.232L347.449 402.586C349.735 401.268 351.148 398.8 351.148 396.163V358.579L251.868 415.897ZM368.602 220.628C366.319 219.309 363.474 219.318 361.191 220.637L328.641 239.431L427.921 296.749C431.496 298.811 433.697 302.627 433.697 306.752V404.661C455.622 395.654 473.244 376.881 479.851 352.218C489.169 317.442 473.668 281.85 444.201 264.274L368.602 220.628ZM177.303 206.34C155.377 215.348 137.756 234.122 131.148 258.783C121.832 293.561 137.331 329.153 166.799 346.727L242.398 390.373C244.68 391.692 247.525 391.684 249.807 390.366L282.357 371.572L183.078 314.253C179.504 312.189 177.303 308.375 177.303 304.251V206.34ZM259.849 279.145V331.858L305.5 358.213L351.15 331.858V279.145L305.5 252.789L259.849 279.145ZM327.276 144.9C308.512 130.418 283.445 124.543 258.782 131.15C224.002 140.471 200.931 171.691 200.445 205.995V293.286C200.445 295.923 201.875 298.381 204.158 299.7L236.707 318.493V203.856C236.707 199.731 238.909 195.916 242.483 193.853L327.276 144.9ZM433.137 177.867C407.675 152.407 369.103 148.038 339.149 164.769L263.55 208.415C261.265 209.734 259.852 212.202 259.852 214.838V252.423L359.132 195.105C362.703 193.041 367.108 193.041 370.682 195.105L455.473 244.06C458.635 220.567 451.189 195.922 433.135 177.867H433.137Z";
@@ -1268,6 +1470,53 @@ function computeMarkdownReviewDiffLines(original, edited) {
   return out;
 }
 
+function handleMdrModalKeyDownEvent(event, { modalEl = null, onCancel = null } = {}) {
+  const key = event?.key;
+  if (!modalEl || modalEl.isConnected === false) {
+    return false;
+  }
+  if (key === "Escape") {
+    if (event?.isComposing || event?.nativeEvent?.isComposing || event?.keyCode === 229) {
+      return false;
+    }
+    event?.preventDefault?.();
+    event?.stopPropagation?.();
+    if (typeof onCancel === "function") onCancel();
+    return true;
+  }
+  if (key === "Tab") {
+    const focusables = typeof modalEl.querySelectorAll === "function"
+      ? [...modalEl.querySelectorAll('button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])')]
+      : [];
+    if (focusables.length === 0) {
+      event?.preventDefault?.();
+      event?.stopPropagation?.();
+      modalEl?.focus?.();
+      return true;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const activeEl = globalThis?.document?.activeElement ?? null;
+    const index = focusables.indexOf(activeEl);
+    if (event.shiftKey) {
+      if (index <= 0) {
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        last?.focus?.();
+        return true;
+      }
+    } else if (index === -1 || index === focusables.length - 1) {
+      event?.preventDefault?.();
+      event?.stopPropagation?.();
+      first?.focus?.();
+      return true;
+    }
+    event?.stopPropagation?.();
+    return true;
+  }
+  return false;
+}
+
 function renderMarkdownReviewSection(jsx, {
   question,
   prompt,
@@ -1279,6 +1528,13 @@ function renderMarkdownReviewSection(jsx, {
   onOpenThread,
   mode,
   setMode,
+  editDraftText,
+  setEditDraftText,
+  pillCopy,
+  modalRef,
+  editorRef,
+  onSaveTrigger,
+  onRenderEditModal,
   pendingSelection,
   setPendingSelection,
   commentInput,
@@ -1292,6 +1548,7 @@ function renderMarkdownReviewSection(jsx, {
   onReviewChange,
   keyPrefix,
 }) {
+  const copy = pillCopy ?? PILL_COPY_BY_LOCALE["en-GB"];
   const spec = prompt.markdown_review;
   const allowEdit = spec.allow_edit !== false;
   const allowComments = spec.allow_comments !== false;
@@ -1305,32 +1562,72 @@ function renderMarkdownReviewSection(jsx, {
     : mode === "diff" && !isModified
       ? "review"
       : (mode || "review");
+  const isEditModalOpen = effectiveMode === "edit" && allowEdit;
+  const sessionText = isEditModalOpen && typeof editDraftText === "string"
+    ? editDraftText
+    : currentText;
+  const sessionIsModified = sessionText !== spec.content;
   const headerTitle = typeof spec.title === "string" && spec.title.trim()
     ? spec.title.trim()
-    : "Markdown review";
+    : copy.mdrDefaultTitle;
   const filename = typeof spec.filename === "string" && spec.filename.trim()
     ? spec.filename.trim()
     : null;
-  const commentCountLabel = comments.length === 1 ? "1 comment" : `${comments.length} comments`;
+  const commentCountLabel = typeof copy.mdrCommentCount === "function"
+    ? copy.mdrCommentCount(comments.length)
+    : (comments.length === 1 ? "1 comment" : `${comments.length} comments`);
 
   const maxContentBytes = typeof spec.max_content_bytes === "number" && Number.isFinite(spec.max_content_bytes) && spec.max_content_bytes > 0
     ? Math.floor(spec.max_content_bytes)
     : MAX_MARKDOWN_REVIEW_CONTENT_BYTES;
-  const currentTextBytes = isModified ? sharedUtf8ByteLength(currentText) : 0;
-  const isContentTooLarge = isModified && currentTextBytes > maxContentBytes;
+  const activeTextForSize = isEditModalOpen ? sessionText : currentText;
+  const activeModifiedForSize = isEditModalOpen ? sessionIsModified : isModified;
+  const currentTextBytes = activeModifiedForSize ? sharedUtf8ByteLength(activeTextForSize) : 0;
+  const isContentTooLarge = activeModifiedForSize && currentTextBytes > maxContentBytes;
+
+  const openEditModal = (event) => {
+    if (!allowEdit || disabled) return;
+    if (typeof onSaveTrigger === "function") {
+      const triggerEl = globalThis?.document?.activeElement ?? event?.currentTarget ?? null;
+      onSaveTrigger(triggerEl);
+    }
+    if (typeof setEditDraftText === "function") setEditDraftText(currentText);
+    setMode("edit");
+  };
+  const cancelEditModal = () => {
+    if (typeof setEditDraftText === "function") setEditDraftText(null);
+    setMode("review");
+  };
+  const commitEditModal = () => {
+    if (!allowEdit || disabled) return;
+    const nextText = typeof editDraftText === "string" ? editDraftText : currentText;
+    onReviewChange(question, prompt, {
+      editedContent: nextText === spec.content ? undefined : nextText,
+      comments: sanitizeMarkdownReviewCommentOffsets(
+        comments,
+        Math.max(spec.content.length, nextText.length),
+      ),
+    }, { immediate: true });
+    if (typeof setEditDraftText === "function") setEditDraftText(null);
+    setMode("review");
+  };
 
   const trimmedCommentInput = String(commentInput ?? "").trim();
   const commentInputCharCount = unicodeCharCount(trimmedCommentInput);
   const isCommentTooLong = commentInputCharCount > MAX_MARKDOWN_REVIEW_COMMENT_CHARS;
   const commentLengthError = isCommentTooLong
-    ? `Comment exceeds the ${MAX_MARKDOWN_REVIEW_COMMENT_CHARS.toLocaleString("en-US")}-character limit (${commentInputCharCount.toLocaleString("en-US")} characters). Shorten the comment before saving.`
+    ? (typeof copy.mdrCommentLengthError === "function"
+      ? copy.mdrCommentLengthError(MAX_MARKDOWN_REVIEW_COMMENT_CHARS, commentInputCharCount)
+      : `Comment exceeds the ${MAX_MARKDOWN_REVIEW_COMMENT_CHARS.toLocaleString("en-GB")}-character limit (${commentInputCharCount.toLocaleString("en-GB")} characters). Shorten the comment before saving.`)
     : null;
 
   const trimmedEditCommentText = editingComment ? String(editingComment.text ?? "").trim() : "";
   const editCommentCharCount = editingComment ? unicodeCharCount(trimmedEditCommentText) : 0;
   const isEditCommentTooLong = editCommentCharCount > MAX_MARKDOWN_REVIEW_COMMENT_CHARS;
   const editCommentLengthError = isEditCommentTooLong
-    ? `Comment exceeds the ${MAX_MARKDOWN_REVIEW_COMMENT_CHARS.toLocaleString("en-US")}-character limit (${editCommentCharCount.toLocaleString("en-US")} characters). Shorten the comment before saving.`
+    ? (typeof copy.mdrCommentLengthError === "function"
+      ? copy.mdrCommentLengthError(MAX_MARKDOWN_REVIEW_COMMENT_CHARS, editCommentCharCount)
+      : `Comment exceeds the ${MAX_MARKDOWN_REVIEW_COMMENT_CHARS.toLocaleString("en-GB")}-character limit (${editCommentCharCount.toLocaleString("en-GB")} characters). Shorten the comment before saving.`)
     : null;
 
   const saveNewComment = () => {
@@ -1422,6 +1719,99 @@ function renderMarkdownReviewSection(jsx, {
     ? computeMarkdownReviewDiffLines(spec.content, currentText)
     : [];
 
+  const editModalNode = isEditModalOpen
+    ? jsx("div", {
+      ref: modalRef,
+      tabIndex: -1,
+      className: "mo-mdr-modal-backdrop",
+      "data-t3-pill-mdr-modal": "true",
+      role: "dialog",
+      "aria-modal": "true",
+      "aria-label": copy.mdrEditorLabel(headerTitle),
+      onKeyDown: (event) => {
+        handleMdrModalKeyDownEvent(event, {
+          modalEl: modalRef?.current ?? event?.currentTarget ?? null,
+          onCancel: cancelEditModal,
+        });
+      },
+      children: jsx("div", {
+        className: "mo-mdr-modal-panel",
+        children: [
+          jsx("div", {
+            className: "mo-mdr-modal-head",
+            children: [
+              jsx("button", {
+                type: "button",
+                className: "mo-mdr-btn",
+                "data-t3-pill-mdr-edit-cancel": "true",
+                "aria-label": copy.mdrCancel,
+                onClick: cancelEditModal,
+                children: copy.mdrCancel,
+              }, "modal-cancel"),
+              jsx("span", { className: "mo-mdr-title", children: headerTitle }, "modal-title"),
+              jsx("button", {
+                type: "button",
+                className: "mo-mdr-btn is-primary",
+                "data-t3-pill-mdr-edit-done": "true",
+                "aria-label": copy.mdrDone,
+                disabled: disabled || isContentTooLarge,
+                onClick: commitEditModal,
+                children: copy.mdrDone,
+              }, "modal-done"),
+            ],
+          }, "modal-head"),
+          jsx("textarea", {
+            ref: editorRef,
+            autoFocus: true,
+            className: "mo-mdr-editor mo-mdr-modal-editor",
+            "data-t3-pill-mdr-editor": "true",
+            "aria-label": copy.mdrEditorLabel(headerTitle),
+            placeholder: copy.mdrEditorPlaceholder,
+            rows: 10,
+            disabled,
+            value: sessionText,
+            onChange: (event) => {
+              const nextText = typeof event?.target?.value === "string" ? event.target.value : "";
+              if (typeof setEditDraftText === "function") setEditDraftText(nextText);
+            },
+          }, "editor"),
+          ...(isContentTooLarge
+            ? [jsx("div", {
+              className: "mo-mdr-error",
+              role: "alert",
+              "data-t3-pill-mdr-size-error": "true",
+              children: typeof copy.mdrSizeError === "function"
+                ? copy.mdrSizeError(maxContentBytes, currentTextBytes)
+                : `Edited markdown exceeds the ${maxContentBytes.toLocaleString("en-US")}-byte limit (${currentTextBytes.toLocaleString("en-US")} bytes). Shorten the document before saving or submitting.`,
+            }, "size-err")]
+            : []),
+          ...(sessionIsModified && !disabled
+            ? [jsx("div", {
+              className: "mo-mdr-actions",
+              children: [
+                jsx("span", { className: "mo-mdr-hint", children: copy.mdrEditedFromOriginal }, "ehint"),
+                jsx("button", {
+                  type: "button",
+                  className: "mo-mdr-btn",
+                  "data-t3-pill-mdr-reset": "true",
+                  "aria-label": copy.mdrResetEdits,
+                  onClick: () => {
+                    if (typeof setEditDraftText === "function") setEditDraftText(spec.content);
+                  },
+                  children: copy.mdrResetEdits,
+                }, "reset"),
+              ],
+            }, "edit-actions")]
+            : []),
+        ],
+      }, "modal-panel"),
+    }, "edit-modal")
+    : null;
+
+  if (editModalNode && typeof onRenderEditModal === "function") {
+    onRenderEditModal(editModalNode);
+  }
+
   return jsx("div", {
     className: "mo-mdr",
     "data-markdown-review": "true",
@@ -1439,7 +1829,7 @@ function renderMarkdownReviewSection(jsx, {
                 ? [jsx("code", { className: "mo-mdr-filename", children: filename }, "fn")]
                 : []),
               ...(isModified
-                ? [jsx("span", { className: "mo-mdr-badge is-modified", children: "Modified" }, "mod")]
+                ? [jsx("span", { className: "mo-mdr-badge is-modified", children: copy.mdrEdited }, "mod")]
                 : []),
               ...(allowComments || comments.length > 0
                 ? [jsx("span", {
@@ -1453,7 +1843,7 @@ function renderMarkdownReviewSection(jsx, {
           jsx("div", {
             className: "mo-mdr-tabs",
             role: "tablist",
-            "aria-label": "Markdown review modes",
+            "aria-label": copy.mdrModesAriaLabel,
             children: [
               jsx("button", {
                 type: "button",
@@ -1461,18 +1851,21 @@ function renderMarkdownReviewSection(jsx, {
                 "aria-selected": effectiveMode === "review" ? "true" : "false",
                 className: `mo-mdr-tab${effectiveMode === "review" ? " is-active" : ""}`,
                 "data-t3-pill-mdr-tab": "review",
-                onClick: () => setMode("review"),
-                children: "Review",
+                onClick: () => {
+                  if (isEditModalOpen) cancelEditModal();
+                  else setMode("review");
+                },
+                children: copy.mdrTabReview,
               }, "tab-review"),
               ...(allowEdit
                 ? [jsx("button", {
                   type: "button",
                   role: "tab",
-                  "aria-selected": effectiveMode === "edit" ? "true" : "false",
-                  className: `mo-mdr-tab${effectiveMode === "edit" ? " is-active" : ""}`,
+                  "aria-selected": isEditModalOpen ? "true" : "false",
+                  className: `mo-mdr-tab${isEditModalOpen ? " is-active" : ""}`,
                   "data-t3-pill-mdr-tab": "edit",
-                  onClick: () => setMode("edit"),
-                  children: "Edit",
+                  onClick: openEditModal,
+                  children: copy.mdrEdit,
                 }, "tab-edit")]
                 : []),
               ...(isModified
@@ -1482,15 +1875,18 @@ function renderMarkdownReviewSection(jsx, {
                   "aria-selected": effectiveMode === "diff" ? "true" : "false",
                   className: `mo-mdr-tab${effectiveMode === "diff" ? " is-active" : ""}`,
                   "data-t3-pill-mdr-tab": "diff",
-                  onClick: () => setMode("diff"),
-                  children: "Diff",
+                  onClick: () => {
+                    if (typeof setEditDraftText === "function") setEditDraftText(null);
+                    setMode("diff");
+                  },
+                  children: copy.mdrTabDiff,
                 }, "tab-diff")]
                 : []),
             ],
           }, "tabs"),
         ],
       }, "head"),
-      ...(effectiveMode === "review"
+      ...(effectiveMode !== "diff"
         ? [
           jsx("div", {
             className: "mo-mdr-doc",
@@ -1498,13 +1894,15 @@ function renderMarkdownReviewSection(jsx, {
             onMouseUp: handleCaptureSelection,
             onKeyUp: handleCaptureSelection,
             onTouchEnd: handleCaptureSelection,
-            children: renderQuestionMarkdown(jsx, currentText, {
-              inline: false,
-              momentoOrigin,
-              resolveImageSrc,
-              onZoomImage,
-              onOpenThread,
-            }, `${keyPrefix}-doc-md`),
+            children: String(currentText ?? "").trim()
+              ? renderQuestionMarkdown(jsx, currentText, {
+                inline: false,
+                momentoOrigin,
+                resolveImageSrc,
+                onZoomImage,
+                onOpenThread,
+              }, `${keyPrefix}-doc-md`)
+              : jsx("div", { className: "mo-mdr-hint", children: copy.mdrEmptyPreview }, "empty"),
           }, "doc"),
           ...(allowComments && !disabled && !pendingSelection
             ? [jsx("div", {
@@ -1512,7 +1910,7 @@ function renderMarkdownReviewSection(jsx, {
               children: [
                 jsx("span", {
                   className: "mo-mdr-hint",
-                  children: "Select text above to comment on a passage.",
+                  children: copy.mdrSelectToComment,
                 }, "hint"),
                 jsx("button", {
                   type: "button",
@@ -1524,76 +1922,23 @@ function renderMarkdownReviewSection(jsx, {
                     setGeneralQuote("");
                     setCommentInput("");
                   },
-                  children: "Add comment",
+                  children: copy.mdrAddComment,
                 }, "add"),
               ],
             }, "actions")]
             : []),
         ]
         : []),
-      ...(effectiveMode === "edit" && allowEdit
-        ? [
-          jsx("div", {
-            className: "mo-mdr-edit-wrap",
-            children: [
-              jsx("textarea", {
-                className: "mo-mdr-editor",
-                "data-t3-pill-mdr-editor": "true",
-                "aria-label": `Edit ${headerTitle}`,
-                rows: 6,
-                disabled,
-                value: currentText,
-                onChange: (event) => {
-                  const nextText = typeof event?.target?.value === "string" ? event.target.value : "";
-                  onReviewChange(question, prompt, {
-                    editedContent: nextText === spec.content ? undefined : nextText,
-                    comments: sanitizeMarkdownReviewCommentOffsets(
-                      comments,
-                      Math.max(spec.content.length, nextText.length),
-                    ),
-                  }, { immediate: false });
-                },
-              }, "editor"),
-              ...(isContentTooLarge
-                ? [jsx("div", {
-                  className: "mo-mdr-error",
-                  role: "alert",
-                  "data-t3-pill-mdr-size-error": "true",
-                  children: `Edited markdown exceeds the ${maxContentBytes.toLocaleString("en-US")}-byte limit (${currentTextBytes.toLocaleString("en-US")} bytes). Shorten the document before saving or submitting.`,
-                }, "size-err")]
-                : []),
-              ...(isModified && !disabled
-                ? [jsx("div", {
-                  className: "mo-mdr-actions",
-                  children: [
-                    jsx("span", { className: "mo-mdr-hint", children: "Document edited from original." }, "ehint"),
-                    jsx("button", {
-                      type: "button",
-                      className: "mo-mdr-btn",
-                      "data-t3-pill-mdr-reset": "true",
-                      onClick: () => {
-                        onReviewChange(question, prompt, {
-                          comments: sanitizeMarkdownReviewCommentOffsets(comments, spec.content.length),
-                        }, { immediate: true });
-                      },
-                      children: "Reset edits",
-                    }, "reset"),
-                  ],
-                }, "edit-actions")]
-                : []),
-            ],
-          }, "edit"),
-        ]
-        : []),
+      ...(editModalNode && typeof onRenderEditModal !== "function" ? [editModalNode] : []),
       ...(effectiveMode === "diff" && isModified
         ? [
           jsx("div", {
             className: "mo-mdr-diff",
             role: "region",
-            "aria-label": "Markdown line diff",
+            "aria-label": copy.mdrDiffAriaLabel,
             "data-t3-pill-mdr-diff": "true",
             children: diffLines.length === 0
-              ? jsx("div", { className: "mo-mdr-diff-line", children: "No differences." }, "empty")
+              ? jsx("div", { className: "mo-mdr-diff-line", children: copy.mdrNoDiff }, "empty")
               : diffLines.map((line, idx) => jsx("div", {
                 className: `mo-mdr-diff-line${line.kind === "added" ? " is-added" : line.kind === "removed" ? " is-removed" : ""}`,
                 children: [
@@ -1624,8 +1969,8 @@ function renderMarkdownReviewSection(jsx, {
                 onKeyDown: (event) => {
                   if (event.key === "Enter" && !event.nativeEvent?.isComposing) event.preventDefault();
                 },
-                "aria-label": "Quoted passage (optional)",
-                placeholder: "Quoted passage (optional)",
+                "aria-label": copy.mdrQuotedPassageLabel,
+                placeholder: copy.mdrQuotedPassageLabel,
                 value: generalQuote,
                 onChange: (event) => setGeneralQuote(event?.target?.value ?? ""),
               }, "qin")
@@ -1637,9 +1982,9 @@ function renderMarkdownReviewSection(jsx, {
               className: "mo-mdr-comment-input",
               "data-t3-pill-mdr-comment-input": "true",
               rows: 2,
-              "aria-label": "Inline review comment",
+              "aria-label": copy.mdrInlineCommentLabel,
               "aria-invalid": isCommentTooLong ? "true" : undefined,
-              placeholder: "Write a comment on this passage...",
+              placeholder: copy.mdrCommentPlaceholder,
               value: commentInput,
               onChange: (event) => setCommentInput(event?.target?.value ?? ""),
             }, "cin"),
@@ -1663,7 +2008,7 @@ function renderMarkdownReviewSection(jsx, {
                     setCommentInput("");
                     setGeneralQuote("");
                   },
-                  children: "Cancel",
+                  children: copy.mdrCancel,
                 }, "cancel"),
                 jsx("button", {
                   type: "button",
@@ -1671,7 +2016,7 @@ function renderMarkdownReviewSection(jsx, {
                   "data-t3-pill-mdr-comment-save": "true",
                   disabled: !trimmedCommentInput || isCommentTooLong,
                   onClick: saveNewComment,
-                  children: "Save comment",
+                  children: copy.mdrSaveComment,
                 }, "save"),
               ],
             }, "cact"),
@@ -1701,6 +2046,7 @@ function renderMarkdownReviewSection(jsx, {
                       jsx("textarea", {
                         className: "mo-mdr-comment-input",
                         "data-t3-pill-mdr-comment-edit-input": item.id,
+                        "aria-label": copy.mdrInlineCommentLabel,
                         "aria-invalid": isEditCommentTooLong ? "true" : undefined,
                         rows: 2,
                         value: editingComment.text,
@@ -1721,7 +2067,7 @@ function renderMarkdownReviewSection(jsx, {
                             type: "button",
                             className: "mo-mdr-btn",
                             onClick: () => setEditingComment(null),
-                            children: "Cancel",
+                            children: copy.mdrCancel,
                           }, "ecancel"),
                           jsx("button", {
                             type: "button",
@@ -1729,7 +2075,7 @@ function renderMarkdownReviewSection(jsx, {
                             "data-t3-pill-mdr-comment-edit-save": item.id,
                             disabled: !trimmedEditCommentText || isEditCommentTooLong,
                             onClick: () => saveEditedComment(item.id),
-                            children: "Save",
+                            children: copy.mdrSave,
                           }, "esave"),
                         ],
                       }, "eact"),
@@ -1748,14 +2094,14 @@ function renderMarkdownReviewSection(jsx, {
                         className: "mo-mdr-btn-link",
                         "data-t3-pill-mdr-comment-edit": item.id,
                         onClick: () => setEditingComment({ id: item.id, text: item.comment }),
-                        children: "Edit",
+                        children: copy.mdrEdit,
                       }, "edit-btn"),
                       jsx("button", {
                         type: "button",
                         className: "mo-mdr-btn-link is-danger",
                         "data-t3-pill-mdr-comment-delete": item.id,
                         onClick: () => deleteComment(item.id),
-                        children: "Remove",
+                        children: copy.mdrRemove,
                       }, "del-btn"),
                     ],
                   }, "acts")]
@@ -1880,6 +2226,7 @@ export function optionHasVisualPreview(option, momentoOrigin = null) {
   if (rawPreview?.video_url && sanitizeMediaUrl(rawPreview.video_url, { allowedOrigin: momentoOrigin, allowDataImage: false })) {
     return true;
   }
+  if (extractOptionAudioPreview(option, momentoOrigin)) return true;
   if (extractOptionPreview(option)) return true;
   if (safePreviewHtml(rawPreview?.html)) return true;
   return false;
@@ -1982,15 +2329,27 @@ function renderZoomIcon(jsx, key = "zoom-ico") {
   }, key);
 }
 
+function shouldSuppressExcludedMarkdownImage(rawUrl, momentoOrigin, excludeImageKeys) {
+  if (!excludeImageKeys || typeof excludeImageKeys.has !== "function" || excludeImageKeys.size === 0) {
+    return false;
+  }
+  const key = canonicalizeMediaComparisonKey(rawUrl, momentoOrigin);
+  return Boolean(key && excludeImageKeys.has(key));
+}
+
 function renderMarkdownImageNode(jsx, {
   alt,
   rawUrl,
   momentoOrigin = null,
   resolveImageSrc = null,
   onZoomImage = null,
+  excludeImageKeys = null,
   block = false,
   key = "img",
 }) {
+  if (shouldSuppressExcludedMarkdownImage(rawUrl, momentoOrigin, excludeImageKeys)) {
+    return null;
+  }
   const info = safeQuestionImageUrl(rawUrl, momentoOrigin);
   if (!info) return null;
   const resolvedSrc = typeof resolveImageSrc === "function"
@@ -2035,7 +2394,7 @@ function renderMarkdownImageNode(jsx, {
 function renderInlineMarkdown(jsx, source, options = {}) {
   const {
     stopLinkPropagation, keyPrefix = "in", momentoOrigin, resolveImageSrc,
-    onZoomImage, onOpenThread, allowLinks = true,
+    onZoomImage, onOpenThread, allowLinks = true, excludeImageKeys = null,
   } = options;
   const text = typeof source === "string" ? source : "";
   if (!text) return null;
@@ -2115,12 +2474,17 @@ function renderInlineMarkdown(jsx, source, options = {}) {
         if (closeParen !== -1) {
           const alt = text.slice(cursor + 2, closeBracket);
           const rawUrl = stripMarkdownImageTitle(text.slice(closeBracket + 2, closeParen));
+          if (shouldSuppressExcludedMarkdownImage(rawUrl, momentoOrigin, excludeImageKeys)) {
+            cursor = closeParen + 1;
+            continue;
+          }
           const imgNode = renderMarkdownImageNode(jsx, {
             alt,
             rawUrl,
             momentoOrigin,
             resolveImageSrc,
             onZoomImage,
+            excludeImageKeys,
             block: false,
             key: `${keyPrefix}-img-${tokIdx++}`,
           });
@@ -2293,6 +2657,7 @@ export function renderQuestionMarkdown(jsx, text, {
   resolveImageSrc = null,
   onZoomImage = null,
   onOpenThread = null,
+  excludeImageKeys = null,
 } = {}, key = "md") {
   const raw = typeof text === "string" ? text.replace(/\r\n?/g, "\n") : "";
   if (!raw) return null;
@@ -2303,6 +2668,7 @@ export function renderQuestionMarkdown(jsx, text, {
     resolveImageSrc,
     onZoomImage,
     onOpenThread,
+    excludeImageKeys,
   };
 
   if (inline) {
@@ -2460,12 +2826,17 @@ export function renderQuestionMarkdown(jsx, text, {
     if (imgMatch) {
       const alt = imgMatch[1];
       const rawUrl = stripMarkdownImageTitle(imgMatch[2]);
+      if (shouldSuppressExcludedMarkdownImage(rawUrl, momentoOrigin, excludeImageKeys)) {
+        i += 1;
+        continue;
+      }
       const imgNode = renderMarkdownImageNode(jsx, {
         alt,
         rawUrl,
         momentoOrigin,
         resolveImageSrc,
         onZoomImage,
+        excludeImageKeys,
         block: true,
         key: `${key}-img-${bIdx++}`,
       });
@@ -2836,24 +3207,7 @@ function renderModelIcon(jsx, { model, provider, size = 12, className = "" } = {
       ],
     }, key);
   }
-  return jsx("svg", {
-    className: cls,
-    "data-ico": "agent",
-    width: size,
-    height: size,
-    viewBox: "0 0 24 24",
-    fill: "none",
-    stroke: "currentColor",
-    strokeWidth: "2",
-    strokeLinecap: "round",
-    strokeLinejoin: "round",
-    "aria-hidden": "true",
-    focusable: "false",
-    children: [
-      jsx("path", { d: "M12 3l1.9 5.3L19 10.2l-5.1 1.9L12 17.4l-1.9-5.3L5 10.2l5.1-1.9L12 3z" }, "p1"),
-      jsx("path", { d: "M18.5 16.5l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7.7-1.8z" }, "p2"),
-    ],
-  }, key);
+  return renderProviderIcon(jsx, { provider: null, model: null, size, className: cls }, key);
 }
 
 const ACTIVITY_ICON_RULES = [
@@ -3150,6 +3504,236 @@ function renderQuestionIcon(jsx, key = "q-ico") {
   }, key);
 }
 
+const PILL_COPY_BY_LOCALE = {
+  "en-GB": {
+    customDurationPlaceholder: "e.g. 45m",
+    customDurationLabel: "Custom duration",
+    durationSliderLabel: "Duration slider",
+    memorySliderLabel: "Memory slider",
+    memoryInputLabel: "Memory (GiB)",
+    cpuSliderLabel: "CPU slider",
+    cpuInputLabel: "CPU (cores)",
+    memoryLabel: "memory",
+    cpuLabel: "CPU",
+    coresUnitLabel: "cores",
+    resourceRangeError: (min, max) => `Enter a value between ${min} and ${max}.`,
+    resourceNumberInvalid: "Enter a valid positive number.",
+    resourceAdjustedNotice: (label, value) =>
+      `Value adjusted to ${value} (${label}). Click Approve again to confirm.`,
+    decrease: (label) => `Decrease ${label}`,
+    increase: (label) => `Increase ${label}`,
+    grantScopeLabel: "Grant scope",
+    readyForTestLabel: "Ready for test",
+    approve: "Approve",
+    requestChanges: "Request changes",
+    all: (n) => `All (${n})`,
+    questionStep: (cur, total) => `Question ${cur} of ${total}`,
+    testPageStep: (cur, total) => `${cur} / ${total}`,
+    requestedPrefix: "Requested",
+    technicalDetails: "Technical details",
+    noOpenQuestions: "No open questions in this scope.",
+    questionFallback: "Question",
+    testsCount: (n) => `${n} tests`,
+    questionCount: (n) => (n === 1 ? "1 question" : `${n} questions`),
+    optionalReasonPlaceholder: "Optional note or reason...",
+    tabRunning: "Running",
+    tabWaiting: "Waiting",
+    tabQuestions: "Questions",
+    tabApprovals: "Approvals",
+    panelActiveAgent: "Active agent",
+    panelWaitingAgents: "Waiting agents",
+    panelApprovals: "Approvals",
+    panelNeedsYou: "Needs you",
+    waitingAria: (n) => `${n} waiting`,
+    questionsAria: (n) => `${n} question${n === 1 ? "" : "s"}`,
+    approvalsAria: (n) => `${n} needs approval`,
+    readyForTestAria: (n) => `${n} ready for test`,
+    expand: "Expand",
+    collapse: "Collapse",
+    noWaitingTasks: "No waiting tasks in this scope.",
+    approvalFallbackTitle: "Approval required",
+    approvalBadge: "Approval",
+    mdrDefaultTitle: "Markdown review",
+    mdrEdit: "Edit",
+    mdrEdited: "Edited",
+    mdrDone: "Done",
+    mdrCancel: "Cancel",
+    mdrEmptyPreview: "No content yet. Click Edit to add text.",
+    mdrEditorLabel: (title) => `Edit ${title}`,
+    mdrEditorPlaceholder: "Enter markdown text...",
+    mdrSizeError: (maxBytes, currentBytes) => `Edited markdown exceeds the ${maxBytes.toLocaleString("en-GB")}-byte limit (${currentBytes.toLocaleString("en-GB")} bytes). Shorten the document before saving or submitting.`,
+    mdrEditedFromOriginal: "Document edited from original.",
+    mdrResetEdits: "Reset edits",
+    mdrModesAriaLabel: "Markdown review modes",
+    mdrTabReview: "Review",
+    mdrTabDiff: "Diff",
+    mdrSelectToComment: "Select text above to comment on a passage.",
+    mdrAddComment: "Add comment",
+    mdrSaveComment: "Save comment",
+    mdrSave: "Save",
+    mdrRemove: "Remove",
+    mdrQuotedPassageLabel: "Quoted passage (optional)",
+    mdrInlineCommentLabel: "Inline review comment",
+    mdrCommentPlaceholder: "Write a comment on this passage...",
+    mdrCommentLengthError: (maxChars, currentChars) => `Comment exceeds the ${maxChars.toLocaleString("en-GB")}-character limit (${currentChars.toLocaleString("en-GB")} characters). Shorten the comment before saving.`,
+    mdrCommentSubmitLengthError: (maxChars, currentChars) => `Comment exceeds the ${maxChars.toLocaleString("en-GB")}-character limit (${currentChars.toLocaleString("en-GB")} characters). Shorten the comment before submitting.`,
+    mdrCommentCount: (n) => (n === 1 ? "1 comment" : `${n} comments`),
+    mdrDiffAriaLabel: "Markdown line diff",
+    mdrNoDiff: "No differences.",
+    playAudio: "Play audio",
+    pauseAudio: "Pause audio",
+    loadingAudio: "Loading audio…",
+    audioUnavailable: "Audio unavailable",
+    retryAudio: "Retry",
+    audioSeekLabel: "Seek audio",
+    galleryLabel: "Screenshots",
+    galleryCount: (n) => (n === 1 ? "1 screenshot" : `${n} screenshots`),
+    galleryCounter: (index, total) => `${index} / ${total}`,
+    galleryOpenAria: (index, total, label) => (label ? `Open screenshot ${index} of ${total}: ${label}` : `Open screenshot ${index} of ${total}`),
+    galleryPrev: "Previous image",
+    galleryNext: "Next image",
+    galleryClose: "Close preview",
+    galleryLoading: "Loading image…",
+    galleryUnavailable: "Image unavailable",
+    galleryRetry: "Retry",
+    galleryImagePreview: "Image preview",
+  },
+  th: {
+    customDurationPlaceholder: "เช่น 45m",
+    customDurationLabel: "กำหนดระยะเวลาเอง",
+    durationSliderLabel: "ตัวเลื่อนระยะเวลา",
+    memorySliderLabel: "ตัวเลื่อนหน่วยความจำ",
+    memoryInputLabel: "หน่วยความจำ (GiB)",
+    cpuSliderLabel: "ตัวเลื่อนซีพียู",
+    cpuInputLabel: "ซีพียู (คอร์)",
+    memoryLabel: "หน่วยความจำ",
+    cpuLabel: "ซีพียู",
+    coresUnitLabel: "คอร์",
+    resourceRangeError: (min, max) => `กรุณาระบุค่าระหว่าง ${min} ถึง ${max}`,
+    resourceNumberInvalid: "กรุณาระบุตัวเลขที่มากกว่า 0",
+    resourceAdjustedNotice: (label, value) =>
+      `ปรับค่า${label}เป็น ${value} แล้ว กรุณาคลิกอนุมัติอีกครั้งเพื่อยืนยัน`,
+    decrease: (label) => `ลด${label}`,
+    increase: (label) => `เพิ่ม${label}`,
+    grantScopeLabel: "ขอบเขตสิทธิ์",
+    readyForTestLabel: "พร้อมทดสอบ",
+    approve: "อนุมัติ",
+    requestChanges: "ขอแก้ไข",
+    all: (n) => `ทั้งหมด (${n})`,
+    questionStep: (cur, total) => `คำถาม ${cur} จาก ${total}`,
+    testPageStep: (cur, total) => `${cur} / ${total}`,
+    requestedPrefix: "ที่ขอ",
+    technicalDetails: "รายละเอียดเทคนิค",
+    noOpenQuestions: "ไม่มีคำถามที่เปิดอยู่ในขอบเขตนี้",
+    questionFallback: "คำถาม",
+    testsCount: (n) => `${n} รายการทดสอบ`,
+    questionCount: (n) => `${n} คำถาม`,
+    optionalReasonPlaceholder: "หมายเหตุหรือเหตุผลเพิ่มเติม (ไม่บังคับ)...",
+    tabRunning: "กำลังทำงาน",
+    tabWaiting: "กำลังรอ",
+    tabQuestions: "คำถาม",
+    tabApprovals: "รออนุมัติ",
+    panelActiveAgent: "เอเจนต์ที่กำลังทำงาน",
+    panelWaitingAgents: "เอเจนต์ที่กำลังรอ",
+    panelApprovals: "การอนุมัติ",
+    panelNeedsYou: "รอการตอบกลับ",
+    waitingAria: (n) => `กำลังรอ ${n}`,
+    questionsAria: (n) => `คำถาม ${n} รายการ`,
+    approvalsAria: (n) => `รออนุมัติ ${n} รายการ`,
+    readyForTestAria: (n) => `พร้อมทดสอบ ${n} รายการ`,
+    expand: "ขยาย",
+    collapse: "ย่อ",
+    noWaitingTasks: "ไม่มีงานที่กำลังรอในขอบเขตนี้",
+    approvalFallbackTitle: "ต้องได้รับการอนุมัติ",
+    approvalBadge: "อนุมัติ",
+    mdrDefaultTitle: "ตรวจสอบ Markdown",
+    mdrEdit: "แก้ไข",
+    mdrEdited: "แก้ไขแล้ว",
+    mdrDone: "เสร็จสิ้น",
+    mdrCancel: "ยกเลิก",
+    mdrEmptyPreview: "ยังไม่มีเนื้อหา กดแก้ไขเพื่อเพิ่มข้อความ",
+    mdrEditorLabel: (title) => `แก้ไข ${title}`,
+    mdrEditorPlaceholder: "พิมพ์ข้อความ Markdown...",
+    mdrSizeError: (maxBytes, currentBytes) => `เอกสาร Markdown ที่แก้ไขเกินขีดจำกัด ${maxBytes.toLocaleString("th-TH")} ไบต์ (${currentBytes.toLocaleString("th-TH")} ไบต์) กรุณาย่อเอกสารก่อนบันทึกหรือส่ง`,
+    mdrEditedFromOriginal: "เอกสารถูกแก้ไขจากต้นฉบับแล้ว",
+    mdrResetEdits: "รีเซ็ตการแก้ไข",
+    mdrModesAriaLabel: "โหมดตรวจสอบ Markdown",
+    mdrTabReview: "ตรวจสอบ",
+    mdrTabDiff: "เปรียบเทียบ",
+    mdrSelectToComment: "เลือกข้อความด้านบนเพื่อแสดงความคิดเห็น",
+    mdrAddComment: "เพิ่มความคิดเห็น",
+    mdrSaveComment: "บันทึกความคิดเห็น",
+    mdrSave: "บันทึก",
+    mdrRemove: "ลบ",
+    mdrQuotedPassageLabel: "ข้อความที่อ้างอิง (ไม่บังคับ)",
+    mdrInlineCommentLabel: "ความคิดเห็นประกอบเอกสาร",
+    mdrCommentPlaceholder: "เขียนความคิดเห็นสำหรับข้อความนี้...",
+    mdrCommentLengthError: (maxChars, currentChars) => `ความคิดเห็นเกินขีดจำกัด ${maxChars.toLocaleString("th-TH")} ตัวอักษร (${currentChars.toLocaleString("th-TH")} ตัวอักษร) กรุณาย่อความคิดเห็นก่อนบันทึก`,
+    mdrCommentSubmitLengthError: (maxChars, currentChars) => `ความคิดเห็นเกินขีดจำกัด ${maxChars.toLocaleString("th-TH")} ตัวอักษร (${currentChars.toLocaleString("th-TH")} ตัวอักษร) กรุณาย่อความคิดเห็นก่อนส่ง`,
+    mdrCommentCount: (n) => `${n} ความคิดเห็น`,
+    mdrDiffAriaLabel: "เปรียบเทียบความแตกต่างของ Markdown",
+    mdrNoDiff: "ไม่มีความแตกต่าง",
+    playAudio: "เล่นเสียง",
+    pauseAudio: "หยุดเสียงชั่วคราว",
+    loadingAudio: "กำลังโหลดเสียง…",
+    audioUnavailable: "ไม่สามารถเล่นเสียงได้",
+    retryAudio: "ลองอีกครั้ง",
+    audioSeekLabel: "เลื่อนตำแหน่งเสียง",
+    galleryLabel: "ภาพหน้าจอ",
+    galleryCount: (n) => `${n} ภาพหน้าจอ`,
+    galleryCounter: (index, total) => `${index} / ${total}`,
+    galleryOpenAria: (index, total, label) => (label ? `เปิดภาพหน้าจอ ${index} จาก ${total}: ${label}` : `เปิดภาพหน้าจอ ${index} จาก ${total}`),
+    galleryPrev: "ภาพก่อนหน้า",
+    galleryNext: "ภาพถัดไป",
+    galleryClose: "ปิดภาพตัวอย่าง",
+    galleryLoading: "กำลังโหลดภาพ…",
+    galleryUnavailable: "ไม่สามารถโหลดภาพได้",
+    galleryRetry: "ลองอีกครั้ง",
+    galleryImagePreview: "ตัวอย่างภาพ",
+  },
+};
+
+export function resolvePillLocale(rawLocale) {
+  const value = typeof rawLocale === "string" && rawLocale.trim()
+    ? rawLocale.trim().toLowerCase()
+    : (typeof globalThis?.document?.documentElement?.lang === "string"
+      ? globalThis.document.documentElement.lang.trim().toLowerCase()
+      : "en-gb");
+  if (value === "th" || value.startsWith("th-")) return "th";
+  return "en-GB";
+}
+
+export function getPillCopy(rawLocale) {
+  return PILL_COPY_BY_LOCALE[resolvePillLocale(rawLocale)] ?? PILL_COPY_BY_LOCALE["en-GB"];
+}
+
+/**
+ * Dedicated Ready-for-Test / sign-off icon (clipboard with check).
+ * Distinct from Prompts (question circle) and Approvals (shield exclamation),
+ * with no green segment fill per owner specification (mo-tp7pn0).
+ */
+export function renderReadyForTestIcon(jsx, key = "rft-ico") {
+  return jsx("svg", {
+    className: "mo-rft-icon",
+    "data-t3-rft-icon": "true",
+    width: "13",
+    height: "13",
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: "2",
+    strokeLinecap: "round",
+    strokeLinejoin: "round",
+    "aria-hidden": "true",
+    focusable: "false",
+    children: [
+      jsx("rect", { x: "5", y: "4", width: "14", height: "17", rx: "2" }, "r"),
+      jsx("path", { d: "M9 4V2h6v2" }, "top"),
+      jsx("path", { d: "M9 13l2 2 4-4" }, "chk"),
+    ],
+  }, key);
+}
+
 function renderApprovalIcon(jsx, key = "ap-ico") {
   return jsx("svg", {
     className: "c-amber",
@@ -3199,9 +3783,30 @@ function bindPausedTooltip(button, tip) {
     tip.style.top = `${above >= margin ? above : Math.max(margin, below)}px`;
     tip.dataset.side = above >= margin ? "above" : "below";
   };
-  const observer = new view.ResizeObserver(position);
+  let positionFrame = null;
+  const cancelPositionFrame = () => {
+    if (positionFrame !== null) {
+      view.cancelAnimationFrame?.(positionFrame);
+      positionFrame = null;
+    }
+  };
+  const schedulePosition = () => {
+    if (typeof view.requestAnimationFrame !== "function") {
+      position();
+      return;
+    }
+    if (positionFrame !== null) return;
+    positionFrame = view.requestAnimationFrame(() => {
+      positionFrame = null;
+      if (!tip.hidden) position();
+    });
+  };
+  const observer = typeof view.ResizeObserver === "function"
+    ? new view.ResizeObserver(schedulePosition)
+    : null;
   const hide = () => {
-    observer.disconnect();
+    cancelPositionFrame();
+    observer?.disconnect();
     openPausedTooltips.delete(hide);
     view.removeEventListener("scroll", position, true);
     view.removeEventListener("resize", position);
@@ -3213,8 +3818,11 @@ function bindPausedTooltip(button, tip) {
     tip.hidden = false;
     tip.showPopover?.();
     position();
-    observer.observe(tip);
-    observer.observe(button.closest(".ast-tabs"));
+    if (observer) {
+      observer.observe(tip);
+      const tabs = button.closest?.(".ast-tabs");
+      if (tabs) observer.observe(tabs);
+    }
     openPausedTooltips.add(hide);
     view.addEventListener("scroll", position, true);
     view.addEventListener("resize", position);
@@ -3254,6 +3862,330 @@ function renderPausedIcon(jsx, key = "paused-ico") {
       jsx("path", { d: "M16 5v14" }, "bar-b"),
     ],
   }, key);
+}
+
+function renderAudioPlayIcon(jsx, key = "aud-play-ico") {
+  return jsx("svg", {
+    width: "12",
+    height: "12",
+    viewBox: "0 0 24 24",
+    fill: "currentColor",
+    "aria-hidden": "true",
+    focusable: "false",
+    children: jsx("path", { d: "M7 5.5v13l11-6.5z" }, "p"),
+  }, key);
+}
+
+function renderAudioPauseIcon(jsx, key = "aud-pause-ico") {
+  return jsx("svg", {
+    width: "12",
+    height: "12",
+    viewBox: "0 0 24 24",
+    fill: "currentColor",
+    "aria-hidden": "true",
+    focusable: "false",
+    children: [
+      jsx("rect", { x: "6", y: "5", width: "4.5", height: "14", rx: "1" }, "l"),
+      jsx("rect", { x: "13.5", y: "5", width: "4.5", height: "14", rx: "1" }, "r"),
+    ],
+  }, key);
+}
+
+export const DESKTOP_AUDIO_COORDINATOR = createAudioPlaybackCoordinator();
+
+export function createInlineAudioPlayerComponent(React, jsx) {
+  const { useEffect, useRef, useState } = React;
+  return function InlineAudioPlayer({
+    id,
+    audio,
+    src,
+    mediaState,
+    onRetry,
+    copy,
+    coordinator = DESKTOP_AUDIO_COORDINATOR,
+  }) {
+    const audioRef = useRef(null);
+    const playAttemptRef = useRef(0);
+    const activePauseFnRef = useRef(null);
+    const [playing, setPlaying] = useState(false);
+    const [buffering, setBuffering] = useState(false);
+    const [playbackError, setPlaybackError] = useState(false);
+    const [currentTime, setCurrentTime] = useState(0);
+    const [duration, setDuration] = useState(audio?.durationSeconds ?? 0);
+
+    const effectiveDuration = duration > 0 ? duration : (audio?.durationSeconds ?? 0);
+    const progressRatio = effectiveDuration > 0
+      ? Math.max(0, Math.min(1, currentTime / effectiveDuration))
+      : 0;
+    const isLoading = !src && mediaState !== "error";
+    const hasError = playbackError || (!src && mediaState === "error");
+
+    useEffect(() => {
+      playAttemptRef.current += 1;
+      setPlaybackError(false);
+      setPlaying(false);
+      setBuffering(false);
+      setCurrentTime(0);
+      setDuration(audio?.durationSeconds ?? 0);
+    }, [src, audio?.durationSeconds]);
+
+    useEffect(() => {
+      const pauseSelf = () => {
+        playAttemptRef.current += 1;
+        const el = audioRef.current;
+        if (el && typeof el.pause === "function") {
+          try { el.pause(); } catch { /* ignore */ }
+        }
+        setPlaying(false);
+        setBuffering(false);
+      };
+      return () => {
+        pauseSelf();
+        const pauseFn = activePauseFnRef.current;
+        activePauseFnRef.current = null;
+        if (pauseFn) coordinator?.notifyStopped?.(id, pauseFn);
+      };
+    }, [coordinator, id]);
+
+    const stopEvent = (ev) => {
+      ev?.stopPropagation?.();
+    };
+
+    const handleTogglePlay = (ev) => {
+      stopEvent(ev);
+      ev?.preventDefault?.();
+      if (!src) return;
+      const el = audioRef.current;
+      if (!el) return;
+      if (playing || buffering) {
+        playAttemptRef.current += 1;
+        const pauseFn = activePauseFnRef.current;
+        activePauseFnRef.current = null;
+        try { el.pause?.(); } catch { /* ignore */ }
+        setPlaying(false);
+        setBuffering(false);
+        if (pauseFn) coordinator?.notifyStopped?.(id, pauseFn);
+        return;
+      }
+      const attempt = ++playAttemptRef.current;
+      setPlaybackError(false);
+      setBuffering(true);
+      const pauseFn = () => {
+        if (playAttemptRef.current === attempt) {
+          playAttemptRef.current += 1;
+        }
+        if (activePauseFnRef.current === pauseFn) {
+          activePauseFnRef.current = null;
+        }
+        if (el && typeof el.pause === "function") {
+          try { el.pause(); } catch { /* ignore */ }
+        }
+        setPlaying(false);
+        setBuffering(false);
+      };
+      activePauseFnRef.current = pauseFn;
+      coordinator?.requestPlay?.(id, pauseFn);
+      try {
+        const result = el.play?.();
+        if (result && typeof result.then === "function") {
+          void result.then(() => {
+            if (attempt !== playAttemptRef.current) return;
+            setPlaying(true);
+            setBuffering(false);
+          }).catch((err) => {
+            if (attempt !== playAttemptRef.current) return;
+            if (err?.name === "AbortError") return;
+            if (activePauseFnRef.current === pauseFn) {
+              activePauseFnRef.current = null;
+            }
+            setPlaying(false);
+            setBuffering(false);
+            setPlaybackError(true);
+            coordinator?.notifyStopped?.(id, pauseFn);
+          });
+        } else {
+          if (attempt !== playAttemptRef.current) return;
+          setPlaying(true);
+          setBuffering(false);
+        }
+      } catch (err) {
+        if (attempt !== playAttemptRef.current) return;
+        if (err?.name === "AbortError") return;
+        if (activePauseFnRef.current === pauseFn) {
+          activePauseFnRef.current = null;
+        }
+        setPlaying(false);
+        setBuffering(false);
+        setPlaybackError(true);
+        coordinator?.notifyStopped?.(id, pauseFn);
+      }
+    };
+
+    const handleSeekRatio = (ratio, ev) => {
+      stopEvent(ev);
+      if (!src || effectiveDuration <= 0) return;
+      const clamped = Math.max(0, Math.min(1, ratio));
+      const target = clamped * effectiveDuration;
+      const el = audioRef.current;
+      if (el) {
+        try {
+          el.currentTime = target;
+        } catch {
+          // Ignore seek errors on unready media elements.
+        }
+      }
+      setCurrentTime(target);
+    };
+
+    const handleRetry = (ev) => {
+      stopEvent(ev);
+      ev?.preventDefault?.();
+      setPlaybackError(false);
+      if (!src && typeof onRetry === "function") {
+        onRetry();
+        return;
+      }
+      const el = audioRef.current;
+      if (el && typeof el.load === "function") {
+        try { el.load(); } catch { /* ignore */ }
+      }
+      handleTogglePlay(ev);
+    };
+
+    const playLabel = copy?.playAudio ?? "Play audio";
+    const pauseLabel = copy?.pauseAudio ?? "Pause audio";
+    const loadingLabel = copy?.loadingAudio ?? "Loading audio…";
+    const unavailableLabel = copy?.audioUnavailable ?? "Audio unavailable";
+    const retryLabel = copy?.retryAudio ?? "Retry";
+    const seekLabel = copy?.audioSeekLabel ?? "Seek audio";
+    const labelText = audio?.label ?? null;
+    const captionText = audio?.caption ?? null;
+
+    return jsx("div", {
+      className: "ast-qaudio-player",
+      "data-t3-pill-audio-player": id,
+      "data-t3-pill-audio-state": hasError ? "error" : (isLoading ? "loading" : (playing ? "playing" : "ready")),
+      onClick: stopEvent,
+      onPointerDown: stopEvent,
+      onMouseDown: stopEvent,
+      onTouchStart: stopEvent,
+      children: [
+        ...(src
+          ? [jsx("audio", {
+            ref: audioRef,
+            src,
+            preload: "metadata",
+            className: "ast-qaudio-hidden",
+            onLoadedMetadata: (ev) => {
+              const d = ev?.currentTarget?.duration;
+              if (typeof d === "number" && Number.isFinite(d) && d > 0) setDuration(d);
+            },
+            onTimeUpdate: (ev) => {
+              const t = ev?.currentTarget?.currentTime;
+              if (typeof t === "number" && Number.isFinite(t) && t >= 0) setCurrentTime(t);
+            },
+            onWaiting: () => setBuffering(true),
+            onCanPlay: () => setBuffering(false),
+            onPlay: () => {
+              setPlaying(true);
+              setBuffering(false);
+            },
+            onPause: () => {
+              setPlaying(false);
+              setBuffering(false);
+            },
+            onEnded: () => {
+              setPlaying(false);
+              setBuffering(false);
+              setCurrentTime(0);
+              coordinator?.notifyStopped?.(id);
+            },
+            onError: () => {
+              setPlaying(false);
+              setBuffering(false);
+              setPlaybackError(true);
+              coordinator?.notifyStopped?.(id);
+            },
+          }, "audio-el")]
+          : []),
+        jsx("div", {
+          className: "ast-qaudio-row",
+          children: [
+            jsx("button", {
+              type: "button",
+              className: "ast-qaudio-btn",
+              "data-t3-pill-audio-toggle": id,
+              "aria-label": playing ? pauseLabel : (isLoading ? loadingLabel : playLabel),
+              "aria-pressed": playing ? "true" : "false",
+              disabled: isLoading && !hasError,
+              onClick: hasError ? handleRetry : handleTogglePlay,
+              children: buffering || isLoading
+                ? jsx("span", { className: "ast-qaudio-spinner", "aria-hidden": "true" }, "spin")
+                : (playing ? renderAudioPauseIcon(jsx, "pau") : renderAudioPlayIcon(jsx, "ply")),
+            }, "btn"),
+            jsx("div", {
+              className: "ast-qaudio-body",
+              children: [
+                ...(labelText
+                  ? [jsx("div", { className: "ast-qaudio-label", children: labelText }, "lbl")]
+                  : []),
+                jsx("div", {
+                  className: "ast-qaudio-controls",
+                  children: [
+                    jsx("input", {
+                      type: "range",
+                      className: "ast-qaudio-seek",
+                      min: 0,
+                      max: effectiveDuration > 0 ? effectiveDuration : 1,
+                      step: 0.1,
+                      value: effectiveDuration > 0 ? Math.min(currentTime, effectiveDuration) : 0,
+                      disabled: !src || effectiveDuration <= 0,
+                      "aria-label": labelText ? `${seekLabel}: ${labelText}` : seekLabel,
+                      style: { "--ast-audio-progress": `${(progressRatio * 100).toFixed(1)}%` },
+                      onClick: stopEvent,
+                      onPointerDown: stopEvent,
+                      onMouseDown: stopEvent,
+                      onTouchStart: stopEvent,
+                      onChange: (ev) => {
+                        const next = Number(ev?.currentTarget?.value ?? ev?.target?.value ?? 0);
+                        if (effectiveDuration > 0 && Number.isFinite(next)) {
+                          handleSeekRatio(next / effectiveDuration, ev);
+                        }
+                      },
+                    }, "seek"),
+                    jsx("span", {
+                      className: "ast-qaudio-time",
+                      "data-t3-pill-audio-time": id,
+                      children: `${formatAudioTimestamp(currentTime)} / ${formatAudioTimestamp(effectiveDuration)}`,
+                    }, "time"),
+                  ],
+                }, "ctrl"),
+                ...(hasError
+                  ? [jsx("div", {
+                    className: "ast-qaudio-error",
+                    role: "alert",
+                    children: [
+                      jsx("span", { className: "ast-qaudio-error-text", children: unavailableLabel }, "etxt"),
+                      jsx("button", {
+                        type: "button",
+                        className: "ast-qaudio-retry",
+                        "data-t3-pill-audio-retry": id,
+                        onClick: handleRetry,
+                        children: retryLabel,
+                      }, "rbtn"),
+                    ],
+                  }, "err")]
+                  : []),
+                ...(captionText
+                  ? [jsx("div", { className: "ast-qmedia-caption ast-qaudio-caption", children: captionText }, "cap")]
+                  : []),
+              ],
+            }, "body"),
+          ],
+        }, "row"),
+      ],
+    }, `aud-${id}`);
+  };
 }
 
 function renderCheckIcon(jsx, key = "chk-ico") {
@@ -3741,10 +4673,193 @@ export function nearestStopIndex(stops, secs) {
   return bestIdx;
 }
 
+const BYTES_PER_GIB = 1024 ** 3;
+const MILLI_PER_CORE = 1000;
+
+export function formatBytesAsGibInput(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+  return Number((bytes / BYTES_PER_GIB).toFixed(3)).toString();
+}
+
+export function formatMillisAsCoresInput(milli) {
+  if (!Number.isFinite(milli) || milli <= 0) return "";
+  return Number((milli / MILLI_PER_CORE).toFixed(3)).toString();
+}
+
+function parsePositiveDecimalInput(raw) {
+  const trimmed = String(raw ?? "").trim().replace(",", ".");
+  if (!trimmed) return null;
+  if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmed)) return null;
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return num;
+}
+
+function alignDisplayedBoundary(decimalNum, rawUnits, positiveMin, max, formatUnits) {
+  if (positiveMin > 0 && rawUnits < positiveMin) {
+    const fmtMin = formatUnits(positiveMin);
+    if (fmtMin !== "" && decimalNum === Number(fmtMin)) return positiveMin;
+  }
+  if (max > 0 && rawUnits > max) {
+    const fmtMax = formatUnits(max);
+    if (fmtMax !== "" && decimalNum === Number(fmtMax)) return max;
+  }
+  return rawUnits;
+}
+
+export function isResourceValueServerValid(value, spec) {
+  if (!Number.isSafeInteger(value) || value <= 0) return false;
+  const min = Math.max(0, Math.round(spec?.min ?? 0));
+  const max = Math.max(min, Math.round(spec?.max ?? value));
+  if (value < min || value > max) return false;
+  if (spec?.hasOptions && Array.isArray(spec.stops) && spec.stops.length > 0) {
+    return spec.stops.includes(value);
+  }
+  if (value === spec?.requested || value === max || (min > 0 && value === min)) return true;
+  const step = Number.isFinite(spec?.step) && spec.step > 0 ? Math.round(spec.step) : 1;
+  return (value - min) % step === 0;
+}
+
+export function snapResourceValueToServerRule(rawValue, spec) {
+  const min = Math.max(0, Math.round(spec?.min ?? 0));
+  const max = Math.max(min, Math.round(spec?.max ?? min));
+  const positiveFloor = max >= 1 ? Math.max(1, min) : min;
+  const requestedRaw = Math.round(spec?.requested ?? positiveFloor);
+  const requested = Math.max(
+    positiveFloor,
+    Math.min(max, Number.isFinite(requestedRaw) ? requestedRaw : positiveFloor),
+  );
+  if (!Number.isFinite(rawValue)) return requested;
+  const clamped = Math.max(positiveFloor, Math.min(max, Math.round(rawValue)));
+  if (spec?.hasOptions && Array.isArray(spec.stops) && spec.stops.length > 0) {
+    const positiveStops = spec.stops.filter((s) => Number.isFinite(s) && s > 0);
+    const pool = positiveStops.length > 0 ? positiveStops : spec.stops;
+    return pool[nearestStopIndex(pool, clamped)];
+  }
+  const step = Number.isFinite(spec?.step) && spec.step > 0 ? Math.round(spec.step) : 1;
+  const candidates = [max, requested];
+  if (min > 0) candidates.push(min);
+  const lowStep = min + Math.floor((clamped - min) / step) * step;
+  const highStep = min + Math.ceil((clamped - min) / step) * step;
+  if (lowStep >= positiveFloor && lowStep <= max) candidates.push(lowStep);
+  if (highStep >= positiveFloor && highStep <= max) candidates.push(highStep);
+  let best = candidates[0];
+  let bestDiff = Math.abs(best - clamped);
+  for (let i = 1; i < candidates.length; i += 1) {
+    const c = candidates[i];
+    const diff = Math.abs(c - clamped);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      best = c;
+    }
+  }
+  return best;
+}
+
+export function parseGibInputToBytes(raw, bounds, { clamp = false, snap = false } = {}) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) return { ok: false, reason: "empty" };
+  const gib = parsePositiveDecimalInput(trimmed);
+  if (gib === null) return { ok: false, reason: "invalid" };
+  const parsedBytes = Math.round(gib * BYTES_PER_GIB);
+  if (!Number.isSafeInteger(parsedBytes) || parsedBytes <= 0) {
+    return { ok: false, reason: "invalid" };
+  }
+  const minBytes = Math.max(0, Math.round(bounds?.minBytes ?? 0));
+  const maxBytes = Math.max(minBytes, Math.round(bounds?.maxBytes ?? parsedBytes));
+  const positiveMinBytes = maxBytes >= 1 ? Math.max(1, minBytes) : minBytes;
+  const rawBytes = alignDisplayedBoundary(
+    gib,
+    parsedBytes,
+    positiveMinBytes,
+    maxBytes,
+    formatBytesAsGibInput,
+  );
+  if (!clamp && (rawBytes < positiveMinBytes || rawBytes > maxBytes)) {
+    return { ok: false, reason: "range" };
+  }
+  const clampedValue = clamp ? Math.max(positiveMinBytes, Math.min(maxBytes, rawBytes)) : rawBytes;
+  const clamped = clampedValue !== rawBytes;
+  if (snap) {
+    const snappedValue = snapResourceValueToServerRule(clampedValue, {
+      min: minBytes,
+      max: maxBytes,
+      step: bounds?.stepBytes ?? 1,
+      requested: bounds?.requestedBytes ?? positiveMinBytes,
+      stops: bounds?.stops,
+      hasOptions: bounds?.hasOptions,
+    });
+    return { ok: true, value: snappedValue, clamped, snapped: snappedValue !== rawBytes };
+  }
+  return { ok: true, value: clampedValue, clamped, snapped: clamped };
+}
+
+export function parseCoresInputToMillis(raw, bounds, { clamp = false, snap = false } = {}) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) return { ok: false, reason: "empty" };
+  const cores = parsePositiveDecimalInput(trimmed);
+  if (cores === null) return { ok: false, reason: "invalid" };
+  const parsedMilli = Math.round(cores * MILLI_PER_CORE);
+  if (!Number.isSafeInteger(parsedMilli) || parsedMilli <= 0) {
+    return { ok: false, reason: "invalid" };
+  }
+  const minMilli = Math.max(0, Math.round(bounds?.minMilli ?? 0));
+  const maxMilli = Math.max(minMilli, Math.round(bounds?.maxMilli ?? parsedMilli));
+  const positiveMinMilli = maxMilli >= 1 ? Math.max(1, minMilli) : minMilli;
+  const rawMilli = alignDisplayedBoundary(
+    cores,
+    parsedMilli,
+    positiveMinMilli,
+    maxMilli,
+    formatMillisAsCoresInput,
+  );
+  if (!clamp && (rawMilli < positiveMinMilli || rawMilli > maxMilli)) {
+    return { ok: false, reason: "range" };
+  }
+  const clampedValue = clamp ? Math.max(positiveMinMilli, Math.min(maxMilli, rawMilli)) : rawMilli;
+  const clamped = clampedValue !== rawMilli;
+  if (snap) {
+    const snappedValue = snapResourceValueToServerRule(clampedValue, {
+      min: minMilli,
+      max: maxMilli,
+      step: bounds?.stepMilli ?? 1,
+      requested: bounds?.requestedMilli ?? positiveMinMilli,
+      stops: bounds?.stops,
+      hasOptions: bounds?.hasOptions,
+    });
+    return { ok: true, value: snappedValue, clamped, snapped: snappedValue !== rawMilli };
+  }
+  return { ok: true, value: clampedValue, clamped, snapped: clamped };
+}
+
 function getDurationControl(approval) {
   if (!approval || !Array.isArray(approval.controls)) return null;
   for (const control of approval.controls) {
     if (control?.type === "duration_select") return control;
+  }
+  return null;
+}
+
+function getMemoryControl(approval) {
+  if (!approval || !Array.isArray(approval.controls)) return null;
+  for (const control of approval.controls) {
+    if (control?.type === "memory_slider") return control;
+  }
+  return null;
+}
+
+function getCpuControl(approval) {
+  if (!approval || !Array.isArray(approval.controls)) return null;
+  for (const control of approval.controls) {
+    if (control?.type === "cpu_slider") return control;
+  }
+  return null;
+}
+
+function getGrantScopeControl(approval) {
+  if (!approval || !Array.isArray(approval.controls)) return null;
+  for (const control of approval.controls) {
+    if (control?.type === "grant_scope_select") return control;
   }
   return null;
 }
@@ -3823,6 +4938,17 @@ function formatCpuLabel(milli) {
   const formatted = cores.toFixed(3).replace(/\.?0+$/, "");
   if (formatted === "0") return `${num}m`;
   return `${formatted} CPU`;
+}
+
+function formatCpuCoresLabel(milli) {
+  const num = parseNumericField(milli);
+  if (num === null || num <= 0) return null;
+  const cores = num / 1000;
+  if (cores < 0.01) return `${Math.round(num)}m`;
+  const formatted = Number.isInteger(cores)
+    ? `${cores.toFixed(1)}`
+    : cores.toFixed(3).replace(/\.?0+$/, "");
+  return `${formatted} ${cores === 1 ? "core" : "cores"}`;
 }
 
 function formatDetailKey(key) {
@@ -5271,7 +6397,11 @@ const APPROVAL_ACTION_LABELS = Object.freeze({
   pod_raise: "Pod raise",
   host_raise: "Host raise",
   ssh_lease: "SSH lease",
+  ssh_approval: "SSH approval",
+  host_ssh: "Host SSH",
+  host_ssh_approval: "Host SSH approval",
   access_grant: "Access grant",
+  access_approval: "Access approval",
   secret_request: "Secret request",
 });
 
@@ -5284,15 +6414,53 @@ const GRANT_SCOPE_LABELS = Object.freeze({
 export function formatActionBadge(action) {
   if (typeof action !== "string" || !action.trim()) return "Approval";
   const key = action.trim();
-  if (APPROVAL_ACTION_LABELS[key]) return APPROVAL_ACTION_LABELS[key];
+  if (Object.hasOwn(APPROVAL_ACTION_LABELS, key)) return APPROVAL_ACTION_LABELS[key];
   const cleaned = key.replace(/[._-]+/g, " ");
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+}
+
+export const STORAGE_KEY_UI_LOCALE = "t3-infinity:locale";
+export const UI_LOCALE_CHANGE_EVENT = "t3-infinity:locale-change";
+
+export function readPersistedUiLocale({ storage, windowObj, documentObj } = {}) {
+  let raw = null;
+  try {
+    const win = windowObj !== undefined ? windowObj : (typeof window !== "undefined" ? window : null);
+    const store = storage !== undefined
+      ? storage
+      : (win?.localStorage ?? (typeof globalThis !== "undefined" ? globalThis.localStorage : null));
+    if (store && typeof store.getItem === "function") {
+      const stored = store.getItem(STORAGE_KEY_UI_LOCALE);
+      if (typeof stored === "string" && stored.trim()) raw = stored;
+    }
+  } catch {
+    // Ignore restricted localStorage access.
+  }
+  if (!raw) {
+    try {
+      const win = windowObj !== undefined ? windowObj : (typeof window !== "undefined" ? window : null);
+      const winLocale = win?.__t3InfinityLocale ?? (typeof globalThis !== "undefined" ? globalThis.__t3InfinityLocale : null);
+      if (typeof winLocale === "string" && winLocale.trim()) raw = winLocale;
+    } catch {
+      // Ignore inaccessible global locale.
+    }
+  }
+  if (!raw) {
+    try {
+      const doc = documentObj !== undefined ? documentObj : (typeof document !== "undefined" ? document : null);
+      const docLang = doc?.documentElement?.lang;
+      if (typeof docLang === "string" && docLang.trim()) raw = docLang;
+    } catch {
+      // Ignore inaccessible document lang.
+    }
+  }
+  return resolveGrantScopeLocale(raw ?? "en-GB");
 }
 
 export function formatGrantScope(scope) {
   if (typeof scope !== "string" || !scope.trim()) return null;
   const key = scope.trim();
-  if (GRANT_SCOPE_LABELS[key]) return GRANT_SCOPE_LABELS[key];
+  if (Object.hasOwn(GRANT_SCOPE_LABELS, key)) return GRANT_SCOPE_LABELS[key];
   const cleaned = key.replace(/[._-]+/g, " ");
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
 }
@@ -5443,6 +6611,498 @@ export function getSharedMomentoApiClient(origin, options = {}) {
 
 export function clearSharedMomentoApiClients() {
   clientCache.clear();
+}
+
+export const GLOBAL_PILL_STORE_STALE_MS = 15_000;
+export const GLOBAL_PILL_STORE_MAX_ENTRIES = 200;
+const GLOBAL_PILL_INBOX_KEY = "inbox";
+
+export function makeGlobalPillStoreKey({
+  scope = "thread",
+  chatKey = null,
+  threadId = null,
+  environmentId = null,
+  projectKey = null,
+  projectName = null,
+  projectId = null,
+  workspaceRoot = null,
+  workspacePath = null,
+  projectCwd = null,
+  cwd = null,
+} = {}) {
+  const cleanScope = typeof scope === "string" && scope.trim() ? scope.trim() : "thread";
+  if (cleanScope === "inbox") return GLOBAL_PILL_INBOX_KEY;
+  const cleanChat = typeof chatKey === "string" && chatKey.trim() ? chatKey.trim() : null;
+  if (cleanChat) return `thread:${cleanChat}`;
+  const cleanEnv = typeof environmentId === "string" && environmentId.trim() ? environmentId.trim() : null;
+  const cleanThread = typeof threadId === "string" && threadId.trim() ? threadId.trim() : null;
+  if (cleanThread) return cleanEnv ? `thread:${cleanEnv}:${cleanThread}` : `thread:${cleanThread}`;
+  const cleanProject = typeof projectKey === "string" && projectKey.trim() ? projectKey.trim().toLowerCase() : null;
+  const extraParts = [
+    typeof projectId === "string" ? projectId.trim() : "",
+    typeof projectName === "string" ? projectName.trim().toLowerCase() : "",
+    typeof workspaceRoot === "string" ? workspaceRoot.trim() : "",
+    typeof workspacePath === "string" ? workspacePath.trim() : "",
+    typeof projectCwd === "string" ? projectCwd.trim() : "",
+    typeof cwd === "string" ? cwd.trim() : "",
+  ];
+  if (cleanProject && !extraParts.some(Boolean)) {
+    return `project:${cleanProject}`;
+  }
+  if (cleanProject || extraParts.some(Boolean)) {
+    return `project:${[cleanProject ?? "", ...extraParts].join("\0")}`;
+  }
+  return GLOBAL_PILL_INBOX_KEY;
+}
+
+function computePillStoreCounts(rawQuestions, feedState) {
+  let questions = 0;
+  let approvals = 0;
+  if (Array.isArray(rawQuestions)) {
+    for (const q of rawQuestions) {
+      if (!q || (q.status && q.status !== "open")) continue;
+      if (isApprovalQuestion(q)) approvals += 1;
+      else questions += 1;
+    }
+  }
+  const activeTasks = Array.isArray(feedState?.activeTasks) ? feedState.activeTasks : EMPTY_LIST;
+  const waitingTasks = Array.isArray(feedState?.waitingTasks) ? feedState.waitingTasks : EMPTY_LIST;
+  let readyForTest = 0;
+  for (const t of waitingTasks) {
+    if (t && String(t.status ?? "").toLowerCase() === "ready_for_test") readyForTest += 1;
+  }
+  return Object.freeze({
+    questions,
+    approvals,
+    readyForTest,
+    running: activeTasks.length,
+    waiting: waitingTasks.length,
+  });
+}
+
+function computeHasCachedItems(rawQuestions, feedState, rawIssues) {
+  if (Array.isArray(rawQuestions) && rawQuestions.some((q) => q && (!q.status || q.status === "open"))) {
+    return true;
+  }
+  if (
+    (Array.isArray(feedState?.activeTasks) && feedState.activeTasks.length > 0)
+    || (Array.isArray(feedState?.waitingTasks) && feedState.waitingTasks.length > 0)
+  ) {
+    return true;
+  }
+  if (Array.isArray(rawIssues) && rawIssues.length > 0) return true;
+  return false;
+}
+
+function normaliseStoreProjectKey(projectKey) {
+  return typeof projectKey === "string" && projectKey.trim()
+    ? projectKey.trim().toLowerCase()
+    : null;
+}
+
+function hasStoreProjectMismatch(storedProjectKey, targetProjectKey) {
+  const a = normaliseStoreProjectKey(storedProjectKey);
+  const b = normaliseStoreProjectKey(targetProjectKey);
+  return Boolean(a && b && a !== b);
+}
+
+export function createGlobalPillStateStore({
+  staleMs = GLOBAL_PILL_STORE_STALE_MS,
+  maxEntries = GLOBAL_PILL_STORE_MAX_ENTRIES,
+} = {}) {
+  const entries = new Map();
+  const listeners = new Set();
+  const settledQuestionIds = new Map();
+  const entryCap = Number.isFinite(maxEntries) && maxEntries > 0 ? Math.floor(maxEntries) : GLOBAL_PILL_STORE_MAX_ENTRIES;
+  let version = 0;
+
+  function pruneExpiredSettled(nowMs = Date.now()) {
+    if (settledQuestionIds.size === 0) return;
+    for (const [id, settledAt] of settledQuestionIds.entries()) {
+      if (nowMs - settledAt > SETTLED_QUESTION_TTL_MS) {
+        settledQuestionIds.delete(id);
+      }
+    }
+  }
+
+  function recordSettledId(questionId, nowMs = Date.now()) {
+    if (typeof questionId !== "string" || !questionId) return;
+    pruneExpiredSettled(nowMs);
+    settledQuestionIds.delete(questionId);
+    settledQuestionIds.set(questionId, nowMs);
+    while (settledQuestionIds.size > MAX_SETTLED_QUESTION_IDS) {
+      const oldestKey = settledQuestionIds.keys().next().value;
+      if (oldestKey === undefined) break;
+      settledQuestionIds.delete(oldestKey);
+    }
+  }
+
+  function touchLru(key, entry) {
+    entries.delete(key);
+    entries.set(key, entry);
+  }
+
+  function evictOverflow() {
+    while (entries.size > entryCap) {
+      let evicted = false;
+      for (const candidateKey of entries.keys()) {
+        if (candidateKey === GLOBAL_PILL_INBOX_KEY && entries.size > 1) continue;
+        entries.delete(candidateKey);
+        evicted = true;
+        break;
+      }
+      if (!evicted) break;
+    }
+  }
+
+  function notify() {
+    version += 1;
+    for (const listener of listeners) {
+      try {
+        listener();
+      } catch {
+        // Keep other subscribers running.
+      }
+    }
+  }
+
+  function makeBaseEntry(key, meta = {}) {
+    const scope = meta.scope ?? (key === GLOBAL_PILL_INBOX_KEY ? "inbox" : (key.startsWith("project:") ? "project" : "thread"));
+    return {
+      key,
+      scope,
+      threadId: meta.threadId ?? null,
+      chatKey: meta.chatKey ?? null,
+      environmentId: meta.environmentId ?? null,
+      projectKey: normaliseStoreProjectKey(meta.projectKey),
+      rawQuestions: EMPTY_LIST,
+      rawIssues: EMPTY_LIST,
+      feedState: EMPTY_FEED_STATE,
+      questionsLoaded: false,
+      serverProjectIcons: null,
+      counts: computePillStoreCounts(EMPTY_LIST, EMPTY_FEED_STATE),
+      hasCachedItems: false,
+      updatedAt: 0,
+      questionsUpdatedAt: 0,
+      feedUpdatedAt: 0,
+    };
+  }
+
+  function upsert(key, patch, { nowMs = Date.now(), meta = {}, preserveHydrated = true } = {}) {
+    if (typeof key !== "string" || !key) return null;
+    const prev = entries.get(key) ?? makeBaseEntry(key, meta);
+    const nextProjectKey = meta.projectKey !== undefined
+      ? normaliseStoreProjectKey(meta.projectKey)
+      : prev.projectKey;
+    const projectChanged = key !== GLOBAL_PILL_INBOX_KEY
+      && hasStoreProjectMismatch(prev.projectKey, nextProjectKey);
+    const rawIncomingQuestions = patch.rawQuestions !== undefined
+      ? (Array.isArray(patch.rawQuestions) ? patch.rawQuestions : EMPTY_LIST)
+      : prev.rawQuestions;
+    // Never overwrite hydrated question bodies (`prompts`) with shallow summary stubs.
+    const nextRawQuestions = (patch.rawQuestions !== undefined && preserveHydrated)
+      ? mergeHydratedQuestions(rawIncomingQuestions, prev.rawQuestions)
+      : rawIncomingQuestions;
+    const nextRawIssues = patch.rawIssues !== undefined
+      ? (Array.isArray(patch.rawIssues) ? patch.rawIssues : EMPTY_LIST)
+      : (projectChanged ? EMPTY_LIST : prev.rawIssues);
+    const nextFeedState = patch.feedState !== undefined
+      ? (patch.feedState && typeof patch.feedState === "object" ? patch.feedState : EMPTY_FEED_STATE)
+      : (projectChanged ? EMPTY_FEED_STATE : prev.feedState);
+    const nextQuestionsLoaded = patch.questionsLoaded !== undefined
+      ? Boolean(patch.questionsLoaded)
+      : prev.questionsLoaded;
+    const nextIcons = patch.serverProjectIcons !== undefined
+      ? patch.serverProjectIcons
+      : (projectChanged ? null : prev.serverProjectIcons);
+    const questionsUpdatedAt = patch.rawQuestions !== undefined ? nowMs : prev.questionsUpdatedAt;
+    const feedUpdatedAt = (patch.feedState !== undefined || patch.rawIssues !== undefined)
+      ? nowMs
+      : (projectChanged ? 0 : prev.feedUpdatedAt);
+    const hasCachedItems = computeHasCachedItems(nextRawQuestions, nextFeedState, nextRawIssues);
+    const next = {
+      key,
+      scope: meta.scope ?? prev.scope,
+      threadId: meta.threadId !== undefined ? meta.threadId : prev.threadId,
+      chatKey: meta.chatKey !== undefined ? meta.chatKey : prev.chatKey,
+      environmentId: meta.environmentId !== undefined ? meta.environmentId : prev.environmentId,
+      projectKey: nextProjectKey,
+      rawQuestions: nextRawQuestions,
+      rawIssues: nextRawIssues,
+      feedState: nextFeedState,
+      questionsLoaded: nextQuestionsLoaded,
+      serverProjectIcons: nextIcons,
+      counts: computePillStoreCounts(nextRawQuestions, nextFeedState),
+      hasCachedItems,
+      updatedAt: nowMs,
+      questionsUpdatedAt,
+      feedUpdatedAt,
+    };
+    touchLru(key, next);
+    evictOverflow();
+    notify();
+    return next;
+  }
+
+  function mergeQuestionIntoEntry(key, entry, question, nowMs, { advanceSnapshot = true } = {}) {
+    const prevList = Array.isArray(entry.rawQuestions) ? entry.rawQuestions : EMPTY_LIST;
+    const existingIdx = prevList.findIndex((item) => item?.id === question.id);
+    let nextList;
+    if (existingIdx === -1) {
+      nextList = [question, ...prevList];
+    } else {
+      const merged = mergeHydratedQuestions([question], [prevList[existingIdx]])[0] ?? question;
+      if (merged === prevList[existingIdx]) return false;
+      nextList = prevList.with(existingIdx, merged);
+    }
+    const next = {
+      ...entry,
+      rawQuestions: nextList,
+      questionsLoaded: advanceSnapshot ? true : Boolean(entry.questionsLoaded),
+      counts: computePillStoreCounts(nextList, entry.feedState),
+      hasCachedItems: computeHasCachedItems(nextList, entry.feedState, entry.rawIssues),
+      updatedAt: Math.max(entry.updatedAt || 0, nowMs),
+      questionsUpdatedAt: advanceSnapshot
+        ? Math.max(entry.questionsUpdatedAt || 0, nowMs)
+        : (entry.questionsUpdatedAt || 0),
+    };
+    touchLru(key, next);
+    return true;
+  }
+
+  return {
+    get(key) {
+      if (typeof key !== "string" || !key) return null;
+      const entry = entries.get(key) ?? null;
+      if (entry) touchLru(key, entry);
+      return entry;
+    },
+    getByThread(target = {}) {
+      const key = makeGlobalPillStoreKey(target);
+      const entry = entries.get(key) ?? null;
+      if (entry) touchLru(key, entry);
+      return entry;
+    },
+    getInbox() {
+      const entry = entries.get(GLOBAL_PILL_INBOX_KEY) ?? null;
+      if (entry) touchLru(GLOBAL_PILL_INBOX_KEY, entry);
+      return entry;
+    },
+    setQuestions(key, rawQuestions, options = {}) {
+      const { questionsLoaded = true, ...rest } = options;
+      return upsert(key, { rawQuestions, questionsLoaded }, rest);
+    },
+    setInboxQuestions(rawQuestions, options = {}) {
+      const { questionsLoaded = true, ...rest } = options;
+      const nowMs = rest.nowMs ?? Date.now();
+      if (questionsLoaded && Array.isArray(rawQuestions)) {
+        const prevInbox = entries.get(GLOBAL_PILL_INBOX_KEY);
+        const nextIds = new Set();
+        for (const q of rawQuestions) {
+          if (typeof q?.id === "string" && q.id) {
+            nextIds.add(q.id);
+            if (!q.status || q.status === "open") {
+              settledQuestionIds.delete(q.id);
+            }
+          }
+        }
+        if (prevInbox && Array.isArray(prevInbox.rawQuestions)) {
+          for (const prevQ of prevInbox.rawQuestions) {
+            if (typeof prevQ?.id === "string" && prevQ.id && !nextIds.has(prevQ.id)) {
+              recordSettledId(prevQ.id, nowMs);
+            }
+          }
+        }
+      }
+      return upsert(GLOBAL_PILL_INBOX_KEY, { rawQuestions, questionsLoaded }, {
+        ...rest,
+        meta: { ...(rest.meta ?? {}), scope: "inbox" },
+      });
+    },
+    seedInboxQuestions(rawQuestions, { nowMs = Date.now(), settledIds = null } = {}) {
+      if (!Array.isArray(rawQuestions) || rawQuestions.length === 0) return false;
+      pruneExpiredSettled(nowMs);
+      let changed = false;
+      for (const question of rawQuestions) {
+        if (!question || typeof question !== "object" || typeof question.id !== "string" || !question.id) continue;
+        if (question.status && question.status !== "open") continue;
+        if (settledQuestionIds.has(question.id)) continue;
+        if (settledIds && typeof settledIds.has === "function" && settledIds.has(question.id)) continue;
+        const inbox = entries.get(GLOBAL_PILL_INBOX_KEY) ?? makeBaseEntry(GLOBAL_PILL_INBOX_KEY, { scope: "inbox" });
+        if (mergeQuestionIntoEntry(GLOBAL_PILL_INBOX_KEY, inbox, question, nowMs, { advanceSnapshot: false })) {
+          changed = true;
+        }
+      }
+      if (changed) {
+        evictOverflow();
+        notify();
+      }
+      return changed;
+    },
+    findFeedWithItems(projectKey = null) {
+      const targetProj = normaliseStoreProjectKey(projectKey)?.toLowerCase() ?? null;
+      if (targetProj) {
+        let best = null;
+        let bestUpdatedAt = -1;
+        for (const [key, entry] of entries.entries()) {
+          if (key === GLOBAL_PILL_INBOX_KEY) continue;
+          const allItems = entry?.feedState?.allItems;
+          if (!Array.isArray(allItems) || allItems.length === 0) continue;
+          const entryProj = (normaliseStoreProjectKey(entry.feedState?.project ?? entry.projectKey) ?? "").toLowerCase();
+          if (entryProj !== targetProj) continue;
+          const ts = Number(entry.feedUpdatedAt || entry.updatedAt || 0);
+          if (ts >= bestUpdatedAt) {
+            best = entry.feedState;
+            bestUpdatedAt = ts;
+          }
+        }
+        if (best) return best;
+      }
+      const inbox = entries.get(GLOBAL_PILL_INBOX_KEY);
+      const inboxItems = inbox?.feedState?.allItems;
+      if (Array.isArray(inboxItems) && inboxItems.length > 0) {
+        return inbox.feedState;
+      }
+      return null;
+    },
+    upsertQuestion(question, { nowMs = Date.now(), targetKey = null } = {}) {
+      if (!question || typeof question !== "object" || typeof question.id !== "string" || !question.id) {
+        return false;
+      }
+      if (!question.status || question.status === "open") {
+        settledQuestionIds.delete(question.id);
+      } else {
+        recordSettledId(question.id, nowMs);
+      }
+      let changed = false;
+      const inbox = entries.get(GLOBAL_PILL_INBOX_KEY) ?? makeBaseEntry(GLOBAL_PILL_INBOX_KEY, { scope: "inbox" });
+      if (mergeQuestionIntoEntry(GLOBAL_PILL_INBOX_KEY, inbox, question, nowMs, { advanceSnapshot: false })) {
+        changed = true;
+      }
+      for (const [key, entry] of [...entries.entries()]) {
+        if (key === GLOBAL_PILL_INBOX_KEY) continue;
+        if (targetKey && key === targetKey) {
+          if (mergeQuestionIntoEntry(key, entry, question, nowMs)) changed = true;
+          continue;
+        }
+        if (Array.isArray(entry.rawQuestions) && entry.rawQuestions.some((q) => q?.id === question.id)) {
+          if (mergeQuestionIntoEntry(key, entry, question, nowMs)) changed = true;
+          continue;
+        }
+        if (entry.scope === "thread" && (entry.chatKey || entry.threadId)) {
+          const matches = filterQuestionsByScope([question], {
+            scope: "thread",
+            projectKey: entry.projectKey ?? null,
+            threadId: entry.threadId ?? null,
+            chatKey: entry.chatKey ?? null,
+            environmentId: entry.environmentId ?? null,
+          });
+          if (matches.length > 0 && mergeQuestionIntoEntry(key, entry, question, nowMs)) {
+            changed = true;
+          }
+        }
+      }
+      evictOverflow();
+      if (changed) notify();
+      return changed;
+    },
+    setFeed(key, feedState, options = {}) {
+      const patch = { feedState };
+      if (options.serverProjectIcons !== undefined) {
+        patch.serverProjectIcons = options.serverProjectIcons;
+      }
+      return upsert(key, patch, options);
+    },
+    setIssues(key, rawIssues, options = {}) {
+      return upsert(key, { rawIssues }, options);
+    },
+    setSnapshot(key, patch, options = {}) {
+      return upsert(key, patch, options);
+    },
+    pruneQuestion(questionId, { nowMs = Date.now() } = {}) {
+      if (!questionId) return false;
+      recordSettledId(questionId, nowMs);
+      let changed = false;
+      for (const [key, entry] of entries.entries()) {
+        if (!Array.isArray(entry.rawQuestions) || entry.rawQuestions.length === 0) continue;
+        const filtered = entry.rawQuestions.filter((q) => q?.id !== questionId);
+        if (filtered.length !== entry.rawQuestions.length) {
+          entries.set(key, {
+            ...entry,
+            rawQuestions: filtered,
+            counts: computePillStoreCounts(filtered, entry.feedState),
+            hasCachedItems: computeHasCachedItems(filtered, entry.feedState, entry.rawIssues),
+          });
+          changed = true;
+        }
+      }
+      if (changed) notify();
+      return changed;
+    },
+    isStale(key, nowMs = Date.now(), maxAgeMs = staleMs) {
+      const entry = typeof key === "string" && key ? entries.get(key) : null;
+      if (!entry || !entry.updatedAt) return true;
+      return (nowMs - entry.updatedAt) >= maxAgeMs;
+    },
+    keys() {
+      return [...entries.keys()];
+    },
+    size() {
+      return entries.size;
+    },
+    getVersion() {
+      return version;
+    },
+    subscribe(listener) {
+      if (typeof listener !== "function") return () => {};
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    clear() {
+      if (entries.size === 0) return;
+      entries.clear();
+      notify();
+    },
+  };
+}
+
+const globalPillStoresByOrigin = new Map();
+const globalPillStoresByClient = new WeakMap();
+
+export function getGlobalPillStateStore(origin = "default") {
+  const key = String(origin ?? "default").trim() || "default";
+  let store = globalPillStoresByOrigin.get(key);
+  if (!store) {
+    store = createGlobalPillStateStore();
+    globalPillStoresByOrigin.set(key, store);
+  }
+  return store;
+}
+
+function getGlobalPillStateStoreForClient(client) {
+  if (!client || (typeof client !== "object" && typeof client !== "function")) return null;
+  let store = globalPillStoresByClient.get(client);
+  if (!store) {
+    store = createGlobalPillStateStore();
+    globalPillStoresByClient.set(client, store);
+  }
+  return store;
+}
+
+export function resetGlobalPillStateStore(origin = null) {
+  if (origin === null) {
+    for (const store of globalPillStoresByOrigin.values()) store.clear();
+    globalPillStoresByOrigin.clear();
+    return;
+  }
+  const key = String(origin).trim() || "default";
+  const store = globalPillStoresByOrigin.get(key);
+  if (store) {
+    store.clear();
+    globalPillStoresByOrigin.delete(key);
+  }
 }
 
 function createInitialDrafts(question) {
@@ -5720,7 +7380,23 @@ function resolveIssueThreadLabel(issue, threadTitles = {}, fallbackThreadTitle =
   return null;
 }
 
-const PANEL_TRANSITION_FALLBACK_MS = 180;
+export const PILL_STAGE_DURATION_MS = 120;
+const PANEL_TRANSITION_FALLBACK_MS = PILL_STAGE_DURATION_MS * 2 + 20;
+
+export function nextPillChoreographyStage(stage, direction) {
+  if (direction === "open") {
+    if (stage === "opening-x") return "opening-y";
+    if (stage === "opening-y") return "open";
+    return "opening-x";
+  }
+  if (direction === "close") {
+    if (stage === "opening-x") return "closing-x";
+    if (stage === "closing-y") return "closing-x";
+    if (stage === "closing-x") return "closed";
+    return "closing-y";
+  }
+  return "closed";
+}
 
 function prefersReducedMotion() {
   try {
@@ -5857,27 +7533,24 @@ export function enrichHostApprovalsForPill(approvals, context = {}, allowedIconO
   const activeProjectName = normalizeProjectValue(context?.projectName);
   const activeProjectIconUrl = sanitizeProjectIconUrl(context?.projectIconUrl, allowedIconOrigins);
 
-  const lookupMapIcon = (key) => {
+  const ambiguousProjectNames = context?.ambiguousProjectNames ?? null;
+  const bareNameOwners = context?.bareNameOwners ?? null;
+  const lookupMapIcon = (key, ownerContextKey = null) => {
     if (!key || !projectIcons) return null;
-    const direct = sanitizeProjectIconUrl(projectIcons[key], allowedIconOrigins);
-    if (direct) return direct;
-    const lower = key.toLowerCase();
-    for (const [k, v] of Object.entries(projectIcons)) {
-      if (k.toLowerCase() === lower) {
-        const safe = sanitizeProjectIconUrl(v, allowedIconOrigins);
-        if (safe) return safe;
-      }
+    if (
+      ownerContextKey?.includes("/")
+      && !key.includes("/")
+      && !Object.keys(projectIcons).some((k) => k.toLowerCase() === key.toLowerCase())
+    ) {
+      return null;
     }
-    const short = formatShortProject(key);
-    if (short && short.toLowerCase() !== lower) {
-      for (const [k, v] of Object.entries(projectIcons)) {
-        if (k.toLowerCase() === short.toLowerCase()) {
-          const safe = sanitizeProjectIconUrl(v, allowedIconOrigins);
-          if (safe) return safe;
-        }
-      }
-    }
-    return null;
+    const ctx = {
+      ...(ownerContextKey ? { projectKey: ownerContextKey, ownerProjectKey: ownerContextKey } : {}),
+      projectIcons,
+      ...(ambiguousProjectNames ? { ambiguousProjectNames } : {}),
+      ...(bareNameOwners ? { bareNameOwners } : {}),
+    };
+    return resolveContextProjectIconUrl(key, ctx, null, allowedIconOrigins);
   };
 
   const cleanTitle = (value) => {
@@ -5918,12 +7591,16 @@ export function enrichHostApprovalsForPill(approvals, context = {}, allowedIconO
       ?? normalizeProjectValue(threadProj?.projectName)
       ?? (isSameChat ? activeProjectName : null);
 
+    const activeKeyMatches = !resolvedProjectKey
+      || (Boolean(activeProjectKey) && resolvedProjectKey.toLowerCase() === activeProjectKey.toLowerCase())
+      || (!activeProjectKey && !resolvedProjectKey.includes("/")
+        && (!activeProjectName || resolvedProjectKey.toLowerCase() === activeProjectName.toLowerCase()));
     const resolvedProjectIconUrl =
       sanitizeProjectIconUrl(item.projectIconUrl, allowedIconOrigins)
       ?? sanitizeProjectIconUrl(threadProj?.projectIconUrl, allowedIconOrigins)
-      ?? lookupMapIcon(resolvedProjectKey)
-      ?? lookupMapIcon(resolvedProjectName)
-      ?? (isSameChat ? activeProjectIconUrl : null);
+      ?? (resolvedProjectKey ? lookupMapIcon(resolvedProjectKey) : null)
+      ?? (resolvedProjectName ? lookupMapIcon(resolvedProjectName, resolvedProjectKey) : null)
+      ?? (isSameChat && activeKeyMatches ? activeProjectIconUrl : null);
 
     return {
       ...item,
@@ -6098,8 +7775,6 @@ export function buildQuestionAttentionItems(questions, nowMs = Date.now()) {
     }
   }
   return [...groups.values()].map(({ hasInput, hasApproval, expiresAt, members, itemSourceThreadKeys, ...rest }) => {
-    const distinctSourceKeys = new Set(members.map((m) => m.sourceThreadKey ?? null));
-    const hasGroupedExpiries = members.length > 1 && (members.some((m) => m.expiresAt !== null) || distinctSourceKeys.size > 1);
     const hasItemSourceKeys = itemSourceThreadKeys && Object.keys(itemSourceThreadKeys).length > 0;
     const derivedSourceThreadKey = deriveGroupSourceThreadKey(
       hasItemSourceKeys ? itemSourceThreadKeys : null,
@@ -6110,7 +7785,7 @@ export function buildQuestionAttentionItems(questions, nowMs = Date.now()) {
       sourceThreadKey: derivedSourceThreadKey,
       ...(hasItemSourceKeys ? { itemSourceThreadKeys } : {}),
       ...(expiresAt !== null ? { expiresAt } : {}),
-      ...(hasGroupedExpiries ? { members } : {}),
+      ...(members.length > 1 ? { members } : {}),
     };
   });
 }
@@ -6167,8 +7842,6 @@ function buildQuestionAttentionItemForTarget(questions, baseTarget, nowMs = Date
   }
   if (count === 0) return null;
   const state = hasInput && hasApproval ? "both" : hasApproval ? "needs_approval" : "needs_input";
-  const distinctSourceKeys = new Set(members.map((m) => m.sourceThreadKey ?? null));
-  const hasGroupedExpiries = members.length > 1 && (members.some((m) => m.expiresAt !== null) || distinctSourceKeys.size > 1);
   const hasItemSourceKeys = Object.keys(itemSourceThreadKeys).length > 0;
   const derivedSourceThreadKey = deriveGroupSourceThreadKey(
     hasItemSourceKeys ? itemSourceThreadKeys : null,
@@ -6181,7 +7854,7 @@ function buildQuestionAttentionItemForTarget(questions, baseTarget, nowMs = Date
     state,
     count,
     ...(expiresAt !== null ? { expiresAt } : {}),
-    ...(hasGroupedExpiries ? { members } : {}),
+    ...(members.length > 1 ? { members } : {}),
     ...(label ? { label } : {}),
     ...primaryMeta,
   };
@@ -6190,24 +7863,42 @@ function buildQuestionAttentionItemForTarget(questions, baseTarget, nowMs = Date
 export function selectDefaultPillTab({
   currentTab = null,
   approvalCount = 0,
+  readyForTestCount = 0,
   questionCount = 0,
   activeCount = 0,
   waitingCount = 0,
   currentThreadRunning = false,
   hasOpenDetail = false,
+  unfilteredApprovalCount = null,
+  unfilteredReadyForTestCount = null,
+  unfilteredQuestionCount = null,
 } = {}) {
   const effectiveActiveCount = activeCount > 0 ? activeCount : (currentThreadRunning ? 1 : 0);
   const counts = {
     approval: approvalCount,
+    ready_for_test: readyForTestCount,
     input: questionCount,
     own: effectiveActiveCount,
     waiting: waitingCount,
   };
-  if (currentTab && (hasOpenDetail || counts[currentTab] > 0)) return currentTab;
+  const unfilteredCounts = {
+    approval: unfilteredApprovalCount ?? approvalCount,
+    ready_for_test: unfilteredReadyForTestCount ?? readyForTestCount,
+    input: unfilteredQuestionCount ?? questionCount,
+    own: effectiveActiveCount,
+    waiting: waitingCount,
+  };
+  if (currentTab && (hasOpenDetail || counts[currentTab] > 0 || unfilteredCounts[currentTab] > 0)) {
+    return currentTab;
+  }
   if (approvalCount > 0) return "approval";
+  if (readyForTestCount > 0) return "ready_for_test";
   if (questionCount > 0) return "input";
   if (effectiveActiveCount > 0) return "own";
   if (waitingCount > 0) return "waiting";
+  if (unfilteredCounts.approval > 0) return "approval";
+  if (unfilteredCounts.ready_for_test > 0) return "ready_for_test";
+  if (unfilteredCounts.input > 0) return "input";
   return currentTab ?? "input";
 }
 
@@ -6264,12 +7955,26 @@ export function collectHostWork(context) {
   return [...rows.values()];
 }
 
+const EMPTY_CONTEXT = Object.freeze({});
+const UTF8_TEXT_ENCODER = typeof TextEncoder === "function" ? new TextEncoder() : null;
+
+function utf8ByteLength(str) {
+  if (UTF8_TEXT_ENCODER) {
+    return UTF8_TEXT_ENCODER.encode(str).byteLength;
+  }
+  if (typeof Buffer !== "undefined" && typeof Buffer.byteLength === "function") {
+    return Buffer.byteLength(str, "utf8");
+  }
+  return str.length;
+}
+
 /**
  * NativeBottomPill React component (hook-compatible with T3's React + jsx runtime).
  */
 export function NativeBottomPill({
   React,
   jsx,
+  createPortal = null,
   widgetId = "momento-dock",
   momentoOrigin,
   context = {},
@@ -6277,6 +7982,7 @@ export function NativeBottomPill({
   hostApprovalsStore = getHostApprovalsStore(),
   voiceDockStore: explicitVoiceDockStore = null,
   attentionStore: explicitAttentionStore = null,
+  pillStateStore: explicitPillStateStore = null,
   resolveThreadId = undefined,
   rightPanelBridge: explicitRightPanelBridge = null,
   onOpenRightPanel = null,
@@ -6300,12 +8006,179 @@ export function NativeBottomPill({
   const useMemoHook = typeof React.useMemo === "function" ? React.useMemo : (factory) => factory();
   const useLayoutEffectHook = typeof React.useLayoutEffect === "function" ? React.useLayoutEffect : useEffect;
 
+  // Keep the latest context on a mutable ref so V8 never context-allocates the
+  // full context object (which carries 11k+ threadTitles / threadProjectMeta maps)
+  // into the shared closure scope retained across renders by useCallback hooks.
+  const contextRef = useRef(context);
+  contextRef.current = context;
+
   const chatKey = context.chatKey ?? null;
   const scope = context.scope ?? "thread";
+  const isInboxPill = isInboxFilterScope(scope);
   const projectKey = context.projectKey ?? null;
   const threadId = context.threadId ?? null;
   const environmentId = context.environmentId ?? null;
-  const threadTitles = context.threadTitles ?? {};
+
+  const getInboxFilterStorage = () => {
+    try {
+      if (typeof window !== "undefined" && window.localStorage) return window.localStorage;
+    } catch {
+      // Ignore restricted localStorage access.
+    }
+    return null;
+  };
+  const [inboxSelectedProjects, setInboxSelectedProjects] = useState(() => (
+    isInboxPill ? readPersistedInboxProjectFilter(getInboxFilterStorage()) : []
+  ));
+  const [inboxProjectPopoverOpen, setInboxProjectPopoverOpen] = useState(false);
+  const [inboxProjectSearchQuery, setInboxProjectSearchQuery] = useState("");
+  const [inboxProjectPopoverStyle, setInboxProjectPopoverStyle] = useState(null);
+  const inboxProjectBtnRef = useRef(null);
+  const inboxProjectPopoverRef = useRef(null);
+  const inboxProjectSearchInputRef = useRef(null);
+  const inboxProjectWasOpenRef = useRef(false);
+  const [inboxFilterLocale, setInboxFilterLocale] = useState(() => {
+    const browserLocale = typeof globalThis.document?.documentElement?.lang === "string" && globalThis.document.documentElement.lang.trim()
+      ? globalThis.document.documentElement.lang
+      : (typeof globalThis.navigator?.language === "string" ? globalThis.navigator.language : "en-GB");
+    return readPersistedInboxFilterLocale(getInboxFilterStorage(), browserLocale);
+  });
+  const inboxFilterStrings = getInboxFilterStrings(inboxFilterLocale);
+  const inboxSelectedProjectSet = useMemoHook(
+    () => (isInboxPill ? new Set(inboxSelectedProjects) : new Set()),
+    [isInboxPill, inboxSelectedProjects],
+  );
+  const hasActiveInboxProjectFilter = isInboxPill && inboxSelectedProjectSet.size > 0;
+  useEffect(() => {
+    if (!isInboxPill) {
+      setInboxProjectPopoverOpen(false);
+      setInboxProjectSearchQuery("");
+      return;
+    }
+    setInboxSelectedProjects(readPersistedInboxProjectFilter(getInboxFilterStorage()));
+  }, [isInboxPill]);
+  useEffect(() => {
+    if (!inboxProjectPopoverOpen) {
+      setInboxProjectPopoverStyle(null);
+      return undefined;
+    }
+    const updatePosition = () => {
+      const btn = inboxProjectBtnRef.current;
+      const win = globalThis.window;
+      if (!btn || typeof btn.getBoundingClientRect !== "function" || !win) return;
+      const rect = btn.getBoundingClientRect();
+      const vw = Number(win.innerWidth) || 1280;
+      const vh = Number(win.innerHeight) || 720;
+      const pad = 8;
+      const gap = 6;
+      const width = Math.max(200, Math.min(296, vw - pad * 2));
+      const desiredMaxH = 290;
+      const spaceBelow = vh - rect.bottom - gap - pad;
+      const spaceAbove = rect.top - gap - pad;
+      const placeAbove = spaceBelow < 180 && spaceAbove > spaceBelow;
+      const maxHeight = Math.max(120, Math.min(desiredMaxH, placeAbove ? spaceAbove : spaceBelow));
+      const left = Math.max(pad, Math.min(rect.right - width, vw - width - pad));
+      if (placeAbove) {
+        setInboxProjectPopoverStyle({
+          position: "fixed",
+          bottom: `${Math.max(pad, vh - rect.top + gap)}px`,
+          left: `${left}px`,
+          width: `${width}px`,
+          maxHeight: `${maxHeight}px`,
+        });
+      } else {
+        setInboxProjectPopoverStyle({
+          position: "fixed",
+          top: `${Math.max(pad, rect.bottom + gap)}px`,
+          left: `${left}px`,
+          width: `${width}px`,
+          maxHeight: `${maxHeight}px`,
+        });
+      }
+    };
+    updatePosition();
+    const doc = globalThis.document;
+    const win = globalThis.window;
+    const onPointerDown = (event) => {
+      const target = event?.target ?? null;
+      if (!target) return;
+      if (inboxProjectPopoverRef.current?.contains?.(target)) return;
+      if (inboxProjectBtnRef.current?.contains?.(target)) return;
+      setInboxProjectPopoverOpen(false);
+    };
+    const onKeyDown = (event) => {
+      if (event?.key !== "Escape") return;
+      event?.preventDefault?.();
+      event?.stopPropagation?.();
+      setInboxProjectPopoverOpen(false);
+      inboxProjectBtnRef.current?.focus?.({ preventScroll: true });
+    };
+    const onScrollOrResize = () => updatePosition();
+    doc?.addEventListener?.("pointerdown", onPointerDown, true);
+    doc?.addEventListener?.("keydown", onKeyDown, true);
+    win?.addEventListener?.("resize", onScrollOrResize);
+    win?.addEventListener?.("scroll", onScrollOrResize, true);
+    return () => {
+      doc?.removeEventListener?.("pointerdown", onPointerDown, true);
+      doc?.removeEventListener?.("keydown", onKeyDown, true);
+      win?.removeEventListener?.("resize", onScrollOrResize);
+      win?.removeEventListener?.("scroll", onScrollOrResize, true);
+    };
+  }, [inboxProjectPopoverOpen]);
+  useLayoutEffectHook(() => {
+    if (!inboxProjectPopoverOpen) {
+      inboxProjectWasOpenRef.current = false;
+      return undefined;
+    }
+    const justOpened = !inboxProjectWasOpenRef.current;
+    inboxProjectWasOpenRef.current = true;
+    if (!justOpened) return undefined;
+    const focusSearch = () => {
+      const input = inboxProjectSearchInputRef.current;
+      if (!input || typeof input.focus !== "function") return;
+      input.focus({ preventScroll: true });
+    };
+    focusSearch();
+    const view = inboxProjectSearchInputRef.current?.ownerDocument?.defaultView ?? globalThis.window ?? globalThis;
+    if (typeof view?.requestAnimationFrame !== "function") return undefined;
+    let cancelled = false;
+    let rafId = view.requestAnimationFrame(() => {
+      rafId = null;
+      if (cancelled) return;
+      const doc = globalThis.document;
+      const input = inboxProjectSearchInputRef.current;
+      if (!input) return;
+      const active = doc?.activeElement;
+      if (active && active !== doc.body && !inboxProjectBtnRef.current?.contains?.(active)) return;
+      focusSearch();
+    });
+    return () => {
+      cancelled = true;
+      if (rafId !== null) {
+        view.cancelAnimationFrame?.(rafId);
+        rafId = null;
+      }
+    };
+  }, [inboxProjectPopoverOpen]);
+  const handleToggleInboxProject = useCallback((projKey, event) => {
+    event?.stopPropagation?.();
+    setInboxSelectedProjects((prev) => {
+      const next = toggleSelectedProjectKey(prev, projKey);
+      writePersistedInboxProjectFilter(getInboxFilterStorage(), next);
+      return next;
+    });
+  }, []);
+  const handleClearInboxProjects = useCallback((event) => {
+    event?.stopPropagation?.();
+    setInboxSelectedProjects([]);
+    writePersistedInboxProjectFilter(getInboxFilterStorage(), []);
+  }, []);
+  const handleSelectInboxFilterLocale = useCallback((nextLocale, event) => {
+    event?.stopPropagation?.();
+    const resolved = resolveInboxFilterLocale(nextLocale);
+    setInboxFilterLocale(resolved);
+    writePersistedInboxFilterLocale(getInboxFilterStorage(), resolved);
+  }, []);
 
   const effectiveVoiceDockStore = explicitVoiceDockStore ?? getVoiceDockStore();
   const effectiveAttentionStore = explicitAttentionStore ?? getWidgetAttentionStore();
@@ -6340,12 +8213,255 @@ export function NativeBottomPill({
     }
   }, [explicitClient, momentoOrigin]);
 
+  const effectivePillStore = useMemoHook(() => {
+    if (explicitPillStateStore) return explicitPillStateStore;
+    if (explicitClient) return getGlobalPillStateStoreForClient(explicitClient);
+    return getGlobalPillStateStore(momentoOrigin || "default");
+  }, [explicitPillStateStore, explicitClient, momentoOrigin]);
+
+  const pillStoreKey = makeGlobalPillStoreKey({
+    scope,
+    chatKey,
+    threadId,
+    environmentId,
+    projectKey,
+    projectName: context?.projectName ?? null,
+    projectId: context?.projectId ?? null,
+    workspaceRoot: context?.workspaceRoot ?? null,
+    workspacePath: context?.workspacePath ?? null,
+    projectCwd: context?.projectCwd ?? null,
+    cwd: context?.cwd ?? null,
+  });
+  // Collect all thread-chain keys supplied by the host context (ancestors, siblings,
+  // descendants, child/subtask keys) so both the initial synchronous read and effects
+  // match sub-thread items identically with zero flash.
+  const hostThreadChainKeyList = [];
+  if (scope !== "inbox") {
+    const hostThreadChainKeySeen = new Set();
+    for (const list of [
+      context?.descendantThreadKeys,
+      context?.threadChainKeys,
+      context?.childThreadKeys,
+      context?.subtaskThreadKeys,
+      context?.ancestorThreadKeys,
+      context?.siblingThreadKeys,
+    ]) {
+      if (!Array.isArray(list)) continue;
+      for (const k of list) {
+        if (typeof k === "string" && k.trim() && !hostThreadChainKeySeen.has(k.trim())) {
+          hostThreadChainKeySeen.add(k.trim());
+          hostThreadChainKeyList.push(k.trim());
+        }
+      }
+    }
+  }
+  const hostDescendantThreadKeysSig = scope === "inbox" ? "" : hostThreadChainKeyList.join("\0");
+  const pillStoreMetaRef = useRef(null);
+  pillStoreMetaRef.current = {
+    scope,
+    chatKey,
+    threadId,
+    environmentId,
+    projectKey,
+    routedProjects: context?.routedProjects ?? EMPTY_LIST,
+    subtaskThreadKeys: hostThreadChainKeyList.length > 0 ? hostThreadChainKeyList : EMPTY_LIST,
+  };
+  const deriveColdThreadFeedState = useCallback((sourceFeed, targetMeta) => {
+    if (targetMeta?.scope !== "thread") return null;
+    const allItems = sourceFeed?.allItems;
+    if (!Array.isArray(allItems) || allItems.length === 0) return null;
+    if (!targetMeta.threadId && !targetMeta.chatKey) return null;
+    const tree = scopeItemsToThreadTree(allItems, {
+      threadId: targetMeta.threadId ?? null,
+      chatKey: targetMeta.chatKey ?? null,
+      environmentId: targetMeta.environmentId ?? null,
+      subtaskThreadKeys: Array.isArray(targetMeta.subtaskThreadKeys) ? targetMeta.subtaskThreadKeys : EMPTY_LIST,
+    });
+    const scopedItems = Array.isArray(tree.items) ? tree.items : EMPTY_LIST;
+    const runningTasks = selectFeedTasks(scopedItems);
+    const activeTasks = runningTasks.filter((i) => RUNNING_TASK_STATUSES.has(String(i.status ?? "").toLowerCase()));
+    const waitingTasks = runningTasks.filter((i) => !RUNNING_TASK_STATUSES.has(String(i.status ?? "").toLowerCase()));
+    if (scopedItems.length === 0 && activeTasks.length === 0 && waitingTasks.length === 0
+      && (!Array.isArray(tree.activeTreeIssueIds) || tree.activeTreeIssueIds.length === 0)) {
+      return null;
+    }
+    return {
+      loaded: true,
+      derived: true,
+      project: sourceFeed.project ?? targetMeta.projectKey ?? null,
+      projectThreadLink: sourceFeed.projectThreadLink ?? null,
+      hasCompleteCounts: false,
+      allItems,
+      scopedItems,
+      activeTasks,
+      waitingTasks,
+      treeThreadKeys: Array.isArray(tree.treeThreadKeys) ? tree.treeThreadKeys : EMPTY_LIST,
+      activeTreeIssueIds: Array.isArray(tree.activeTreeIssueIds) ? tree.activeTreeIssueIds : EMPTY_LIST,
+    };
+  }, []);
+  const readCachedPillEntry = useCallback((targetKey, targetMeta) => {
+    const direct = effectivePillStore?.get?.(targetKey) ?? null;
+    const inboxEntry = targetMeta?.scope === "thread"
+      ? (effectivePillStore?.getInbox?.() ?? null)
+      : null;
+    const getSeededInboxQuestions = ({
+      allowUnloaded = false,
+      subtaskThreadKeys = EMPTY_LIST,
+      issueIds = undefined,
+    } = {}) => {
+      if (!Array.isArray(inboxEntry?.rawQuestions)) return null;
+      if (!allowUnloaded && !inboxEntry.questionsLoaded) return null;
+      if (allowUnloaded && !inboxEntry.questionsLoaded && inboxEntry.rawQuestions.length === 0) return null;
+      const targetChatKey = targetMeta?.chatKey ?? null;
+      const routedProjects = [];
+      const seenProjects = new Set();
+      const addProject = (p) => {
+        if (typeof p !== "string") return;
+        const clean = p.trim();
+        if (!clean) return;
+        const lower = clean.toLowerCase();
+        if (seenProjects.has(lower)) return;
+        seenProjects.add(lower);
+        routedProjects.push(clean);
+      };
+      if (targetChatKey && typeof effectiveAttentionStore?.getRoutedProjectsForChat === "function") {
+        for (const p of effectiveAttentionStore.getRoutedProjectsForChat(targetChatKey) ?? EMPTY_LIST) addProject(p);
+      }
+      if (Array.isArray(targetMeta?.routedProjects)) {
+        for (const p of targetMeta.routedProjects) addProject(p);
+      }
+      const routedTargets = Array.isArray(targetMeta?.routedTargets) && targetMeta.routedTargets.length > 0
+        ? targetMeta.routedTargets
+        : ((targetChatKey && typeof effectiveAttentionStore?.getRoutedTargetsForChat === "function")
+          ? (effectiveAttentionStore.getRoutedTargetsForChat(targetChatKey) ?? EMPTY_LIST)
+          : EMPTY_LIST);
+      const effectiveSubtasks = Array.isArray(subtaskThreadKeys) && subtaskThreadKeys.length > 0
+        ? subtaskThreadKeys
+        : (Array.isArray(targetMeta?.subtaskThreadKeys) ? targetMeta.subtaskThreadKeys : EMPTY_LIST);
+      return filterQuestionsByScope(inboxEntry.rawQuestions, {
+        scope: "thread",
+        projectKey: targetMeta.projectKey ?? null,
+        projectAliases: Array.isArray(targetMeta?.projectAliases) && targetMeta.projectAliases.length > 0
+          ? targetMeta.projectAliases
+          : EMPTY_LIST,
+        routedProjects: routedProjects.length > 0 ? routedProjects : EMPTY_LIST,
+        routedTargets,
+        threadId: targetMeta.threadId ?? null,
+        chatKey: targetChatKey,
+        environmentId: targetMeta.environmentId ?? null,
+        subtaskThreadKeys: effectiveSubtasks,
+        issueIds,
+      });
+    };
+    const resolveDerivedFeed = () => {
+      if (targetMeta?.scope !== "thread") return null;
+      const sourceFeed = effectivePillStore?.findFeedWithItems?.(targetMeta.projectKey) ?? null;
+      return sourceFeed ? deriveColdThreadFeedState(sourceFeed, targetMeta) : null;
+    };
+    if (direct) {
+      const projectMismatch = targetMeta?.scope === "thread"
+        && hasStoreProjectMismatch(direct.projectKey, targetMeta?.projectKey);
+      const rawIssues = projectMismatch ? EMPTY_LIST : direct.rawIssues;
+      const directFeedState = projectMismatch ? EMPTY_FEED_STATE : direct.feedState;
+      const feedState = directFeedState?.loaded
+        ? directFeedState
+        : (resolveDerivedFeed() ?? directFeedState);
+      let rawQuestions = direct.rawQuestions;
+      let questionsLoaded = Boolean(direct.questionsLoaded);
+      if (targetMeta?.scope === "thread") {
+        const seeded = getSeededInboxQuestions({
+          allowUnloaded: false,
+          subtaskThreadKeys: feedState?.treeThreadKeys,
+          issueIds: feedState?.activeTreeIssueIds,
+        });
+        if (Array.isArray(seeded)) {
+          questionsLoaded = questionsLoaded || Boolean(inboxEntry?.questionsLoaded);
+          if ((inboxEntry?.questionsUpdatedAt ?? 0) > (direct.questionsUpdatedAt ?? 0)) {
+            // Inbox/SSE received a newer question while viewing another thread.
+            const merged = mergeHydratedQuestions(seeded, rawQuestions);
+            const seenIds = new Set(merged.map((q) => q?.id).filter(Boolean));
+            const extras = Array.isArray(rawQuestions)
+              ? rawQuestions.filter((q) => q?.id && !seenIds.has(q.id))
+              : EMPTY_LIST;
+            rawQuestions = extras.length > 0 ? [...merged, ...extras] : merged;
+          } else {
+            rawQuestions = mergeHydratedQuestions(rawQuestions, seeded);
+          }
+        }
+      }
+      const serverProjectIcons = projectMismatch ? null : direct.serverProjectIcons;
+      if (
+        projectMismatch
+        || rawQuestions !== direct.rawQuestions
+        || questionsLoaded !== direct.questionsLoaded
+        || feedState !== direct.feedState
+      ) {
+        return {
+          ...direct,
+          projectKey: normaliseStoreProjectKey(targetMeta?.projectKey) ?? direct.projectKey,
+          rawQuestions,
+          rawIssues,
+          feedState,
+          questionsLoaded,
+          serverProjectIcons,
+          counts: computePillStoreCounts(rawQuestions, feedState),
+          hasCachedItems: computeHasCachedItems(rawQuestions, feedState, rawIssues),
+        };
+      }
+      return direct;
+    }
+    if (targetMeta?.scope === "thread") {
+      const derivedFeedState = resolveDerivedFeed();
+      const feedState = derivedFeedState ?? EMPTY_FEED_STATE;
+      const seeded = getSeededInboxQuestions({
+        allowUnloaded: true,
+        subtaskThreadKeys: derivedFeedState?.treeThreadKeys,
+        issueIds: derivedFeedState?.activeTreeIssueIds,
+      });
+      if (Array.isArray(seeded) || derivedFeedState) {
+        const rawQuestions = Array.isArray(seeded) ? seeded : EMPTY_LIST;
+        return {
+          key: targetKey,
+          scope: "thread",
+          threadId: targetMeta.threadId ?? null,
+          chatKey: targetMeta.chatKey ?? null,
+          environmentId: targetMeta.environmentId ?? null,
+          projectKey: normaliseStoreProjectKey(targetMeta.projectKey),
+          rawQuestions,
+          rawIssues: EMPTY_LIST,
+          feedState,
+          questionsLoaded: Boolean(inboxEntry?.questionsLoaded),
+          serverProjectIcons: inboxEntry?.serverProjectIcons ?? null,
+          counts: computePillStoreCounts(rawQuestions, feedState),
+          hasCachedItems: computeHasCachedItems(rawQuestions, feedState, EMPTY_LIST),
+        };
+      }
+    }
+    return null;
+  }, [effectivePillStore, effectiveAttentionStore, deriveColdThreadFeedState]);
+
+  const hasExplicitInitialQuestions = Array.isArray(initialQuestions) && initialQuestions.length > 0;
+  const hasExplicitInitialIssues = Array.isArray(initialIssues) && initialIssues.length > 0;
   const [expanded, setExpanded] = useState(Boolean(initialExpanded));
   const [activeTab, setActiveTab] = useState(initialTab);
-  const [rawQuestions, setRawQuestions] = useState(() => (Array.isArray(initialQuestions) ? initialQuestions : EMPTY_LIST));
-  const [rawIssues, setRawIssues] = useState(() => (Array.isArray(initialIssues) ? initialIssues : EMPTY_LIST));
-  const [feedState, setFeedState] = useState(() => EMPTY_FEED_STATE);
-  const [serverProjectIcons, setServerProjectIcons] = useState(() => ({}));
+  const [rawQuestions, setRawQuestions] = useState(() => {
+    if (hasExplicitInitialQuestions) return initialQuestions;
+    const cached = readCachedPillEntry(pillStoreKey, pillStoreMetaRef.current);
+    return cached?.rawQuestions ?? (Array.isArray(initialQuestions) ? initialQuestions : EMPTY_LIST);
+  });
+  const [rawIssues, setRawIssues] = useState(() => {
+    if (hasExplicitInitialIssues) return initialIssues;
+    const cached = readCachedPillEntry(pillStoreKey, pillStoreMetaRef.current);
+    return cached?.rawIssues ?? (Array.isArray(initialIssues) ? initialIssues : EMPTY_LIST);
+  });
+  const [feedState, setFeedState] = useState(() => {
+    const cached = readCachedPillEntry(pillStoreKey, pillStoreMetaRef.current);
+    return cached?.feedState ?? EMPTY_FEED_STATE;
+  });
+  const [serverProjectIcons, setServerProjectIcons] = useState(() => {
+    const cached = readCachedPillEntry(pillStoreKey, pillStoreMetaRef.current);
+    return cached?.serverProjectIcons ?? {};
+  });
   const [resolvedIconDataUris, setResolvedIconDataUris] = useState(() => ({}));
   const [resolvedImageUrls, setResolvedImageUrls] = useState(() => ({}));
   const [lightbox, setLightbox] = useState(null);
@@ -6355,10 +8471,13 @@ export function NativeBottomPill({
   const [taskSelection, setTaskSelection] = useState(null);
   const [expandedInputId, setExpandedInputId] = useState(null);
   const [expandedApprovalKey, setExpandedApprovalKey] = useState(null);
-  const [questionsLoaded, setQuestionsLoaded] = useState(() => (
-    (Array.isArray(initialQuestions) && initialQuestions.length > 0) || Boolean(disableLiveUpdates)
-  ));
+  const [questionsLoaded, setQuestionsLoaded] = useState(() => {
+    if (hasExplicitInitialQuestions || Boolean(disableLiveUpdates)) return true;
+    const cached = readCachedPillEntry(pillStoreKey, pillStoreMetaRef.current);
+    return Boolean(cached?.questionsLoaded);
+  });
   const pendingOpenTargetRef = useRef(null);
+  const lastKnownThreadIdentityRef = useRef({ key: null, provider: null, model: null });
   const [hydratingQuestionIds, setHydratingQuestionIds] = useState(() => ({}));
   const [hydrationFailedById, setHydrationFailedById] = useState(() => ({}));
   const [hydrationRetryNonce, setHydrationRetryNonce] = useState(0);
@@ -6378,6 +8497,24 @@ export function NativeBottomPill({
   });
   const [draftsByQuestionId, setDraftsByQuestionId] = useState(() => ({}));
   const [mdrModeByPromptKey, setMdrModeByPromptKey] = useState(() => ({}));
+  const [mdrEditDraftByPromptKey, setMdrEditDraftByPromptKey] = useState(() => ({}));
+  const mdrModalRef = useRef(null);
+  const mdrEditorRef = useRef(null);
+  const mdrTriggerElRef = useRef(null);
+  const mdrWasModalOpenRef = useRef(false);
+  const activeMdrEditKey = Object.entries(mdrModeByPromptKey).find(([, mode]) => mode === "edit")?.[0] ?? null;
+  const isMdrEditModalOpen = Boolean(activeMdrEditKey);
+  const cancelActiveMdrEditModal = useCallback((keyOverride = null) => {
+    const targetKey = keyOverride || activeMdrEditKey;
+    if (!targetKey) return;
+    setMdrEditDraftByPromptKey((prev) => {
+      if (!(targetKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[targetKey];
+      return next;
+    });
+    setMdrModeByPromptKey((prev) => (prev[targetKey] === "review" ? prev : { ...prev, [targetKey]: "review" }));
+  }, [activeMdrEditKey]);
   const [mdrPendingByPromptKey, setMdrPendingByPromptKey] = useState(() => ({}));
   const [mdrCommentInputByPromptKey, setMdrCommentInputByPromptKey] = useState(() => ({}));
   const [mdrGeneralQuoteByPromptKey, setMdrGeneralQuoteByPromptKey] = useState(() => ({}));
@@ -6389,6 +8526,17 @@ export function NativeBottomPill({
   const [durationSecsById, setDurationSecsById] = useState(() => ({}));
   const [durationInputById, setDurationInputById] = useState(() => ({}));
   const [durationErrorById, setDurationErrorById] = useState(() => ({}));
+  const [memoryBytesById, setMemoryBytesById] = useState(() => ({}));
+  const [memoryInputById, setMemoryInputById] = useState(() => ({}));
+  const [memoryErrorById, setMemoryErrorById] = useState(() => ({}));
+  const [cpuMillisById, setCpuMillisById] = useState(() => ({}));
+  const [cpuInputById, setCpuInputById] = useState(() => ({}));
+  const [cpuErrorById, setCpuErrorById] = useState(() => ({}));
+  const suppressNextApproveRef = useRef(new Set());
+  const approvePointerDownRef = useRef(new Set());
+  const [grantScopeById, setGrantScopeById] = useState(() => ({}));
+  const [uiLocale, setUiLocale] = useState(() => readPersistedUiLocale());
+  const pillCopy = getPillCopy(uiLocale);
   const [submittingById, setSubmittingById] = useState(() => ({}));
   const [submittingHostDecisionById, setSubmittingHostDecisionById] = useState(() => ({}));
   const [approvalError, setApprovalError] = useState(null);
@@ -6400,11 +8548,15 @@ export function NativeBottomPill({
   const [retrying, setRetrying] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [isCollapsing, setIsCollapsing] = useState(false);
+  const [motionStage, setMotionStage] = useState("closed");
+  const motionTimerRef = useRef(null);
 
   const fileInputRef = useRef(null);
   const composerTextareaRef = useRef(null);
   const lightboxDialogRef = useRef(null);
   const lightboxCloseBtnRef = useRef(null);
+  const lightboxPrevBtnRef = useRef(null);
+  const lightboxNextBtnRef = useRef(null);
   const lightboxPrevFocusRef = useRef(null);
   const lightboxOpenRef = useRef(false);
   const attachmentLocalSeqRef = useRef(0);
@@ -6438,6 +8590,218 @@ export function NativeBottomPill({
   const persistPromptDraftRef = useRef(null);
   const draftsByQuestionIdRef = useRef(draftsByQuestionId);
   draftsByQuestionIdRef.current = draftsByQuestionId;
+  const approvalReasonsByIdRef = useRef(approvalReasonsById);
+  approvalReasonsByIdRef.current = approvalReasonsById;
+  const approvalReasonSaveTimersRef = useRef(new Map());
+  const approvalReasonRetryTimersRef = useRef(new Map());
+  const approvalReasonRetryAttemptsRef = useRef(new Map());
+  const approvalReasonPendingMetaRef = useRef(new Map());
+  const approvalReasonSaveSeqRef = useRef(new Map());
+  const lastLocalApprovalReasonSeqRef = useRef(new Map());
+  const dirtyApprovalReasonIdsRef = useRef(new Set());
+  const activeFocusedApprovalIdRef = useRef(null);
+
+  const cancelApprovalReasonDraftTimer = useCallback((questionId) => {
+    if (!questionId) return;
+    const timerId = approvalReasonSaveTimersRef.current.get(questionId);
+    if (timerId) {
+      clearTimeout(timerId);
+      approvalReasonSaveTimersRef.current.delete(questionId);
+    }
+    const retryId = approvalReasonRetryTimersRef.current.get(questionId);
+    if (retryId) {
+      clearTimeout(retryId);
+      approvalReasonRetryTimersRef.current.delete(questionId);
+    }
+    approvalReasonRetryAttemptsRef.current.delete(questionId);
+    approvalReasonPendingMetaRef.current.delete(questionId);
+  }, []);
+
+  const clearApprovalReasonDraft = useCallback((questionId) => {
+    if (!questionId) return;
+    cancelApprovalReasonDraftTimer(questionId);
+    approvalReasonSaveSeqRef.current.set(questionId, (approvalReasonSaveSeqRef.current.get(questionId) ?? 0) + 1);
+    lastLocalApprovalReasonSeqRef.current.delete(questionId);
+    dirtyApprovalReasonIdsRef.current.delete(questionId);
+    clearLocalApprovalReasonDraft(questionId);
+    setApprovalReasonsById((prev) => {
+      if (!(questionId in prev)) return prev;
+      const next = { ...prev };
+      delete next[questionId];
+      approvalReasonsByIdRef.current = next;
+      return next;
+    });
+  }, [cancelApprovalReasonDraftTimer]);
+
+  const sendApprovalReasonServerDraft = useCallback((question, promptId, rawText, { keepalive = false } = {}) => {
+    if (!question?.id || !promptId || !canSyncApprovalReasonDraftToServer(question)) return;
+    if (!client || typeof client.saveQuestionDraft !== "function") return;
+    if (inFlightSubmitIdsRef.current.has(question.id) || terminalDraftQuestionIdsRef.current.has(question.id)) return;
+    const trimmed = typeof rawText === "string" ? rawText.trim() : "";
+    const saveSeq = (approvalReasonSaveSeqRef.current.get(question.id) ?? 0) + 1;
+    approvalReasonSaveSeqRef.current.set(question.id, saveSeq);
+    const payload = {
+      [promptId]: trimmed
+        ? { selected_option_ids: [], selected_labels: [], free_text: trimmed }
+        : null,
+    };
+    const clientSeq = draftRequestSeqRef.current + 1;
+    draftRequestSeqRef.current = clientSeq;
+    Promise.resolve(client.saveQuestionDraft(question.id, payload, {
+      merge: true,
+      clientId: draftClientIdRef.current,
+      clientSeq,
+      ...(keepalive ? { keepalive: true } : {}),
+    }))
+      .then((updatedQuestion) => {
+        if (updatedQuestion === null) {
+          terminalDraftQuestionIdsRef.current.add(question.id);
+          dirtyApprovalReasonIdsRef.current.delete(question.id);
+          clearLocalApprovalReasonDraft(question.id);
+          cancelApprovalReasonDraftTimer(question.id);
+          return;
+        }
+        if (approvalReasonSaveSeqRef.current.get(question.id) !== saveSeq) return;
+        draftMutationSeqRef.current += 1;
+        const completionSeq = draftMutationSeqRef.current;
+        if (!approvalReasonSaveTimersRef.current.has(question.id)) {
+          dirtyApprovalReasonIdsRef.current.delete(question.id);
+          lastLocalApprovalReasonSeqRef.current.set(question.id, completionSeq);
+          approvalReasonRetryAttemptsRef.current.delete(question.id);
+          approvalReasonPendingMetaRef.current.delete(question.id);
+          // Once the server confirms the save (or clear), remove the local copy so
+          // server state wins on reopen and across devices.
+          clearLocalApprovalReasonDraft(question.id);
+        }
+        if (updatedQuestion && typeof updatedQuestion === "object" && updatedQuestion.id === question.id) {
+          const nextDrafts = updatedQuestion.draft_answers ?? null;
+          rawQuestionsRef.current = rawQuestionsRef.current.map((q) => (
+            q?.id === question.id ? { ...q, draft_answers: nextDrafts } : q
+          ));
+        }
+      })
+      .catch((err) => {
+        if (approvalReasonSaveSeqRef.current.get(question.id) !== saveSeq) return;
+        const status = typeof err?.status === "number" ? err.status : null;
+        if (status === 409) {
+          terminalDraftQuestionIdsRef.current.add(question.id);
+          clearApprovalReasonDraft(question.id);
+          return;
+        }
+        if (status !== null && status >= 400 && status < 500 && status !== 408 && status !== 429) {
+          approvalReasonRetryAttemptsRef.current.delete(question.id);
+          approvalReasonPendingMetaRef.current.delete(question.id);
+          return;
+        }
+        // Transient/500 failure: keep the local pending buffer / cleared tombstone and retry with backoff.
+        const pendingMeta = approvalReasonPendingMetaRef.current.get(question.id);
+        const savedAtMs = pendingMeta?.savedAtMs ?? Date.now();
+        writeLocalApprovalReasonDraft(
+          question.id,
+          trimmed ? rawText : "",
+          savedAtMs,
+          { cleared: !trimmed },
+        );
+        const attempts = approvalReasonRetryAttemptsRef.current.get(question.id) ?? 0;
+        if (
+          attempts < 4
+          && !inFlightSubmitIdsRef.current.has(question.id)
+          && !terminalDraftQuestionIdsRef.current.has(question.id)
+          && isMountedRef.current
+        ) {
+          approvalReasonRetryAttemptsRef.current.set(question.id, attempts + 1);
+          const baseDelayMs = Math.min(4000, 500 * (2 ** attempts));
+          const retryAfterMs = typeof err?.retryAfterMs === "number" && Number.isFinite(err.retryAfterMs) && err.retryAfterMs > 0
+            ? Math.min(30000, err.retryAfterMs)
+            : 0;
+          const delayMs = Math.max(baseDelayMs, retryAfterMs);
+          const retryId = setTimeout(() => {
+            approvalReasonRetryTimersRef.current.delete(question.id);
+            const meta = approvalReasonPendingMetaRef.current.get(question.id);
+            if (!meta) return;
+            sendApprovalReasonServerDraft(meta.question, meta.promptId, meta.text);
+          }, delayMs);
+          retryId?.unref?.();
+          approvalReasonRetryTimersRef.current.set(question.id, retryId);
+        }
+      });
+  }, [cancelApprovalReasonDraftTimer, clearApprovalReasonDraft, client]);
+
+  const scheduleApprovalReasonServerDraftSave = useCallback((question, reasonText, savedAtMs = Date.now()) => {
+    if (!question?.id || !canSyncApprovalReasonDraftToServer(question)) return;
+    if (!client || typeof client.saveQuestionDraft !== "function") return;
+    if (inFlightSubmitIdsRef.current.has(question.id) || terminalDraftQuestionIdsRef.current.has(question.id)) return;
+    const resolved = resolveApprovalOptions(question);
+    if (!resolved?.promptId) return;
+    cancelApprovalReasonDraftTimer(question.id);
+    dirtyApprovalReasonIdsRef.current.add(question.id);
+    approvalReasonPendingMetaRef.current.set(question.id, {
+      question,
+      promptId: resolved.promptId,
+      text: reasonText,
+      savedAtMs,
+    });
+    const timerId = setTimeout(() => {
+      approvalReasonSaveTimersRef.current.delete(question.id);
+      if (inFlightSubmitIdsRef.current.has(question.id) || terminalDraftQuestionIdsRef.current.has(question.id)) return;
+      const latestText = approvalReasonsByIdRef.current[question.id] ?? reasonText ?? "";
+      const meta = approvalReasonPendingMetaRef.current.get(question.id);
+      if (meta) meta.text = latestText;
+      sendApprovalReasonServerDraft(question, resolved.promptId, latestText);
+    }, DEFAULT_DRAFT_SAVE_DEBOUNCE_MS);
+    timerId?.unref?.();
+    approvalReasonSaveTimersRef.current.set(question.id, timerId);
+  }, [cancelApprovalReasonDraftTimer, client, sendApprovalReasonServerDraft]);
+
+  const flushPendingApprovalReasonDrafts = useCallback(({ keepalive = false } = {}) => {
+    for (const [questionId, meta] of [...approvalReasonPendingMetaRef.current.entries()]) {
+      if (!meta || terminalDraftQuestionIdsRef.current.has(questionId) || inFlightSubmitIdsRef.current.has(questionId)) continue;
+      const debounceId = approvalReasonSaveTimersRef.current.get(questionId);
+      if (debounceId) {
+        clearTimeout(debounceId);
+        approvalReasonSaveTimersRef.current.delete(questionId);
+      }
+      const retryId = approvalReasonRetryTimersRef.current.get(questionId);
+      if (retryId) {
+        clearTimeout(retryId);
+        approvalReasonRetryTimersRef.current.delete(questionId);
+      }
+      const latestText = Object.prototype.hasOwnProperty.call(approvalReasonsByIdRef.current, questionId)
+        ? approvalReasonsByIdRef.current[questionId]
+        : (meta.text ?? "");
+      const trimmed = typeof latestText === "string" ? latestText.trim() : "";
+      writeLocalApprovalReasonDraft(
+        questionId,
+        trimmed ? latestText : "",
+        meta.savedAtMs ?? Date.now(),
+        { cleared: !trimmed },
+      );
+      sendApprovalReasonServerDraft(meta.question, meta.promptId, latestText, { keepalive });
+    }
+  }, [sendApprovalReasonServerDraft]);
+
+  const updateApprovalReasonDraft = useCallback((question, val) => {
+    if (!question?.id) return;
+    const text = typeof val === "string" ? val : "";
+    const nowMs = Date.now();
+    const canSync = canSyncApprovalReasonDraftToServer(question);
+    draftMutationSeqRef.current += 1;
+    lastLocalApprovalReasonSeqRef.current.set(question.id, draftMutationSeqRef.current);
+    const nextMap = { ...approvalReasonsByIdRef.current, [question.id]: text };
+    approvalReasonsByIdRef.current = nextMap;
+    setApprovalReasonsById(nextMap);
+    if (text.trim()) {
+      writeLocalApprovalReasonDraft(question.id, text, nowMs, { cleared: false });
+    } else if (canSync) {
+      // Keep a local cleared tombstone until the server confirms deletion.
+      writeLocalApprovalReasonDraft(question.id, "", nowMs, { cleared: true });
+    } else {
+      clearLocalApprovalReasonDraft(question.id);
+    }
+    if (canSync) {
+      scheduleApprovalReasonServerDraftSave(question, text, nowMs);
+    }
+  }, [scheduleApprovalReasonServerDraftSave]);
 
   // A route change can unmount the pane before blur, pagehide or a PUT resolves.
   // Keep unsent edits in this tab until the matching save is acknowledged.
@@ -6449,22 +8813,34 @@ export function NativeBottomPill({
     }
   }, []);
 
-  useEffect(() => () => {
-    preservePendingDrafts();
-    for (const timerId of draftSaveTimersRef.current.values()) {
-      clearTimeout(timerId);
-    }
-    draftSaveTimersRef.current.clear();
-    for (const timerId of draftRetryTimersRef.current.values()) {
-      clearTimeout(timerId);
-    }
-    draftRetryTimersRef.current.clear();
-    for (const entry of draftSaveQueueByQuestionRef.current.values()) {
-      entry?.inFlightController?.abort?.();
-    }
-    draftSaveQueueByQuestionRef.current.clear();
-    terminalDraftQuestionIdsRef.current.clear();
-    pendingDraftMetaByPromptRef.current.clear();
+  useEffect(() => {
+    pruneLocalApprovalReasonDrafts();
+    return () => {
+      preservePendingDrafts();
+      flushPendingApprovalReasonDrafts({ keepalive: true });
+      for (const timerId of draftSaveTimersRef.current.values()) {
+        clearTimeout(timerId);
+      }
+      draftSaveTimersRef.current.clear();
+      for (const timerId of approvalReasonSaveTimersRef.current.values()) {
+        clearTimeout(timerId);
+      }
+      approvalReasonSaveTimersRef.current.clear();
+      for (const timerId of approvalReasonRetryTimersRef.current.values()) {
+        clearTimeout(timerId);
+      }
+      approvalReasonRetryTimersRef.current.clear();
+      for (const timerId of draftRetryTimersRef.current.values()) {
+        clearTimeout(timerId);
+      }
+      draftRetryTimersRef.current.clear();
+      for (const entry of draftSaveQueueByQuestionRef.current.values()) {
+        entry?.inFlightController?.abort?.();
+      }
+      draftSaveQueueByQuestionRef.current.clear();
+      terminalDraftQuestionIdsRef.current.clear();
+      pendingDraftMetaByPromptRef.current.clear();
+    };
   }, []);
 
   const cancelDraftTimersForQuestion = useCallback((questionId) => {
@@ -6669,17 +9045,70 @@ export function NativeBottomPill({
         persistPromptDraftRef.current(item.question, item.prompt, item.draft);
       }
     }
+    setApprovalReasonsById((prev) => {
+      let next = null;
+      for (const question of questionsList) {
+        if (!question?.id || inFlightSubmitIdsRef.current.has(question.id)) continue;
+        if (!isApprovalQuestion(question)) continue;
+        if (activeFocusedApprovalIdRef.current === question.id) continue;
+        if (dirtyApprovalReasonIdsRef.current.has(question.id)) continue;
+        if (typeof minPromptSeq === "number") {
+          const localSeq = lastLocalApprovalReasonSeqRef.current.get(question.id) ?? 0;
+          if (localSeq > minPromptSeq) {
+            continue;
+          }
+        }
+        const fb = readLocalApprovalReasonDraft(question.id);
+        let incoming = null;
+        if (canSyncApprovalReasonDraftToServer(question)) {
+          const resolved = resolveApprovalOptions(question);
+          const serverEntry = resolved?.promptId
+            && question.draft_answers
+            && typeof question.draft_answers === "object"
+            && !Array.isArray(question.draft_answers)
+            ? question.draft_answers[resolved.promptId]
+            : null;
+          const serverReason = typeof serverEntry?.free_text === "string"
+            ? serverEntry.free_text
+            : (typeof serverEntry?.freeText === "string" ? serverEntry.freeText : "");
+          const hasServerReason = Boolean(serverReason.trim());
+          const serverTs = parseServerDraftTimestampMs(question);
+          if (fb?.cleared === true) {
+            if (!hasServerReason) {
+              clearLocalApprovalReasonDraft(question.id);
+            }
+            incoming = "";
+          } else if (fb && (!hasServerReason || (serverTs === 0 || fb.savedAtMs > serverTs))) {
+            incoming = fb.reason;
+          } else if (hasServerReason) {
+            if (fb && serverTs > 0 && fb.savedAtMs <= serverTs) {
+              clearLocalApprovalReasonDraft(question.id);
+            }
+            incoming = serverReason;
+          } else if (forceClear && Object.prototype.hasOwnProperty.call(prev, question.id)) {
+            incoming = "";
+          }
+        } else if (fb) {
+          incoming = fb.reason;
+        }
+        if (incoming === null) continue;
+        const current = Object.prototype.hasOwnProperty.call(prev, question.id) ? prev[question.id] : "";
+        if (incoming !== current) {
+          if (!next) next = { ...prev };
+          if (incoming === "") {
+            delete next[question.id];
+          } else {
+            next[question.id] = incoming;
+          }
+        }
+      }
+      if (next) {
+        approvalReasonsByIdRef.current = next;
+        return next;
+      }
+      return prev;
+    });
   }, []);
-
-  const utf8ByteLength = (str) => {
-    if (typeof TextEncoder === "function") {
-      return new TextEncoder().encode(str).byteLength;
-    }
-    if (typeof Buffer !== "undefined" && typeof Buffer.byteLength === "function") {
-      return Buffer.byteLength(str, "utf8");
-    }
-    return str.length;
-  };
 
   const drainQuestionDraftQueue = useCallback((questionId) => {
     if (!client || typeof client.saveQuestionDraft !== "function") return;
@@ -7198,11 +9627,8 @@ export function NativeBottomPill({
 
   const resolveRawProjectIconUrl = useCallback((projKey) => {
     const cleanKey = typeof projKey === "string" ? projKey.trim() : "";
-    const serverIcon = cleanKey
-      ? (serverProjectIcons[cleanKey] ?? serverProjectIcons[formatProjectShortName(cleanKey) ?? ""] ?? null)
-      : null;
-    return resolveContextProjectIconUrl(cleanKey, context, serverIcon, allowedIconOrigins);
-  }, [context, serverProjectIcons, allowedIconOrigins]);
+    return resolveContextProjectIconUrl(cleanKey, contextRef.current ?? EMPTY_CONTEXT, null, allowedIconOrigins, serverProjectIcons);
+  }, [context?.projectIcons, context?.projectIconUrl, context?.projectIconsSignature, context?.ambiguousProjectNames, context?.bareNameOwners, serverProjectIcons, allowedIconOrigins]);
 
   const resolveProjectIconUrl = useCallback((projKey) => {
     const rawUrl = resolveRawProjectIconUrl(projKey);
@@ -7303,12 +9729,13 @@ export function NativeBottomPill({
     };
   }, [isLightboxOpen]);
 
-  // Trap Tab/Space/Enter and close lightbox on Escape even if focus moved outside the pill root.
+  // Trap Tab/ArrowLeft/ArrowRight/Space/Enter and close lightbox on Escape even if focus moved outside the pill root.
   useEffect(() => {
     if (!lightbox) return undefined;
     const target = globalThis?.window ?? globalThis?.document ?? null;
     if (!target || typeof target.addEventListener !== "function") return undefined;
     const onKeyDown = (event) => {
+      if (event?.isComposing || event?.keyCode === 229) return;
       const key = event?.key;
       if (key === "Escape") {
         event?.preventDefault?.();
@@ -7316,14 +9743,70 @@ export function NativeBottomPill({
         setLightbox(null);
         return;
       }
+      if (key === "ArrowLeft") {
+        if (Array.isArray(lightbox.items) && lightbox.items.length > 1) {
+          event?.preventDefault?.();
+          event?.stopPropagation?.();
+          setLightbox((prev) => {
+            if (!prev || !Array.isArray(prev.items) || prev.items.length <= 1) return prev;
+            const len = prev.items.length;
+            const cur = typeof prev.index === "number" ? prev.index : 0;
+            const nextIdx = (cur - 1 + len) % len;
+            const nextItem = prev.items[nextIdx];
+            return { ...prev, ...nextItem, index: nextIdx, items: prev.items };
+          });
+        }
+        return;
+      }
+      if (key === "ArrowRight") {
+        if (Array.isArray(lightbox.items) && lightbox.items.length > 1) {
+          event?.preventDefault?.();
+          event?.stopPropagation?.();
+          setLightbox((prev) => {
+            if (!prev || !Array.isArray(prev.items) || prev.items.length <= 1) return prev;
+            const len = prev.items.length;
+            const cur = typeof prev.index === "number" ? prev.index : 0;
+            const nextIdx = (cur + 1) % len;
+            const nextItem = prev.items[nextIdx];
+            return { ...prev, ...nextItem, index: nextIdx, items: prev.items };
+          });
+        }
+        return;
+      }
       if (key === "Tab") {
         event?.preventDefault?.();
         event?.stopPropagation?.();
-        lightboxCloseBtnRef.current?.focus?.();
+        const dotEls = lightboxDialogRef.current?.querySelectorAll
+          ? [...lightboxDialogRef.current.querySelectorAll(".mo-preview-lightbox-dot")]
+          : [];
+        const focusables = [
+          lightboxPrevBtnRef.current,
+          ...dotEls,
+          lightboxNextBtnRef.current,
+          lightboxCloseBtnRef.current,
+        ].filter((el) => el && typeof el.focus === "function" && !el.disabled);
+        if (focusables.length <= 1) {
+          lightboxCloseBtnRef.current?.focus?.();
+          return;
+        }
+        const active = globalThis?.document?.activeElement ?? null;
+        const curIdx = focusables.indexOf(active);
+        const dir = event?.shiftKey ? -1 : 1;
+        const nextIdx = curIdx >= 0
+          ? (curIdx + dir + focusables.length) % focusables.length
+          : 0;
+        focusables[nextIdx]?.focus?.();
         return;
       }
       if (key === " " || key === "Spacebar" || key === "Enter") {
-        if (event?.target !== lightboxCloseBtnRef.current) {
+        const activeBtn = event?.target;
+        const isDot = activeBtn?.classList?.contains?.("mo-preview-lightbox-dot")
+          || activeBtn?.getAttribute?.("role") === "tab";
+        const isAllowed = activeBtn === lightboxCloseBtnRef.current
+          || activeBtn === lightboxPrevBtnRef.current
+          || activeBtn === lightboxNextBtnRef.current
+          || isDot;
+        if (!isAllowed) {
           event?.preventDefault?.();
           event?.stopPropagation?.();
         }
@@ -7335,6 +9818,47 @@ export function NativeBottomPill({
     };
   }, [lightbox]);
 
+  // Focus editor on open, restore focus to Edit trigger on close, and trap Tab/Escape in capture phase.
+  useEffect(() => {
+    const wasOpen = mdrWasModalOpenRef.current;
+    mdrWasModalOpenRef.current = isMdrEditModalOpen;
+    if (isMdrEditModalOpen && !wasOpen) {
+      if (mdrEditorRef.current && typeof mdrEditorRef.current.focus === "function") {
+        mdrEditorRef.current.focus();
+      } else if (mdrModalRef.current && typeof mdrModalRef.current.focus === "function") {
+        mdrModalRef.current.focus();
+      }
+      return;
+    }
+    if (!isMdrEditModalOpen && wasOpen) {
+      const trigger = mdrTriggerElRef.current;
+      mdrTriggerElRef.current = null;
+      if (trigger && typeof trigger.focus === "function") {
+        trigger.focus();
+      }
+    }
+  }, [isMdrEditModalOpen]);
+
+  useEffect(() => {
+    if (!isMdrEditModalOpen) return undefined;
+    const target = globalThis?.window ?? globalThis?.document ?? null;
+    if (!target || typeof target.addEventListener !== "function") return undefined;
+    const onKeyDown = (event) => {
+      const modalEl = mdrModalRef.current;
+      if (!modalEl || modalEl.isConnected === false) {
+        return;
+      }
+      handleMdrModalKeyDownEvent(event, {
+        modalEl,
+        onCancel: () => cancelActiveMdrEditModal(activeMdrEditKey),
+      });
+    };
+    target.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      target.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [isMdrEditModalOpen, activeMdrEditKey, cancelActiveMdrEditModal]);
+
   // Synchronous in-flight submission guard so rapid double-clicks or Enter+click
   // can NEVER fire duplicate POST /api/v1/questions/{id}/answer requests.
   const inFlightSubmitIdsRef = useRef(new Set());
@@ -7344,6 +9868,7 @@ export function NativeBottomPill({
   feedStateRef.current = feedState;
   const instanceIdRef = useRef(`native-pill:${widgetId}:${Math.random().toString(36).slice(2, 10)}`);
   const selfUpdatingAttentionRef = useRef(false);
+  const selfUpdatingPillStoreRef = useRef(false);
   const refreshSeqRef = useRef(0);
   const lastQuestionsSeqRef = useRef(0);
   const lastAppliedSeqRef = useRef(0);
@@ -7383,6 +9908,7 @@ export function NativeBottomPill({
   const refreshInFlightRef = useRef(null);
   const pendingSseRefreshRef = useRef(false);
   const isMountedRef = useRef(true);
+  const scopeQuestionsSettledRef = useRef(Boolean(disableLiveUpdates));
   const hasMomentoItemsRef = useRef(false);
   const cachedMomentoScopeKeyRef = useRef(null);
   const hasCachedMomentoItemsForScopeRef = useRef(false);
@@ -7438,9 +9964,48 @@ export function NativeBottomPill({
   // Keep the last panel mounted during its exit transition.
   const shellRef = useRef(null);
   const prevExpandedRef = useRef(null);
+  const prevChatKeyForMotionRef = useRef(chatKey);
   const skipNextTransitionRef = useRef(false);
   const lastOpenTabRef = useRef(null);
   const lastOpenIsWideRef = useRef(false);
+  const lastOpenPanelHeightRef = useRef(0);
+  const [popupVisibleItemsConfig, setPopupVisibleItemsConfig] = useState(() => readPopupVisibleItemsConfig());
+  const [availablePopupPanelHeightPx, setAvailablePopupPanelHeightPx] = useState(null);
+  const [popupSheetChromeHeightPx, setPopupSheetChromeHeightPx] = useState(0);
+  const isPopupListViewRef = useRef(false);
+
+  useEffect(() => {
+    setPopupVisibleItemsConfig(readPopupVisibleItemsConfig());
+    return subscribePopupVisibleItemsConfig((next) => {
+      setPopupVisibleItemsConfig(next);
+    });
+  }, []);
+
+  const measureOpenPanelHeight = useCallback(() => {
+    const shell = shellRef.current;
+    const panel = shell?.querySelector?.(".ast-panel");
+    if (!panel) return 0;
+    const rectHeight = panel.getBoundingClientRect?.().height || 0;
+    const offsetHeight = panel.offsetHeight || 0;
+    return Math.ceil(rectHeight || offsetHeight || 0);
+  }, []);
+
+  const lockPreCloseHeight = useCallback(() => {
+    const shell = shellRef.current;
+    if (!shell) return 0;
+    if (motionStage === "opening-x") {
+      shell.style?.removeProperty?.("--ast-collapse-height");
+      lastOpenPanelHeightRef.current = 0;
+      return 0;
+    }
+    const measured = measureOpenPanelHeight();
+    const height = measured > 0 ? measured : lastOpenPanelHeightRef.current;
+    if (height > 0) {
+      lastOpenPanelHeightRef.current = height;
+      shell.style?.setProperty?.("--ast-collapse-height", `${height}px`);
+    }
+    return height;
+  }, [measureOpenPanelHeight, motionStage]);
 
   const recordResolvedCardStatus = useCallback((id, status, entryKey = null) => {
     if (!status) return;
@@ -7474,7 +10039,13 @@ export function NativeBottomPill({
     // The snapshot is stale, but this is still the active read. Its early
     // errors, retries and recovery must keep ownership of the outage deadline.
     lastSettledSeqRef.current = refreshSeqRef.current;
-  }, []);
+    selfUpdatingPillStoreRef.current = true;
+    try {
+      effectivePillStore?.pruneQuestion?.(questionId);
+    } finally {
+      selfUpdatingPillStoreRef.current = false;
+    }
+  }, [effectivePillStore]);
 
   const filterOutSettledQuestions = useCallback((questions) => {
     const map = settledQuestionIdsRef.current;
@@ -7506,16 +10077,28 @@ export function NativeBottomPill({
       pendingSseRefreshRef.current = false;
       cachedMomentoScopeKeyRef.current = null;
       hasCachedMomentoItemsForScopeRef.current = false;
-      skipNextTransitionRef.current = true;
+      skipNextTransitionRef.current = false;
+      prevExpandedRef.current = false;
       lockedOpenTabRef.current = null;
       lastOpenTabRef.current = null;
       lastOpenIsWideRef.current = false;
+      if (motionTimerRef.current != null) {
+        clearTimeout(motionTimerRef.current);
+        motionTimerRef.current = null;
+      }
+      shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+      lastOpenPanelHeightRef.current = 0;
+      const cachedForThread = readCachedPillEntry(pillStoreKey, pillStoreMetaRef.current);
       setIsCollapsing(false);
+      setMotionStage("closed");
       setExpanded(false);
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
-      setQuestionsLoaded(Boolean(disableLiveUpdates));
-      pendingOpenTargetRef.current = null;
+      setQuestionsLoaded(Boolean(cachedForThread?.questionsLoaded || disableLiveUpdates));
+      scopeQuestionsSettledRef.current = Boolean(disableLiveUpdates);
+      if (pendingOpenTargetRef.current?.chatKey && pendingOpenTargetRef.current.chatKey !== chatKey) {
+        pendingOpenTargetRef.current = null;
+      }
       setStepIndexByQuestionId({});
       setErrorByQuestionId({});
       setDraftErrorByQuestionId({});
@@ -7527,15 +10110,20 @@ export function NativeBottomPill({
       streamErrorIsAuthRef.current = false;
       setStreamError(null);
       setRetrying(false);
-      setFeedState(EMPTY_FEED_STATE);
+      setFeedState(cachedForThread?.feedState ?? EMPTY_FEED_STATE);
+      if (cachedForThread) {
+        cachedMomentoScopeKeyRef.current = cachedForThread.hasCachedItems ? refreshScopeKey : null;
+        hasCachedMomentoItemsForScopeRef.current = Boolean(cachedForThread.hasCachedItems);
+      }
     }
-  }, [chatKey, cancelRefreshRetryTimer, cancelOutageDeadlineTimer]);
+  }, [chatKey, refreshScopeKey, pillStoreKey, readCachedPillEntry, disableLiveUpdates, cancelRefreshRetryTimer, cancelOutageDeadlineTimer]);
 
   useEffect(() => {
     if (prevScopeKeyRef.current !== refreshScopeKey) {
       prevScopeKeyRef.current = refreshScopeKey;
-      cachedMomentoScopeKeyRef.current = null;
-      hasCachedMomentoItemsForScopeRef.current = false;
+      const cachedForScope = readCachedPillEntry(pillStoreKey, pillStoreMetaRef.current);
+      cachedMomentoScopeKeyRef.current = cachedForScope?.hasCachedItems ? refreshScopeKey : null;
+      hasCachedMomentoItemsForScopeRef.current = Boolean(cachedForScope?.hasCachedItems);
       lastSettledSeqRef.current = ++refreshSeqRef.current;
       cancelRefreshRetryTimer();
       cancelOutageDeadlineTimer();
@@ -7546,10 +10134,14 @@ export function NativeBottomPill({
       refreshInFlightRef.current?.controller.abort();
       refreshInFlightRef.current = null;
       pendingSseRefreshRef.current = false;
-      rawQuestionsRef.current = EMPTY_LIST;
-      setRawQuestions(EMPTY_LIST);
-      setRawIssues(EMPTY_LIST);
-      setQuestionsLoaded(Boolean(disableLiveUpdates));
+      const nextRawQuestions = cachedForScope?.rawQuestions ?? EMPTY_LIST;
+      const nextRawIssues = cachedForScope?.rawIssues ?? EMPTY_LIST;
+      const nextFeedState = cachedForScope?.feedState ?? EMPTY_FEED_STATE;
+      rawQuestionsRef.current = nextRawQuestions;
+      setRawQuestions(nextRawQuestions);
+      setRawIssues(nextRawIssues);
+      setQuestionsLoaded(Boolean(cachedForScope?.questionsLoaded || disableLiveUpdates));
+      scopeQuestionsSettledRef.current = Boolean(disableLiveUpdates);
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
       setErrorByQuestionId({});
@@ -7559,9 +10151,12 @@ export function NativeBottomPill({
       streamErrorIsAuthRef.current = false;
       setStreamError(null);
       setRetrying(false);
-      setFeedState(EMPTY_FEED_STATE);
+      setFeedState(nextFeedState);
+      if (cachedForScope?.serverProjectIcons) {
+        setServerProjectIcons((prev) => ({ ...prev, ...cachedForScope.serverProjectIcons }));
+      }
     }
-  }, [refreshScopeKey, disableLiveUpdates, cancelRefreshRetryTimer, cancelOutageDeadlineTimer]);
+  }, [refreshScopeKey, pillStoreKey, readCachedPillEntry, disableLiveUpdates, cancelRefreshRetryTimer, cancelOutageDeadlineTimer]);
 
   // Keep right-panel bridge availability reactive (matching Momento EmbedWidgetFrame).
   useEffect(() => {
@@ -7593,6 +10188,7 @@ export function NativeBottomPill({
 
   // Abort all in-flight media fetches and revoke all created media object URLs on unmount.
   useEffect(() => () => {
+    DESKTOP_AUDIO_COORDINATOR.pauseAll();
     for (const token of mediaAbortByUrlRef.current.values()) {
       try { token?.controller?.abort?.(); } catch { /* ignore */ }
     }
@@ -7616,6 +10212,38 @@ export function NativeBottomPill({
     return mediaObjectUrls[`${kind}:${safe}`] ?? null;
   }, [momentoOrigin, mediaObjectUrls]);
 
+  const InlineAudioPlayer = useMemoHook(
+    () => createInlineAudioPlayerComponent(React, jsx),
+    [React, jsx],
+  );
+
+  const [mediaRetryNonce, setMediaRetryNonce] = useState(0);
+  const retryAudioMedia = useCallback((safeUrl) => {
+    if (!safeUrl) return;
+    const entryKey = `audio:${safeUrl}`;
+    mediaLoadStateRef.current.delete(entryKey);
+    setMediaLoadState((prev) => {
+      if (!(entryKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[entryKey];
+      return next;
+    });
+    setMediaRetryNonce((n) => n + 1);
+  }, []);
+
+  const retryImageMedia = useCallback((safeUrl) => {
+    if (!safeUrl) return;
+    const entryKey = `image:${safeUrl}`;
+    mediaLoadStateRef.current.delete(entryKey);
+    setMediaLoadState((prev) => {
+      if (!(entryKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[entryKey];
+      return next;
+    });
+    setMediaRetryNonce((n) => n + 1);
+  }, []);
+
   // Register with hostApprovalsStore so T3's native approval drawer knows this
   // native pill handles host approvals for the current chatKey.
   useEffect(() => {
@@ -7631,7 +10259,7 @@ export function NativeBottomPill({
     };
   }, [hostApprovalsStore, chatKey]);
 
-  const publishAttentionPatch = useCallback((items) => {
+  const publishAttentionPatch = useCallback((items, { sourceIds = null, openedItemId = null } = {}) => {
     if (!effectiveAttentionStore || !Array.isArray(items) || items.length === 0) return;
     const message = {
       protocol: WIDGET_PROTOCOL,
@@ -7650,9 +10278,11 @@ export function NativeBottomPill({
         effectiveAttentionStore.patchTargetAcrossSources(message, {
           defaultChatKey: null,
           resolveThreadId: resolver,
-          fallbackSourceId: widgetId,
+          fallbackSourceId: sourceIds ? null : widgetId,
+          sourceIds,
+          openedItemId,
         });
-      } else if (typeof effectiveAttentionStore.applyMessage === "function") {
+      } else if (!sourceIds && typeof effectiveAttentionStore.applyMessage === "function") {
         effectiveAttentionStore.applyMessage(widgetId, message, {
           defaultChatKey: null,
           resolveThreadId: resolver,
@@ -7738,34 +10368,38 @@ export function NativeBottomPill({
     };
   }, [resolveThreadId, effectiveAttentionStore, threadId, chatKey]);
 
-  const syncQuestionRemovalToAttention = useCallback((removedQuestion, remainingQuestions) => {
+  const syncQuestionRemovalToAttention = useCallback((removedQuestion) => {
+    const itemId = normaliseAttentionItemId(removedQuestion?.id);
+    if (!itemId) return;
     const targetFields = resolveQuestionAttentionTargetFields(removedQuestion);
     const canonical = resolveCanonicalAttentionTarget(targetFields);
     if (!canonical) return;
-    const nowMsVal = Date.now();
-    const remainingForTarget = (Array.isArray(remainingQuestions) ? remainingQuestions : EMPTY_LIST).filter((q) => {
-      if (!q || (q.status && q.status !== "open")) return false;
-      if (isApprovalQuestion(q) && isApprovalExpired(q, nowMsVal)) return false;
-      const fields = resolveQuestionAttentionTargetFields(q);
-      return resolveCanonicalAttentionTarget(fields)?.key === canonical.key;
-    });
-    if (remainingForTarget.length > 0) {
-      const rebuilt = buildQuestionAttentionItemForTarget(remainingForTarget, canonical.baseTarget, nowMsVal);
-      if (rebuilt) {
-        publishAttentionPatch([rebuilt]);
-        return;
-      }
+    // Legacy feeds sometimes carry only a label and count. Supply member IDs
+    // solely to those sources when the local questions match that aggregate.
+    const legacy = effectiveAttentionStore?.getSnapshot?.().filter(entry =>
+      !entry.itemId && !entry.members && !entry.itemSourceThreadKeys
+      && entry.label && entry.label === removedQuestion.title
+      && resolveCanonicalAttentionTarget(entry)?.key === canonical.key);
+    if (legacy?.length) {
+      const others = rawQuestionsRef.current.filter(q => q.id !== itemId
+        && resolveCanonicalAttentionTarget(resolveQuestionAttentionTargetFields(q))?.key === canonical.key);
+      const group = buildQuestionAttentionItemForTarget([removedQuestion, ...others], canonical.baseTarget);
+      const sources = legacy.filter(entry => entry.count === group?.count && entry.state === group.state);
+      if (sources.length) publishAttentionPatch([group], { sourceIds: sources.map(entry => entry.sourceId) });
     }
+    // The attention feed can already contain siblings missing from the pill.
+    // Let each source remove just this member from its current snapshot.
     publishAttentionPatch([{
       ...canonical.baseTarget,
+      itemId,
       state: "none",
     }]);
-  }, [publishAttentionPatch, resolveCanonicalAttentionTarget]);
+  }, [effectiveAttentionStore, publishAttentionPatch, resolveCanonicalAttentionTarget]);
 
-  const syncQuestionOpenedToAttention = useCallback((openedQuestion, currentQuestions) => {
+  const syncQuestionOpenedToAttention = useCallback((openedQuestion, currentQuestions, openedItemId = null) => {
     const nowMsVal = Date.now();
     if (isApprovalQuestion(openedQuestion) && isApprovalExpired(openedQuestion, nowMsVal)) {
-      syncQuestionRemovalToAttention(openedQuestion, currentQuestions);
+      syncQuestionRemovalToAttention(openedQuestion);
       return;
     }
     const targetFields = resolveQuestionAttentionTargetFields(openedQuestion);
@@ -7782,7 +10416,7 @@ export function NativeBottomPill({
       : [openedQuestion, ...matching];
     const rebuilt = buildQuestionAttentionItemForTarget(combined, canonical.baseTarget, nowMsVal);
     if (rebuilt) {
-      publishAttentionPatch([rebuilt]);
+      publishAttentionPatch([rebuilt], { openedItemId });
     }
   }, [publishAttentionPatch, resolveCanonicalAttentionTarget, syncQuestionRemovalToAttention]);
 
@@ -7805,41 +10439,32 @@ export function NativeBottomPill({
   const hostApprovals = useSyncExternalStore(subscribeApprovals, getApprovalsSnapshot, getApprovalsSnapshot);
   const effectiveNowMs = Math.max(nowMs, Date.now());
   const allEnrichedHostApprovals = useMemoHook(
-    () => enrichHostApprovalsForPill(hostApprovals, context, allowedIconOrigins),
+    () => enrichHostApprovalsForPill(hostApprovals, contextRef.current ?? EMPTY_CONTEXT, allowedIconOrigins),
     [hostApprovals, context, allowedIconOrigins],
   );
-  const enrichedHostApprovals = useMemoHook(
-    () => allEnrichedHostApprovals.filter((item) => !isApprovalExpired(item, effectiveNowMs)),
-    [allEnrichedHostApprovals, effectiveNowMs],
-  );
-  const expiredHostApprovals = useMemoHook(
-    () => allEnrichedHostApprovals.filter((item) => isApprovalExpired(item, effectiveNowMs)),
-    [allEnrichedHostApprovals, effectiveNowMs],
-  );
-
-  // Collect all thread-chain keys supplied by the host context (ancestors, siblings,
-  // descendants, child/subtask keys) and stabilize by content signature so refreshes
-  // always use the latest thread-chain keys without spurious refetches.
-  const hostThreadChainKeyList = [];
-  const hostThreadChainKeySeen = new Set();
-  for (const list of [
-    context?.descendantThreadKeys,
-    context?.threadChainKeys,
-    context?.childThreadKeys,
-    context?.subtaskThreadKeys,
-    context?.ancestorThreadKeys,
-    context?.siblingThreadKeys,
-  ]) {
-    if (!Array.isArray(list)) continue;
-    for (const k of list) {
-      if (typeof k === "string" && k.trim() && !hostThreadChainKeySeen.has(k.trim())) {
-        hostThreadChainKeySeen.add(k.trim());
-        hostThreadChainKeyList.push(k.trim());
-      }
+  // Keep expiry-filtered lists referentially stable across 1s `nowMs` ticks so
+  // live elapsed-clock updates do not churn memoized callbacks, subscriptions,
+  // or transcript-card notifications until an approval actually expires.
+  const enrichedHostApprovalsRef = useRef(EMPTY_LIST);
+  const enrichedHostApprovals = useMemoHook(() => {
+    const next = allEnrichedHostApprovals.filter((item) => !isApprovalExpired(item, effectiveNowMs));
+    if (shallowEqualArray(enrichedHostApprovalsRef.current, next)) {
+      return enrichedHostApprovalsRef.current;
     }
-  }
+    enrichedHostApprovalsRef.current = next;
+    return next;
+  }, [allEnrichedHostApprovals, effectiveNowMs]);
+  const expiredHostApprovalsRef = useRef(EMPTY_LIST);
+  const expiredHostApprovals = useMemoHook(() => {
+    const next = allEnrichedHostApprovals.filter((item) => isApprovalExpired(item, effectiveNowMs));
+    if (shallowEqualArray(expiredHostApprovalsRef.current, next)) {
+      return expiredHostApprovalsRef.current;
+    }
+    expiredHostApprovalsRef.current = next;
+    return next;
+  }, [allEnrichedHostApprovals, effectiveNowMs]);
+
   const orchestratorLink = scope === "inbox" ? null : context.orchestratorThreadLink ?? null;
-  const hostDescendantThreadKeysSig = scope === "inbox" ? "" : hostThreadChainKeyList.join("\0");
   const hostDescendantThreadKeys = useMemoHook(
     () => (hostDescendantThreadKeysSig ? hostDescendantThreadKeysSig.split("\0") : EMPTY_LIST),
     [hostDescendantThreadKeysSig],
@@ -7958,6 +10583,15 @@ export function NativeBottomPill({
         earlySettledFatal = true;
         if (refreshInFlightRef.current) refreshInFlightRef.current.replaceable = true;
         resetOutageGraceState();
+        if (isMomentoAuthError(err)) {
+          effectivePillStore?.clear?.();
+          rawQuestionsRef.current = EMPTY_LIST;
+          setRawQuestions(EMPTY_LIST);
+          setRawIssues(EMPTY_LIST);
+          setFeedState(EMPTY_FEED_STATE);
+          cachedMomentoScopeKeyRef.current = null;
+          hasCachedMomentoItemsForScopeRef.current = false;
+        }
         setLoadError(msg);
         return;
       }
@@ -8003,8 +10637,8 @@ export function NativeBottomPill({
         ? client.loadPinnedFeedData({
           scope,
           projectKey,
-          projectName: context.projectName ?? null,
-          workspacePath: context.workspacePath ?? null,
+          projectName: contextRef.current?.projectName ?? null,
+          workspacePath: contextRef.current?.workspacePath ?? null,
           chatKey,
           threadId,
           environmentId,
@@ -8034,8 +10668,8 @@ export function NativeBottomPill({
     for (const p of (effectiveAttentionStore?.getRoutedProjectsForChat?.(chatKey) ?? EMPTY_LIST)) {
       addRoutedProjectForFetch(p);
     }
-    if (Array.isArray(context?.routedProjects)) {
-      for (const p of context.routedProjects) addRoutedProjectForFetch(p);
+    if (Array.isArray(contextRef.current?.routedProjects)) {
+      for (const p of contextRef.current.routedProjects) addRoutedProjectForFetch(p);
     }
     const routedTargetsForFetch = effectiveAttentionStore?.getRoutedTargetsForChat?.(chatKey) ?? EMPTY_LIST;
 
@@ -8067,8 +10701,8 @@ export function NativeBottomPill({
         if (feedStateRef.current?.project) {
           addExtra(feedStateRef.current.project);
         }
-        if (Array.isArray(context?.projectAliases)) {
-          for (const p of context.projectAliases) addExtra(p);
+        if (Array.isArray(contextRef.current?.projectAliases)) {
+          for (const p of contextRef.current.projectAliases) addExtra(p);
         }
       }
       if (extraProjects.length === 0) {
@@ -8212,6 +10846,16 @@ export function NativeBottomPill({
         rawQuestionsRef.current = filteredQuestions;
         setRawQuestions(filteredQuestions);
         setQuestionsLoaded(true);
+        scopeQuestionsSettledRef.current = true;
+        effectivePillStore?.setQuestions?.(pillStoreKey, filteredQuestions, { meta: pillStoreMetaRef.current });
+        if (qFetchMeta?.globalComplete) {
+          effectivePillStore?.setInboxQuestions?.(filteredQuestions);
+          pruneLocalApprovalReasonDrafts({
+            activeIds: new Set(filteredQuestions.map((q) => q?.id).filter(Boolean)),
+          });
+        } else if (filteredQuestions.length > 0) {
+          effectivePillStore?.seedInboxQuestions?.(filteredQuestions, { settledIds: settledQuestionIdsRef.current });
+        }
         mergeServerDraftsIntoState(filteredQuestions, {
           forceClear: seq === refreshSeqRef.current && !pendingSseRefreshRef.current && typeof client.saveQuestionDraft === "function",
           minPromptSeq: refreshDraftSeq,
@@ -8400,18 +11044,31 @@ export function NativeBottomPill({
             }
             return ordered;
           };
-          rawQuestionsRef.current = mergeAndPrune(rawQuestionsRef.current);
-          setRawQuestions((prev) => {
-            const mergedPrev = mergeAndPrune(prev);
-            rawQuestionsRef.current = mergedPrev;
-            return mergedPrev;
-          });
+          const nextMerged = mergeAndPrune(rawQuestionsRef.current);
+          rawQuestionsRef.current = nextMerged;
+          setRawQuestions((prev) => mergeAndPrune(prev));
+          effectivePillStore?.setQuestions?.(pillStoreKey, nextMerged, { meta: pillStoreMetaRef.current });
+          if (filteredQuestions.length > 0) {
+            effectivePillStore?.seedInboxQuestions?.(filteredQuestions, { settledIds: settledQuestionIdsRef.current });
+          }
         }
       } else {
         rawQuestionsRef.current = filteredQuestions;
         setRawQuestions(filteredQuestions);
+        effectivePillStore?.setQuestions?.(pillStoreKey, filteredQuestions, { meta: pillStoreMetaRef.current });
+        if (globalComplete) {
+          effectivePillStore?.setInboxQuestions?.(filteredQuestions);
+          pruneLocalApprovalReasonDrafts({
+            activeIds: new Set(filteredQuestions.map((q) => q?.id).filter(Boolean)),
+          });
+        } else if (filteredQuestions.length > 0) {
+          effectivePillStore?.seedInboxQuestions?.(filteredQuestions, { settledIds: settledQuestionIdsRef.current });
+        }
       }
       setQuestionsLoaded(true);
+      if (!fetchIncomplete) {
+        scopeQuestionsSettledRef.current = true;
+      }
       mergeServerDraftsIntoState(filteredQuestions, {
         forceClear: isLatestRefresh && !fetchIncomplete && typeof client.saveQuestionDraft === "function",
         minPromptSeq: refreshDraftSeq,
@@ -8442,8 +11099,8 @@ export function NativeBottomPill({
           if (typeof projectKey === "string" && projectKey.trim()) {
             routedForChat.add(projectKey.trim().toLowerCase());
           }
-          if (Array.isArray(context?.projectAliases)) {
-            for (const alias of context.projectAliases) {
+          if (Array.isArray(contextRef.current?.projectAliases)) {
+            for (const alias of contextRef.current.projectAliases) {
               if (typeof alias === "string" && alias.trim()) {
                 routedForChat.add(alias.trim().toLowerCase());
               }
@@ -8651,8 +11308,6 @@ export function NativeBottomPill({
                   const primaryApprovalId = primaryKind === "approval" ? (primary?.approvalId ?? null) : null;
                   const primaryQuestionId = primary?.questionId ?? null;
                   const primaryItemId = primary?.itemId ?? primaryApprovalId ?? primaryQuestionId ?? null;
-                  const distinctKeptKeys = new Set(kept.map((m) => getMemberSourceKey(m) ?? null));
-                  const keepMembers = kept.length > 1 && (kept.some((m) => m.expiresAt !== null && m.expiresAt !== undefined) || distinctKeptKeys.size > 1);
                   reconcilePatches.push({
                     ...baseTarget,
                     sourceThreadKey: deriveGroupSourceThreadKey(hasKeptMap ? keptMap : null, getMemberSourceKey(primary)),
@@ -8660,7 +11315,7 @@ export function NativeBottomPill({
                     state: keptState,
                     count: keptCount,
                     ...(keptExpiresAt !== null ? { expiresAt: keptExpiresAt } : {}),
-                    ...(keepMembers ? { members: kept } : {}),
+                    ...(kept.length > 1 ? { members: kept } : {}),
                     ...(primary?.label ? { label: primary.label } : {}),
                     ...(primaryQuestionId ? { questionId: primaryQuestionId } : {}),
                     ...(primaryApprovalId ? { approvalId: primaryApprovalId } : {}),
@@ -8712,6 +11367,73 @@ export function NativeBottomPill({
             }
           }
         }
+        const missingApprovalItems = buildQuestionAttentionItems(activeOpenQuestions, nowMsVal);
+        for (const candidate of missingApprovalItems) {
+          if (!candidate || (candidate.state !== "needs_approval" && candidate.state !== "both")) continue;
+          const candEnvClean = typeof candidate.environmentId === "string" && candidate.environmentId.trim()
+            ? candidate.environmentId.trim()
+            : (candidate.chatKey ? parseScopedThreadId(candidate.chatKey)?.envId ?? null : null);
+          const candEnvCompat = !cleanActiveEnv || !candEnvClean || candEnvClean === cleanActiveEnv;
+          const candDirectChat = Boolean(
+            candEnvCompat && (
+              (candidate.chatKey && directChatKeys.has(candidate.chatKey))
+              || (candidate.threadId && effectiveActiveThreadId && candidate.threadId === effectiveActiveThreadId)
+              || (candidate.threadKey && effectiveActiveThreadId && candidate.threadKey === effectiveActiveThreadId)
+            ),
+          );
+          const candProjLower = typeof candidate.project === "string" ? candidate.project.trim().toLowerCase() : "";
+          const candRoutedProject = Boolean(candProjLower && routedForChat.has(candProjLower));
+          const candRoutedTarget = routedTargetsForChat.some((rt) => {
+            if (!rt || typeof rt !== "object") return false;
+            const rtProjLower = typeof rt.project === "string" ? rt.project.trim().toLowerCase() : "";
+            if (rtProjLower !== candProjLower) return false;
+            const rtEnv = typeof rt.environmentId === "string" && rt.environmentId.trim()
+              ? rt.environmentId.trim()
+              : (rt.chatKey ? parseScopedThreadId(rt.chatKey)?.envId ?? null : null);
+            if (rtEnv && candEnvClean && rtEnv !== candEnvClean) return false;
+            if (rt.chatKey && candidate.chatKey && rt.chatKey === candidate.chatKey) return true;
+            if (rt.threadId && candidate.threadKey === rt.threadId) return true;
+            return false;
+          });
+          if (scope !== "inbox" && !candDirectChat && !candRoutedProject && !candRoutedTarget) continue;
+          const candCanonical = resolveCanonicalAttentionTarget(candidate);
+          const candBase = candCanonical?.baseTarget ?? candidate;
+          const candChatKey = candBase.chatKey ?? candidate.chatKey ?? null;
+          const candThreadId = candBase.threadId ?? candBase.threadKey ?? candidate.threadKey ?? null;
+          const candPKey = `${candChatKey ?? ""}|${candThreadId ?? ""}|${candBase.environmentId ?? ""}|${candBase.project ?? ""}`;
+          if (seenPatchKeys.has(candPKey)) continue;
+          const alreadyHasApproval = snapshotEntries.some((entry) => {
+            if (!entry || (entry.state !== "needs_approval" && entry.state !== "both")) return false;
+            if (candChatKey && entry.chatKey) return entry.chatKey === candChatKey;
+            if (candThreadId && entry.threadId && !candChatKey) {
+              const eEnv = entry.environmentId ?? null;
+              const cEnv = candBase.environmentId ?? candEnvClean ?? null;
+              return entry.threadId === candThreadId && (!cEnv || !eEnv || eEnv === cEnv);
+            }
+            if (!candChatKey && !candThreadId && candProjLower) {
+              return !entry.chatKey && !entry.threadId
+                && typeof entry.project === "string" && entry.project.trim().toLowerCase() === candProjLower;
+            }
+            return false;
+          });
+          if (!alreadyHasApproval) {
+            seenPatchKeys.add(candPKey);
+            reconcilePatches.push({
+              ...candBase,
+              state: candidate.state,
+              count: candidate.count,
+              ...(candidate.sourceThreadKey ? { sourceThreadKey: candidate.sourceThreadKey } : {}),
+              ...(candidate.itemSourceThreadKeys ? { itemSourceThreadKeys: candidate.itemSourceThreadKeys } : {}),
+              ...(candidate.expiresAt !== undefined ? { expiresAt: candidate.expiresAt } : {}),
+              ...(candidate.members ? { members: candidate.members } : {}),
+              ...(candidate.label ? { label: candidate.label } : {}),
+              ...(candidate.approvalId ? { approvalId: candidate.approvalId } : {}),
+              ...(candidate.questionId ? { questionId: candidate.questionId } : {}),
+              ...(candidate.itemId ? { itemId: candidate.itemId } : {}),
+              ...(candidate.itemKind ? { itemKind: candidate.itemKind } : {}),
+            });
+          }
+        }
         if (reconcilePatches.length > 0 && seq === refreshSeqRef.current) {
           publishAttentionPatch(reconcilePatches);
         }
@@ -8720,11 +11442,12 @@ export function NativeBottomPill({
     if (canApplySnapshot && iOk) {
       if (usePinnedFeed) {
         const feed = iResult.value;
-        setFeedState({
+        const nextFeedState = {
           loaded: true,
           project: feed.project ?? null,
           projectThreadLink: feed.projectThreadLink ?? null,
           hasCompleteCounts: Boolean(feed.hasCompleteCounts),
+          allItems: Array.isArray(feed.allItems) ? feed.allItems : EMPTY_LIST,
           scopedItems: Array.isArray(feed.scopedItems) ? feed.scopedItems : EMPTY_LIST,
           activeTasks: Array.isArray(feed.activeTasks) ? feed.activeTasks : EMPTY_LIST,
           waitingTasks: Array.isArray(feed.waitingTasks) ? feed.waitingTasks : EMPTY_LIST,
@@ -8734,6 +11457,13 @@ export function NativeBottomPill({
           activeTreeIssueIds: Array.isArray(feed.activeTreeIssueIds)
             ? feed.activeTreeIssueIds
             : (feed.activeTreeIssueIds instanceof Set ? [...feed.activeTreeIssueIds] : null),
+        };
+        setFeedState(nextFeedState);
+        effectivePillStore?.setFeed?.(pillStoreKey, nextFeedState, {
+          meta: pillStoreMetaRef.current,
+          ...(feed.projectIconUrls && typeof feed.projectIconUrls === "object"
+            ? { serverProjectIcons: feed.projectIconUrls }
+            : {}),
         });
         if (feed.projectIconUrls && typeof feed.projectIconUrls === "object") {
           setServerProjectIcons((prev) => {
@@ -8750,6 +11480,7 @@ export function NativeBottomPill({
         }
       } else {
         setRawIssues(iResult.value);
+        effectivePillStore?.setIssues?.(pillStoreKey, iResult.value, { meta: pillStoreMetaRef.current });
       }
     }
 
@@ -8817,6 +11548,13 @@ export function NativeBottomPill({
 
     if (authErr) {
       resetOutageGraceState();
+      effectivePillStore?.clear?.();
+      rawQuestionsRef.current = EMPTY_LIST;
+      setRawQuestions(EMPTY_LIST);
+      setRawIssues(EMPTY_LIST);
+      setFeedState(EMPTY_FEED_STATE);
+      cachedMomentoScopeKeyRef.current = null;
+      hasCachedMomentoItemsForScopeRef.current = false;
       const msg = authErr instanceof Error && authErr.message
         ? authErr.message
         : "Unable to load Momento updates.";
@@ -8940,7 +11678,7 @@ export function NativeBottomPill({
       pendingSseRefreshRef.current = false;
       setLoadError(msg);
     }
-  }, [client, scope, projectKey, context.projectName, context.workspacePath, orchestratorLink, chatKey, threadId, environmentId, refreshScopeKey, hostDescendantThreadKeys, filterOutSettledQuestions, syncQuestionOpenedToAttention, mergeServerDraftsIntoState, drainQuestionDraftQueue, cancelRefreshRetryTimer, cancelOutageDeadlineTimer, resetOutageGraceState, silentRetryDelays, silentRetryJitterMs, silentRetryRandom]);
+  }, [client, scope, projectKey, context.projectName, context.workspacePath, orchestratorLink, chatKey, threadId, environmentId, refreshScopeKey, hostDescendantThreadKeys, filterOutSettledQuestions, syncQuestionOpenedToAttention, mergeServerDraftsIntoState, drainQuestionDraftQueue, cancelRefreshRetryTimer, cancelOutageDeadlineTimer, resetOutageGraceState, silentRetryDelays, silentRetryJitterMs, silentRetryRandom, effectivePillStore, pillStoreKey]);
 
   const requestLiveRefresh = useCallback((signal, opts) => {
     if (!client) return;
@@ -9080,9 +11818,13 @@ export function NativeBottomPill({
                     : "Closed";
             recordResolvedCardStatus(qId, resolvedLabel, isApprovalEvt ? `momento:${qId}` : null);
             cancelDraftTimersForQuestion(qId);
+            clearApprovalReasonDraft(qId);
             const nextList = prevList.filter((item) => item?.id !== qId);
             rawQuestionsRef.current = nextList;
             setRawQuestions(nextList);
+            if (pillStoreKey !== GLOBAL_PILL_INBOX_KEY) {
+              effectivePillStore?.setQuestions?.(pillStoreKey, nextList, { meta: pillStoreMetaRef.current });
+            }
             setExpandedInputId((cur) => (cur === qId ? null : cur));
             setDraftsByQuestionId((prev) => {
               if (!(qId in prev)) return prev;
@@ -9092,7 +11834,7 @@ export function NativeBottomPill({
               return next;
             });
             if (removed && typeof removed === "object") {
-              syncQuestionRemovalToAttention(removed, nextList);
+              syncQuestionRemovalToAttention(removed);
             }
           }
           requestLiveRefresh(ac.signal, { questionsOnly: true });
@@ -9158,12 +11900,21 @@ export function NativeBottomPill({
             if (nextList !== prevList) {
               rawQuestionsRef.current = nextList;
               setRawQuestions(nextList);
+              if (pillStoreKey !== GLOBAL_PILL_INBOX_KEY) {
+                effectivePillStore?.setQuestions?.(pillStoreKey, nextList, { meta: pillStoreMetaRef.current });
+              }
             }
+            // Keep the shared global store updated for ALL threads (not just the active one)
+            // so revisiting another thread immediately shows the newly opened question.
+            // When the question already existed locally, publish the preserved entry so a
+            // partial repeat SSE event never overwrites hydrated title/prompts.
+            const storeQuestion = index === -1 ? syntheticQuestion : nextList[index];
+            effectivePillStore?.upsertQuestion?.(storeQuestion);
             // Advance lastQuestionsSeqRef to the latest started refresh so any
             // in-flight refresh started before this SSE event cannot drop the
             // newly opened question, without superseding in-flight error handling.
             lastQuestionsSeqRef.current = Math.max(lastQuestionsSeqRef.current, refreshSeqRef.current);
-            syncQuestionOpenedToAttention(syntheticQuestion, nextList);
+            syncQuestionOpenedToAttention(syntheticQuestion, nextList, qId);
           } else if (mergedTarget.thread_key || mergedTarget.thread_link || mergedTarget.chat_key || mergedTarget.project) {
             syncQuestionOpenedToAttention(mergedTarget, rawQuestionsRef.current);
           }
@@ -9177,7 +11928,7 @@ export function NativeBottomPill({
       resetOutageGraceState();
       stopLive?.();
     };
-  }, [client, refreshData, requestLiveRefresh, disableLiveUpdates, recordSettledQuestion, cancelDraftTimersForQuestion, mergeServerDraftsIntoState, syncQuestionRemovalToAttention, syncQuestionOpenedToAttention, resetOutageGraceState]);
+  }, [client, refreshData, requestLiveRefresh, disableLiveUpdates, recordSettledQuestion, cancelDraftTimersForQuestion, clearApprovalReasonDraft, mergeServerDraftsIntoState, syncQuestionRemovalToAttention, syncQuestionOpenedToAttention, resetOutageGraceState]);
 
   // Instant cross-pill sync: react immediately when another pill (legacy Momento iframe,
   // another split pane, or same-origin BroadcastChannel) answers, dismisses, or opens a question.
@@ -9202,6 +11953,7 @@ export function NativeBottomPill({
                 : "Closed";
         recordResolvedCardStatus(event.questionId, syncStatus, `momento:${event.questionId}`);
         cancelDraftTimersForQuestion(event.questionId);
+        clearApprovalReasonDraft(event.questionId);
         const prevList = rawQuestionsRef.current;
         const nextList = prevList.filter((item) => item?.id !== event.questionId);
         if (nextList.length !== prevList.length) {
@@ -9242,12 +11994,44 @@ export function NativeBottomPill({
       })
       : null;
 
+    const unsubPillStore = typeof effectivePillStore?.subscribe === "function"
+      ? effectivePillStore.subscribe(() => {
+        if (ac.signal.aborted || selfUpdatingPillStoreRef.current) return;
+        const cached = readCachedPillEntry(pillStoreKey, pillStoreMetaRef.current);
+        if (!cached) return;
+        if (cached.questionsLoaded) {
+          const mergedQuestions = mergeHydratedQuestions(cached.rawQuestions, rawQuestionsRef.current);
+          const sameQuestions = mergedQuestions === rawQuestionsRef.current
+            || (
+              Array.isArray(mergedQuestions)
+              && Array.isArray(rawQuestionsRef.current)
+              && mergedQuestions.length === rawQuestionsRef.current.length
+              && mergedQuestions.every((item, idx) => item === rawQuestionsRef.current[idx])
+            );
+          if (!sameQuestions) {
+            rawQuestionsRef.current = mergedQuestions;
+            setRawQuestions(mergedQuestions);
+            setQuestionsLoaded(true);
+          }
+        }
+        if (cached.feedState?.loaded && cached.feedState !== feedStateRef.current) {
+          feedStateRef.current = cached.feedState;
+          setFeedState(cached.feedState);
+        }
+        if (cached.hasCachedItems) {
+          cachedMomentoScopeKeyRef.current = refreshScopeKey;
+          hasCachedMomentoItemsForScopeRef.current = true;
+        }
+      })
+      : null;
+
     return () => {
       ac.abort();
       unsubBus?.();
       unsubAttention?.();
+      unsubPillStore?.();
     };
-  }, [client, requestLiveRefresh, disableLiveUpdates, recordSettledQuestion, effectiveAttentionStore]);
+  }, [client, requestLiveRefresh, disableLiveUpdates, recordSettledQuestion, clearApprovalReasonDraft, effectiveAttentionStore, effectivePillStore, pillStoreKey, refreshScopeKey, readCachedPillEntry]);
 
   // Subscribe to projects that the left sidebar (pending-requests.js) has routed onto
   // this thread (e.g. project-scoped questions on external/Inbox threads routed to an
@@ -9293,8 +12077,9 @@ export function NativeBottomPill({
       out.push(clean);
     };
     for (const p of storeRoutedProjects) add(p);
-    if (Array.isArray(context?.routedProjects)) {
-      for (const p of context.routedProjects) add(p);
+    const currentRoutedProjects = contextRef.current?.routedProjects;
+    if (Array.isArray(currentRoutedProjects)) {
+      for (const p of currentRoutedProjects) add(p);
     }
     return out.length > 0 ? out : EMPTY_LIST;
   }, [storeRoutedProjects, context?.routedProjects]);
@@ -9313,21 +12098,39 @@ export function NativeBottomPill({
     };
     add(projectKey);
     add(feedState.project);
-    if (Array.isArray(context?.projectAliases)) {
-      for (const p of context.projectAliases) add(p);
+    const currentContext = contextRef.current;
+    if (Array.isArray(currentContext?.projectAliases)) {
+      for (const p of currentContext.projectAliases) add(p);
     }
-    if (typeof context?.projectName === "string" && context.projectName.includes("/")) {
-      add(context.projectName);
+    if (typeof currentContext?.projectName === "string" && currentContext.projectName.includes("/")) {
+      add(currentContext.projectName);
     }
     return out.length > 0 ? out : EMPTY_LIST;
   }, [projectKey, feedState.project, context?.projectAliases, context?.projectName]);
 
   // Apply fail-closed scoping to questions and issues.
-  // Never display cached items from a previous scope/project during a scope switch.
+  // On a scope/thread switch, read the cached global store entry synchronously during
+  // render so the very first committed frame shows cached counts/items with zero blank flash,
+  // while never leaking items from the previous thread or project.
+  const pillStoreMeta = {
+    scope,
+    chatKey,
+    threadId,
+    environmentId,
+    projectKey,
+    projectAliases: effectiveProjectAliases,
+    routedProjects: effectiveRoutedProjects,
+    routedTargets: storeRoutedTargets,
+    subtaskThreadKeys: hostDescendantThreadKeys,
+  };
+  pillStoreMetaRef.current = pillStoreMeta;
   const isStaleScopeData = prevScopeKeyRef.current !== refreshScopeKey;
-  const visibleRawQuestions = isStaleScopeData ? EMPTY_LIST : rawQuestions;
-  const visibleRawIssues = isStaleScopeData ? EMPTY_LIST : rawIssues;
-  const visibleFeedState = isStaleScopeData ? EMPTY_FEED_STATE : feedState;
+  const syncScopeCache = isStaleScopeData
+    ? readCachedPillEntry(pillStoreKey, pillStoreMeta)
+    : null;
+  const visibleRawQuestions = isStaleScopeData ? (syncScopeCache?.rawQuestions ?? EMPTY_LIST) : rawQuestions;
+  const visibleRawIssues = isStaleScopeData ? (syncScopeCache?.rawIssues ?? EMPTY_LIST) : rawIssues;
+  const visibleFeedState = isStaleScopeData ? (syncScopeCache?.feedState ?? EMPTY_FEED_STATE) : feedState;
   const effectiveProjectKey = visibleFeedState.loaded ? (visibleFeedState.project ?? projectKey) : projectKey;
 
   const combinedSubtaskThreadKeys = useMemoHook(() => {
@@ -9362,33 +12165,143 @@ export function NativeBottomPill({
     [scopedQuestionsAll],
   );
 
-  const momentoApprovals = useMemoHook(
-    () => scopedQuestionsAll.filter((q) => isApprovalQuestion(q) && !isApprovalExpired(q, effectiveNowMs)),
-    [scopedQuestionsAll, effectiveNowMs],
+  const readyForTestQuestions = useMemoHook(
+    () => regularQuestions.filter((q) => isReadyForTestQuestion(q)),
+    [regularQuestions],
   );
+
+  const nonRftQuestions = useMemoHook(
+    () => regularQuestions.filter((q) => !isReadyForTestQuestion(q)),
+    [regularQuestions],
+  );
+
+  const momentoApprovalsRef = useRef(EMPTY_LIST);
+  const momentoApprovals = useMemoHook(() => {
+    const next = scopedQuestionsAll.filter((q) => isApprovalQuestion(q) && !isApprovalExpired(q, effectiveNowMs));
+    if (shallowEqualArray(momentoApprovalsRef.current, next)) {
+      return momentoApprovalsRef.current;
+    }
+    momentoApprovalsRef.current = next;
+    return next;
+  }, [scopedQuestionsAll, effectiveNowMs]);
+
+  const scopedExpiredMomentoApprovalsRef = useRef(EMPTY_LIST);
+  const scopedExpiredMomentoApprovals = useMemoHook(() => {
+    const next = scopedQuestionsAll.filter((q) => q?.id && isApprovalQuestion(q) && isApprovalExpired(q, effectiveNowMs));
+    if (shallowEqualArray(scopedExpiredMomentoApprovalsRef.current, next)) {
+      return scopedExpiredMomentoApprovalsRef.current;
+    }
+    scopedExpiredMomentoApprovalsRef.current = next;
+    return next;
+  }, [scopedQuestionsAll, effectiveNowMs]);
+
+  // Strict canonical owner/repo icon resolver ONLY for the Inbox Projects popover.
+  // Never falls back to bare repo short names so orgA/app never collides with orgB/app.
+  const resolveStrictInboxProjectIconUrl = useCallback((projKey) => {
+    const ctx = contextRef.current ?? EMPTY_CONTEXT;
+    const rawUrl = resolveStrictCanonicalProjectIconUrl(
+      projKey,
+      [serverProjectIcons, ctx?.projectIcons, ctx?.projectIconUrls],
+      (url) => sanitizeProjectIconUrl(url, allowedIconOrigins),
+    );
+    if (!rawUrl || failedIconUrls.has(rawUrl)) return null;
+    if (isMomentoApiIconUrl(rawUrl) && typeof client?.fetchProjectIconDataUri === "function") {
+      if (Object.prototype.hasOwnProperty.call(resolvedIconDataUris, rawUrl)) {
+        const cached = resolvedIconDataUris[rawUrl];
+        if (!cached || failedIconUrls.has(cached)) return null;
+        return cached;
+      }
+      return null;
+    }
+    return rawUrl;
+  }, [serverProjectIcons, context?.projectIcons, context?.projectIconUrls, context?.projectIconsSignature, allowedIconOrigins, failedIconUrls, isMomentoApiIconUrl, client, resolvedIconDataUris]);
+
+  // Inbox-only derived project filter views. Underlying regularQuestions,
+  // momentoApprovals, and enrichedHostApprovals stay unfiltered so sidebar and
+  // thread attention counts are never mutated.
+  const inboxProjectCatalog = useMemoHook(() => {
+    if (!isInboxPill) return EMPTY_LIST;
+    const currentCtx = contextRef.current ?? EMPTY_CONTEXT;
+    const entries = [];
+    for (const q of regularQuestions) {
+      entries.push({
+        projectKey: q?.project_key ?? q?.project ?? null,
+        projectName: q?.project_name ?? q?.project_title ?? null,
+        tab: isReadyForTestQuestion(q) ? "ready_for_test" : "input",
+      });
+    }
+    for (const h of enrichedHostApprovals) {
+      entries.push({
+        projectKey: h?.projectKey ?? null,
+        projectName: h?.projectName ?? null,
+        tab: "approval",
+      });
+    }
+    for (const q of momentoApprovals) {
+      const meta = resolveApprovalMetadata(q, currentCtx);
+      entries.push({
+        projectKey: meta?.project?.projectKey ?? q?.project_key ?? q?.project ?? null,
+        projectName: meta?.project?.projectName ?? q?.project_name ?? null,
+        tab: "approval",
+      });
+    }
+    return buildInboxProjectCatalog(entries, {
+      selectedKeys: inboxSelectedProjects,
+      resolveIconUrl: resolveStrictInboxProjectIconUrl,
+      sanitizeIconUrl: (url) => sanitizeProjectIconUrl(url, allowedIconOrigins),
+    });
+  }, [isInboxPill, regularQuestions, enrichedHostApprovals, momentoApprovals, context, inboxSelectedProjects, resolveStrictInboxProjectIconUrl, allowedIconOrigins]);
+
+  const filteredInboxProjectCatalog = useMemoHook(
+    () => filterInboxProjectsByQuery(inboxProjectCatalog, inboxProjectSearchQuery),
+    [inboxProjectCatalog, inboxProjectSearchQuery],
+  );
+
+  const visibleReadyForTestQuestions = useMemoHook(() => {
+    if (!hasActiveInboxProjectFilter) return readyForTestQuestions;
+    return readyForTestQuestions.filter((q) => matchesSelectedProjects(q?.project_key ?? q?.project ?? null, inboxSelectedProjectSet));
+  }, [hasActiveInboxProjectFilter, readyForTestQuestions, inboxSelectedProjectSet]);
+
+  const visibleNonRftQuestions = useMemoHook(() => {
+    if (!hasActiveInboxProjectFilter) return nonRftQuestions;
+    return nonRftQuestions.filter((q) => matchesSelectedProjects(q?.project_key ?? q?.project ?? null, inboxSelectedProjectSet));
+  }, [hasActiveInboxProjectFilter, nonRftQuestions, inboxSelectedProjectSet]);
+
+  const visibleEnrichedHostApprovals = useMemoHook(() => {
+    if (!hasActiveInboxProjectFilter) return enrichedHostApprovals;
+    return enrichedHostApprovals.filter((h) => matchesSelectedProjects(h?.projectKey ?? null, inboxSelectedProjectSet));
+  }, [hasActiveInboxProjectFilter, enrichedHostApprovals, inboxSelectedProjectSet]);
+
+  const visibleMomentoApprovals = useMemoHook(() => {
+    if (!hasActiveInboxProjectFilter) return momentoApprovals;
+    const currentCtx = contextRef.current ?? EMPTY_CONTEXT;
+    return momentoApprovals.filter((q) => {
+      const meta = resolveApprovalMetadata(q, currentCtx);
+      return matchesSelectedProjects(meta?.project?.projectKey ?? q?.project_key ?? q?.project ?? null, inboxSelectedProjectSet);
+    });
+  }, [hasActiveInboxProjectFilter, momentoApprovals, context, inboxSelectedProjectSet]);
 
   // When an open approval crosses its expires_at boundary while the pill is open,
   // immediately clear any corresponding sidebar attention entry so no ghost badge lingers.
   const clearedExpiredApprovalIdsRef = useRef(new Set());
   useEffect(() => {
-    if (disableLiveUpdates) return;
-    const expiredNow = scopedQuestionsAll.filter(
-      (q) => q?.id && isApprovalQuestion(q) && isApprovalExpired(q, effectiveNowMs) && !clearedExpiredApprovalIdsRef.current.has(q.id),
-    );
-    if (expiredNow.length === 0) return;
-    const activeRemaining = rawQuestions.filter(
-      (q) => q && (!q.status || q.status === "open") && !(isApprovalQuestion(q) && isApprovalExpired(q, effectiveNowMs)),
-    );
-    for (const expired of expiredNow) {
+    if (disableLiveUpdates || scopedExpiredMomentoApprovals.length === 0) return;
+    for (const expired of scopedExpiredMomentoApprovals) {
+      if (!expired?.id || clearedExpiredApprovalIdsRef.current.has(expired.id)) continue;
       clearedExpiredApprovalIdsRef.current.add(expired.id);
-      syncQuestionRemovalToAttention(expired, activeRemaining);
+      syncQuestionRemovalToAttention(expired);
     }
-  }, [disableLiveUpdates, scopedQuestionsAll, rawQuestions, effectiveNowMs, syncQuestionRemovalToAttention]);
+  }, [disableLiveUpdates, scopedExpiredMomentoApprovals, syncQuestionRemovalToAttention]);
 
-  const expiredMomentoApprovals = useMemoHook(
-    () => visibleRawQuestions.filter((q) => isApprovalQuestion(q) && isApprovalExpired(q, effectiveNowMs)),
-    [visibleRawQuestions, effectiveNowMs],
-  );
+  const expiredMomentoApprovalsRef = useRef(EMPTY_LIST);
+  const expiredMomentoApprovals = useMemoHook(() => {
+    const next = visibleRawQuestions.filter((q) => isApprovalQuestion(q) && isApprovalExpired(q, effectiveNowMs));
+    if (shallowEqualArray(expiredMomentoApprovalsRef.current, next)) {
+      return expiredMomentoApprovalsRef.current;
+    }
+    expiredMomentoApprovalsRef.current = next;
+    return next;
+  }, [visibleRawQuestions, effectiveNowMs]);
 
   const expiredApprovalIds = useMemoHook(() => {
     const ids = new Set();
@@ -9440,7 +12353,7 @@ export function NativeBottomPill({
     collectProject(projectKey);
     collectProject(feedState.project);
     for (const q of scopedQuestionsAll) collectProject(q?.project ?? projectKey);
-    for (const h of enrichedHostApprovals) collectProject(h?.projectKey);
+    for (const h of allEnrichedHostApprovals) collectProject(h?.projectKey);
     for (const t of activeTasks) collectProject(t?.project ?? t?.project_key ?? projectKey);
     for (const t of waitingTasks) collectProject(t?.project ?? t?.project_key ?? projectKey);
     if (needed.size === 0) return undefined;
@@ -9449,6 +12362,11 @@ export function NativeBottomPill({
     const startedUrls = [];
     for (const url of needed) {
       fetchedIconAttemptedRef.current.add(url);
+      while (fetchedIconAttemptedRef.current.size > 128) {
+        const oldest = fetchedIconAttemptedRef.current.values().next().value;
+        if (oldest === undefined) break;
+        fetchedIconAttemptedRef.current.delete(oldest);
+      }
       startedUrls.push(url);
       void client.fetchProjectIconDataUri(url, ac.signal).then((dataUri) => {
         if (ac.signal.aborted) {
@@ -9457,14 +12375,30 @@ export function NativeBottomPill({
         }
         setResolvedIconDataUris((prev) => {
           if (prev[url] === dataUri) return prev;
-          return { ...prev, [url]: dataUri };
+          const next = { ...prev, [url]: dataUri };
+          const keys = Object.keys(next);
+          if (keys.length > 64) {
+            const trimmed = {};
+            for (const k of keys.slice(keys.length - 64)) trimmed[k] = next[k];
+            return trimmed;
+          }
+          return next;
         });
       }).catch(() => {
         if (ac.signal.aborted) {
           fetchedIconAttemptedRef.current.delete(url);
           return;
         }
-        setResolvedIconDataUris((prev) => ({ ...prev, [url]: null }));
+        setResolvedIconDataUris((prev) => {
+          const next = { ...prev, [url]: null };
+          const keys = Object.keys(next);
+          if (keys.length > 64) {
+            const trimmed = {};
+            for (const k of keys.slice(keys.length - 64)) trimmed[k] = next[k];
+            return trimmed;
+          }
+          return next;
+        });
       });
     }
     return () => {
@@ -9475,7 +12409,7 @@ export function NativeBottomPill({
         }
       }
     };
-  }, [client, projectKey, feedState.project, scopedQuestionsAll, activeTasks, waitingTasks, resolveRawProjectIconUrl, isMomentoApiIconUrl]);
+  }, [client, projectKey, feedState.project, scopedQuestionsAll, activeTasks, waitingTasks, allEnrichedHostApprovals, resolveRawProjectIconUrl, isMomentoApiIconUrl]);
 
   // Clear expandedInputId when the selected question resolves (never during initial load
   // while a pending direct-open target is waiting for pill data).
@@ -9553,33 +12487,39 @@ export function NativeBottomPill({
   }
   const workingRows = hostWork.length ? [...hostWork, ...activeTasks] : activeTasks;
 
-  const hostApprovalCount = enrichedHostApprovals.length;
-  const questionCount = regularQuestions.length;
-  const approvalCount = hostApprovalCount + momentoApprovals.length;
+  const hostApprovalCount = visibleEnrichedHostApprovals.length;
+  const rftCount = visibleReadyForTestQuestions.length;
+  const questionCount = visibleNonRftQuestions.length;
+  const approvalCount = hostApprovalCount + visibleMomentoApprovals.length;
+  const unfilteredRftCount = readyForTestQuestions.length;
+  const unfilteredQuestionCount = nonRftQuestions.length;
+  const unfilteredApprovalCount = enrichedHostApprovals.length + momentoApprovals.length;
   const activeCount = activeTasks.length;
   const waitingCount = waitingTasks.length;
-  const totalCount = questionCount + approvalCount + activeCount + waitingCount;
-  const hasMomentoItems = questionCount > 0 || momentoApprovals.length > 0 || activeCount > 0 || waitingCount > 0;
+  const totalCount = rftCount + questionCount + approvalCount + activeCount + waitingCount;
+  const unfilteredTotalCount = unfilteredRftCount + unfilteredQuestionCount + unfilteredApprovalCount + activeCount + waitingCount;
+  const hasMomentoItems = unfilteredRftCount > 0 || unfilteredQuestionCount > 0 || momentoApprovals.length > 0 || activeCount > 0 || waitingCount > 0;
   hasMomentoItemsRef.current = hasMomentoItems;
   if (cachedMomentoScopeKeyRef.current === refreshScopeKey) {
     hasCachedMomentoItemsForScopeRef.current = hasMomentoItems;
   }
   const isMomentoUnavailable = Boolean(effectiveLoadError) && !hasMomentoItems;
-  const isDegradedOnly = isMomentoUnavailable && hostApprovalCount === 0 && !isCurrentThreadActive;
-  const isVisible = totalCount > 0 || Boolean(isCurrentThreadActive) || Boolean(voiceDockActive) || Boolean(effectiveLoadError);
+  const isDegradedOnly = isMomentoUnavailable && enrichedHostApprovals.length === 0 && !isCurrentThreadActive;
+  const isVisible = unfilteredTotalCount > 0 || Boolean(isCurrentThreadActive) || Boolean(voiceDockActive) || Boolean(effectiveLoadError);
   const effectiveExpanded = isDegradedOnly ? false : expanded;
 
   useEffect(() => {
-    if ((isDegradedOnly || (!totalCount && !isCurrentThreadActive && questionsLoaded)) && expanded) {
+    if ((isDegradedOnly || (!unfilteredTotalCount && !isCurrentThreadActive && questionsLoaded)) && expanded) {
       setExpanded(false);
     }
-  }, [isDegradedOnly, expanded, totalCount, isCurrentThreadActive, questionsLoaded]);
+  }, [isDegradedOnly, expanded, unfilteredTotalCount, isCurrentThreadActive, questionsLoaded]);
 
   // Never let incoming approvals or new questions steal focus/tab away from an
   // already-open popover tab or open question/approval detail (mo-58bvcr).
-  const hasOpenQuestionDetail = Boolean(
-    expandedInputId && regularQuestions.some((q) => q?.id === expandedInputId),
-  );
+  const openQuestionDetail = expandedInputId
+    ? (regularQuestions.find((q) => q?.id === expandedInputId) ?? null)
+    : null;
+  const hasOpenQuestionDetail = Boolean(openQuestionDetail);
   const hasOpenApprovalDetail = Boolean(
     expandedApprovalKey && (
       enrichedHostApprovals.some((item) => `host:${item.requestId}` === expandedApprovalKey)
@@ -9587,7 +12527,7 @@ export function NativeBottomPill({
     ),
   );
   const detailPinnedTab = hasOpenQuestionDetail
-    ? "input"
+    ? (isReadyForTestQuestion(openQuestionDetail) ? "ready_for_test" : "input")
     : (hasOpenApprovalDetail ? "approval" : null);
   if (!effectiveExpanded) {
     lockedOpenTabRef.current = null;
@@ -9600,11 +12540,15 @@ export function NativeBottomPill({
   const effectiveTab = selectDefaultPillTab({
     currentTab: currentTabForSelection,
     approvalCount,
+    readyForTestCount: rftCount,
     questionCount,
     activeCount,
     waitingCount,
     currentThreadRunning: Boolean(isCurrentThreadActive),
     hasOpenDetail: Boolean(detailPinnedTab),
+    unfilteredApprovalCount: hasActiveInboxProjectFilter ? unfilteredApprovalCount : null,
+    unfilteredReadyForTestCount: hasActiveInboxProjectFilter ? unfilteredRftCount : null,
+    unfilteredQuestionCount: hasActiveInboxProjectFilter ? unfilteredQuestionCount : null,
   });
   useEffect(() => {
     // Keep the fallback tab stable if the last item disappears and later returns.
@@ -9613,9 +12557,35 @@ export function NativeBottomPill({
     }
   }, [effectiveExpanded, effectiveTab, activeTab]);
 
+  // Clear any active markdown editor modal state whenever the pill collapses, leaves the
+  // question/RFT tabs, or the owning question/prompt disappears or is no longer active.
+  useEffect(() => {
+    if (!activeMdrEditKey) return;
+    const canShowMdrModal = Boolean(
+      effectiveExpanded
+      && (effectiveTab === "input" || effectiveTab === "ready_for_test")
+      && openQuestionDetail
+      && activeMdrEditKey.startsWith(`${openQuestionDetail.id}:`),
+    );
+    if (!canShowMdrModal) {
+      cancelActiveMdrEditModal(activeMdrEditKey);
+      return;
+    }
+    const prompts = groupReadyForTestPrompts(openQuestionDetail);
+    const rawStep = stepIndexByQuestionId[openQuestionDetail.id] ?? 0;
+    const stepIndex = Math.max(0, Math.min(prompts.length - 1, rawStep));
+    const currentPrompt = prompts[stepIndex] ?? null;
+    const expectedKey = currentPrompt && promptHasMarkdownReview(currentPrompt)
+      ? `${openQuestionDetail.id}:${currentPrompt.id}`
+      : null;
+    if (expectedKey !== activeMdrEditKey) {
+      cancelActiveMdrEditModal(activeMdrEditKey);
+    }
+  }, [activeMdrEditKey, effectiveExpanded, effectiveTab, openQuestionDetail, stepIndexByQuestionId, cancelActiveMdrEditModal]);
+
   // Lazily resolve Bearer-authenticated Momento attachment images only when the pill is
-  // expanded on the input tab with an explicitly selected question (list-first rule).
-  const activeQuestionForImages = (effectiveExpanded && effectiveTab === "input" && expandedInputId)
+  // expanded on the input or ready_for_test tab with an explicitly selected question (list-first rule).
+  const activeQuestionForImages = (effectiveExpanded && (effectiveTab === "input" || effectiveTab === "ready_for_test") && expandedInputId)
     ? (regularQuestions.find((q) => q?.id === expandedInputId) ?? null)
     : null;
 
@@ -9634,6 +12604,11 @@ export function NativeBottomPill({
     const ac = typeof AbortController === "function" ? new AbortController() : null;
     let settled = false;
     hydratingQuestionAttemptedRef.current.add(activeHydrationQuestionId);
+    while (hydratingQuestionAttemptedRef.current.size > 256) {
+      const oldest = hydratingQuestionAttemptedRef.current.values().next().value;
+      if (oldest === undefined) break;
+      hydratingQuestionAttemptedRef.current.delete(oldest);
+    }
     if (ac) hydratingQuestionAbortRef.current.set(activeHydrationQuestionId, ac);
     setHydratingQuestionIds((prev) => (prev[activeHydrationQuestionId] ? prev : { ...prev, [activeHydrationQuestionId]: true }));
     setHydrationFailedById((prev) => {
@@ -9659,6 +12634,8 @@ export function NativeBottomPill({
           ));
           rawQuestionsRef.current = nextList;
           setRawQuestions(nextList);
+          effectivePillStore?.setQuestions?.(pillStoreKey, nextList, { meta: pillStoreMetaRef.current });
+          effectivePillStore?.upsertQuestion?.(hydrated, { targetKey: pillStoreKey });
           mergeServerDraftsIntoState([hydrated], { forceClear: false });
         }
       })
@@ -9692,7 +12669,7 @@ export function NativeBottomPill({
         }
       }
     };
-  }, [activeHydrationQuestionId, hydrationRetryNonce, client, mergeServerDraftsIntoState]);
+  }, [activeHydrationQuestionId, hydrationRetryNonce, client, mergeServerDraftsIntoState, effectivePillStore, pillStoreKey]);
 
   useEffect(() => () => {
     for (const ac of hydratingQuestionAbortRef.current.values()) {
@@ -9842,7 +12819,7 @@ export function NativeBottomPill({
   }, [client, momentoOrigin, activeQuestionForImages, stepIndexByQuestionId]);
 
   const activeMediaQuestion = useMemoHook(() => {
-    if (!effectiveExpanded || effectiveTab !== "input" || !expandedInputId) return null;
+    if (!effectiveExpanded || (effectiveTab !== "input" && effectiveTab !== "ready_for_test") || !expandedInputId) return null;
     return regularQuestions.find((q) => q?.id === expandedInputId) ?? null;
   }, [effectiveExpanded, effectiveTab, expandedInputId, regularQuestions]);
 
@@ -9869,17 +12846,14 @@ export function NativeBottomPill({
       }
     }
     const promptMediaImageUrls = new Set();
-    const promptMedia = Array.isArray(activePrompt?.media) ? activePrompt.media : EMPTY_LIST;
-    for (const m of promptMedia) {
-      if (m && typeof m === "object") {
-        if (m.kind === "image" && m.url) {
-          const safeUrl = sanitizeMediaUrl(m.url, { allowedOrigin: momentoOrigin, allowDataImage: false });
-          if (safeUrl) promptMediaImageUrls.add(safeUrl);
-        }
-        if (m.poster_url) {
-          const safePoster = sanitizeMediaUrl(m.poster_url, { allowedOrigin: momentoOrigin, allowDataImage: false });
-          if (safePoster) promptMediaImageUrls.add(safePoster);
-        }
+    const orderedMedia = collectOrderedPromptMediaItems(activeMediaQuestion, momentoOrigin, { promptIndex: stepIndex });
+    for (const m of orderedMedia) {
+      if (m.kind === "image" && m.url && !m.url.toLowerCase().startsWith("data:")) {
+        promptMediaImageUrls.add(m.url);
+      }
+      if (m.poster_url) {
+        const safePoster = sanitizeMediaUrl(m.poster_url, { allowedOrigin: momentoOrigin, allowDataImage: false });
+        if (safePoster) promptMediaImageUrls.add(safePoster);
       }
     }
     return entries
@@ -10003,7 +12977,12 @@ export function NativeBottomPill({
       setMediaLoadState(Object.fromEntries(mediaLoadStateRef.current.entries()));
     }
     return undefined;
-  }, [activeMediaEntriesKey, client]);
+  }, [activeMediaEntriesKey, client, mediaRetryNonce]);
+
+  // Pause active audio when collapsing the pill, switching tabs, or changing question/prompt.
+  useEffect(() => () => {
+    DESKTOP_AUDIO_COORDINATOR.pauseAll();
+  }, [effectiveExpanded, effectiveTab, expandedInputId, activeMediaEntriesKey]);
 
   useEffect(() => {
     onVisibilityChange?.(widgetId, isVisible, chatKey);
@@ -10098,7 +13077,7 @@ export function NativeBottomPill({
   const taskRows = effectiveTab === "own" ? workingRows : effectiveTab === "waiting" ? waitingTasks : EMPTY_LIST;
   const selectedTask = taskSelection?.tab === effectiveTab
     ? taskRows.find((task) => task.id === taskSelection.id) : null;
-  const detailId = effectiveTab === "input" && hasOpenQuestionDetail ? expandedInputId
+  const detailId = (effectiveTab === "input" || effectiveTab === "ready_for_test") && hasOpenQuestionDetail ? expandedInputId
     : effectiveTab === "approval" && hasOpenApprovalDetail ? expandedApprovalKey : selectedTask?.id;
   const activeStep = stepIndexByQuestionId[expandedInputId] ?? 0;
   const listScroll = useRef(0);
@@ -10150,66 +13129,225 @@ export function NativeBottomPill({
     resize();
     if (typeof ResizeObserver !== "function") return;
     let width = el.clientWidth;
+    let rafId = null;
+    const view = el.ownerDocument?.defaultView ?? globalThis;
+    const scheduleResize = () => {
+      if (typeof view.requestAnimationFrame !== "function") {
+        resize();
+        return;
+      }
+      if (rafId !== null) return;
+      rafId = view.requestAnimationFrame(() => {
+        rafId = null;
+        resize();
+      });
+    };
     const observer = new ResizeObserver(() => {
       if (width === el.clientWidth) return;
       width = el.clientWidth;
-      resize();
+      scheduleResize();
     });
     observer.observe(el);
-    return () => observer.disconnect();
+    return () => {
+      if (rafId !== null) {
+        view.cancelAnimationFrame?.(rafId);
+        rafId = null;
+      }
+      observer.disconnect();
+    };
   }, [effectiveExpanded, expandedInputId, activeStep, draftsByQuestionId]);
 
-  // The panel alone animates. Never translate, fade or resize the bottom controls.
+  // Track the live rendered panel height while open so close always collapses
+  // from the exact pre-close pixel height (mo-3k8x96).
+  useLayoutEffectHook(() => {
+    if (!effectiveExpanded || motionStage !== "open") return undefined;
+    const measured = measureOpenPanelHeight();
+    if (measured > 0) {
+      lastOpenPanelHeightRef.current = measured;
+    }
+    return undefined;
+  }, [
+    effectiveExpanded,
+    motionStage,
+    effectiveTab,
+    expandedInputId,
+    expandedApprovalKey,
+    taskSelection,
+    measureOpenPanelHeight,
+  ]);
+
+  // Two-stage open/close choreography (mo-3k8x96):
+  // Open:  opening-x (horizontal outward) -> opening-y (vertical upward) -> open
+  // Close: closing-y (vertical downward) -> closing-x (horizontal inward) -> closed
+  // Rapid toggling clears the in-flight timer and transitions cleanly without sticking.
   useLayoutEffectHook(() => {
     const wasExpanded = prevExpandedRef.current;
+    const threadChanged = prevChatKeyForMotionRef.current !== chatKey;
+    prevChatKeyForMotionRef.current = chatKey;
     prevExpandedRef.current = effectiveExpanded;
     const skip = skipNextTransitionRef.current;
     skipNextTransitionRef.current = false;
-    const panel = shellRef.current?.querySelector?.(".ast-panel");
-    if (!wasExpanded || effectiveExpanded || skip || !isVisible || !panel || prefersReducedMotion()) {
+    if (motionTimerRef.current != null) {
+      clearTimeout(motionTimerRef.current);
+      motionTimerRef.current = null;
+    }
+    if (threadChanged) {
+      shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+      lastOpenPanelHeightRef.current = 0;
       setIsCollapsing(false);
+      setMotionStage(effectiveExpanded ? "open" : "closed");
       return undefined;
     }
-
-    setIsCollapsing(true);
-    const finish = () => setIsCollapsing(false);
-    const onEnd = (event) => {
-      if (event.target === panel && event.propertyName === "transform") finish();
-    };
-    panel.addEventListener("transitionend", onEnd);
-    const fallback = setTimeout(finish, PANEL_TRANSITION_FALLBACK_MS);
-    return () => {
-      clearTimeout(fallback);
-      panel.removeEventListener("transitionend", onEnd);
-    };
+    if (!isVisible || skip || prefersReducedMotion()) {
+      shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+      lastOpenPanelHeightRef.current = 0;
+      setIsCollapsing(false);
+      setMotionStage(effectiveExpanded ? "open" : "closed");
+      return undefined;
+    }
+    if (effectiveExpanded && !wasExpanded) {
+      shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+      lastOpenPanelHeightRef.current = 0;
+      setIsCollapsing(false);
+      setMotionStage("opening-x");
+      const toVertical = () => {
+        setMotionStage("opening-y");
+        motionTimerRef.current = setTimeout(() => {
+          motionTimerRef.current = null;
+          setMotionStage("open");
+        }, PILL_STAGE_DURATION_MS);
+      };
+      motionTimerRef.current = setTimeout(toVertical, PILL_STAGE_DURATION_MS);
+      return () => {
+        if (motionTimerRef.current != null) {
+          clearTimeout(motionTimerRef.current);
+          motionTimerRef.current = null;
+        }
+      };
+    }
+    if (!effectiveExpanded && wasExpanded) {
+      const panel = shellRef.current?.querySelector?.(".ast-panel");
+      if (!panel) {
+        shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+        lastOpenPanelHeightRef.current = 0;
+        setIsCollapsing(false);
+        setMotionStage("closed");
+        return undefined;
+      }
+      if (motionStage === "opening-x") {
+        // Panel has not expanded vertically yet; skip closing-y so we never
+        // lock natural height or flash the panel at full opacity (mo-3k8x96).
+        shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+        lastOpenPanelHeightRef.current = 0;
+        setIsCollapsing(true);
+        setMotionStage("closing-x");
+        motionTimerRef.current = setTimeout(() => {
+          motionTimerRef.current = null;
+          setIsCollapsing(false);
+          setMotionStage("closed");
+        }, PILL_STAGE_DURATION_MS);
+        return () => {
+          if (motionTimerRef.current != null) {
+            clearTimeout(motionTimerRef.current);
+            motionTimerRef.current = null;
+          }
+        };
+      }
+      // Lock the panel's pre-close rendered height (captured synchronously before
+      // .is-collapsing applied, falling back to the live open height ref) so
+      // ast-collapse-y collapses monotonically with zero jump or snap (mo-3k8x96).
+      const lockedCssValue = shellRef.current?.style?.getPropertyValue?.("--ast-collapse-height")?.trim() ?? "";
+      const lockedNumeric = lockedCssValue.endsWith("px") ? Math.ceil(Number.parseFloat(lockedCssValue) || 0) : 0;
+      const measuredHeight = lockedNumeric > 0
+        ? lockedNumeric
+        : (lastOpenPanelHeightRef.current > 0
+          ? lastOpenPanelHeightRef.current
+          : Math.ceil(panel.getBoundingClientRect?.().height || panel.offsetHeight || 0));
+      if (measuredHeight > 0) {
+        lastOpenPanelHeightRef.current = measuredHeight;
+        shellRef.current?.style?.setProperty?.("--ast-collapse-height", `${measuredHeight}px`);
+      }
+      setIsCollapsing(true);
+      setMotionStage("closing-y");
+      const toHorizontal = () => {
+        setMotionStage("closing-x");
+        motionTimerRef.current = setTimeout(() => {
+          motionTimerRef.current = null;
+          shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+          lastOpenPanelHeightRef.current = 0;
+          setIsCollapsing(false);
+          setMotionStage("closed");
+        }, PILL_STAGE_DURATION_MS);
+      };
+      const onEnd = (event) => {
+        if (event.target === panel && event.propertyName === "transform") {
+          if (motionTimerRef.current != null) {
+            clearTimeout(motionTimerRef.current);
+            motionTimerRef.current = null;
+          }
+          toHorizontal();
+        }
+      };
+      panel.addEventListener("transitionend", onEnd);
+      motionTimerRef.current = setTimeout(toHorizontal, PILL_STAGE_DURATION_MS);
+      return () => {
+        if (motionTimerRef.current != null) {
+          clearTimeout(motionTimerRef.current);
+          motionTimerRef.current = null;
+        }
+        panel.removeEventListener("transitionend", onEnd);
+      };
+    }
+    if (!effectiveExpanded && !wasExpanded) {
+      shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+      lastOpenPanelHeightRef.current = 0;
+      setIsCollapsing(false);
+      setMotionStage("closed");
+    }
+    return undefined;
   }, [effectiveExpanded, isVisible, chatKey]);
 
-  // Clear detail selection once collapsed and no longer holding open for exit animation
-  // (covers reduced-motion and non-animated collapse paths while preserving smooth collapse).
+  // Clear detail selection ONLY once collapsed and the close animation has completed
+  // (covers reduced-motion and non-animated collapse paths while keeping the open
+  // detail mounted throughout closing-y / closing-x so the list never swaps in mid-collapse).
   useEffect(() => {
-    if (!effectiveExpanded && !isCollapsing) {
+    const closeAnimationActive = isCollapsing
+      || motionTimerRef.current != null
+      || motionStage === "closing-y"
+      || motionStage === "closing-x";
+    if (!effectiveExpanded && !closeAnimationActive) {
       setTaskSelection(null);
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
     }
-  }, [effectiveExpanded, isCollapsing]);
+  }, [effectiveExpanded, isCollapsing, motionStage]);
 
   // Direct-open handler for specific transcript cards and sidebar "needs you" jumps (mo-ehbysv).
   // Tab/counter clicks MUST remain strictly list-first per AGENTS.md; only clicking
   // a specific transcript card or sidebar jump opens that item's detail view.
   const openPillItem = useCallback((payload) => {
     if (!payload || typeof payload !== "object") return false;
-    if (payload.chatKey && chatKey && payload.chatKey !== chatKey) return false;
+    const isCrossThreadInboxMatch = isInboxPill && Boolean(payload.allowInboxMatch || payload.questionId || payload.approvalId);
+    if (payload.chatKey && chatKey && payload.chatKey !== chatKey && !isCrossThreadInboxMatch) return false;
     setApprovalError(null);
-    const targetId = typeof payload.id === "string" && payload.id.trim() ? payload.id.trim() : null;
+    const targetId = typeof payload.id === "string" && payload.id.trim()
+      ? payload.id.trim()
+      : (typeof payload.questionId === "string" && payload.questionId.trim()
+        ? payload.questionId.trim()
+        : (typeof payload.approvalId === "string" && payload.approvalId.trim()
+          ? payload.approvalId.trim()
+          : null));
     const targetEntryKey = typeof payload.entryKey === "string" && payload.entryKey.trim()
       ? payload.entryKey.trim()
       : null;
+    const altApprovalId = typeof payload.approvalId === "string" && payload.approvalId.trim()
+      ? payload.approvalId.trim()
+      : null;
     const matchedHost = targetId
-      ? enrichedHostApprovals.find((item) => item?.requestId === targetId)
+      ? enrichedHostApprovals.find((item) => item?.requestId === targetId || (altApprovalId && item?.requestId === altApprovalId))
       : (targetEntryKey ? enrichedHostApprovals.find((item) => `host:${item?.requestId}` === targetEntryKey) : null);
     const matchedMomento = targetId
-      ? momentoApprovals.find((q) => q?.id === targetId)
+      ? momentoApprovals.find((q) => q?.id === targetId || (altApprovalId && (q?.id === altApprovalId || q?.approval?.approval_id === altApprovalId || q?.approval?.id === altApprovalId)))
       : (targetEntryKey ? momentoApprovals.find((q) => `momento:${q?.id}` === targetEntryKey) : null);
     const matchedQuestion = targetId
       ? regularQuestions.find((q) => q?.id === targetId)
@@ -10217,7 +13355,14 @@ export function NativeBottomPill({
     const collapseImmediatelyWithoutFlash = () => {
       skipNextTransitionRef.current = true;
       lastOpenTabRef.current = null;
+      lastOpenPanelHeightRef.current = 0;
+      shellRef.current?.style?.removeProperty?.("--ast-collapse-height");
+      if (motionTimerRef.current != null) {
+        clearTimeout(motionTimerRef.current);
+        motionTimerRef.current = null;
+      }
       setIsCollapsing(false);
+      setMotionStage("closed");
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
       lockedOpenTabRef.current = null;
@@ -10243,10 +13388,12 @@ export function NativeBottomPill({
       // approval's list when an approval click has no real ID or its target approval is
       // missing/expired. During async loads, wait silently until the exact target is verified.
       if (!matchedHost && !matchedMomento) {
-        if ((targetId || resolvedKey) && !questionsLoaded) {
+        const waitingForLiveApprovals = !disableLiveUpdates && (!questionsLoaded || !scopeQuestionsSettledRef.current);
+        if ((targetId || resolvedKey) && waitingForLiveApprovals) {
           pendingOpenTargetRef.current = {
             kind: "approval",
             id: targetId,
+            approvalId: altApprovalId,
             entryKey: resolvedKey,
             chatKey: payload.chatKey ?? chatKey ?? null,
           };
@@ -10273,10 +13420,12 @@ export function NativeBottomPill({
         return false;
       }
       if (!matchedQuestion) {
-        if (!questionsLoaded) {
+        const waitingForLiveQuestions = !disableLiveUpdates && (!questionsLoaded || !scopeQuestionsSettledRef.current);
+        if (waitingForLiveQuestions) {
           pendingOpenTargetRef.current = {
             kind: "question",
             id: targetId,
+            approvalId: altApprovalId,
             entryKey: null,
             chatKey: payload.chatKey ?? chatKey ?? null,
           };
@@ -10289,28 +13438,30 @@ export function NativeBottomPill({
       }
       pendingOpenTargetRef.current = null;
       const resolvedInputId = matchedQuestion ? matchedQuestion.id : null;
+      const targetTab = matchedQuestion && isReadyForTestQuestion(matchedQuestion) ? "ready_for_test" : "input";
       setExpandedApprovalKey(null);
-      lockedOpenTabRef.current = "input";
-      setActiveTab("input");
+      lockedOpenTabRef.current = targetTab;
+      setActiveTab(targetTab);
       setExpandedInputId(resolvedInputId);
       setExpanded(true);
     }
     return true;
-  }, [chatKey, enrichedHostApprovals, momentoApprovals, regularQuestions, questionsLoaded]);
+  }, [isInboxPill, chatKey, enrichedHostApprovals, momentoApprovals, regularQuestions, questionsLoaded, disableLiveUpdates]);
 
   // Reconcile a deferred direct-open target once pill data finishes loading.
   useEffect(() => {
     const pending = pendingOpenTargetRef.current;
     if (!pending) return;
-    if (pending.chatKey && chatKey && pending.chatKey !== chatKey) {
+    if (!isInboxPill && pending.chatKey && chatKey && pending.chatKey !== chatKey) {
       pendingOpenTargetRef.current = null;
       return;
     }
+    const altApprovalId = pending.approvalId ?? null;
     const matchedHost = pending.id
-      ? enrichedHostApprovals.find((item) => item?.requestId === pending.id)
+      ? enrichedHostApprovals.find((item) => item?.requestId === pending.id || (altApprovalId && item?.requestId === altApprovalId))
       : (pending.entryKey ? enrichedHostApprovals.find((item) => `host:${item?.requestId}` === pending.entryKey) : null);
     const matchedMomento = pending.id
-      ? momentoApprovals.find((q) => q?.id === pending.id)
+      ? momentoApprovals.find((q) => q?.id === pending.id || (altApprovalId && (q?.id === altApprovalId || q?.approval?.approval_id === altApprovalId || q?.approval?.id === altApprovalId)))
       : (pending.entryKey ? momentoApprovals.find((q) => `momento:${q?.id}` === pending.entryKey) : null);
     const matchedQuestion = pending.id
       ? regularQuestions.find((q) => q?.id === pending.id)
@@ -10328,14 +13479,15 @@ export function NativeBottomPill({
     }
     if (matchedQuestion) {
       pendingOpenTargetRef.current = null;
+      const targetTab = isReadyForTestQuestion(matchedQuestion) ? "ready_for_test" : "input";
       setExpandedApprovalKey(null);
-      lockedOpenTabRef.current = "input";
-      setActiveTab("input");
+      lockedOpenTabRef.current = targetTab;
+      setActiveTab(targetTab);
       setExpandedInputId(matchedQuestion.id);
       setExpanded(true);
       return;
     }
-    if (questionsLoaded) {
+    if (questionsLoaded && (disableLiveUpdates || scopeQuestionsSettledRef.current)) {
       pendingOpenTargetRef.current = null;
       // Exact target approval or question was missing, answered, or expired after load.
       // Clear any unrelated open selection and collapse cleanly so another item never stays visible.
@@ -10344,7 +13496,7 @@ export function NativeBottomPill({
       lockedOpenTabRef.current = null;
       setExpanded(false);
     }
-  }, [chatKey, questionsLoaded, regularQuestions, momentoApprovals, enrichedHostApprovals]);
+  }, [isInboxPill, chatKey, questionsLoaded, regularQuestions, momentoApprovals, enrichedHostApprovals, disableLiveUpdates]);
 
   useEffect(() => {
     return subscribeOpenPillItem((payload) => {
@@ -10465,16 +13617,19 @@ export function NativeBottomPill({
   }, [openThread, resolveThreadId]);
 
   const handleSelectTab = useCallback((tab, event) => {
-    setTaskSelection(null);
+    setInboxProjectPopoverOpen(false);
+    setInboxProjectSearchQuery("");
     stopEvent(event);
     setApprovalError(null);
     if (effectiveExpanded && effectiveTab === tab) {
-      // Preserve detail selection until collapse finishes so the shell animates
-      // out from its current height without snapping to the compact list height.
+      // Lock the rendered panel height before .is-collapsing commits and keep
+      // detail selection mounted until collapse completes (mo-3k8x96).
+      lockPreCloseHeight();
       setExpanded(false);
     } else {
       // Binding universal list-first rule: opening or switching to any tab always
       // clears detail selection so the list view renders first.
+      setTaskSelection(null);
       pendingOpenTargetRef.current = null;
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
@@ -10482,22 +13637,25 @@ export function NativeBottomPill({
       setActiveTab(tab);
       setExpanded(true);
     }
-  }, [effectiveExpanded, effectiveTab]);
+  }, [effectiveExpanded, effectiveTab, lockPreCloseHeight]);
 
   const handleToggleExpanded = useCallback((event) => {
-    setTaskSelection(null);
+    setInboxProjectPopoverOpen(false);
+    setInboxProjectSearchQuery("");
     stopEvent(event);
     setApprovalError(null);
     if (!effectiveExpanded) {
+      setTaskSelection(null);
       lockedOpenTabRef.current = effectiveTab;
       setActiveTab(effectiveTab);
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
       setExpanded(true);
     } else {
+      lockPreCloseHeight();
       setExpanded(false);
     }
-  }, [effectiveExpanded, effectiveTab]);
+  }, [effectiveExpanded, effectiveTab, lockPreCloseHeight]);
 
   const getDraftForQuestion = (question) => {
     if (!question?.id) return {};
@@ -10817,12 +13975,14 @@ export function NativeBottomPill({
     if (err?.status !== 409 || !/already (?:been )?(?:answered|closed|resolved|dismissed)|no longer open/i.test(err.message)) return false;
     recordSettledQuestion(question.id);
     cancelDraftTimersForQuestion(question.id);
+    clearApprovalReasonDraft(question.id);
     const remaining = rawQuestionsRef.current.filter((q) => q.id !== question.id);
     rawQuestionsRef.current = remaining;
     setRawQuestions(remaining);
-    syncQuestionRemovalToAttention(question, remaining);
+    effectivePillStore?.setQuestions?.(pillStoreKey, remaining, { meta: pillStoreMetaRef.current });
+    syncQuestionRemovalToAttention(question);
     return true;
-  }, [recordSettledQuestion, cancelDraftTimersForQuestion, syncQuestionRemovalToAttention]);
+  }, [recordSettledQuestion, cancelDraftTimersForQuestion, clearApprovalReasonDraft, syncQuestionRemovalToAttention, effectivePillStore, pillStoreKey]);
 
   const handleSubmitQuestion = useCallback(async (question, event) => {
     stopEvent(event);
@@ -10857,7 +14017,9 @@ export function NativeBottomPill({
         if (editChars > MAX_MARKDOWN_REVIEW_COMMENT_CHARS) {
           setErrorByQuestionId((prev) => ({
             ...prev,
-            [question.id]: `Comment exceeds the ${MAX_MARKDOWN_REVIEW_COMMENT_CHARS.toLocaleString("en-US")}-character limit (${editChars.toLocaleString("en-US")} characters). Shorten the comment before submitting.`,
+            [question.id]: typeof pillCopy.mdrCommentSubmitLengthError === "function"
+              ? pillCopy.mdrCommentSubmitLengthError(MAX_MARKDOWN_REVIEW_COMMENT_CHARS, editChars)
+              : `Comment exceeds the ${MAX_MARKDOWN_REVIEW_COMMENT_CHARS.toLocaleString("en-GB")}-character limit (${editChars.toLocaleString("en-GB")} characters). Shorten the comment before submitting.`,
           }));
           return;
         }
@@ -10874,7 +14036,9 @@ export function NativeBottomPill({
         if (pendingChars > MAX_MARKDOWN_REVIEW_COMMENT_CHARS) {
           setErrorByQuestionId((prev) => ({
             ...prev,
-            [question.id]: `Comment exceeds the ${MAX_MARKDOWN_REVIEW_COMMENT_CHARS.toLocaleString("en-US")}-character limit (${pendingChars.toLocaleString("en-US")} characters). Shorten the comment before submitting.`,
+            [question.id]: typeof pillCopy.mdrCommentSubmitLengthError === "function"
+              ? pillCopy.mdrCommentSubmitLengthError(MAX_MARKDOWN_REVIEW_COMMENT_CHARS, pendingChars)
+              : `Comment exceeds the ${MAX_MARKDOWN_REVIEW_COMMENT_CHARS.toLocaleString("en-GB")}-character limit (${pendingChars.toLocaleString("en-GB")} characters). Shorten the comment before submitting.`,
           }));
           return;
         }
@@ -10971,7 +14135,7 @@ export function NativeBottomPill({
       const nextQuestions = rawQuestionsRef.current.filter((item) => item?.id !== question.id);
       rawQuestionsRef.current = nextQuestions;
       setRawQuestions(nextQuestions);
-      syncQuestionRemovalToAttention(question, nextQuestions);
+      syncQuestionRemovalToAttention(question);
       const qTarget = resolveQuestionThreadTarget(question);
       publishHostQuestionSync({
         kind: "answered",
@@ -10983,6 +14147,7 @@ export function NativeBottomPill({
         senderId: instanceIdRef.current,
       });
       setExpandedInputId((cur) => (cur === question.id ? null : cur));
+      cancelActiveMdrEditModal();
       if (committedMdrKeys.length > 0) {
         setMdrPendingByPromptKey((prev) => {
           const next = { ...prev };
@@ -11043,7 +14208,7 @@ export function NativeBottomPill({
         return next;
       });
     }
-  }, [client, chatKey, threadId, widgetId, draftsByQuestionId, attachmentsByQuestionId, mdrPendingByPromptKey, mdrCommentInputByPromptKey, mdrGeneralQuoteByPromptKey, mdrEditingCommentByPromptKey, recordSettledQuestion, pauseDraftTimersForQuestion, cancelDraftTimersForQuestion, persistPromptDraft, effectiveVoiceDockStore, syncQuestionRemovalToAttention]);
+  }, [client, chatKey, threadId, widgetId, draftsByQuestionId, attachmentsByQuestionId, mdrPendingByPromptKey, mdrCommentInputByPromptKey, mdrGeneralQuoteByPromptKey, mdrEditingCommentByPromptKey, pillCopy, cancelActiveMdrEditModal, recordSettledQuestion, pauseDraftTimersForQuestion, cancelDraftTimersForQuestion, persistPromptDraft, effectiveVoiceDockStore, syncQuestionRemovalToAttention]);
 
   const handleDismissQuestion = useCallback(async (question, event) => {
     stopEvent(event);
@@ -11064,6 +14229,7 @@ export function NativeBottomPill({
       await client.dismissQuestion(question.id);
       clearLocalDraftFallback(question.id);
       cancelDraftTimersForQuestion(question.id);
+      clearApprovalReasonDraft(question.id);
       recordSettledQuestion(question.id);
       recordResolvedCardStatus(question.id, "Closed");
       setDraftsByQuestionId((prev) => {
@@ -11076,7 +14242,7 @@ export function NativeBottomPill({
       const nextQuestions = rawQuestionsRef.current.filter((item) => item?.id !== question.id);
       rawQuestionsRef.current = nextQuestions;
       setRawQuestions(nextQuestions);
-      syncQuestionRemovalToAttention(question, nextQuestions);
+      syncQuestionRemovalToAttention(question);
       const qTarget = resolveQuestionThreadTarget(question);
       publishHostQuestionSync({
         kind: "dismissed",
@@ -11105,7 +14271,7 @@ export function NativeBottomPill({
         return next;
       });
     }
-  }, [client, chatKey, threadId, widgetId, recordSettledQuestion, pauseDraftTimersForQuestion, cancelDraftTimersForQuestion, persistPromptDraft, syncQuestionRemovalToAttention]);
+  }, [client, chatKey, threadId, widgetId, recordSettledQuestion, pauseDraftTimersForQuestion, cancelDraftTimersForQuestion, clearApprovalReasonDraft, persistPromptDraft, syncQuestionRemovalToAttention]);
 
   const handleHostApprovalClick = useCallback(async (approval, decision, event) => {
     stopEvent(event);
@@ -11186,6 +14352,24 @@ export function NativeBottomPill({
     const selectedDurationSecs = durationSpec
       ? (durationSecsById[question.id] ?? durationSpec.requestedSecs)
       : null;
+    const memoryControl = getMemoryControl(question.approval);
+    const memorySpec = memoryControl ? resolveMemoryControlSpec(memoryControl) : null;
+    const selectedMemoryBytes = memorySpec
+      ? (memoryBytesById[question.id] ?? memorySpec.requestedBytes)
+      : null;
+    const cpuControl = getCpuControl(question.approval);
+    const cpuSpec = cpuControl ? resolveCpuControlSpec(cpuControl) : null;
+    const selectedCpuMillis = cpuSpec
+      ? (cpuMillisById[question.id] ?? cpuSpec.requestedMilli)
+      : null;
+    const grantScopeControl = getGrantScopeControl(question.approval);
+    const grantScopeSpec = grantScopeControl ? resolveGrantScopeControlSpec(grantScopeControl) : null;
+    const storedGrantScope = grantScopeById[question.id];
+    const selectedGrantScope = grantScopeSpec
+      ? (storedGrantScope && grantScopeSpec.options.includes(storedGrantScope)
+        ? storedGrantScope
+        : grantScopeSpec.defaultScope)
+      : null;
     const activeDurationError = durationSpec
       ? (question.id in durationErrorById
         ? durationErrorById[question.id]
@@ -11201,18 +14385,63 @@ export function NativeBottomPill({
     if (decision === "approved" && durationSpec && activeDurationError) {
       return;
     }
+    const activeMemoryError = memorySpec && question.id in memoryErrorById
+      ? memoryErrorById[question.id]
+      : null;
+    if (decision === "approved" && memorySpec && activeMemoryError) {
+      return;
+    }
+    const activeCpuError = cpuSpec && question.id in cpuErrorById
+      ? cpuErrorById[question.id]
+      : null;
+    if (decision === "approved" && cpuSpec && activeCpuError) {
+      return;
+    }
+    if (decision === "approved" && suppressNextApproveRef.current.has(question.id)) {
+      suppressNextApproveRef.current.delete(question.id);
+      approvePointerDownRef.current.delete(question.id);
+      return;
+    }
     const opChatKey = chatKey;
     inFlightSubmitIdsRef.current.add(question.id);
     setSubmittingById((prev) => ({ ...prev, [question.id]: true }));
     setApprovalError(null);
     try {
-      const reason = approvalReasonsById[question.id] ?? "";
+      cancelApprovalReasonDraftTimer(question.id);
+      const reason = approvalReasonsByIdRef.current[question.id] ?? approvalReasonsById[question.id] ?? readLocalApprovalReasonDraft(question.id)?.reason ?? "";
+      const grantedOverrides = {};
+      if (decision === "approved") {
+        if (selectedDurationSecs != null) grantedOverrides.duration_seconds = selectedDurationSecs;
+        if (selectedMemoryBytes != null) {
+          grantedOverrides.memory_bytes = memorySpec
+            ? snapResourceValueToServerRule(selectedMemoryBytes, {
+              min: memorySpec.minBytes,
+              max: memorySpec.maxBytes,
+              step: memorySpec.stepBytes,
+              requested: memorySpec.requestedBytes,
+              stops: memorySpec.stops,
+              hasOptions: memorySpec.hasOptions,
+            })
+            : selectedMemoryBytes;
+        }
+        if (selectedCpuMillis != null) {
+          grantedOverrides.cpu_millis = cpuSpec
+            ? snapResourceValueToServerRule(selectedCpuMillis, {
+              min: cpuSpec.minMilli,
+              max: cpuSpec.maxMilli,
+              step: cpuSpec.stepMilli,
+              requested: cpuSpec.requestedMilli,
+              stops: cpuSpec.stops,
+              hasOptions: cpuSpec.hasOptions,
+            })
+            : selectedCpuMillis;
+        }
+        if (selectedGrantScope != null) grantedOverrides.grant_scope = selectedGrantScope;
+      }
       const body = buildApprovalAnswerBody(question, {
         decision,
         reason,
-        ...(decision === "approved" && selectedDurationSecs != null
-          ? { grantedOverrides: { duration_seconds: selectedDurationSecs } }
-          : {}),
+        ...(Object.keys(grantedOverrides).length > 0 ? { grantedOverrides } : {}),
       });
       await client.answerQuestion(question.id, body);
       recordSettledQuestion(question.id);
@@ -11224,7 +14453,7 @@ export function NativeBottomPill({
       const nextQuestions = rawQuestionsRef.current.filter((item) => item?.id !== question.id);
       rawQuestionsRef.current = nextQuestions;
       setRawQuestions(nextQuestions);
-      syncQuestionRemovalToAttention(question, nextQuestions);
+      syncQuestionRemovalToAttention(question);
       const qTarget = resolveQuestionThreadTarget(question);
       publishHostQuestionSync({
         kind: "answered",
@@ -11236,11 +14465,7 @@ export function NativeBottomPill({
         source: "native-pill",
         senderId: instanceIdRef.current,
       });
-      setApprovalReasonsById((prev) => {
-        const next = { ...prev };
-        delete next[question.id];
-        return next;
-      });
+      clearApprovalReasonDraft(question.id);
       setDurationSecsById((prev) => {
         if (!(question.id in prev)) return prev;
         const next = { ...prev };
@@ -11259,6 +14484,50 @@ export function NativeBottomPill({
         delete next[question.id];
         return next;
       });
+      setMemoryBytesById((prev) => {
+        if (!(question.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[question.id];
+        return next;
+      });
+      setCpuMillisById((prev) => {
+        if (!(question.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[question.id];
+        return next;
+      });
+      setGrantScopeById((prev) => {
+        if (!(question.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[question.id];
+        return next;
+      });
+      setMemoryInputById((prev) => {
+        if (!(question.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[question.id];
+        return next;
+      });
+      setMemoryErrorById((prev) => {
+        if (!(question.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[question.id];
+        return next;
+      });
+      setCpuInputById((prev) => {
+        if (!(question.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[question.id];
+        return next;
+      });
+      setCpuErrorById((prev) => {
+        if (!(question.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[question.id];
+        return next;
+      });
+      suppressNextApproveRef.current.delete(question.id);
+      approvePointerDownRef.current.delete(question.id);
     } catch (err) {
       if (activeChatKeyRef.current === opChatKey) {
         if (discardResolvedQuestion(err, question)) return;
@@ -11272,7 +14541,29 @@ export function NativeBottomPill({
         return next;
       });
     }
-  }, [client, chatKey, threadId, widgetId, approvalReasonsById, durationSecsById, durationErrorById, recordSettledQuestion, syncQuestionRemovalToAttention]);
+  }, [client, chatKey, threadId, widgetId, approvalReasonsById, durationSecsById, durationErrorById, memoryBytesById, memoryErrorById, cpuMillisById, cpuErrorById, grantScopeById, recordSettledQuestion, syncQuestionRemovalToAttention, cancelApprovalReasonDraftTimer, clearApprovalReasonDraft]);
+
+  useEffect(() => {
+    setUiLocale(readPersistedUiLocale());
+    if (typeof window === "undefined" || typeof window.addEventListener !== "function") return undefined;
+    const handleStorage = (event) => {
+      if (!event || event.key === null || event.key === STORAGE_KEY_UI_LOCALE) {
+        setUiLocale(readPersistedUiLocale());
+      }
+    };
+    const handleLocaleChange = (event) => {
+      const detailLocale = event?.detail?.locale;
+      setUiLocale(typeof detailLocale === "string" && detailLocale.trim()
+        ? resolveGrantScopeLocale(detailLocale)
+        : readPersistedUiLocale());
+    };
+    window.addEventListener("storage", handleStorage);
+    window.addEventListener(UI_LOCALE_CHANGE_EVENT, handleLocaleChange);
+    return () => {
+      window.removeEventListener?.("storage", handleStorage);
+      window.removeEventListener?.(UI_LOCALE_CHANGE_EVENT, handleLocaleChange);
+    };
+  }, []);
 
   const handleRetryLoad = useCallback(async (event) => {
     stopEvent(event);
@@ -11307,34 +14598,143 @@ export function NativeBottomPill({
       return;
     }
     if (lightbox) {
+      if (event?.isComposing || event?.keyCode === 229) return;
       if (key === "Escape") {
         event?.preventDefault?.();
         setLightbox(null);
         return;
       }
+      if (key === "ArrowLeft" || key === "ArrowRight") {
+        if (Array.isArray(lightbox.items) && lightbox.items.length > 1) {
+          event?.preventDefault?.();
+          event?.stopPropagation?.();
+          const delta = key === "ArrowLeft" ? -1 : 1;
+          setLightbox((prev) => {
+            if (!prev || !Array.isArray(prev.items) || prev.items.length <= 1) return prev;
+            const len = prev.items.length;
+            const cur = typeof prev.index === "number" ? prev.index : 0;
+            const nextIdx = (cur + delta + len) % len;
+            const nextItem = prev.items[nextIdx];
+            return { ...prev, ...nextItem, index: nextIdx, items: prev.items };
+          });
+        }
+        return;
+      }
       if (key === "Tab") {
         event?.preventDefault?.();
-        lightboxCloseBtnRef.current?.focus?.();
+        const dotEls = lightboxDialogRef.current?.querySelectorAll
+          ? [...lightboxDialogRef.current.querySelectorAll(".mo-preview-lightbox-dot")]
+          : [];
+        const focusables = [
+          lightboxPrevBtnRef.current,
+          ...dotEls,
+          lightboxNextBtnRef.current,
+          lightboxCloseBtnRef.current,
+        ].filter((el) => el && typeof el.focus === "function" && !el.disabled);
+        if (focusables.length <= 1) {
+          lightboxCloseBtnRef.current?.focus?.();
+          return;
+        }
+        const active = globalThis?.document?.activeElement ?? null;
+        const curIdx = focusables.indexOf(active);
+        const dir = event?.shiftKey ? -1 : 1;
+        const nextIdx = curIdx >= 0
+          ? (curIdx + dir + focusables.length) % focusables.length
+          : 0;
+        focusables[nextIdx]?.focus?.();
         return;
       }
       if (key === " " || key === "Spacebar" || key === "Enter") {
-        if (event?.target !== lightboxCloseBtnRef.current) {
+        const activeBtn = event?.target;
+        const isDot = activeBtn?.classList?.contains?.("mo-preview-lightbox-dot")
+          || activeBtn?.getAttribute?.("role") === "tab";
+        const isAllowed = activeBtn === lightboxCloseBtnRef.current
+          || activeBtn === lightboxPrevBtnRef.current
+          || activeBtn === lightboxNextBtnRef.current
+          || isDot;
+        if (!isAllowed) {
           event?.preventDefault?.();
         }
         return;
       }
     }
     if (key === "Escape") {
+      if (isMdrEditModalOpen) {
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        cancelActiveMdrEditModal(activeMdrEditKey);
+        return;
+      }
+      if (inboxProjectPopoverOpen) {
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        setInboxProjectPopoverOpen(false);
+        inboxProjectBtnRef.current?.focus?.({ preventScroll: true });
+        return;
+      }
       if (effectiveExpanded) {
         event?.preventDefault?.();
+        lockPreCloseHeight();
         setExpanded(false);
       }
     }
-  }, [lightbox, effectiveExpanded, handleSelectTab]);
+  }, [lightbox, isMdrEditModalOpen, activeMdrEditKey, cancelActiveMdrEditModal, inboxProjectPopoverOpen, effectiveExpanded, handleSelectTab, lockPreCloseHeight]);
 
   const handleContainerStopPropagation = useCallback((event) => {
     event?.stopPropagation?.();
   }, []);
+
+  const isPopupSheetViewForHook = Boolean(
+    isVisible
+    && effectiveExpanded
+    && (
+      effectiveTab === "input"
+      || effectiveTab === "ready_for_test"
+      || effectiveTab === "approval"
+    ),
+  );
+  useLayoutEffectHook(() => {
+    if (!isPopupSheetViewForHook) return undefined;
+    let resizeObserver = null;
+    const observedTargets = new Set();
+    const syncResizeTargets = (shellEl, barEl) => {
+      if (!resizeObserver) return;
+      const targets = collectPopupResizeTargets({
+        shellEl,
+        barEl,
+        documentObj: typeof document !== "undefined" ? document : null,
+      });
+      for (const target of targets) {
+        if (target && !observedTargets.has(target)) {
+          observedTargets.add(target);
+          resizeObserver.observe(target);
+        }
+      }
+    };
+    const updateAvailableHeight = () => {
+      if (!isPopupListViewRef.current) return;
+      const shellEl = shellRef.current;
+      const barEl = shellEl?.querySelector?.(".ast-tabs-wrap") ?? null;
+      const measured = measureAvailablePopupPanelHeightPx({ shellEl, barEl });
+      const sheetChrome = measurePopupSheetChromeHeightPx({ shellEl });
+      setAvailablePopupPanelHeightPx((prev) => (prev === measured ? prev : measured));
+      setPopupSheetChromeHeightPx((prev) => (prev === sheetChrome ? prev : sheetChrome));
+      syncResizeTargets(shellEl, barEl);
+    };
+    if (typeof ResizeObserver === "function") {
+      resizeObserver = new ResizeObserver(updateAvailableHeight);
+    }
+    updateAvailableHeight();
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("resize", updateAvailableHeight);
+    }
+    return () => {
+      resizeObserver?.disconnect();
+      if (typeof window !== "undefined") {
+        window.removeEventListener?.("resize", updateAvailableHeight);
+      }
+    };
+  }, [isPopupSheetViewForHook, effectiveTab, expandedInputId, expandedApprovalKey]);
 
   if (!isVisible) {
     return null;
@@ -11357,18 +14757,18 @@ export function NativeBottomPill({
     }
   }
 
-  const isWideTab = (effectiveTab === "input" && selectedInputQuestion !== null)
+  const isWideTab = ((effectiveTab === "input" || effectiveTab === "ready_for_test") && selectedInputQuestion !== null)
     || (effectiveTab === "approval" && selectedApprovalEntry !== null);
   const selectedInputActivePrompt = (() => {
     if (!selectedInputQuestion) return null;
-    const prompts = Array.isArray(selectedInputQuestion.prompts) ? selectedInputQuestion.prompts : EMPTY_LIST;
+    const prompts = groupReadyForTestPrompts(selectedInputQuestion);
     if (prompts.length === 0) return null;
     const rawStep = stepIndexByQuestionId[selectedInputQuestion.id] ?? 0;
     const stepIndex = Math.max(0, Math.min(prompts.length - 1, rawStep));
     return prompts[stepIndex] ?? null;
   })();
   const isPreviewWideTab = Boolean(
-    effectiveTab === "input"
+    (effectiveTab === "input" || effectiveTab === "ready_for_test")
     && selectedInputActivePrompt
     && resolvePromptOptionLayout(selectedInputActivePrompt, momentoOrigin) === "grid",
   );
@@ -11383,6 +14783,21 @@ export function NativeBottomPill({
   const renderTab = effectiveExpanded ? effectiveTab : (holdOpen ? lastOpenTabRef.current : null);
   const renderIsWide = !effectiveExpanded && holdOpen ? lastOpenIsWideRef.current : isWideTab;
   const isWorkingList = !visuallyClosed && renderTab === "own" && !selectedTask;
+  const isPopupListView = !visuallyClosed && (
+    ((renderTab === "input" || renderTab === "ready_for_test") && !selectedInputQuestion)
+    || (renderTab === "approval" && !selectedApprovalEntry)
+  );
+  const isPopupBoundedSheet = !visuallyClosed && (
+    renderTab === "input"
+    || renderTab === "ready_for_test"
+    || renderTab === "approval"
+  );
+  isPopupListViewRef.current = isPopupBoundedSheet;
+  const isShortPane = isPopupBoundedSheet
+    && shouldUseShortPaneScroll(availablePopupPanelHeightPx, popupSheetChromeHeightPx);
+  const popupListCssVars = isPopupListView
+    ? buildPopupHeightCssVars(popupVisibleItemsConfig, availablePopupPanelHeightPx)
+    : (isPopupBoundedSheet ? buildAvailableHeightCssVars(availablePopupPanelHeightPx) : undefined);
   if (effectiveExpanded) {
     lastOpenTabRef.current = effectiveTab;
     lastOpenIsWideRef.current = isWideTab;
@@ -11392,6 +14807,32 @@ export function NativeBottomPill({
   const ownTask = isCurrentThreadActive ? currentThreadActiveTask : null;
   const ownActivitySource = mergeActivitySources(currentThreadActivity, ownTask);
   const primaryTask = isCurrentThreadActive ? currentThreadActiveTask : (activeTasks[0] ?? null);
+  const identityKey = chatKey ?? threadId ?? null;
+  const rawOwnProvider = [
+    context.provider,
+    context.threadProvider,
+    ownTask?.provider,
+    currentThreadActivity?.provider,
+  ].find((value) => typeof value === "string" && value.trim())?.trim() ?? null;
+  const rawOwnModel = [
+    context.model,
+    context.threadModel,
+    ownTask?.model,
+    currentThreadActivity?.model,
+  ].find((value) => typeof value === "string" && value.trim())?.trim() ?? null;
+  const prevIdentity = lastKnownThreadIdentityRef.current;
+  const sameThreadIdentity = identityKey !== null && prevIdentity.key === identityKey;
+  const resolvedOwnProvider = rawOwnProvider ?? (sameThreadIdentity ? prevIdentity.provider : null);
+  const resolvedOwnModel = rawOwnModel ?? (sameThreadIdentity ? prevIdentity.model : null);
+  if (identityKey !== null) {
+    lastKnownThreadIdentityRef.current = {
+      key: identityKey,
+      provider: resolvedOwnProvider,
+      model: resolvedOwnModel,
+    };
+  }
+  const activeRingProvider = isCurrentThreadActive ? (resolvedOwnProvider ?? primaryTask?.provider ?? null) : (primaryTask?.provider ?? null);
+  const activeRingModel = isCurrentThreadActive ? (resolvedOwnModel ?? primaryTask?.model ?? null) : (primaryTask?.model ?? null);
   const primaryDurationMs = ownTask ? computeTaskDurationMs(ownTask, effectiveNowMs) : null;
   const primaryElapsed = primaryDurationMs !== null ? formatElapsedDurationMs(primaryDurationMs) : null;
   const ownLabel = resolveOwnActivityLabel(currentThreadActivity, ownTask);
@@ -11399,20 +14840,22 @@ export function NativeBottomPill({
     ? (feedState.project ?? null)
     : (feedState.project ?? primaryTask?.project ?? primaryTask?.project_key ?? projectKey ?? null);
   const headAgentLabel = resolveAgentDisplayLabel(
-    primaryTask?.model,
+    activeRingModel,
     primaryTask?.runtimeLabel,
     primaryTask?.leasePrincipal,
-    primaryTask?.provider,
+    activeRingProvider,
     primaryProjectKey,
   ) ?? "Running";
 
   const panelAriaLabel = renderTab === "own"
-    ? "Active agent"
+    ? pillCopy.panelActiveAgent
     : renderTab === "waiting"
-      ? "Waiting agents"
+      ? pillCopy.panelWaitingAgents
       : renderTab === "approval"
-        ? "Approvals"
-        : "Needs you";
+        ? pillCopy.panelApprovals
+        : renderTab === "ready_for_test"
+          ? pillCopy.readyForTestLabel
+          : pillCopy.panelNeedsYou;
 
   const pausedReason = typeof effectiveLoadError === "string" && effectiveLoadError.trim()
     ? effectiveLoadError.trim()
@@ -11440,8 +14883,166 @@ export function NativeBottomPill({
     }, "paused-control")
     : null;
 
+  const renderInboxProjectsPopover = () => {
+    if (!isInboxPill || !inboxProjectPopoverOpen) return null;
+    const selectedCount = inboxSelectedProjects.length;
+    const clearLabel = selectedCount > 0
+      ? inboxFilterStrings.clearButtonCount(selectedCount)
+      : inboxFilterStrings.clearButton;
+    const activeLocaleCode = resolveInboxFilterLocale(inboxFilterLocale);
+    const popoverNode = jsx("div", {
+      ref: inboxProjectPopoverRef,
+      className: "t3-np-proj-popover",
+      role: "dialog",
+      "aria-label": inboxFilterStrings.popoverTitle,
+      "data-t3-pill-project-filter-popover": "true",
+      style: inboxProjectPopoverStyle ?? undefined,
+      onClick: (event) => event?.stopPropagation?.(),
+      onPointerDown: (event) => event?.stopPropagation?.(),
+      onMouseDown: (event) => event?.stopPropagation?.(),
+      onKeyDown: (event) => {
+        if (event?.key === "Escape") {
+          event?.preventDefault?.();
+          event?.stopPropagation?.();
+          setInboxProjectPopoverOpen(false);
+          inboxProjectBtnRef.current?.focus?.({ preventScroll: true });
+        }
+      },
+      children: [
+        jsx("div", {
+          className: "t3-np-proj-pop-head",
+          children: [
+            jsx("span", { className: "t3-np-proj-pop-title", children: inboxFilterStrings.popoverTitle }, "ptitle"),
+            jsx("div", {
+              className: "t3-np-proj-pop-actions",
+              children: [
+                jsx("select", {
+                  className: "t3-np-proj-lang-select",
+                  "data-t3-pill-project-filter-lang": "true",
+                  "aria-label": inboxFilterStrings.languageSelectAria,
+                  value: activeLocaleCode,
+                  onClick: (event) => event?.stopPropagation?.(),
+                  onChange: (event) => handleSelectInboxFilterLocale(event?.target?.value, event),
+                  children: INBOX_FILTER_LOCALE_OPTIONS.map((opt) => jsx("option", {
+                    value: opt.code,
+                    children: `${opt.flag} ${opt.nativeLabel}`,
+                  }, opt.code)),
+                }, "lang"),
+                jsx("button", {
+                  type: "button",
+                  className: "t3-np-proj-clear-btn",
+                  "data-t3-pill-project-filter-clear": "true",
+                  disabled: selectedCount === 0,
+                  onClick: handleClearInboxProjects,
+                  children: clearLabel,
+                }, "clear"),
+              ],
+            }, "pactions"),
+          ],
+        }, "phead"),
+        jsx("input", {
+          ref: inboxProjectSearchInputRef,
+          type: "search",
+          className: "t3-np-proj-search",
+          "data-t3-pill-project-filter-search": "true",
+          placeholder: inboxFilterStrings.searchPlaceholder,
+          "aria-label": inboxFilterStrings.searchAriaLabel,
+          value: inboxProjectSearchQuery,
+          onInput: (event) => setInboxProjectSearchQuery(event?.target?.value ?? ""),
+          onChange: (event) => setInboxProjectSearchQuery(event?.target?.value ?? ""),
+          onKeyDown: (event) => {
+            if (event?.key === "Escape") {
+              event?.preventDefault?.();
+              event?.stopPropagation?.();
+              setInboxProjectPopoverOpen(false);
+              inboxProjectBtnRef.current?.focus?.({ preventScroll: true });
+            }
+          },
+        }, "psearch"),
+        jsx("div", {
+          className: "t3-np-proj-list",
+          "data-t3-pill-project-filter-list": "true",
+          children: filteredInboxProjectCatalog.length === 0
+            ? jsx("div", {
+              className: "t3-np-proj-empty",
+              children: inboxProjectCatalog.length === 0
+                ? inboxFilterStrings.noProjects
+                : inboxFilterStrings.noMatches,
+            }, "empty")
+            : filteredInboxProjectCatalog.map((entry) => jsx("label", {
+              className: `t3-np-proj-row${entry.selected ? " is-selected" : ""}`,
+              "data-t3-pill-project-filter-option": entry.canonicalKey,
+              title: entry.displayKey,
+              onClick: (event) => event?.stopPropagation?.(),
+              children: [
+                jsx("input", {
+                  type: "checkbox",
+                  className: "t3-np-proj-check",
+                  checked: entry.selected,
+                  "data-t3-pill-project-filter-checkbox": entry.canonicalKey,
+                  onChange: (event) => handleToggleInboxProject(entry.canonicalKey, event),
+                }, "chk"),
+                renderProjectIcon(jsx, {
+                  projectKey: entry.displayKey,
+                  iconUrl: entry.iconUrl,
+                  allowedIconOrigins,
+                  onIconError: handleProjectIconError,
+                }, "ico"),
+                jsx("span", { className: "t3-np-proj-label", children: entry.displayKey }, "lbl"),
+                jsx("span", { className: "t3-np-proj-count", children: String(entry.count) }, "cnt"),
+              ],
+            }, entry.canonicalKey)),
+        }, "plist"),
+      ],
+    }, "inbox-proj-popover");
+    return popoverNode;
+  };
+
+  const renderInboxProjectsHeader = (titleText, visibleCount, iconNode = null) => {
+    if (!isInboxPill) return null;
+    const selectedCount = inboxSelectedProjects.length;
+    const toggleLabel = selectedCount > 0
+      ? inboxFilterStrings.projectsButtonCount(selectedCount)
+      : inboxFilterStrings.projectsButton;
+    return jsx("div", {
+      className: "ast-head t3-np-inbox-filter-head",
+      "data-t3-pill-inbox-filter-head": "true",
+      children: [
+        jsx("span", {
+          className: "ast-head-title t3-np-inbox-filter-title",
+          children: [
+            ...(iconNode ? [iconNode] : []),
+            `${titleText} (${visibleCount})`,
+          ],
+        }, "title"),
+        jsx("div", {
+          className: "t3-np-proj-btn-wrap",
+          children: [
+            jsx("button", {
+              ref: inboxProjectBtnRef,
+              type: "button",
+              className: `t3-np-proj-btn${selectedCount > 0 ? " is-active" : ""}${inboxProjectPopoverOpen ? " is-open" : ""}`,
+              "data-t3-pill-project-filter-toggle": "true",
+              "aria-expanded": inboxProjectPopoverOpen ? "true" : "false",
+              "aria-haspopup": "dialog",
+              onClick: (event) => {
+                stopEvent(event);
+                setInboxProjectPopoverOpen((prev) => !prev);
+              },
+              children: [
+                jsx("span", { className: "t3-np-proj-btn-label", children: toggleLabel }, "lbl"),
+                jsx("span", { className: "t3-np-proj-btn-caret", "aria-hidden": "true", children: inboxProjectPopoverOpen ? "▴" : "▾" }, "caret"),
+              ],
+            }, "toggle"),
+          ],
+        }, "btn-wrap"),
+      ],
+    }, "inbox-filter-head");
+  };
+
   /* ---- Render Expanded Panel Content ---- */
   let panelChildren = null;
+  let mdrEditModalEl = null;
   if (!visuallyClosed) {
     const taskRowProps = (issue) => ({
       type: "button",
@@ -11463,7 +15064,7 @@ export function NativeBottomPill({
               className: "ast-qmeta-back",
               "data-t3-pill-back-list": "true",
               onClick: (event) => { stopEvent(event); setTaskSelection(null); },
-              children: [renderBackChevIcon(jsx, "bc"), `All (${taskRows.length})`],
+              children: [renderBackChevIcon(jsx, "bc"), pillCopy.all(taskRows.length)],
             }, "back"),
             renderRowIconLinks(jsx, {
               momentoHref: !selectedTask.hostWork && project && !String(selectedTask.id).startsWith("worker-")
@@ -11485,38 +15086,96 @@ export function NativeBottomPill({
           ],
         }, "task"),
       ];
-    } else if (renderTab === "input") {
-      if (regularQuestions.length === 0) {
+    } else if (renderTab === "ready_for_test" || renderTab === "input") {
+      const isRftTab = renderTab === "ready_for_test";
+      const tabQuestions = isRftTab ? visibleReadyForTestQuestions : visibleNonRftQuestions;
+      const tabHeaderTitle = isInboxPill
+        ? (isRftTab ? inboxFilterStrings.readyForTestLabel : inboxFilterStrings.questionsLabel)
+        : (isRftTab ? pillCopy.readyForTestLabel : pillCopy.tabQuestions);
+      const tabHeaderIcon = isRftTab ? renderReadyForTestIcon(jsx, "rft-head-ico") : null;
+      const tabSelectedQuestion = selectedInputQuestion && (
+        isRftTab ? isReadyForTestQuestion(selectedInputQuestion) : !isReadyForTestQuestion(selectedInputQuestion)
+      )
+        ? selectedInputQuestion
+        : null;
+      const renderTabHeader = (count) => (
+        isInboxPill
+          ? renderInboxProjectsHeader(tabHeaderTitle, count, tabHeaderIcon)
+          : jsx("div", {
+            className: "ast-head t3-np-tab-head",
+            "data-t3-pill-tab-head": renderTab,
+            children: [
+              jsx("span", {
+                className: "ast-head-title",
+                children: [
+                  ...(tabHeaderIcon ? [tabHeaderIcon] : []),
+                  `${tabHeaderTitle} (${count})`,
+                ],
+              }, "title"),
+            ],
+          }, `tab-head-${renderTab}`)
+      );
+      if (!tabSelectedQuestion && tabQuestions.length === 0) {
         panelChildren = [
-          jsx("div", { className: "ast-empty", children: "No open questions in this scope." }, "q-empty"),
+          renderTabHeader(0),
+          jsx("div", {
+            className: "ast-empty",
+            "data-t3-pill-empty-state": renderTab,
+            children: [
+              jsx("span", {
+                className: "ast-empty-text",
+                children: hasActiveInboxProjectFilter
+                  ? (isRftTab ? inboxFilterStrings.emptyReadyForTestFiltered : inboxFilterStrings.emptyQuestionsFiltered)
+                  : (isRftTab
+                    ? inboxFilterStrings.emptyReadyForTest
+                    : (isInboxPill ? inboxFilterStrings.emptyQuestions : pillCopy.noOpenQuestions)),
+              }, "empty-text"),
+              ...(hasActiveInboxProjectFilter
+                ? [jsx("button", {
+                  type: "button",
+                  className: "t3-np-clear-filter-btn",
+                  "data-t3-pill-clear-project-filter": "true",
+                  onClick: (event) => {
+                    stopEvent(event);
+                    handleClearInboxProjects(event);
+                  },
+                  children: inboxFilterStrings.clearProjectFilterButton,
+                }, "clear-filter")]
+                : []),
+            ],
+          }, isRftTab ? "rft-empty" : "q-empty"),
         ];
-      } else if (!selectedInputQuestion) {
+      } else if (!tabSelectedQuestion) {
         /* COMPACT QUESTION LIST FIRST (1:1 Momento /embed/pinned-feed parity) */
         panelChildren = [
+          renderTabHeader(tabQuestions.length),
           jsx("div", {
             className: "ast-list",
             "data-t3-pill-questions-list": "true",
-            children: regularQuestions.map((question) => {
-              const qPrompts = Array.isArray(question.prompts) ? question.prompts : EMPTY_LIST;
+            ...(isRftTab ? { "data-t3-pill-rft-list": "true" } : {}),
+            children: tabQuestions.map((question) => {
+              const qPrompts = groupReadyForTestPrompts(question);
+              const isRft = isReadyForTestQuestion(question);
               const promptCount = Math.max(1, qPrompts.length);
               const threadTarget = resolveQuestionThreadTarget(question);
-              const threadLabel = resolveQuestionThreadLabel(question, threadTitles);
+              const threadLabel = resolveQuestionThreadLabel(question, contextRef.current?.threadTitles ?? EMPTY_CONTEXT);
               const qProject = question.project ?? projectKey ?? null;
               const qMomentoHref = buildCanonicalQuestionUrl(momentoOrigin, question.id);
               const askedTime = formatQuestionAskedTime(question.created_at, effectiveNowMs);
               const openDetail = (event) => {
                 stopEvent(event);
-                lockedOpenTabRef.current = "input";
-                setActiveTab("input");
+                lockedOpenTabRef.current = renderTab;
+                setActiveTab(renderTab);
                 setExpandedInputId(question.id);
               };
               return jsx("div", {
-                className: "ast-row",
+                className: `ast-row${isRft ? " is-rft" : ""}`,
                 role: "button",
                 tabIndex: 0,
                 "data-qa-open": question.id,
                 "data-t3-pill-question-row": question.id,
                 "data-t3-pill-question-id": question.id,
+                ...(isRft ? { "data-t3-pill-rft": "true" } : {}),
                 onClick: openDetail,
                 onKeyDown: (event) => {
                   if (event?.key === "Enter" || event?.key === " ") {
@@ -11524,12 +15183,19 @@ export function NativeBottomPill({
                   }
                 },
                 children: [
+                  ...(isRft
+                    ? [jsx("span", {
+                      className: "ast-row-ico mo-rft-row-ico",
+                      "aria-hidden": "true",
+                      children: renderReadyForTestIcon(jsx, "rft-ico"),
+                    }, "rft-ico")]
+                    : []),
                   jsx("span", {
                     className: "ast-row-main",
                     children: [
                       jsx("b", {
-                        title: question.title || "Question",
-                        children: question.title || "Question",
+                        title: question.title || pillCopy.questionFallback,
+                        children: question.title || pillCopy.questionFallback,
                       }, "b"),
                       renderMetaProjectLine(jsx, {
                         projectKey: qProject,
@@ -11552,7 +15218,9 @@ export function NativeBottomPill({
                           children: askedTime.label,
                         }, "asked")]
                         : []),
-                      promptCount === 1 ? "1 question" : `${promptCount} questions`,
+                      isRft
+                        ? (promptCount === 1 ? pillCopy.readyForTestLabel : pillCopy.testsCount(promptCount))
+                        : pillCopy.questionCount(promptCount),
                     ],
                   }, "cnt"),
                 ],
@@ -11562,9 +15230,10 @@ export function NativeBottomPill({
         ];
       } else {
         /* SINGLE QUESTION DETAIL VIEW (1:1 Momento parity with < All (N), Right panel, Markdown, multi-line composer) */
-        const question = selectedInputQuestion;
+        const question = tabSelectedQuestion;
+        const isRft = isReadyForTestQuestion(question);
         const qDrafts = getDraftForQuestion(question);
-        const qPrompts = Array.isArray(question.prompts) ? question.prompts : EMPTY_LIST;
+        const qPrompts = groupReadyForTestPrompts(question);
         const rawStep = stepIndexByQuestionId[question.id] ?? 0;
         const stepIndex = qPrompts.length > 0 ? Math.max(0, Math.min(qPrompts.length - 1, rawStep)) : 0;
         const activePrompt = qPrompts[stepIndex] ?? null;
@@ -11592,7 +15261,7 @@ export function NativeBottomPill({
         const qError = failedUpload ? "Retry or remove failed attachments before submitting."
           : errorByQuestionId[question.id] ?? draftErrorByQuestionId[question.id] ?? null;
         const threadTarget = resolveQuestionThreadTarget(question);
-        const threadLabel = resolveQuestionThreadLabel(question, threadTitles);
+        const threadLabel = resolveQuestionThreadLabel(question, context.threadTitles ?? EMPTY_CONTEXT);
         const qProject = question.project ?? projectKey ?? null;
         const qMomentoHref = buildCanonicalQuestionUrl(momentoOrigin, question.id);
         const askedTime = formatQuestionAskedTime(question.created_at, effectiveNowMs);
@@ -11661,13 +15330,16 @@ export function NativeBottomPill({
 
         panelChildren = [
           jsx("form", {
-            className: "ast-qview mo-question-card",
+            className: `ast-qview mo-question-card mo-keyline-card${isRft ? " acc-rft" : " acc-blue"}`,
             "data-t3-pill-question-detail": "true",
             "data-t3-pill-question-id": question.id,
+            "data-keyline-card": "true",
+            ...(isRft ? { "data-t3-pill-rft-detail": "true" } : {}),
             onSubmit: (event) => void handleSubmitQuestion(question, event),
             children: [
               jsx("div", {
                 className: "ast-qmeta",
+                "data-t3-pill-breadcrumb": "true",
                 children: [
                   jsx("div", {
                     className: "ast-qmeta-row",
@@ -11683,13 +15355,27 @@ export function NativeBottomPill({
                         },
                         children: [
                           renderBackChevIcon(jsx, "bc"),
-                          `All (${regularQuestions.length})`,
+                          pillCopy.all(tabQuestions.length),
                         ],
                       }, "back"),
+                      ...(isRft
+                        ? [jsx("span", {
+                          className: "mo-rft-header-badge",
+                          "data-t3-pill-rft-badge": "true",
+                          children: [
+                            renderReadyForTestIcon(jsx, "rft-hico"),
+                            jsx("span", { children: pillCopy.readyForTestLabel }, "rft-hlbl"),
+                          ],
+                        }, "rft-badge")]
+                        : []),
                       ...(qPrompts.length > 1
                         ? [
                           jsx("span", { className: "ast-qmeta-sep", "aria-hidden": "true", children: "·" }, "sep"),
-                          jsx("span", { className: "ast-qmeta-count", children: `Question ${stepIndex + 1} of ${qPrompts.length}` }, "step"),
+                          jsx("span", {
+                            className: "ast-qmeta-count",
+                            ...(isRft ? { "data-t3-pill-rft-pager": "true" } : {}),
+                            children: isRft ? pillCopy.testPageStep(stepIndex + 1, qPrompts.length) : pillCopy.questionStep(stepIndex + 1, qPrompts.length),
+                          }, "step"),
                         ]
                         : []),
                       ...(askedTime
@@ -11753,11 +15439,35 @@ export function NativeBottomPill({
                         resolveImageSrc: resolveQuestionImageSrc,
                         onZoomImage: setLightbox,
                         onOpenThread: handleOpenThread,
+                        excludeImageKeys: activePrompt
+                          ? collectOptionImagePreviewCanonicalKeys(activePrompt, momentoOrigin, { allowExternalImages: true })
+                          : null,
                       }, "ctx-md"),
                     }, "ctx")]
                     : []),
                   ...(activePrompt
-                    ? [jsx("div", {
+                    ? (() => {
+                      const activeOptionImageEntries = collectOptionImagePreviewEntries(activePrompt, momentoOrigin, {
+                        allowExternalImages: true,
+                      });
+                      const activeOptionImageKeys = collectOptionImagePreviewCanonicalKeys(activePrompt, momentoOrigin, {
+                        allowExternalImages: true,
+                      });
+                      const optionLightboxItems = [];
+                      const optionLightboxIndexByOptionIndex = new Map();
+                      for (const entry of activeOptionImageEntries) {
+                        const resolvedOptSrc = resolveQuestionImageSrc(entry.url);
+                        if (!resolvedOptSrc) continue;
+                        optionLightboxIndexByOptionIndex.set(entry.optionIndex, optionLightboxItems.length);
+                        optionLightboxItems.push({
+                          kind: "image",
+                          src: resolvedOptSrc,
+                          alt: entry.alt || entry.label || pillCopy.galleryImagePreview,
+                          caption: entry.caption || "",
+                          label: entry.label || entry.alt || "",
+                        });
+                      }
+                      return [jsx("div", {
                       className: "ast-qprompt",
                       "data-t3-pill-prompt-id": activePrompt.id,
                       children: [
@@ -11769,151 +15479,235 @@ export function NativeBottomPill({
                             resolveImageSrc: resolveQuestionImageSrc,
                             onZoomImage: setLightbox,
                             onOpenThread: handleOpenThread,
+                            excludeImageKeys: activeOptionImageKeys,
                           }, "pt-md"),
                         }, "pt"),
-                        ...(Array.isArray(activePrompt.media) && activePrompt.media.length > 0
-                          ? (() => {
-                            const mediaNodes = [];
-                            let priorPromptMediaCount = 0;
-                            for (let pIdx = 0; pIdx < stepIndex; pIdx += 1) {
-                              const prevPrompt = qPrompts[pIdx];
-                              if (!Array.isArray(prevPrompt?.media)) continue;
-                              const prevValidCount = prevPrompt.media.filter(
-                                (it) => it && typeof it === "object" && (it.kind === "image" || it.kind === "video"),
-                              ).length;
-                              priorPromptMediaCount += Math.min(prevValidCount, MAX_PROMPT_MEDIA_ITEMS);
-                            }
-                            const remainingQuestionMedia = Math.max(0, MAX_QUESTION_MEDIA_ITEMS - priorPromptMediaCount);
-                            const perPromptLimit = Math.min(MAX_PROMPT_MEDIA_ITEMS, remainingQuestionMedia);
-                            let renderedCount = 0;
-                            for (let mediaIdx = 0; mediaIdx < activePrompt.media.length; mediaIdx += 1) {
-                              if (renderedCount >= perPromptLimit) break;
-                              const item = activePrompt.media[mediaIdx];
-                              if (!item || typeof item !== "object") continue;
-                              const ratio = sanitizeAspectRatio(item.aspect_ratio);
-                              const caption = typeof item.caption === "string" && item.caption.trim()
-                                ? item.caption.trim()
-                                : null;
-                              const alt = typeof item.alt === "string" ? item.alt : (caption ?? "");
-                                if (item.kind === "image") {
-                                renderedCount += 1;
-                                const safeRaw = sanitizeMediaUrl(item.url, { allowedOrigin: momentoOrigin, allowDataImage: true });
-                                const fallbackImgInfo = safeRaw ? null : safeQuestionImageUrl(item.url, momentoOrigin);
-                                if (!safeRaw && !fallbackImgInfo) continue;
-                                const src = safeRaw
-                                  ? resolveRenderableMediaSrc(item.url, { kind: "image", allowDataImage: true })
-                                  : resolveQuestionImageSrc(item.url);
-                                if (!src) {
-                                  const state = safeRaw && mediaLoadState[`image:${safeRaw}`] === "error" ? "error" : "loading";
-                                  const label = state === "error" ? "Image unavailable" : "Loading image…";
-                                  mediaNodes.push(jsx("figure", {
-                                    className: "ast-qmedia-item",
-                                    "data-t3-pill-media-kind": "image",
-                                    "data-t3-pill-media-state": state,
-                                    children: [
-                                      jsx("div", {
-                                        className: "ast-qmedia-placeholder",
-                                        style: ratio ? { aspectRatio: ratio } : undefined,
-                                        children: alt && alt !== caption ? `${label} — ${alt}` : label,
-                                      }, "ph"),
-                                      ...(caption
-                                        ? [jsx("figcaption", { className: "ast-qmedia-caption", children: caption }, "cap")]
-                                        : []),
-                                    ],
-                                  }, `media-img-${mediaIdx}`));
-                                  continue;
-                                }
-                                mediaNodes.push(jsx("figure", {
-                                  className: "ast-qmedia-item",
-                                  "data-t3-pill-media-kind": "image",
-                                  children: [
-                                    jsx("a", {
-                                      className: "ast-qmedia-img-link",
-                                      href: src,
-                                      target: "_blank",
-                                      rel: "noopener noreferrer",
-                                      onClick: (ev) => {
-                                        ev?.stopPropagation?.();
-                                        ev?.preventDefault?.();
-                                        setLightbox({
-                                          src,
-                                          alt: alt || caption || "Image preview",
-                                          caption: caption || "",
-                                          label: alt || caption || "",
-                                        });
-                                      },
-                                      children: jsx("img", {
-                                        className: "ast-qmedia-img",
-                                        src,
-                                        alt,
-                                        loading: "lazy",
-                                        style: ratio ? { aspectRatio: ratio } : undefined,
-                                      }, "img"),
-                                    }, "link"),
-                                    ...(caption
-                                      ? [jsx("figcaption", { className: "ast-qmedia-caption", children: caption }, "cap")]
-                                      : []),
-                                  ],
-                                }, `media-img-${mediaIdx}`));
-                              } else if (item.kind === "video") {
-                                renderedCount += 1;
-                                const safeRaw = sanitizeMediaUrl(item.url, { allowedOrigin: momentoOrigin, allowDataImage: false });
-                                if (!safeRaw) continue;
-                                const src = resolveRenderableMediaSrc(item.url, { kind: "video", allowDataImage: false });
-                                if (!src) {
-                                  const state = mediaLoadState[`video:${safeRaw}`] === "error" ? "error" : "loading";
-                                  const label = state === "error" ? "Video unavailable" : "Loading video…";
-                                  mediaNodes.push(jsx("figure", {
-                                    className: "ast-qmedia-item",
-                                    "data-t3-pill-media-kind": "video",
-                                    "data-t3-pill-media-state": state,
-                                    children: [
-                                      jsx("div", {
-                                        className: "ast-qmedia-placeholder",
-                                        style: ratio ? { aspectRatio: ratio } : undefined,
-                                        children: alt && alt !== caption ? `${label} — ${alt}` : label,
-                                      }, "ph"),
-                                      ...(caption
-                                        ? [jsx("figcaption", { className: "ast-qmedia-caption", children: caption }, "cap")]
-                                        : []),
-                                    ],
-                                  }, `media-vid-${mediaIdx}`));
-                                  continue;
-                                }
-                                const poster = item.poster_url
-                                  ? resolveRenderableMediaSrc(item.poster_url, { kind: "image", allowDataImage: true })
-                                  : null;
-                                mediaNodes.push(jsx("figure", {
+                        ...(() => {
+                          const orderedMediaItems = collectOrderedPromptMediaItems(question, momentoOrigin, {
+                            promptIndex: stepIndex,
+                            allowExternalImages: true,
+                            excludeCanonicalKeys: activeOptionImageKeys,
+                            dedupOptionPreviews: true,
+                          });
+                          if (orderedMediaItems.length === 0) return [];
+                          const imageGalleryItems = [];
+                          const otherMediaNodes = [];
+                          for (let mediaIdx = 0; mediaIdx < orderedMediaItems.length; mediaIdx += 1) {
+                            const entry = orderedMediaItems[mediaIdx];
+                            const item = entry.raw;
+                            const ratio = sanitizeAspectRatio(entry.aspect_ratio);
+                            const caption = entry.caption || null;
+                            const alt = entry.alt || (caption ?? "");
+                            const shortLabel = entry.label || null;
+                            if (entry.kind === "image") {
+                              const safeRaw = sanitizeMediaUrl(entry.url, { allowedOrigin: momentoOrigin, allowDataImage: true });
+                              const fallbackImgInfo = safeRaw ? null : safeQuestionImageUrl(entry.url, momentoOrigin);
+                              if (!safeRaw && !fallbackImgInfo) continue;
+                              const src = safeRaw
+                                ? resolveRenderableMediaSrc(entry.url, { kind: "image", allowDataImage: true })
+                                : resolveQuestionImageSrc(entry.url);
+                              const state = !src
+                                ? (safeRaw && mediaLoadState[`image:${safeRaw}`] === "error" ? "error" : "loading")
+                                : "ready";
+                              imageGalleryItems.push({
+                                mediaIdx,
+                                safeRaw,
+                                src,
+                                state,
+                                ratio,
+                                caption,
+                                alt,
+                                shortLabel,
+                              });
+                            } else if (entry.kind === "video") {
+                              const safeRaw = sanitizeMediaUrl(entry.url, { allowedOrigin: momentoOrigin, allowDataImage: false });
+                              if (!safeRaw) continue;
+                              const src = resolveRenderableMediaSrc(entry.url, { kind: "video", allowDataImage: false });
+                              if (!src) {
+                                const state = mediaLoadState[`video:${safeRaw}`] === "error" ? "error" : "loading";
+                                const label = state === "error" ? "Video unavailable" : "Loading video…";
+                                otherMediaNodes.push(jsx("figure", {
                                   className: "ast-qmedia-item",
                                   "data-t3-pill-media-kind": "video",
+                                  "data-t3-pill-media-state": state,
                                   children: [
-                                    jsx("video", {
-                                      className: "ast-qmedia-video",
-                                      src,
-                                      poster: poster || undefined,
-                                      controls: true,
-                                      playsInline: true,
-                                      preload: "metadata",
-                                      "aria-label": alt || undefined,
+                                    jsx("div", {
+                                      className: "ast-qmedia-placeholder",
                                       style: ratio ? { aspectRatio: ratio } : undefined,
-                                      onClick: (ev) => ev?.stopPropagation?.(),
-                                    }, "vid"),
+                                      children: alt && alt !== caption ? `${label} — ${alt}` : label,
+                                    }, "ph"),
                                     ...(caption
                                       ? [jsx("figcaption", { className: "ast-qmedia-caption", children: caption }, "cap")]
                                       : []),
                                   ],
                                 }, `media-vid-${mediaIdx}`));
+                                continue;
                               }
+                              const poster = entry.poster_url
+                                ? resolveRenderableMediaSrc(entry.poster_url, { kind: "image", allowDataImage: true })
+                                : null;
+                              otherMediaNodes.push(jsx("figure", {
+                                className: "ast-qmedia-item",
+                                "data-t3-pill-media-kind": "video",
+                                children: [
+                                  jsx("video", {
+                                    className: "ast-qmedia-video",
+                                    src,
+                                    poster: poster || undefined,
+                                    controls: true,
+                                    playsInline: true,
+                                    preload: "metadata",
+                                    "aria-label": alt || undefined,
+                                    style: ratio ? { aspectRatio: ratio } : undefined,
+                                    onClick: (ev) => ev?.stopPropagation?.(),
+                                  }, "vid"),
+                                  ...(caption
+                                    ? [jsx("figcaption", { className: "ast-qmedia-caption", children: caption }, "cap")]
+                                    : []),
+                                ],
+                              }, `media-vid-${mediaIdx}`));
+                            } else if (entry.kind === "audio") {
+                              const audioMeta = extractPromptAudioMedia(item, momentoOrigin);
+                              if (!audioMeta) continue;
+                              const audioSrc = audioMeta.needsAuth
+                                ? resolveRenderableMediaSrc(audioMeta.url, { kind: "audio", allowDataImage: false })
+                                : audioMeta.url;
+                              const audioState = audioMeta.needsAuth
+                                ? (mediaLoadState[`audio:${audioMeta.url}`] ?? "loading")
+                                : "ready";
+                              otherMediaNodes.push(jsx("figure", {
+                                className: "ast-qmedia-item ast-qmedia-audio-item",
+                                "data-t3-pill-media-kind": "audio",
+                                children: jsx(InlineAudioPlayer, {
+                                  id: `${question.id}:${activePrompt.id}:media:${mediaIdx}`,
+                                  audio: audioMeta,
+                                  src: audioSrc,
+                                  mediaState: audioState,
+                                  onRetry: audioMeta.needsAuth ? () => retryAudioMedia(audioMeta.url) : undefined,
+                                  copy: pillCopy,
+                                }, `aud-cmp-${mediaIdx}`),
+                              }, `media-aud-${mediaIdx}`));
                             }
-                            return mediaNodes.length > 0
-                              ? [jsx("div", {
-                                className: "ast-qmedia-grid",
-                                "data-t3-pill-prompt-media": "true",
-                                children: mediaNodes,
-                              }, "pmedia")]
-                              : [];
-                          })()
-                          : []),
+                          }
+                          const readyGalleryItems = imageGalleryItems
+                            .filter((it) => Boolean(it.src))
+                            .map((it) => ({
+                              kind: "image",
+                              src: it.src,
+                              alt: it.alt || it.caption || it.shortLabel || pillCopy.galleryImagePreview,
+                              caption: it.caption || "",
+                              label: it.shortLabel || it.alt || it.caption || "",
+                            }));
+                          const mediaNodes = [];
+                          if (imageGalleryItems.length > 0) {
+                            const totalImgs = imageGalleryItems.length;
+                            const isStrip = totalImgs > 1;
+                            mediaNodes.push(jsx("div", {
+                              className: isStrip ? "ast-qmedia-gallery" : "ast-qmedia-gallery is-single",
+                              "data-t3-pill-gallery": "true",
+                              "data-t3-pill-gallery-count": String(totalImgs),
+                              role: "region",
+                              "aria-label": `${pillCopy.galleryLabel}: ${pillCopy.galleryCount(totalImgs)}`,
+                              children: [
+                                ...(isStrip
+                                  ? [jsx("div", {
+                                    className: "ast-qmedia-gallery-head",
+                                    children: jsx("span", {
+                                      className: "ast-qmedia-gallery-badge",
+                                      "data-t3-pill-gallery-badge": "true",
+                                      children: pillCopy.galleryCount(totalImgs),
+                                    }, "badge"),
+                                  }, "ghead")]
+                                  : []),
+                                jsx("div", {
+                                  className: isStrip ? "ast-qmedia-strip" : "ast-qmedia-strip is-single",
+                                  children: imageGalleryItems.map((imgItem, gIdx) => {
+                                    const { mediaIdx, safeRaw, src, state, ratio, caption, alt, shortLabel } = imgItem;
+                                    const displayCaption = caption || shortLabel;
+                                    if (!src) {
+                                      const phLabel = state === "error" ? pillCopy.galleryUnavailable : pillCopy.galleryLoading;
+                                      const phText = alt && alt !== caption ? `${phLabel} — ${alt}` : phLabel;
+                                      const showRetry = state === "error" && Boolean(safeRaw);
+                                      return jsx("figure", {
+                                        className: isStrip ? "ast-qmedia-item ast-qmedia-thumb-card" : "ast-qmedia-item",
+                                        "data-t3-pill-media-kind": "image",
+                                        "data-t3-pill-media-state": state,
+                                        children: [
+                                          jsx("div", {
+                                            className: "ast-qmedia-placeholder",
+                                            style: ratio ? { aspectRatio: ratio } : undefined,
+                                            children: phText,
+                                          }, "ph"),
+                                          ...(showRetry
+                                            ? [jsx("button", {
+                                              type: "button",
+                                              className: "ast-qmedia-retry-btn",
+                                              onClick: (ev) => {
+                                                ev?.stopPropagation?.();
+                                                ev?.preventDefault?.();
+                                                retryImageMedia(safeRaw);
+                                              },
+                                              children: pillCopy.galleryRetry,
+                                            }, "rbtn")]
+                                            : []),
+                                          ...(displayCaption
+                                            ? [jsx("figcaption", { className: "ast-qmedia-caption", children: displayCaption }, "cap")]
+                                            : []),
+                                        ],
+                                      }, `media-img-${mediaIdx}`);
+                                    }
+                                    const readyIndex = readyGalleryItems.findIndex((ri) => ri.src === src && ri.caption === (caption || ""));
+                                    const openAtIndex = readyIndex >= 0 ? readyIndex : 0;
+                                    return jsx("figure", {
+                                      className: isStrip ? "ast-qmedia-item ast-qmedia-thumb-card" : "ast-qmedia-item",
+                                      "data-t3-pill-media-kind": "image",
+                                      children: [
+                                        jsx("a", {
+                                          className: isStrip ? "ast-qmedia-img-link ast-qmedia-thumb-btn" : "ast-qmedia-img-link",
+                                          href: src,
+                                          target: "_blank",
+                                          rel: "noopener noreferrer",
+                                          "aria-label": pillCopy.galleryOpenAria(gIdx + 1, totalImgs, displayCaption || alt),
+                                          onClick: (ev) => {
+                                            ev?.stopPropagation?.();
+                                            ev?.preventDefault?.();
+                                            setLightbox({
+                                              kind: "image",
+                                              src,
+                                              alt: alt || caption || pillCopy.galleryImagePreview,
+                                              caption: caption || "",
+                                              label: shortLabel || alt || caption || "",
+                                              items: readyGalleryItems.length > 1 ? readyGalleryItems : undefined,
+                                              index: readyGalleryItems.length > 1 ? openAtIndex : undefined,
+                                            });
+                                          },
+                                          children: jsx("img", {
+                                            className: "ast-qmedia-img",
+                                            src,
+                                            alt,
+                                            loading: "lazy",
+                                            style: !isStrip && ratio ? { aspectRatio: ratio } : undefined,
+                                          }, "img"),
+                                        }, "link"),
+                                        ...(displayCaption
+                                          ? [jsx("figcaption", { className: "ast-qmedia-caption", title: displayCaption, children: displayCaption }, "cap")]
+                                          : []),
+                                      ],
+                                    }, `media-img-${mediaIdx}`);
+                                  }),
+                                }, "strip"),
+                              ],
+                            }, "gallery"));
+                          }
+                          for (const node of otherMediaNodes) mediaNodes.push(node);
+                          return mediaNodes.length > 0
+                            ? [jsx("div", {
+                              className: "ast-qmedia-grid",
+                              "data-t3-pill-prompt-media": "true",
+                              children: mediaNodes,
+                            }, "pmedia")]
+                            : [];
+                        })(),
                         ...(promptHasMarkdownReview(activePrompt)
                           ? (() => {
                             const mdrKey = `${question.id}:${activePrompt.id}`;
@@ -11937,6 +15731,21 @@ export function NativeBottomPill({
                               onOpenThread: handleOpenThread,
                               mode: mdrModeByPromptKey[mdrKey] ?? "review",
                               setMode: (nextMode) => setMdrModeByPromptKey((prev) => ({ ...prev, [mdrKey]: nextMode })),
+                              editDraftText: mdrEditDraftByPromptKey[mdrKey],
+                              setEditDraftText: (nextVal) => setMdrEditDraftByPromptKey((prev) => {
+                                if (nextVal === null || nextVal === undefined) {
+                                  if (!(mdrKey in prev)) return prev;
+                                  const next = { ...prev };
+                                  delete next[mdrKey];
+                                  return next;
+                                }
+                                return { ...prev, [mdrKey]: nextVal };
+                              }),
+                              pillCopy,
+                              modalRef: mdrModalRef,
+                              editorRef: mdrEditorRef,
+                              onSaveTrigger: (el) => { mdrTriggerElRef.current = el; },
+                              onRenderEditModal: (el) => { mdrEditModalEl = el; },
                               pendingSelection: mdrPendingByPromptKey[mdrKey] ?? null,
                               setPendingSelection: (nextSel) => {
                                 setMdrPendingByPromptKey((prev) => ({ ...prev, [mdrKey]: nextSel }));
@@ -11974,7 +15783,7 @@ export function NativeBottomPill({
                             "data-t3-pill-options-layout": promptLayout,
                             role: activePrompt.multi_select ? "group" : "radiogroup",
                             "aria-label": activePrompt.prompt || undefined,
-                            children: options.map((opt) => {
+                            children: options.map((opt, optIndex) => {
                               const picked = promptDraft.selectedOptionIds.includes(opt.id);
                               const rawPreview = opt?.preview && typeof opt.preview === "object" ? opt.preview : null;
                               const previewVideoSafe = rawPreview?.video_url
@@ -11997,8 +15806,12 @@ export function NativeBottomPill({
                               const previewHtml = !previewVideoSafe && !preview
                                 ? safePreviewHtml(rawPreview?.html)
                                 : null;
+                              const previewAudio = !previewVideoSafe && !preview && !previewHtml
+                                ? extractOptionAudioPreview(opt, momentoOrigin)
+                                : null;
                               const hasInlineVisualPreview = Boolean(preview || previewHtml);
                               const hasSiblingVideoPreview = Boolean(previewVideoSafe);
+                              const hasSiblingAudioPreview = Boolean(previewAudio);
                               const previewSrc = preview ? resolveQuestionImageSrc(preview.imageUrl) : null;
                               const effectiveAspectRatio = sanitizeAspectRatio(preview?.aspectRatio) ?? previewRatio ?? "16 / 10";
                               const effectiveCaption = preview?.caption ?? previewCaption;
@@ -12010,6 +15823,19 @@ export function NativeBottomPill({
                                 onZoomImage: setLightbox,
                                 onOpenThread: handleOpenThread,
                               };
+                              const optionImageIdx = optionLightboxIndexByOptionIndex.get(optIndex);
+                              const hasOptionLightboxNav = optionLightboxItems.length > 1 && typeof optionImageIdx === "number";
+                              const optionZoomPayload = preview && previewSrc
+                                ? {
+                                  kind: "image",
+                                  src: previewSrc,
+                                  alt: preview.alt || opt.label || "",
+                                  caption: preview.caption || "",
+                                  label: opt.label || "",
+                                  items: hasOptionLightboxNav ? optionLightboxItems : undefined,
+                                  index: hasOptionLightboxNav ? optionImageIdx : undefined,
+                                }
+                                : null;
                               const optionBtn = jsx("button", {
                                 type: "button",
                                 role: activePrompt.multi_select ? "checkbox" : "radio",
@@ -12031,6 +15857,13 @@ export function NativeBottomPill({
                                             loading: "lazy",
                                             style: sanitizeAspectRatio(preview.aspectRatio)
                                               ? { aspectRatio: sanitizeAspectRatio(preview.aspectRatio) }
+                                              : undefined,
+                                            onClick: optionZoomPayload
+                                              ? (event) => {
+                                                event?.stopPropagation?.();
+                                                event?.preventDefault?.();
+                                                setLightbox(optionZoomPayload);
+                                              }
                                               : undefined,
                                           }, "pimg")]
                                           : [jsx("span", {
@@ -12103,7 +15936,33 @@ export function NativeBottomPill({
                                     ],
                                   }, "main"),
                                 ],
-                              }, (hasSiblingVideoPreview || hasInlineVisualPreview) ? "btn" : opt.id);
+                              }, (hasSiblingVideoPreview || hasSiblingAudioPreview || hasInlineVisualPreview) ? "btn" : opt.id);
+                              if (hasSiblingAudioPreview) {
+                                const audioSrc = previewAudio.needsAuth
+                                  ? resolveRenderableMediaSrc(previewAudio.url, { kind: "audio", allowDataImage: false })
+                                  : previewAudio.url;
+                                const audioState = previewAudio.needsAuth
+                                  ? (mediaLoadState[`audio:${previewAudio.url}`] ?? "loading")
+                                  : "ready";
+                                const audioNode = jsx("div", {
+                                  className: "ast-qopt-preview ast-qopt-audio-preview",
+                                  "data-t3-pill-option-preview": "audio",
+                                  onClick: (ev) => ev?.stopPropagation?.(),
+                                  children: jsx(InlineAudioPlayer, {
+                                    id: `${question.id}:${activePrompt.id}:opt:${opt.id}`,
+                                    audio: previewAudio,
+                                    src: audioSrc,
+                                    mediaState: audioState,
+                                    onRetry: previewAudio.needsAuth ? () => retryAudioMedia(previewAudio.url) : undefined,
+                                    copy: pillCopy,
+                                  }, "paud"),
+                                }, "prev-aud");
+                                return jsx("div", {
+                                  className: "ast-qopt-wrap",
+                                  "data-t3-pill-option-wrap": opt.id,
+                                  children: [optionBtn, audioNode],
+                                }, opt.id);
+                              }
                               if (hasSiblingVideoPreview) {
                                 const previewNode = previewVideoSrc
                                   ? jsx("div", {
@@ -12152,15 +16011,8 @@ export function NativeBottomPill({
                                 }, opt.id);
                               }
                               if (!hasInlineVisualPreview) return optionBtn;
-                              const zoomPayload = preview && previewSrc
-                                ? {
-                                  kind: "image",
-                                  src: previewSrc,
-                                  alt: preview.alt || opt.label || "",
-                                  caption: preview.caption || "",
-                                  label: opt.label || "",
-                                }
-                                : (previewHtml
+                              const zoomPayload = optionZoomPayload
+                                ?? (previewHtml
                                   ? {
                                     kind: "html",
                                     html: previewHtml,
@@ -12195,7 +16047,8 @@ export function NativeBottomPill({
                           }, "opts")]
                           : []),
                       ],
-                    }, activePrompt.id)]
+                    }, activePrompt.id)];
+                    })()
                     : [jsx("div", {
                       className: "ast-qbody-status",
                       role: "status",
@@ -12478,11 +16331,35 @@ export function NativeBottomPill({
         ];
       }
     } else if (renderTab === "approval") {
-      const hostItems = enrichedHostApprovals;
-      const totalApprovalCards = hostItems.length + momentoApprovals.length;
-      if (totalApprovalCards === 0) {
+      const hostItems = visibleEnrichedHostApprovals;
+      const totalApprovalCards = hostItems.length + visibleMomentoApprovals.length;
+      if (!selectedApprovalEntry && totalApprovalCards === 0) {
         panelChildren = [
-          jsx("div", { className: "ast-empty", children: "No pending approvals in this scope." }, "a-empty"),
+          ...(isInboxPill ? [renderInboxProjectsHeader(inboxFilterStrings.approvalsLabel, 0)] : []),
+          jsx("div", {
+            className: "ast-empty",
+            "data-t3-pill-empty-state": "approval",
+            children: [
+              jsx("span", {
+                className: "ast-empty-text",
+                children: hasActiveInboxProjectFilter
+                  ? inboxFilterStrings.emptyApprovalsFiltered
+                  : (isInboxPill ? inboxFilterStrings.emptyApprovals : "No pending approvals in this scope."),
+              }, "empty-text"),
+              ...(hasActiveInboxProjectFilter
+                ? [jsx("button", {
+                  type: "button",
+                  className: "t3-np-clear-filter-btn",
+                  "data-t3-pill-clear-project-filter": "true",
+                  onClick: (event) => {
+                    stopEvent(event);
+                    handleClearInboxProjects(event);
+                  },
+                  children: inboxFilterStrings.clearProjectFilterButton,
+                }, "clear-filter")]
+                : []),
+            ],
+          }, "a-empty"),
         ];
       } else if (!selectedApprovalEntry) {
         /* COMPACT APPROVAL LIST FIRST (binding universal list-first rule across all pill tabs) */
@@ -12556,13 +16433,14 @@ export function NativeBottomPill({
           }, entryKey);
         });
 
-        const momentoRows = momentoApprovals.map((q) => {
+        const momentoRows = visibleMomentoApprovals.map((q) => {
           const entryKey = `momento:${q.id}`;
           const cardTitle = q.approval?.title || q.title || "Approval required";
-          const qResolvedMeta = resolveApprovalMetadata(q, context);
+          const currentCtx = contextRef.current ?? EMPTY_CONTEXT;
+          const qResolvedMeta = resolveApprovalMetadata(q, currentCtx);
           const qProject = qResolvedMeta.project?.projectKey ?? qResolvedMeta.project?.projectName ?? null;
           const qProjectName = qResolvedMeta.project?.projectName ?? null;
-          const qThreadTitle = resolveQuestionThreadLabel(q, threadTitles, context);
+          const qThreadTitle = resolveQuestionThreadLabel(q, currentCtx.threadTitles ?? EMPTY_CONTEXT, currentCtx);
           const actionBadge = q.approval?.action ? formatActionBadge(q.approval.action) : "Approval";
           const expiryRaw = getApprovalExpiryValue(q);
           const expiry = (q.approval || (expiryRaw !== null && expiryRaw !== undefined && expiryRaw !== ""))
@@ -12617,6 +16495,7 @@ export function NativeBottomPill({
         });
 
         panelChildren = [
+          ...(isInboxPill ? [renderInboxProjectsHeader(inboxFilterStrings.approvalsLabel, totalApprovalCards)] : []),
           ...(errorMessage
             ? [jsx("div", { className: "ast-qerror", role: "alert", children: errorMessage }, "a-err")]
             : []),
@@ -12878,14 +16757,18 @@ export function NativeBottomPill({
                 : []),
               ...selectedMomentoItems.map((q) => {
                 const busy = Boolean(submittingById[q.id]);
-                const reasonVal = approvalReasonsById[q.id] ?? "";
+                const localApprovalDraft = readLocalApprovalReasonDraft(q.id);
+                const reasonVal = Object.prototype.hasOwnProperty.call(approvalReasonsById, q.id)
+                  ? approvalReasonsById[q.id]
+                  : (localApprovalDraft?.cleared ? "" : (localApprovalDraft?.reason ?? ""));
                 const resolvedOptions = resolveApprovalOptions(q);
                 const approveOption = resolvedOptions?.approveOption ?? null;
                 const denyOption = resolvedOptions?.denyOption ?? null;
                 const approveLabel = approveOption?.label || "Approve";
                 const denyLabel = denyOption?.label || (q.approval ? "Decline" : "Deny");
                 const details = extractApprovalDetails(q.approval, q.asked_by);
-                const resolvedMeta = resolveApprovalMetadata(q, context);
+                const currentCtx = contextRef.current ?? EMPTY_CONTEXT;
+                const resolvedMeta = resolveApprovalMetadata(q, currentCtx);
                 const renderThreadRef = (entry, keySuffix) => {
                   if (!entry) return null;
                   const text = entry.label;
@@ -12947,10 +16830,57 @@ export function NativeBottomPill({
                 const sliderIndex = durationSpec
                   ? nearestStopIndex(durationSpec.stops, selectedDurationSecs)
                   : 0;
+                const memoryControl = getMemoryControl(q.approval);
+                const memorySpec = memoryControl ? resolveMemoryControlSpec(memoryControl) : null;
+                const selectedMemoryBytes = memorySpec
+                  ? (memoryBytesById[q.id] ?? memorySpec.requestedBytes)
+                  : null;
+                const memorySliderIndex = memorySpec
+                  ? nearestStopIndex(memorySpec.stops, selectedMemoryBytes)
+                  : 0;
+                const memoryInputText = memorySpec
+                  ? (q.id in memoryInputById ? memoryInputById[q.id] : formatBytesAsGibInput(selectedMemoryBytes))
+                  : "";
+                const memoryError = memorySpec && q.id in memoryErrorById ? memoryErrorById[q.id] : null;
+                const cpuControl = getCpuControl(q.approval);
+                const cpuSpec = cpuControl ? resolveCpuControlSpec(cpuControl) : null;
+                const selectedCpuMillis = cpuSpec
+                  ? (cpuMillisById[q.id] ?? cpuSpec.requestedMilli)
+                  : null;
+                const cpuSliderIndex = cpuSpec
+                  ? nearestStopIndex(cpuSpec.stops, selectedCpuMillis)
+                  : 0;
+                const cpuInputText = cpuSpec
+                  ? (q.id in cpuInputById ? cpuInputById[q.id] : formatMillisAsCoresInput(selectedCpuMillis))
+                  : "";
+                const cpuError = cpuSpec && q.id in cpuErrorById ? cpuErrorById[q.id] : null;
+                const grantScopeControl = getGrantScopeControl(q.approval);
+                const grantScopeSpec = grantScopeControl ? resolveGrantScopeControlSpec(grantScopeControl) : null;
+                const storedGrantScope = grantScopeById[q.id];
+                const selectedGrantScope = grantScopeSpec
+                  ? (storedGrantScope && grantScopeSpec.options.includes(storedGrantScope)
+                    ? storedGrantScope
+                    : grantScopeSpec.defaultScope)
+                  : null;
+                const grantScopeLabel = grantScopeSpec
+                  ? (uiLocale === "th" && grantScopeSpec.label === "Grant scope"
+                    ? getGrantScopeHeading(uiLocale)
+                    : grantScopeSpec.label)
+                  : "";
+                const grantScopeHelper = grantScopeSpec && selectedGrantScope
+                  ? getGrantScopeHelper(selectedGrantScope, uiLocale)
+                  : null;
+                const keylineAccent = grantScopeSpec
+                  ? "acc-violet"
+                  : (memorySpec || cpuSpec)
+                    ? "acc-red"
+                    : durationSpec
+                      ? "acc-amber"
+                      : "acc-blue";
                 const binaryPromptText = !q.approval && typeof q.prompts?.[0]?.prompt === "string" && q.prompts[0].prompt.trim()
                   ? q.prompts[0].prompt.trim()
                   : "";
-                const cardTitle = q.approval?.title || q.title || "Approval required";
+                const cardTitle = q.approval?.title || q.title || pillCopy.approvalFallbackTitle;
                 const summaryText = q.approval?.summary || q.context || "";
                 const approvalReasonText = typeof q.approval?.reason === "string" && q.approval.reason.trim()
                   ? q.approval.reason.trim()
@@ -12963,25 +16893,29 @@ export function NativeBottomPill({
                   : EMPTY_LIST;
                 const qProject = resolvedMeta.project?.projectKey ?? resolvedMeta.project?.projectName ?? null;
                 const qProjectName = resolvedMeta.project?.projectName ?? null;
-                const qThreadTitle = resolveQuestionThreadLabel(q, threadTitles, context);
-                const qThreadTarget = resolveQuestionThreadTarget(q, context);
+                const qThreadTitle = resolveQuestionThreadLabel(q, currentCtx.threadTitles ?? EMPTY_CONTEXT, currentCtx);
+                const qThreadTarget = resolveQuestionThreadTarget(q, currentCtx);
                 const qMomentoHref = buildCanonicalQuestionUrl(momentoOrigin, q.id);
-                const actionBadge = q.approval?.action ? formatActionBadge(q.approval.action) : "Approval";
-                const scopeLabel = q.approval
-                  ? formatGrantScope(q.approval.grant_scope ?? q.approval.scope)
-                  : null;
+                const actionBadge = q.approval?.action ? formatActionBadge(q.approval.action) : pillCopy.approvalBadge;
+                const scopeLabel = grantScopeSpec && selectedGrantScope
+                  ? getGrantScopeOptionLabel(selectedGrantScope, uiLocale)
+                  : (q.approval
+                    ? formatGrantScope(q.approval.grant_scope ?? q.approval.scope)
+                    : null);
                 const expiryRaw = getApprovalExpiryValue(q);
                 const expiry = (q.approval || (expiryRaw !== null && expiryRaw !== undefined && expiryRaw !== ""))
                   ? formatExpiryCountdown(expiryRaw, effectiveNowMs)
                   : null;
 
                 return jsx("div", {
-                  className: "ast-qview mo-ap-card",
+                  className: `ast-qview mo-ap-card mo-keyline-card ${keylineAccent}`,
                   "data-t3-momento-approval-id": q.id,
                   "data-approval-card": "1",
+                  "data-keyline-card": "true",
                   children: [
                     jsx("div", {
                       className: "ast-qmeta",
+                      "data-t3-pill-breadcrumb": "true",
                       children: [
                         jsx("div", {
                           className: "ast-qmeta-row",
@@ -13152,7 +17086,7 @@ export function NativeBottomPill({
                             children: [
                               jsx("summary", {
                                 className: "mo-ap-tech-summary",
-                                children: "Technical details",
+                                children: pillCopy.technicalDetails,
                               }, "summary"),
                               jsx("dl", {
                                 className: "mo-ap-meta-grid mo-ap-tech-grid",
@@ -13167,36 +17101,65 @@ export function NativeBottomPill({
                             ],
                           }, "tech-details")]
                           : []),
-                        ...(durationSpec
+                        ...(durationSpec || memorySpec || cpuSpec
                           ? [jsx("div", {
-                            className: "mo-ap-controls",
-                            children: jsx("div", {
-                              className: "mo-ap-control",
-                              "data-t3-duration-control": q.id,
-                              onClick: (event) => { event?.stopPropagation?.(); },
-                              onKeyDown: (event) => { event?.stopPropagation?.(); },
-                              children: [
-                                jsx("div", {
-                                  className: "mo-ap-control-head",
+                            className: "mo-ap-controls is-keyline",
+                            children: [
+                              ...(durationSpec
+                                ? [jsx("div", {
+                                  className: "mo-ap-control is-keyline",
+                                  "data-t3-duration-control": q.id,
+                                  onClick: (event) => { event?.stopPropagation?.(); },
+                                  onKeyDown: (event) => { event?.stopPropagation?.(); },
                                   children: [
-                                    jsx("span", { className: "mo-ap-control-label", children: durationSpec.label }, "dlbl"),
-                                    jsx("span", {
-                                      className: "mo-ap-control-readout",
+                                    jsx("div", {
+                                      className: "mo-ap-control-head",
                                       children: [
+                                        jsx("span", { className: "mo-ap-control-label", children: durationSpec.label }, "dlbl"),
                                         jsx("span", {
-                                          className: "mo-ap-control-val",
-                                          "data-t3-duration-badge": q.id,
-                                          "data-t3-duration-value": String(selectedDurationSecs),
-                                          children: formatDurationLabel(selectedDurationSecs),
-                                        }, "dval"),
+                                          className: "mo-ap-control-readout",
+                                          children: [
+                                            jsx("span", {
+                                              className: "mo-ap-control-val",
+                                              "data-t3-duration-badge": q.id,
+                                              "data-t3-duration-value": String(selectedDurationSecs),
+                                              children: formatDurationLabel(selectedDurationSecs),
+                                            }, "dval"),
+                                          ],
+                                        }, "readout"),
+                                      ],
+                                    }, "dur-header"),
+                                    jsx("div", {
+                                      className: "mo-ap-dur-inline",
+                                      children: [
+                                        jsx("div", {
+                                          className: "mo-ap-dur-pills",
+                                          "data-t3-duration-pills": q.id,
+                                          children: durationSpec.stops.map((stopSecs) => {
+                                            const active = stopSecs === selectedDurationSecs;
+                                            return jsx("button", {
+                                              type: "button",
+                                              className: `mo-ap-dur-pill${active ? " is-selected" : ""}`,
+                                              "data-t3-duration-pill": String(stopSecs),
+                                              disabled: busy,
+                                              onClick: (event) => {
+                                                stopEvent(event);
+                                                setDurationSecsById((prev) => ({ ...prev, [q.id]: stopSecs }));
+                                                setDurationInputById((prev) => ({ ...prev, [q.id]: formatDurationInput(stopSecs) }));
+                                                setDurationErrorById((prev) => ({ ...prev, [q.id]: null }));
+                                              },
+                                              children: formatDurationInput(stopSecs),
+                                            }, `dur-pill-${stopSecs}`);
+                                          }),
+                                        }, "dur-pills"),
                                         ...(durationSpec.allowCustom
                                           ? [jsx("input", {
                                             type: "text",
                                             className: `mo-ap-input mo-ap-duration-input${durationError ? " is-invalid" : ""}`,
                                             "data-t3-duration-input": q.id,
-                                            "aria-label": "Custom duration",
+                                            "aria-label": pillCopy.customDurationLabel,
                                             disabled: busy,
-                                            placeholder: "e.g. 90m",
+                                            placeholder: pillCopy.customDurationPlaceholder,
                                             value: durationInputText,
                                             onChange: (event) => {
                                               const val = event?.target?.value ?? "";
@@ -13218,52 +17181,488 @@ export function NativeBottomPill({
                                           }, "custom-input")]
                                           : []),
                                       ],
-                                    }, "readout"),
+                                    }, "dur-inline"),
+                                    jsx("input", {
+                                      type: "range",
+                                      className: "mo-ap-range",
+                                      "data-t3-duration-slider": q.id,
+                                      "aria-label": pillCopy.durationSliderLabel,
+                                      "aria-valuetext": formatDurationLabel(selectedDurationSecs),
+                                      min: 0,
+                                      max: Math.max(0, durationSpec.stops.length - 1),
+                                      step: 1,
+                                      disabled: busy,
+                                      value: sliderIndex,
+                                      onChange: (event) => {
+                                        const rawIdx = Number.parseInt(String(event?.target?.value ?? ""), 10);
+                                        const clampedIdx = Number.isFinite(rawIdx)
+                                          ? Math.max(0, Math.min(durationSpec.stops.length - 1, rawIdx))
+                                          : 0;
+                                        const nextSecs = durationSpec.stops[clampedIdx];
+                                        if (typeof nextSecs === "number" && Number.isFinite(nextSecs)) {
+                                          setDurationSecsById((prev) => ({ ...prev, [q.id]: nextSecs }));
+                                          setDurationInputById((prev) => ({ ...prev, [q.id]: formatDurationInput(nextSecs) }));
+                                          setDurationErrorById((prev) => ({ ...prev, [q.id]: null }));
+                                        }
+                                      },
+                                      onKeyDown: (event) => { event?.stopPropagation?.(); },
+                                    }, "dur-slider"),
+                                    jsx("div", {
+                                      className: "mo-ap-range-meta",
+                                      children: [
+                                        jsx("span", { children: formatDurationLabel(durationSpec.sliderMinSecs) }, "min"),
+                                        jsx("span", { children: `${pillCopy.requestedPrefix}: ${formatDurationLabel(durationSpec.requestedSecs)}` }, "req"),
+                                        jsx("span", { children: formatDurationLabel(durationSpec.sliderMaxSecs) }, "max"),
+                                      ],
+                                    }, "dur-bounds"),
+                                    ...(durationError
+                                      ? [jsx("div", {
+                                        className: "mo-ap-control-error",
+                                        role: "alert",
+                                        "data-t3-duration-error": q.id,
+                                        children: durationError,
+                                      }, "dur-err")]
+                                      : []),
                                   ],
-                                }, "dur-header"),
-                                jsx("input", {
-                                  type: "range",
-                                  className: "mo-ap-range",
-                                  "data-t3-duration-slider": q.id,
-                                  "aria-label": "Duration slider",
-                                  "aria-valuetext": formatDurationLabel(selectedDurationSecs),
-                                  min: 0,
-                                  max: Math.max(0, durationSpec.stops.length - 1),
-                                  step: 1,
-                                  disabled: busy,
-                                  value: sliderIndex,
-                                  onChange: (event) => {
-                                    const rawIdx = Number.parseInt(String(event?.target?.value ?? ""), 10);
-                                    const clampedIdx = Number.isFinite(rawIdx)
-                                      ? Math.max(0, Math.min(durationSpec.stops.length - 1, rawIdx))
-                                      : 0;
-                                    const nextSecs = durationSpec.stops[clampedIdx];
-                                    if (typeof nextSecs === "number" && Number.isFinite(nextSecs)) {
-                                      setDurationSecsById((prev) => ({ ...prev, [q.id]: nextSecs }));
-                                      setDurationInputById((prev) => ({ ...prev, [q.id]: formatDurationInput(nextSecs) }));
-                                      setDurationErrorById((prev) => ({ ...prev, [q.id]: null }));
-                                    }
-                                  },
+                                }, "duration-control")]
+                                : []),
+                              ...(memorySpec
+                                ? [jsx("div", {
+                                  className: "mo-ap-control is-keyline",
+                                  "data-t3-memory-control": q.id,
+                                  onClick: (event) => { event?.stopPropagation?.(); },
                                   onKeyDown: (event) => { event?.stopPropagation?.(); },
-                                }, "dur-slider"),
-                                jsx("div", {
-                                  className: "mo-ap-range-meta",
                                   children: [
-                                    jsx("span", { children: formatDurationLabel(durationSpec.sliderMinSecs) }, "min"),
-                                    jsx("span", { children: `Requested: ${formatDurationLabel(durationSpec.requestedSecs)}` }, "req"),
-                                    jsx("span", { children: formatDurationLabel(durationSpec.sliderMaxSecs) }, "max"),
+                                    jsx("div", {
+                                      className: "mo-ap-control-head",
+                                      children: [
+                                        jsx("span", { className: "mo-ap-control-label", children: memorySpec.label }, "mlbl"),
+                                        jsx("span", {
+                                          className: "mo-ap-control-readout",
+                                          children: [
+                                            jsx("span", {
+                                              className: "mo-ap-control-val",
+                                              "data-t3-memory-badge": q.id,
+                                              "data-t3-memory-value": String(selectedMemoryBytes),
+                                              children: formatBytes(selectedMemoryBytes) ?? `${selectedMemoryBytes} B`,
+                                            }, "mval"),
+                                            jsx("input", {
+                                              type: "text",
+                                              inputMode: "decimal",
+                                              className: `mo-ap-input mo-ap-resource-input${memoryError ? " is-invalid" : ""}`,
+                                              "data-t3-memory-input": q.id,
+                                              "aria-label": pillCopy.memoryInputLabel,
+                                              "aria-invalid": memoryError ? "true" : "false",
+                                              disabled: busy,
+                                              value: memoryInputText,
+                                              onChange: (event) => {
+                                                const nextRaw = String(event?.target?.value ?? "");
+                                                setMemoryInputById((prev) => ({ ...prev, [q.id]: nextRaw }));
+                                                const trimmed = nextRaw.trim();
+                                                if (!trimmed) {
+                                                  setMemoryErrorById((prev) => ({ ...prev, [q.id]: pillCopy.resourceNumberInvalid }));
+                                                  return;
+                                                }
+                                                const parsed = parseGibInputToBytes(
+                                                  nextRaw,
+                                                  {
+                                                    minBytes: memorySpec.minBytes,
+                                                    maxBytes: memorySpec.maxBytes,
+                                                    stepBytes: memorySpec.stepBytes,
+                                                    requestedBytes: memorySpec.requestedBytes,
+                                                    stops: memorySpec.stops,
+                                                    hasOptions: memorySpec.hasOptions,
+                                                  },
+                                                  { snap: true },
+                                                );
+                                                if (parsed.ok) {
+                                                  suppressNextApproveRef.current.delete(q.id);
+                                                  approvePointerDownRef.current.delete(q.id);
+                                                  setMemoryBytesById((prev) => ({ ...prev, [q.id]: parsed.value }));
+                                                  setMemoryErrorById((prev) => ({ ...prev, [q.id]: null }));
+                                                } else if (parsed.reason === "range") {
+                                                  const fmtMin = formatBytes(memorySpec.minBytes) ?? `${memorySpec.minBytes} B`;
+                                                  const fmtMax = formatBytes(memorySpec.maxBytes) ?? `${memorySpec.maxBytes} B`;
+                                                  setMemoryErrorById((prev) => ({
+                                                    ...prev,
+                                                    [q.id]: pillCopy.resourceRangeError(fmtMin, fmtMax),
+                                                  }));
+                                                } else {
+                                                  setMemoryErrorById((prev) => ({
+                                                    ...prev,
+                                                    [q.id]: pillCopy.resourceNumberInvalid,
+                                                  }));
+                                                }
+                                              },
+                                              onBlur: (event) => {
+                                                if (!(q.id in memoryInputById)) return;
+                                                const rawInput = memoryInputById[q.id];
+                                                const parsed = parseGibInputToBytes(
+                                                  rawInput,
+                                                  {
+                                                    minBytes: memorySpec.minBytes,
+                                                    maxBytes: memorySpec.maxBytes,
+                                                    stepBytes: memorySpec.stepBytes,
+                                                    requestedBytes: memorySpec.requestedBytes,
+                                                    stops: memorySpec.stops,
+                                                    hasOptions: memorySpec.hasOptions,
+                                                  },
+                                                  { clamp: true, snap: true },
+                                                );
+                                                const committed = parsed.ok ? parsed.value : selectedMemoryBytes;
+                                                const changedByClampOrSnap = !parsed.ok || parsed.clamped || parsed.snapped;
+                                                if (changedByClampOrSnap) {
+                                                  const related = event?.relatedTarget;
+                                                  const blurredToApprove = approvePointerDownRef.current.has(q.id)
+                                                    || related?.getAttribute?.("data-t3-momento-decision") === "approved"
+                                                    || Boolean(related?.closest?.('[data-t3-momento-decision="approved"]'));
+                                                  if (blurredToApprove) {
+                                                    suppressNextApproveRef.current.add(q.id);
+                                                  }
+                                                  const fmtMem = formatBytes(committed) ?? `${committed} B`;
+                                                  setApprovalError({
+                                                    key: `momento:${q.id}`,
+                                                    message: pillCopy.resourceAdjustedNotice(pillCopy.memoryLabel, fmtMem),
+                                                  });
+                                                }
+                                                setMemoryBytesById((prev) => ({ ...prev, [q.id]: committed }));
+                                                setMemoryInputById((prev) => {
+                                                  if (!(q.id in prev)) return prev;
+                                                  const next = { ...prev };
+                                                  delete next[q.id];
+                                                  return next;
+                                                });
+                                                setMemoryErrorById((prev) => ({ ...prev, [q.id]: null }));
+                                              },
+                                              onKeyDown: (event) => { event?.stopPropagation?.(); },
+                                            }, "minput"),
+                                            jsx("span", { className: "mo-ap-resource-unit", children: "GiB" }, "munit"),
+                                          ],
+                                        }, "mreadout"),
+                                      ],
+                                    }, "mem-header"),
+                                    jsx("div", {
+                                      className: "mo-ap-slider-row",
+                                      children: [
+                                        jsx("button", {
+                                          type: "button",
+                                          className: "mo-ap-step-btn",
+                                          "data-t3-memory-dec": q.id,
+                                          "aria-label": pillCopy.decrease(pillCopy.memoryLabel),
+                                          disabled: busy || memorySliderIndex <= 0,
+                                          onClick: (event) => {
+                                            event?.stopPropagation?.();
+                                            const nextIdx = Math.max(0, memorySliderIndex - 1);
+                                            const nextBytes = memorySpec.stops[nextIdx];
+                                            if (typeof nextBytes === "number" && Number.isFinite(nextBytes) && nextBytes > 0) {
+                                              suppressNextApproveRef.current.delete(q.id);
+                                              setMemoryBytesById((prev) => ({ ...prev, [q.id]: nextBytes }));
+                                              setMemoryInputById((prev) => {
+                                                if (!(q.id in prev)) return prev;
+                                                const next = { ...prev };
+                                                delete next[q.id];
+                                                return next;
+                                              });
+                                              setMemoryErrorById((prev) => ({ ...prev, [q.id]: null }));
+                                            }
+                                          },
+                                          children: "−",
+                                        }, "mdec"),
+                                        jsx("input", {
+                                          type: "range",
+                                          className: "mo-ap-range",
+                                          "data-t3-memory-slider": q.id,
+                                          "aria-label": pillCopy.memorySliderLabel,
+                                          "aria-valuetext": formatBytes(selectedMemoryBytes) ?? `${selectedMemoryBytes} B`,
+                                          min: 0,
+                                          max: Math.max(0, memorySpec.stops.length - 1),
+                                          step: 1,
+                                          disabled: busy,
+                                          value: memorySliderIndex,
+                                          onChange: (event) => {
+                                            const rawIdx = Number.parseInt(String(event?.target?.value ?? ""), 10);
+                                            const clampedIdx = Number.isFinite(rawIdx)
+                                              ? Math.max(0, Math.min(memorySpec.stops.length - 1, rawIdx))
+                                              : 0;
+                                            const nextBytes = memorySpec.stops[clampedIdx];
+                                            if (typeof nextBytes === "number" && Number.isFinite(nextBytes) && nextBytes > 0) {
+                                              suppressNextApproveRef.current.delete(q.id);
+                                              setMemoryBytesById((prev) => ({ ...prev, [q.id]: nextBytes }));
+                                              setMemoryInputById((prev) => {
+                                                if (!(q.id in prev)) return prev;
+                                                const next = { ...prev };
+                                                delete next[q.id];
+                                                return next;
+                                              });
+                                              setMemoryErrorById((prev) => ({ ...prev, [q.id]: null }));
+                                            }
+                                          },
+                                          onKeyDown: (event) => { event?.stopPropagation?.(); },
+                                        }, "mem-slider"),
+                                        jsx("button", {
+                                          type: "button",
+                                          className: "mo-ap-step-btn",
+                                          "data-t3-memory-inc": q.id,
+                                          "aria-label": pillCopy.increase(pillCopy.memoryLabel),
+                                          disabled: busy || memorySliderIndex >= memorySpec.stops.length - 1,
+                                          onClick: (event) => {
+                                            event?.stopPropagation?.();
+                                            const nextIdx = Math.min(memorySpec.stops.length - 1, memorySliderIndex + 1);
+                                            const nextBytes = memorySpec.stops[nextIdx];
+                                            if (typeof nextBytes === "number" && Number.isFinite(nextBytes) && nextBytes > 0) {
+                                              suppressNextApproveRef.current.delete(q.id);
+                                              setMemoryBytesById((prev) => ({ ...prev, [q.id]: nextBytes }));
+                                              setMemoryInputById((prev) => {
+                                                if (!(q.id in prev)) return prev;
+                                                const next = { ...prev };
+                                                delete next[q.id];
+                                                return next;
+                                              });
+                                              setMemoryErrorById((prev) => ({ ...prev, [q.id]: null }));
+                                            }
+                                          },
+                                          children: "+",
+                                        }, "minc"),
+                                      ],
+                                    }, "mem-row"),
+                                    jsx("div", {
+                                      className: "mo-ap-range-meta",
+                                      children: [
+                                        jsx("span", { children: formatBytes(memorySpec.sliderMinBytes) ?? `${memorySpec.sliderMinBytes} B` }, "min"),
+                                        jsx("span", { children: `${pillCopy.requestedPrefix}: ${formatBytes(memorySpec.requestedBytes) ?? `${memorySpec.requestedBytes} B`}` }, "req"),
+                                        jsx("span", { children: formatBytes(memorySpec.sliderMaxBytes) ?? `${memorySpec.sliderMaxBytes} B` }, "max"),
+                                      ],
+                                    }, "mem-bounds"),
+                                    ...(memoryError
+                                      ? [jsx("div", {
+                                        className: "mo-ap-control-error",
+                                        role: "alert",
+                                        "data-t3-memory-error": q.id,
+                                        children: memoryError,
+                                      }, "mem-err")]
+                                      : []),
                                   ],
-                                }, "dur-bounds"),
-                                ...(durationError
-                                  ? [jsx("div", {
-                                    className: "mo-ap-control-error",
-                                    role: "alert",
-                                    "data-t3-duration-error": q.id,
-                                    children: durationError,
-                                  }, "dur-err")]
-                                  : []),
-                              ],
-                            }, "duration-control"),
+                                }, "memory-control")]
+                                : []),
+                              ...(cpuSpec
+                                ? [jsx("div", {
+                                  className: "mo-ap-control is-keyline",
+                                  "data-t3-cpu-control": q.id,
+                                  onClick: (event) => { event?.stopPropagation?.(); },
+                                  onKeyDown: (event) => { event?.stopPropagation?.(); },
+                                  children: [
+                                    jsx("div", {
+                                      className: "mo-ap-control-head",
+                                      children: [
+                                        jsx("span", { className: "mo-ap-control-label", children: cpuSpec.label }, "clbl"),
+                                        jsx("span", {
+                                          className: "mo-ap-control-readout",
+                                          children: [
+                                            jsx("span", {
+                                              className: "mo-ap-control-val",
+                                              "data-t3-cpu-badge": q.id,
+                                              "data-t3-cpu-value": String(selectedCpuMillis),
+                                              children: formatCpuCoresLabel(selectedCpuMillis) ?? `${selectedCpuMillis}m`,
+                                            }, "cval"),
+                                            jsx("input", {
+                                              type: "text",
+                                              inputMode: "decimal",
+                                              className: `mo-ap-input mo-ap-resource-input${cpuError ? " is-invalid" : ""}`,
+                                              "data-t3-cpu-input": q.id,
+                                              "aria-label": pillCopy.cpuInputLabel,
+                                              "aria-invalid": cpuError ? "true" : "false",
+                                              disabled: busy,
+                                              value: cpuInputText,
+                                              onChange: (event) => {
+                                                const nextRaw = String(event?.target?.value ?? "");
+                                                setCpuInputById((prev) => ({ ...prev, [q.id]: nextRaw }));
+                                                const trimmed = nextRaw.trim();
+                                                if (!trimmed) {
+                                                  setCpuErrorById((prev) => ({ ...prev, [q.id]: pillCopy.resourceNumberInvalid }));
+                                                  return;
+                                                }
+                                                const parsed = parseCoresInputToMillis(
+                                                  nextRaw,
+                                                  {
+                                                    minMilli: cpuSpec.minMilli,
+                                                    maxMilli: cpuSpec.maxMilli,
+                                                    stepMilli: cpuSpec.stepMilli,
+                                                    requestedMilli: cpuSpec.requestedMilli,
+                                                    stops: cpuSpec.stops,
+                                                    hasOptions: cpuSpec.hasOptions,
+                                                  },
+                                                  { snap: true },
+                                                );
+                                                if (parsed.ok) {
+                                                  suppressNextApproveRef.current.delete(q.id);
+                                                  approvePointerDownRef.current.delete(q.id);
+                                                  setCpuMillisById((prev) => ({ ...prev, [q.id]: parsed.value }));
+                                                  setCpuErrorById((prev) => ({ ...prev, [q.id]: null }));
+                                                } else if (parsed.reason === "range") {
+                                                  const fmtMin = `${formatMillisAsCoresInput(cpuSpec.minMilli) || "0"} ${pillCopy.coresUnitLabel}`;
+                                                  const fmtMax = `${formatMillisAsCoresInput(cpuSpec.maxMilli) || "0"} ${pillCopy.coresUnitLabel}`;
+                                                  setCpuErrorById((prev) => ({
+                                                    ...prev,
+                                                    [q.id]: pillCopy.resourceRangeError(fmtMin, fmtMax),
+                                                  }));
+                                                } else {
+                                                  setCpuErrorById((prev) => ({
+                                                    ...prev,
+                                                    [q.id]: pillCopy.resourceNumberInvalid,
+                                                  }));
+                                                }
+                                              },
+                                              onBlur: (event) => {
+                                                if (!(q.id in cpuInputById)) return;
+                                                const rawInput = cpuInputById[q.id];
+                                                const parsed = parseCoresInputToMillis(
+                                                  rawInput,
+                                                  {
+                                                    minMilli: cpuSpec.minMilli,
+                                                    maxMilli: cpuSpec.maxMilli,
+                                                    stepMilli: cpuSpec.stepMilli,
+                                                    requestedMilli: cpuSpec.requestedMilli,
+                                                    stops: cpuSpec.stops,
+                                                    hasOptions: cpuSpec.hasOptions,
+                                                  },
+                                                  { clamp: true, snap: true },
+                                                );
+                                                const committed = parsed.ok ? parsed.value : selectedCpuMillis;
+                                                const changedByClampOrSnap = !parsed.ok || parsed.clamped || parsed.snapped;
+                                                if (changedByClampOrSnap) {
+                                                  const related = event?.relatedTarget;
+                                                  const blurredToApprove = approvePointerDownRef.current.has(q.id)
+                                                    || related?.getAttribute?.("data-t3-momento-decision") === "approved"
+                                                    || Boolean(related?.closest?.('[data-t3-momento-decision="approved"]'));
+                                                  if (blurredToApprove) {
+                                                    suppressNextApproveRef.current.add(q.id);
+                                                  }
+                                                  const fmtCpu = formatCpuCoresLabel(committed) ?? `${committed}m`;
+                                                  setApprovalError({
+                                                    key: `momento:${q.id}`,
+                                                    message: pillCopy.resourceAdjustedNotice(pillCopy.cpuLabel, fmtCpu),
+                                                  });
+                                                }
+                                                setCpuMillisById((prev) => ({ ...prev, [q.id]: committed }));
+                                                setCpuInputById((prev) => {
+                                                  if (!(q.id in prev)) return prev;
+                                                  const next = { ...prev };
+                                                  delete next[q.id];
+                                                  return next;
+                                                });
+                                                setCpuErrorById((prev) => ({ ...prev, [q.id]: null }));
+                                              },
+                                              onKeyDown: (event) => { event?.stopPropagation?.(); },
+                                            }, "cinput"),
+                                            jsx("span", { className: "mo-ap-resource-unit", children: pillCopy.coresUnitLabel }, "cunit"),
+                                          ],
+                                        }, "creadout"),
+                                      ],
+                                    }, "cpu-header"),
+                                    jsx("div", {
+                                      className: "mo-ap-slider-row",
+                                      children: [
+                                        jsx("button", {
+                                          type: "button",
+                                          className: "mo-ap-step-btn",
+                                          "data-t3-cpu-dec": q.id,
+                                          "aria-label": pillCopy.decrease(pillCopy.cpuLabel),
+                                          disabled: busy || cpuSliderIndex <= 0,
+                                          onClick: (event) => {
+                                            event?.stopPropagation?.();
+                                            const nextIdx = Math.max(0, cpuSliderIndex - 1);
+                                            const nextMilli = cpuSpec.stops[nextIdx];
+                                            if (typeof nextMilli === "number" && Number.isFinite(nextMilli) && nextMilli > 0) {
+                                              suppressNextApproveRef.current.delete(q.id);
+                                              setCpuMillisById((prev) => ({ ...prev, [q.id]: nextMilli }));
+                                              setCpuInputById((prev) => {
+                                                if (!(q.id in prev)) return prev;
+                                                const next = { ...prev };
+                                                delete next[q.id];
+                                                return next;
+                                              });
+                                              setCpuErrorById((prev) => ({ ...prev, [q.id]: null }));
+                                            }
+                                          },
+                                          children: "−",
+                                        }, "cdec"),
+                                        jsx("input", {
+                                          type: "range",
+                                          className: "mo-ap-range",
+                                          "data-t3-cpu-slider": q.id,
+                                          "aria-label": pillCopy.cpuSliderLabel,
+                                          "aria-valuetext": formatCpuCoresLabel(selectedCpuMillis) ?? `${selectedCpuMillis}m`,
+                                          min: 0,
+                                          max: Math.max(0, cpuSpec.stops.length - 1),
+                                          step: 1,
+                                          disabled: busy,
+                                          value: cpuSliderIndex,
+                                          onChange: (event) => {
+                                            const rawIdx = Number.parseInt(String(event?.target?.value ?? ""), 10);
+                                            const clampedIdx = Number.isFinite(rawIdx)
+                                              ? Math.max(0, Math.min(cpuSpec.stops.length - 1, rawIdx))
+                                              : 0;
+                                            const nextMilli = cpuSpec.stops[clampedIdx];
+                                            if (typeof nextMilli === "number" && Number.isFinite(nextMilli) && nextMilli > 0) {
+                                              suppressNextApproveRef.current.delete(q.id);
+                                              setCpuMillisById((prev) => ({ ...prev, [q.id]: nextMilli }));
+                                              setCpuInputById((prev) => {
+                                                if (!(q.id in prev)) return prev;
+                                                const next = { ...prev };
+                                                delete next[q.id];
+                                                return next;
+                                              });
+                                              setCpuErrorById((prev) => ({ ...prev, [q.id]: null }));
+                                            }
+                                          },
+                                          onKeyDown: (event) => { event?.stopPropagation?.(); },
+                                        }, "cpu-slider"),
+                                        jsx("button", {
+                                          type: "button",
+                                          className: "mo-ap-step-btn",
+                                          "data-t3-cpu-inc": q.id,
+                                          "aria-label": pillCopy.increase(pillCopy.cpuLabel),
+                                          disabled: busy || cpuSliderIndex >= cpuSpec.stops.length - 1,
+                                          onClick: (event) => {
+                                            event?.stopPropagation?.();
+                                            const nextIdx = Math.min(cpuSpec.stops.length - 1, cpuSliderIndex + 1);
+                                            const nextMilli = cpuSpec.stops[nextIdx];
+                                            if (typeof nextMilli === "number" && Number.isFinite(nextMilli) && nextMilli > 0) {
+                                              suppressNextApproveRef.current.delete(q.id);
+                                              setCpuMillisById((prev) => ({ ...prev, [q.id]: nextMilli }));
+                                              setCpuInputById((prev) => {
+                                                if (!(q.id in prev)) return prev;
+                                                const next = { ...prev };
+                                                delete next[q.id];
+                                                return next;
+                                              });
+                                              setCpuErrorById((prev) => ({ ...prev, [q.id]: null }));
+                                            }
+                                          },
+                                          children: "+",
+                                        }, "cinc"),
+                                      ],
+                                    }, "cpu-row"),
+                                    jsx("div", {
+                                      className: "mo-ap-range-meta",
+                                      children: [
+                                        jsx("span", { children: formatCpuCoresLabel(cpuSpec.sliderMinMilli) ?? `${cpuSpec.sliderMinMilli}m` }, "min"),
+                                        jsx("span", { children: `${pillCopy.requestedPrefix}: ${formatCpuCoresLabel(cpuSpec.requestedMilli) ?? `${cpuSpec.requestedMilli}m`}` }, "req"),
+                                        jsx("span", { children: formatCpuCoresLabel(cpuSpec.sliderMaxMilli) ?? `${cpuSpec.sliderMaxMilli}m` }, "max"),
+                                      ],
+                                    }, "cpu-bounds"),
+                                    ...(cpuError
+                                      ? [jsx("div", {
+                                        className: "mo-ap-control-error",
+                                        role: "alert",
+                                        "data-t3-cpu-error": q.id,
+                                        children: cpuError,
+                                      }, "cpu-err")]
+                                      : []),
+                                  ],
+                                }, "cpu-control")]
+                                : []),
+                            ],
                           }, "controls")]
                           : []),
                         jsx("div", {
@@ -13273,15 +17672,98 @@ export function NativeBottomPill({
                             className: "mo-ap-input",
                             "data-t3-approval-reason": q.id,
                             disabled: busy,
-                            placeholder: "Optional note or reason...",
+                            placeholder: pillCopy.optionalReasonPlaceholder,
                             value: reasonVal,
                             onChange: (event) => {
                               const val = event?.target?.value ?? "";
-                              setApprovalReasonsById((prev) => ({ ...prev, [q.id]: val }));
+                              updateApprovalReasonDraft(q, val);
+                            },
+                            onFocus: () => {
+                              activeFocusedApprovalIdRef.current = q.id;
+                            },
+                            onBlur: () => {
+                              if (activeFocusedApprovalIdRef.current === q.id) {
+                                activeFocusedApprovalIdRef.current = null;
+                              }
                             },
                             onKeyDown: (event) => { event?.stopPropagation?.(); },
                           }, "reason"),
                         }, "note-wrap"),
+                        ...(grantScopeSpec && selectedGrantScope
+                          ? [jsx("div", {
+                            className: "mo-seg-wrap is-keyline",
+                            "data-t3-grant-scope-control": q.id,
+                            onClick: (event) => { event?.stopPropagation?.(); },
+                            onKeyDown: (event) => { event?.stopPropagation?.(); },
+                            children: [
+                              jsx("div", {
+                                className: "mo-seg-head",
+                                children: [
+                                  jsx("span", { className: "mo-seg-label", children: grantScopeLabel }, "lbl"),
+                                  jsx("span", { className: "mo-seg-code", children: "grant_scope_select" }, "code"),
+                                ],
+                              }, "head"),
+                              jsx("div", {
+                                className: "mo-seg-track",
+                                role: "radiogroup",
+                                "aria-label": grantScopeLabel,
+                                style: { gridTemplateColumns: `repeat(${grantScopeSpec.options.length}, minmax(0, 1fr))` },
+                                children: grantScopeSpec.options.map((scopeValue, optionIdx) => {
+                                  const active = scopeValue === selectedGrantScope;
+                                  return jsx("button", {
+                                    type: "button",
+                                    className: `mo-seg-btn${active ? " is-active" : ""}`,
+                                    role: "radio",
+                                    "aria-checked": active ? "true" : "false",
+                                    tabIndex: active ? 0 : -1,
+                                    "data-t3-grant-scope-option": scopeValue,
+                                    disabled: busy,
+                                    onClick: (event) => {
+                                      event?.stopPropagation?.();
+                                      setGrantScopeById((prev) => ({ ...prev, [q.id]: scopeValue }));
+                                    },
+                                    onKeyDown: (event) => {
+                                      if (busy) return;
+                                      const key = event?.key;
+                                      const count = grantScopeSpec.options.length;
+                                      let nextIdx = -1;
+                                      if (key === "ArrowRight" || key === "ArrowDown") {
+                                        nextIdx = (optionIdx + 1) % count;
+                                      } else if (key === "ArrowLeft" || key === "ArrowUp") {
+                                        nextIdx = (optionIdx - 1 + count) % count;
+                                      } else if (key === "Home") {
+                                        nextIdx = 0;
+                                      } else if (key === "End") {
+                                        nextIdx = count - 1;
+                                      } else {
+                                        return;
+                                      }
+                                      event?.preventDefault?.();
+                                      event?.stopPropagation?.();
+                                      const nextScope = grantScopeSpec.options[nextIdx];
+                                      if (!nextScope) return;
+                                      setGrantScopeById((prev) => ({ ...prev, [q.id]: nextScope }));
+                                      event?.currentTarget?.parentElement?.querySelector?.(`[data-t3-grant-scope-option="${nextScope}"]`)?.focus?.();
+                                    },
+                                    children: getGrantScopeOptionLabel(scopeValue, uiLocale),
+                                  }, scopeValue);
+                                }),
+                              }, "track"),
+                              ...(grantScopeHelper
+                                ? [jsx("p", {
+                                  className: "mo-seg-helper",
+                                  "data-t3-grant-scope-helper": selectedGrantScope,
+                                  children: [
+                                    jsx("strong", { children: grantScopeHelper.title }, "title"),
+                                    " · ",
+                                    jsx("code", { children: selectedGrantScope }, "code"),
+                                    ` — ${grantScopeHelper.description}`,
+                                  ],
+                                }, "helper")]
+                                : []),
+                            ],
+                          }, "grant-scope-control")]
+                          : []),
                       ],
                     }, "body"),
                     jsx("div", {
@@ -13301,7 +17783,30 @@ export function NativeBottomPill({
                             type: "button",
                             className: "ast-btn is-primary",
                             "data-t3-momento-decision": "approved",
-                            disabled: busy || Boolean(expiry?.expired) || Boolean(durationError),
+                            disabled: busy || Boolean(expiry?.expired) || Boolean(durationError) || Boolean(memoryError) || Boolean(cpuError),
+                            onPointerDown: () => {
+                              suppressNextApproveRef.current.delete(q.id);
+                              approvePointerDownRef.current.add(q.id);
+                            },
+                            onMouseDown: () => {
+                              approvePointerDownRef.current.add(q.id);
+                            },
+                            onPointerUp: () => {
+                              approvePointerDownRef.current.delete(q.id);
+                            },
+                            onMouseUp: () => {
+                              approvePointerDownRef.current.delete(q.id);
+                            },
+                            onPointerCancel: () => {
+                              approvePointerDownRef.current.delete(q.id);
+                              suppressNextApproveRef.current.delete(q.id);
+                            },
+                            onPointerLeave: () => {
+                              approvePointerDownRef.current.delete(q.id);
+                            },
+                            onMouseLeave: () => {
+                              approvePointerDownRef.current.delete(q.id);
+                            },
                             onClick: (event) => void handleMomentoApprovalClick(q, "approved", event),
                             children: approveLabel,
                           }, "approve"),
@@ -13347,7 +17852,7 @@ export function NativeBottomPill({
             jsx("div", {
               className: "ast-head mo-project-header",
               children: [
-                renderModelIcon(jsx, { model: primaryTask?.model, provider: primaryTask?.provider, size: 14, className: "ast-head-ico" }, "ico"),
+                renderModelIcon(jsx, { model: activeRingModel, provider: activeRingProvider, size: 14, className: "ast-head-ico" }, "ico"),
                 jsx("span", { className: "ast-head-title", title: headAgentLabel, children: headAgentLabel }, "title"),
                 jsx("span", { className: "n", children: planSummaryLabel }, "n"),
                 ...(headerMomentoHref || headerThreadTarget
@@ -13417,8 +17922,9 @@ export function NativeBottomPill({
               const issueHref = issueProj && !String(issue.id ?? "").startsWith("worker-")
                 ? buildCanonicalIssueUrl(momentoOrigin, issueProj, issue.id)
                 : null;
-              const issueThreadTarget = resolveIssueThreadTarget(issue, context);
-              const issueThreadTitle = resolveIssueThreadLabel(issue, threadTitles, null);
+              const currentCtx = contextRef.current ?? EMPTY_CONTEXT;
+              const issueThreadTarget = resolveIssueThreadTarget(issue, currentCtx);
+              const issueThreadTitle = resolveIssueThreadLabel(issue, currentCtx.threadTitles ?? EMPTY_CONTEXT, null);
               return jsx("li", {
                 className: "ast-step-item",
                 "data-t3-pill-issue-id": issue.id,
@@ -13482,7 +17988,7 @@ export function NativeBottomPill({
       /* Waiting tab */
       if (waitingTasks.length === 0) {
         panelChildren = [
-          jsx("div", { className: "ast-empty", children: "No waiting tasks in this scope." }, "w-empty"),
+          jsx("div", { className: "ast-empty", children: pillCopy.noWaitingTasks }, "w-empty"),
         ];
       } else {
         panelChildren = [
@@ -13490,7 +17996,7 @@ export function NativeBottomPill({
             className: "ast-head mo-project-header",
             children: [
               renderClockIcon(jsx, "ico"),
-              jsx("span", { className: "ast-head-title", children: "Waiting" }, "title"),
+              jsx("span", { className: "ast-head-title", children: pillCopy.tabWaiting }, "title"),
               jsx("span", { className: "n", children: String(waitingTasks.length) }, "n"),
             ],
           }, "head"),
@@ -13503,8 +18009,9 @@ export function NativeBottomPill({
               const issueHref = issueProj && !String(issue.id ?? "").startsWith("worker-")
                 ? buildCanonicalIssueUrl(momentoOrigin, issueProj, issue.id)
                 : null;
-              const issueThreadTarget = resolveIssueThreadTarget(issue, context);
-              const issueThreadTitle = resolveIssueThreadLabel(issue, threadTitles, null);
+              const currentCtx = contextRef.current ?? EMPTY_CONTEXT;
+              const issueThreadTarget = resolveIssueThreadTarget(issue, currentCtx);
+              const issueThreadTitle = resolveIssueThreadLabel(issue, currentCtx.threadTitles ?? EMPTY_CONTEXT, null);
               const waitDurationMs = computeTaskDurationMs(issue, effectiveNowMs);
               const waitElapsed = waitDurationMs !== null ? formatElapsedDurationMs(waitDurationMs) : null;
               return jsx("div", {
@@ -13572,9 +18079,10 @@ export function NativeBottomPill({
 
   const hasRunning = isCurrentThreadActive || (!isMomentoUnavailable && activeCount > 0);
   const hasWaiting = !isMomentoUnavailable && waitingCount > 0;
-  const hasInput = !isMomentoUnavailable && questionCount > 0;
-  const hasApproval = approvalCount > 0;
-  const hasExtra = hasWaiting || hasInput || hasApproval;
+  const hasRft = !isMomentoUnavailable && unfilteredRftCount > 0;
+  const hasInput = !isMomentoUnavailable && unfilteredQuestionCount > 0;
+  const hasApproval = unfilteredApprovalCount > 0;
+  const hasExtra = hasWaiting || hasRft || hasInput || hasApproval;
 
   const tabItems = [];
   if (hasRunning) {
@@ -13611,8 +18119,8 @@ export function NativeBottomPill({
             ]
             : [
               renderActiveAgentRing(jsx, {
-                model: primaryTask?.model,
-                provider: primaryTask?.provider,
+                model: activeRingModel,
+                provider: activeRingProvider,
                 paused: false,
                 staticFleet: false,
               }, "ring"),
@@ -13638,8 +18146,8 @@ export function NativeBottomPill({
         role: "tab",
         tabIndex: effectiveTab === "waiting" ? 0 : -1,
         "aria-selected": renderTab === "waiting" ? "true" : "false",
-        "aria-label": `${waitingCount} waiting`,
-        title: `${waitingCount} waiting`,
+        "aria-label": pillCopy.waitingAria(waitingCount),
+        title: pillCopy.waitingAria(waitingCount),
         onClick: (event) => handleSelectTab("waiting", event),
         children: [
           renderClockIcon(jsx, "ico"),
@@ -13648,7 +18156,31 @@ export function NativeBottomPill({
       }, "tab-waiting"),
     );
   }
+  if (hasRft) {
+    const rftAriaLabel = pillCopy.readyForTestAria(unfilteredRftCount);
+    tabItems.push(
+      jsx("button", {
+        type: "button",
+        className: `ast-tab is-rft${renderTab === "ready_for_test" ? " is-selected" : ""}`,
+        "data-t": "ready_for_test",
+        "data-segment": "ready_for_test",
+        "data-t3-pill-tab": "ready_for_test",
+        "data-t3-pill-rft-count": String(unfilteredRftCount),
+        role: "tab",
+        tabIndex: effectiveTab === "ready_for_test" ? 0 : -1,
+        "aria-selected": renderTab === "ready_for_test" ? "true" : "false",
+        "aria-label": rftAriaLabel,
+        title: rftAriaLabel,
+        onClick: (event) => handleSelectTab("ready_for_test", event),
+        children: [
+          renderReadyForTestIcon(jsx, "ico-rft"),
+          jsx("b", { children: String(unfilteredRftCount) }, "cnt-rft"),
+        ],
+      }, "tab-ready-for-test"),
+    );
+  }
   if (hasInput) {
+    const inputAriaLabel = pillCopy.questionsAria(unfilteredQuestionCount);
     tabItems.push(
       jsx("button", {
         type: "button",
@@ -13659,12 +18191,12 @@ export function NativeBottomPill({
         role: "tab",
         tabIndex: effectiveTab === "input" ? 0 : -1,
         "aria-selected": renderTab === "input" ? "true" : "false",
-        "aria-label": `${questionCount} question${questionCount === 1 ? "" : "s"}`,
-        title: `${questionCount} question${questionCount === 1 ? "" : "s"}`,
+        "aria-label": inputAriaLabel,
+        title: inputAriaLabel,
         onClick: (event) => handleSelectTab("input", event),
         children: [
           renderQuestionIcon(jsx, "ico"),
-          jsx("b", { children: String(questionCount) }, "cnt"),
+          jsx("b", { children: String(unfilteredQuestionCount) }, "cnt"),
         ],
       }, "tab-input"),
     );
@@ -13681,12 +18213,12 @@ export function NativeBottomPill({
         role: "tab",
         tabIndex: effectiveTab === "approval" ? 0 : -1,
         "aria-selected": renderTab === "approval" ? "true" : "false",
-        "aria-label": `${approvalCount} needs approval`,
-        title: `${approvalCount} needs approval`,
+        "aria-label": pillCopy.approvalsAria(unfilteredApprovalCount),
+        title: pillCopy.approvalsAria(unfilteredApprovalCount),
         onClick: (event) => handleSelectTab("approval", event),
         children: [
           renderApprovalIcon(jsx, "ico"),
-          jsx("b", { children: String(approvalCount) }, "cnt"),
+          jsx("b", { children: String(unfilteredApprovalCount) }, "cnt"),
         ],
       }, "tab-approval"),
     );
@@ -13702,12 +18234,247 @@ export function NativeBottomPill({
       "data-close": effectiveExpanded ? "1" : undefined,
       "data-t3-pill-toggle": "true",
       "aria-expanded": effectiveExpanded ? "true" : "false",
-      "aria-label": effectiveExpanded ? "Collapse" : "Expand",
-      title: effectiveExpanded ? "Collapse" : "Expand",
+      "aria-label": effectiveExpanded ? pillCopy.collapse : pillCopy.expand,
+      title: effectiveExpanded ? pillCopy.collapse : pillCopy.expand,
       onClick: handleToggleExpanded,
       children: renderDownChevIcon(jsx, "chev"),
     }, "pill-chevron")] : []),
   ];
+
+  const safeLightbox = (() => {
+    if (!lightbox || typeof lightbox !== "object") return null;
+    if (lightbox.kind === "html") {
+      if (typeof lightbox.html !== "string" || !lightbox.html) return null;
+      return {
+        kind: "html",
+        html: lightbox.html,
+        aspectRatio: sanitizeAspectRatio(lightbox.aspectRatio),
+        alt: typeof lightbox.alt === "string" ? lightbox.alt : "",
+        caption: typeof lightbox.caption === "string" ? lightbox.caption : "",
+        label: typeof lightbox.label === "string" ? lightbox.label : "",
+        items: null,
+        index: 0,
+      };
+    }
+    const validateLightboxSrc = (candidate) => {
+      const s = typeof candidate === "string" ? candidate.trim() : "";
+      if (!s) return null;
+      const isBlob = /^blob:/i.test(s) && !/[\u0000-\u001f\u007f\\]/.test(s);
+      return isBlob
+        ? s
+        : (sanitizeMediaUrl(s, { allowDataImage: true }) ?? safeQuestionImageUrl(s, momentoOrigin)?.url ?? null);
+    };
+    const safeSrc = validateLightboxSrc(lightbox.src);
+    if (!safeSrc) return null;
+    let safeItems = null;
+    let safeIndex = 0;
+    if (Array.isArray(lightbox.items) && lightbox.items.length > 1) {
+      const filtered = lightbox.items
+        .map((it) => {
+          const itemSrc = validateLightboxSrc(it?.src);
+          if (!itemSrc) return null;
+          return {
+            kind: "image",
+            src: itemSrc,
+            alt: typeof it?.alt === "string" ? it.alt : "",
+            caption: typeof it?.caption === "string" ? it.caption : "",
+            label: typeof it?.label === "string" ? it.label : "",
+          };
+        })
+        .filter(Boolean);
+      if (filtered.length > 1) {
+        safeItems = filtered;
+        const reqIdx = typeof lightbox.index === "number" && Number.isFinite(lightbox.index)
+          ? Math.floor(lightbox.index)
+          : 0;
+        safeIndex = Math.max(0, Math.min(filtered.length - 1, reqIdx));
+      }
+    }
+    const activeItem = safeItems ? safeItems[safeIndex] : null;
+    return {
+      kind: "image",
+      src: activeItem?.src ?? safeSrc,
+      alt: activeItem?.alt ?? (typeof lightbox.alt === "string" ? lightbox.alt : ""),
+      caption: activeItem?.caption ?? (typeof lightbox.caption === "string" ? lightbox.caption : ""),
+      label: activeItem?.label ?? (typeof lightbox.label === "string" ? lightbox.label : ""),
+      items: safeItems,
+      index: safeIndex,
+    };
+  })();
+
+  const stepLightbox = (delta, event) => {
+    event?.stopPropagation?.();
+    event?.preventDefault?.();
+    setLightbox((prev) => {
+      if (!prev || !Array.isArray(prev.items) || prev.items.length <= 1) return prev;
+      const len = prev.items.length;
+      const cur = typeof prev.index === "number" ? prev.index : 0;
+      const nextIdx = (cur + delta + len) % len;
+      const nextItem = prev.items[nextIdx];
+      return { ...prev, ...nextItem, index: nextIdx, items: prev.items };
+    });
+  };
+
+  const lightboxHasGallery = Boolean(safeLightbox?.items && safeLightbox.items.length > 1);
+  const lightboxDialogEl = safeLightbox
+    ? jsx("dialog", {
+      ref: lightboxDialogRef,
+      className: "mo-preview-lightbox",
+      role: "dialog",
+      "aria-modal": "true",
+      "aria-label": safeLightbox.alt || safeLightbox.label || pillCopy.galleryImagePreview,
+      "data-t3-pill-lightbox": "true",
+      "data-t3-pill-lightbox-count": lightboxHasGallery ? String(safeLightbox.items.length) : "1",
+      "data-t3-pill-lightbox-index": lightboxHasGallery ? String(safeLightbox.index) : "0",
+      onCancel: (event) => {
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        setLightbox(null);
+      },
+      onKeyDown: handleContainerKeyDown,
+      onClick: (event) => {
+        event?.stopPropagation?.();
+        setLightbox(null);
+      },
+      children: jsx("div", {
+        className: "mo-preview-lightbox-card",
+        onClick: (event) => {
+          event?.stopPropagation?.();
+        },
+        children: [
+          jsx("div", {
+            className: "mo-preview-lightbox-topbar",
+            children: [
+              ...(lightboxHasGallery
+                ? [jsx("span", {
+                  className: "mo-preview-lightbox-counter",
+                  "data-t3-pill-lightbox-counter": "true",
+                  children: pillCopy.galleryCounter(safeLightbox.index + 1, safeLightbox.items.length),
+                }, "lb-counter")]
+                : [jsx("span", { className: "mo-preview-lightbox-spacer" }, "lb-spacer")]),
+              ...(safeLightbox.label && safeLightbox.label !== safeLightbox.caption
+                ? [jsx("span", {
+                  className: "mo-preview-lightbox-title",
+                  title: safeLightbox.label,
+                  children: safeLightbox.label,
+                }, "lb-title")]
+                : []),
+              jsx("button", {
+                ref: lightboxCloseBtnRef,
+                type: "button",
+                className: "mo-preview-lightbox-close",
+                "aria-label": pillCopy.galleryClose,
+                title: pillCopy.galleryClose,
+                onClick: (event) => {
+                  event?.stopPropagation?.();
+                  setLightbox(null);
+                },
+                children: "×",
+              }, "lb-close"),
+            ],
+          }, "lb-top"),
+          jsx("div", {
+            className: "mo-preview-lightbox-stage",
+            children: [
+              ...(lightboxHasGallery
+                ? [jsx("button", {
+                  ref: lightboxPrevBtnRef,
+                  type: "button",
+                  className: "mo-preview-lightbox-nav is-prev",
+                  "aria-label": pillCopy.galleryPrev,
+                  title: pillCopy.galleryPrev,
+                  "data-t3-pill-lightbox-prev": "true",
+                  onClick: (event) => stepLightbox(-1, event),
+                  children: "‹",
+                }, "lb-prev")]
+                : []),
+              ...(safeLightbox.kind === "html" && safeLightbox.html
+                ? [jsx("iframe", {
+                  className: "mo-preview-lightbox-iframe",
+                  srcDoc: safeLightbox.html,
+                  sandbox: "",
+                  title: safeLightbox.alt || safeLightbox.label || "Option preview",
+                  style: safeLightbox.aspectRatio ? { aspectRatio: safeLightbox.aspectRatio } : undefined,
+                }, "lb-iframe")]
+                : [jsx("img", {
+                  className: "mo-preview-lightbox-img",
+                  src: safeLightbox.src,
+                  alt: safeLightbox.alt || safeLightbox.label || "",
+                }, "lb-img")]),
+              ...(lightboxHasGallery
+                ? [jsx("button", {
+                  ref: lightboxNextBtnRef,
+                  type: "button",
+                  className: "mo-preview-lightbox-nav is-next",
+                  "aria-label": pillCopy.galleryNext,
+                  title: pillCopy.galleryNext,
+                  "data-t3-pill-lightbox-next": "true",
+                  onClick: (event) => stepLightbox(1, event),
+                  children: "›",
+                }, "lb-next")]
+                : []),
+            ],
+          }, "lb-stage"),
+          ...(safeLightbox.caption || lightboxHasGallery
+            ? [jsx("div", {
+              className: "mo-preview-lightbox-footer",
+              children: [
+                ...(safeLightbox.caption
+                  ? [jsx("div", {
+                    className: "mo-preview-lightbox-caption",
+                    children: safeLightbox.caption,
+                  }, "lb-cap")]
+                  : []),
+                ...(lightboxHasGallery
+                  ? [jsx("div", {
+                    className: "mo-preview-lightbox-dots",
+                    role: "tablist",
+                    "aria-label": pillCopy.galleryLabel,
+                    children: safeLightbox.items.map((thumb, tIdx) => jsx("button", {
+                      type: "button",
+                      role: "tab",
+                      "aria-selected": tIdx === safeLightbox.index ? "true" : "false",
+                      "aria-label": pillCopy.galleryCounter(tIdx + 1, safeLightbox.items.length),
+                      className: `mo-preview-lightbox-dot${tIdx === safeLightbox.index ? " is-active" : ""}`,
+                      onClick: (event) => {
+                        event?.stopPropagation?.();
+                        event?.preventDefault?.();
+                        setLightbox((prev) => {
+                          if (!prev || !Array.isArray(prev.items)) return prev;
+                          const nextItem = prev.items[tIdx];
+                          return nextItem ? { ...prev, ...nextItem, index: tIdx, items: prev.items } : prev;
+                        });
+                      },
+                    }, `lb-dot-${tIdx}`)),
+                  }, "lb-dots")]
+                  : []),
+              ],
+            }, "lb-footer")]
+            : []),
+        ],
+      }, "lb-card"),
+    }, "pill-lightbox")
+    : null;
+
+  const portalTarget = typeof globalThis?.document !== "undefined" ? globalThis.document.body ?? null : null;
+  const renderedLightbox = lightboxDialogEl
+    ? (typeof createPortal === "function" && portalTarget
+      ? createPortal(lightboxDialogEl, portalTarget)
+      : lightboxDialogEl)
+    : null;
+  const inboxProjectPopoverEl = !visuallyClosed && isInboxPill && inboxProjectPopoverOpen
+    ? renderInboxProjectsPopover()
+    : null;
+  const renderedInboxProjectPopover = inboxProjectPopoverEl
+    ? (typeof createPortal === "function" && portalTarget
+      ? createPortal(inboxProjectPopoverEl, portalTarget)
+      : inboxProjectPopoverEl)
+    : null;
+  const renderedMdrEditModal = mdrEditModalEl
+    ? (typeof createPortal === "function" && portalTarget
+      ? createPortal(mdrEditModalEl, portalTarget)
+      : mdrEditModalEl)
+    : null;
 
   return jsx("div", {
     className: `t3-native-bottom-pill${effectiveExpanded ? " is-expanded" : " is-collapsed"}`,
@@ -13725,11 +18492,14 @@ export function NativeBottomPill({
     children: [
       jsx("div", {
         ref: shellRef,
-        className: `ast-shell${isWorkingList ? " is-working-list" : ""}${visuallyClosed ? " is-closed" : ""}${!effectiveExpanded && holdOpen ? " is-collapsing" : ""}${!visuallyClosed && renderIsWide ? " is-wide" : ""}${!visuallyClosed && isPreviewWideTab ? " is-preview-wide" : ""}`,
+        className: `ast-shell${isWorkingList ? " is-working-list" : ""}${isPopupListView ? " is-popup-list-shell" : ""}${visuallyClosed ? " is-closed" : ""}${effectiveExpanded && motionStage === "opening-x" ? " is-opening-x" : ""}${effectiveExpanded && motionStage === "opening-y" ? " is-opening-y" : ""}${!effectiveExpanded && holdOpen ? " is-collapsing" : ""}${!effectiveExpanded && holdOpen && motionStage === "closing-y" ? " is-closing-y" : ""}${!effectiveExpanded && holdOpen && motionStage === "closing-x" ? " is-closing-x" : ""}${!visuallyClosed && renderIsWide ? " is-wide" : ""}${!visuallyClosed && isPreviewWideTab ? " is-preview-wide" : ""}`,
+        style: popupListCssVars,
+        "data-pill-stage": visuallyClosed ? "closed" : (motionStage || (effectiveExpanded ? "open" : "closing-y")),
+        "data-short-pane": isShortPane ? "true" : undefined,
         children: [
           ...(!visuallyClosed
             ? [jsx("div", {
-              className: `ast-panel${renderIsWide ? " is-qview" : isWorkingList ? "" : " is-fixed-h"}${effectiveExpanded ? " is-fade" : ""}`,
+              className: `ast-panel${renderIsWide ? " is-qview" : isWorkingList ? "" : isPopupListView ? " is-popup-list" : " is-fixed-h"}${effectiveExpanded ? " is-fade" : ""}`,
               role: "region",
               "aria-label": panelAriaLabel,
               onScrollCapture: (event) => {
@@ -13769,65 +18539,9 @@ export function NativeBottomPill({
           jsx("span", { className: "t3-np-paused-reason", children: `Reason: ${pausedReason}` }, "reason"),
         ],
       }, "tooltip")] : []),
-      ...(lightbox
-        ? [jsx("dialog", {
-          ref: lightboxDialogRef,
-          className: "mo-preview-lightbox",
-          role: "dialog",
-          "aria-modal": "true",
-          "aria-label": lightbox.alt || lightbox.label || "Image preview",
-          "data-t3-pill-lightbox": "true",
-          onCancel: (event) => {
-            event?.preventDefault?.();
-            event?.stopPropagation?.();
-            setLightbox(null);
-          },
-          onKeyDown: handleContainerKeyDown,
-          onClick: (event) => {
-            event?.stopPropagation?.();
-            setLightbox(null);
-          },
-          children: jsx("div", {
-            className: "mo-preview-lightbox-card",
-            onClick: (event) => {
-              event?.stopPropagation?.();
-            },
-            children: [
-              jsx("button", {
-                ref: lightboxCloseBtnRef,
-                type: "button",
-                className: "mo-preview-lightbox-close",
-                "aria-label": "Close preview",
-                title: "Close",
-                onClick: (event) => {
-                  event?.stopPropagation?.();
-                  setLightbox(null);
-                },
-                children: "×",
-              }, "lb-close"),
-              ...(lightbox.kind === "html" && lightbox.html
-                ? [jsx("iframe", {
-                  className: "mo-preview-lightbox-iframe",
-                  srcDoc: lightbox.html,
-                  sandbox: "",
-                  title: lightbox.alt || lightbox.label || "Option preview",
-                  style: lightbox.aspectRatio ? { aspectRatio: lightbox.aspectRatio } : undefined,
-                }, "lb-iframe")]
-                : [jsx("img", {
-                  className: "mo-preview-lightbox-img",
-                  src: lightbox.src,
-                  alt: lightbox.alt || lightbox.label || "",
-                }, "lb-img")]),
-              ...(lightbox.caption
-                ? [jsx("div", {
-                  className: "mo-preview-lightbox-caption",
-                  children: lightbox.caption,
-                }, "lb-cap")]
-                : []),
-            ],
-          }, "lb-card"),
-        }, "pill-lightbox")]
-        : []),
+      ...(renderedLightbox ? [renderedLightbox] : []),
+      ...(renderedInboxProjectPopover ? [renderedInboxProjectPopover] : []),
+      ...(renderedMdrEditModal ? [renderedMdrEditModal] : []),
     ],
   });
 }
