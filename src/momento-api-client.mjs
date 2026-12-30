@@ -1311,7 +1311,6 @@ function validQuestionRow(row) {
     && optionalList(row.prompts, validQuestionPrompt)
     && (row.host_context == null || (isRecord(row.host_context)
       && optionalText(row.host_context.chat_key) && optionalText(row.host_context.kind)))
-    && optionalText(row.approval_kind)
     && (row.approval == null || validQuestionApproval(row.approval));
 }
 
@@ -4213,26 +4212,31 @@ const GRANT_SCOPE_COPY = Object.freeze({
         label: "This thread",
         helperTitle: "This thread",
         helperDesc: "allows access in this thread for the selected time limit.",
+        helperDescNoDuration: "allows access in this thread.",
       }),
       thread_tree: Object.freeze({
         label: "This thread & children",
         helperTitle: "This thread & children",
         helperDesc: "allows access in this thread and child threads for the selected time limit.",
+        helperDescNoDuration: "allows access in this thread and child threads.",
       }),
       thread_and_children: Object.freeze({
         label: "This thread & children",
         helperTitle: "This thread & children",
         helperDesc: "allows access in this thread and child threads for the selected time limit.",
+        helperDescNoDuration: "allows access in this thread and child threads.",
       }),
       this_thread_and_children: Object.freeze({
         label: "This thread & children",
         helperTitle: "This thread & children",
         helperDesc: "allows access in this thread and child threads for the selected time limit.",
+        helperDescNoDuration: "allows access in this thread and child threads.",
       }),
       thread_lineage: Object.freeze({
         label: "This thread & children",
         helperTitle: "This thread & children",
         helperDesc: "allows access in this thread and child threads for the selected time limit.",
+        helperDescNoDuration: "allows access in this thread and child threads.",
       }),
       permanent: Object.freeze({
         label: "Permanent",
@@ -4253,26 +4257,31 @@ const GRANT_SCOPE_COPY = Object.freeze({
         label: "เธรดนี้",
         helperTitle: "เธรดนี้",
         helperDesc: "อนุญาตในเธรดนี้ตามระยะเวลาที่เลือก",
+        helperDescNoDuration: "อนุญาตในเธรดนี้",
       }),
       thread_tree: Object.freeze({
         label: "เธรดนี้และเธรดลูก",
         helperTitle: "เธรดนี้และเธรดลูก",
         helperDesc: "อนุญาตในเธรดนี้และเธรดลูกตามระยะเวลาที่เลือก",
+        helperDescNoDuration: "อนุญาตในเธรดนี้และเธรดลูก",
       }),
       thread_and_children: Object.freeze({
         label: "เธรดนี้และเธรดลูก",
         helperTitle: "เธรดนี้และเธรดลูก",
         helperDesc: "อนุญาตในเธรดนี้และเธรดลูกตามระยะเวลาที่เลือก",
+        helperDescNoDuration: "อนุญาตในเธรดนี้และเธรดลูก",
       }),
       this_thread_and_children: Object.freeze({
         label: "เธรดนี้และเธรดลูก",
         helperTitle: "เธรดนี้และเธรดลูก",
         helperDesc: "อนุญาตในเธรดนี้และเธรดลูกตามระยะเวลาที่เลือก",
+        helperDescNoDuration: "อนุญาตในเธรดนี้และเธรดลูก",
       }),
       thread_lineage: Object.freeze({
         label: "เธรดนี้และเธรดลูก",
         helperTitle: "เธรดนี้และเธรดลูก",
         helperDesc: "อนุญาตในเธรดนี้และเธรดลูกตามระยะเวลาที่เลือก",
+        helperDescNoDuration: "อนุญาตในเธรดนี้และเธรดลูก",
       }),
       permanent: Object.freeze({
         label: "ถาวร",
@@ -4300,12 +4309,16 @@ export function getGrantScopeOptionLabel(scope, locale) {
   return String(scope ?? "");
 }
 
-export function getGrantScopeHelper(scope, locale) {
+export function getGrantScopeHelper(scope, locale, options) {
   const copy = GRANT_SCOPE_COPY[resolveGrantScopeLocale(locale)].options;
+  const hasDuration = options?.hasDuration !== false;
   if (Object.hasOwn(copy, scope)) {
+    const entry = copy[scope];
     return {
-      title: copy[scope].helperTitle,
-      description: copy[scope].helperDesc,
+      title: entry.helperTitle,
+      description: !hasDuration && entry.helperDescNoDuration
+        ? entry.helperDescNoDuration
+        : entry.helperDesc,
     };
   }
   return {

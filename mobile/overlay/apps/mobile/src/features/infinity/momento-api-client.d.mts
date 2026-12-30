@@ -376,6 +376,7 @@ export function getGrantScopeOptionLabel(scope: string, locale?: string | null):
 export function getGrantScopeHelper(
   scope: string,
   locale?: string | null,
+  options?: { hasDuration?: boolean },
 ): { title: string; description: string };
 export function resolveGrantScopeControlSpec(control: unknown): {
   id: string;

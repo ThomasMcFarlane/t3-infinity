@@ -2520,3 +2520,44 @@ test("mo-htrf4r: ADR 0031 strict granted.* rule, safe default scope, and accurat
     null,
   );
 });
+
+test("mo-htrf4r R2: scope-only helper copy omits time-limit wording in en-GB and th", () => {
+  const threadScopes = [
+    "same_thread",
+    "thread_tree",
+    "thread_and_children",
+    "this_thread_and_children",
+    "thread_lineage",
+  ];
+  for (const scope of threadScopes) {
+    const enWith = getGrantScopeHelper(scope, "en-GB", { hasDuration: true });
+    const enWithout = getGrantScopeHelper(scope, "en-GB", { hasDuration: false });
+    assert.match(enWith.description, /for the selected time limit\./);
+    assert.doesNotMatch(enWithout.description, /time limit/i);
+    assert.match(enWithout.description, /this thread/i);
+
+    const thWith = getGrantScopeHelper(scope, "th", { hasDuration: true });
+    const thWithout = getGrantScopeHelper(scope, "th", { hasDuration: false });
+    assert.match(thWith.description, /ตามระยะเวลาที่เลือก/);
+    assert.doesNotMatch(thWithout.description, /ระยะเวลาที่เลือก/);
+    assert.match(thWithout.description, /เธรดนี้/);
+  }
+  // Default (omitted options) preserves time-limit wording for backwards compatibility.
+  assert.match(getGrantScopeHelper("thread_tree", "en-GB").description, /for the selected time limit\./);
+  assert.match(getGrantScopeHelper("thread_tree", "th").description, /ตามระยะเวลาที่เลือก/);
+});
+
+test("mo-htrf4r R2: non-string approval_kind on a row does not reject the question list", async () => {
+  const rows = [
+    { id: "q-num", status: "open", title: "Num kind", approval_kind: 123, prompts: [] },
+    { id: "q-obj", status: "open", title: "Obj kind", approval_kind: { nested: true }, prompts: [] },
+    { id: "q-valid", status: "open", title: "Valid kind", approval_kind: "gws_token", prompts: [] },
+  ];
+  const client = createMomentoApiClient({
+    origin: "https://momento.example.test",
+    tokenExchangeImpl: async () => ({ token: "fixture", ttl_seconds: 3600 }),
+    fetchImpl: async () => Response.json({ items: rows, total: rows.length }),
+  });
+  const loaded = await client.listQuestions({ scope: "all" });
+  assert.deepEqual(loaded.map((r) => r.id), ["q-num", "q-obj", "q-valid"]);
+});

@@ -22355,6 +22355,85 @@ test("mo-tp7pn0 R1: Desktop grant_scope submits one_shot with memoised callbacks
   assert.match(thText, /ครั้งเดียว/, `expected Thai one_shot label, got: ${thText}`);
   assert.match(thText, /เธรดนี้และเธรดลูก · thread_tree — อนุญาตในเธรดนี้และเธรดลูกตามระยะเวลาที่เลือก/, `expected Thai thread_tree helper copy, got: ${thText}`);
 
+  // 2b. Scope-only approval card (no duration_select, e.g. gws_token) omits time-limit wording in both en-GB and th.
+  const scopeOnlyQ = {
+    id: "moq-scope-only",
+    status: "open",
+    title: "Grant Gmail scope",
+    approval: {
+      action: "gws_token",
+      title: "Grant Gmail scope",
+      controls: [
+        {
+          type: "grant_scope_select",
+          id: "grant_scope",
+          label: "Grant scope",
+          options: ["one_shot", "same_thread", "thread_tree"],
+          default_scope: "thread_tree",
+        },
+      ],
+    },
+  };
+  const thScopeOnlyHost = makeStatefulReact();
+  t.after(() => thScopeOnlyHost.cleanup());
+  const renderThScopeOnly = () => {
+    thScopeOnlyHost.reset();
+    const out = NativeBottomPill({
+      React: thScopeOnlyHost.React,
+      jsx,
+      apiClient: fakeClient,
+      momentoOrigin: "https://example.test",
+      disableLiveUpdates: true,
+      context: { environmentId: "hq0", threadId: "thr-th", chatKey: "hq0:thr-th", scope: "inbox" },
+      initialQuestions: [scopeOnlyQ],
+      initialExpanded: true,
+      initialTab: "approval",
+    });
+    thScopeOnlyHost.flush();
+    return out;
+  };
+  let thScopeOnlyTree = renderThScopeOnly();
+  findOne(thScopeOnlyTree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-scope-only")
+    .props.onClick({ stopPropagation() {}, preventDefault() {} });
+  thScopeOnlyTree = renderThScopeOnly();
+  const thScopeOnlyText = collectText(thScopeOnlyTree);
+  assert.match(thScopeOnlyText, /เธรดนี้และเธรดลูก · thread_tree — อนุญาตในเธรดนี้และเธรดลูก/);
+  assert.doesNotMatch(thScopeOnlyText, /ระยะเวลาที่เลือก/);
+
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    writable: true,
+    value: {
+      getItem: (key) => (key === "t3-infinity:locale" ? "en-GB" : null),
+    },
+  });
+  globalThis.document = { documentElement: { lang: "en-GB" } };
+  const enScopeOnlyHost = makeStatefulReact();
+  t.after(() => enScopeOnlyHost.cleanup());
+  const renderEnScopeOnly = () => {
+    enScopeOnlyHost.reset();
+    const out = NativeBottomPill({
+      React: enScopeOnlyHost.React,
+      jsx,
+      apiClient: fakeClient,
+      momentoOrigin: "https://example.test",
+      disableLiveUpdates: true,
+      context: { environmentId: "hq0", threadId: "thr-en", chatKey: "hq0:thr-en", scope: "inbox" },
+      initialQuestions: [scopeOnlyQ],
+      initialExpanded: true,
+      initialTab: "approval",
+    });
+    enScopeOnlyHost.flush();
+    return out;
+  };
+  let enScopeOnlyTree = renderEnScopeOnly();
+  findOne(enScopeOnlyTree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-scope-only")
+    .props.onClick({ stopPropagation() {}, preventDefault() {} });
+  enScopeOnlyTree = renderEnScopeOnly();
+  const enScopeOnlyText = collectText(enScopeOnlyTree);
+  assert.match(enScopeOnlyText, /This thread & children · thread_tree — allows access in this thread and child threads\./);
+  assert.doesNotMatch(enScopeOnlyText, /time limit/i);
+
   // 3. Collapsed pill bar shows dedicated Ready-for-Test clipboard-check icon when RFT items are queued
   const rftHost = makeStatefulReact();
   t.after(() => rftHost.cleanup());

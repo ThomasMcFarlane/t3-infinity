@@ -1065,7 +1065,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
       : grantScopeSpec.label)
     : "";
   const grantScopeHelper = grantScopeSpec && selectedGrantScope
-    ? getGrantScopeHelper(selectedGrantScope, uiLocale)
+    ? getGrantScopeHelper(selectedGrantScope, uiLocale, { hasDuration: Boolean(spec) })
     : null;
   const durationParsed = spec
     ? parseDurationString(durationText, {

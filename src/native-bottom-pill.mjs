@@ -16885,7 +16885,7 @@ export function NativeBottomPill({
                     : grantScopeSpec.label)
                   : "";
                 const grantScopeHelper = grantScopeSpec && selectedGrantScope
-                  ? getGrantScopeHelper(selectedGrantScope, uiLocale)
+                  ? getGrantScopeHelper(selectedGrantScope, uiLocale, { hasDuration: Boolean(durationSpec) })
                   : null;
                 const keylineAccent = grantScopeSpec
                   ? "acc-violet"
