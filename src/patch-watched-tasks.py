@@ -1,5 +1,7 @@
 """Patch Thread Details panel to render live Watched Tasks below Thread Info (mo-aenf56)."""
 
+import re
+
 CHAT_IMPORTS = (
     'import {createWatchedTasksComponent} from "./watched-tasks.mjs";\n'
 )
@@ -7,10 +9,7 @@ CHAT_IMPORTS = (
 RUNTIME_DEF_ANCHOR = (
     "const TrialRuntimeDetailsSection=createRuntimeDetailsComponent(Z,$.jsx,$.jsxs,null);\n"
 )
-RUNTIME_DEF_REPLACEMENT = (
-    RUNTIME_DEF_ANCHOR
-    + "const TrialWatchedTasksSection=createWatchedTasksComponent(Z,$.jsx,$.jsxs,null);\n"
-)
+PORTAL_EXPR_RE = re.compile(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\.createPortal\b")
 
 RUNTIME_RENDER_ANCHOR = (
     "!n.draftId&&n.threadId?(0,$.jsx)(TrialRuntimeDetailsSection,{threadId:n.threadId,environmentId:n.environmentId}):null"
@@ -31,7 +30,13 @@ def transform_watched_tasks(code: str) -> str:
         raise ValueError(
             f"Expected two TrialRuntimeDetailsSection renders (inline + popover) in ChatView bundle, found {code.count(RUNTIME_RENDER_ANCHOR)}"
         )
-    code = code.replace(RUNTIME_DEF_ANCHOR, RUNTIME_DEF_REPLACEMENT, 1)
+    portal_match = PORTAL_EXPR_RE.search(code)
+    opts_expr = f"{{createPortal:{portal_match.group(1)}.createPortal}}" if portal_match else "null"
+    runtime_def_replacement = (
+        RUNTIME_DEF_ANCHOR
+        + f"const TrialWatchedTasksSection=createWatchedTasksComponent(Z,$.jsx,$.jsxs,{opts_expr});\n"
+    )
+    code = code.replace(RUNTIME_DEF_ANCHOR, runtime_def_replacement, 1)
     code = code.replace(RUNTIME_RENDER_ANCHOR, RUNTIME_RENDER_REPLACEMENT)
     return code
 

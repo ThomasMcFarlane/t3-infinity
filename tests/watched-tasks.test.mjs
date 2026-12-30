@@ -752,6 +752,9 @@ describe("Watched tasks redesign and lease expiry (mo-7gxpyg, mo-ln1rgf)", () =>
     assert.equal(isWatchedIssueLeaseExpired({ status: "in_progress", lease_expires_at: "2026-12-30T23:00:00Z" }, nowMs), true);
     assert.equal(isWatchedIssueLeaseExpired({ status: "in_progress", lease_expires_at: "2026-12-31T02:00:00Z" }, nowMs), false);
     assert.equal(isWatchedIssueLeaseExpired({ status: "done", lease_expired: true }, nowMs), false);
+    // Reclaimed tasks with explicit lease_expired: false must override historical last_lease_outcome: "expired".
+    assert.equal(isWatchedIssueLeaseExpired({ status: "in_progress", lease_expired: false, last_lease_outcome: "expired" }, nowMs), false);
+    assert.equal(isWatchedIssueLeaseExpired({ status: "todo", lease_expired: false, last_lease_outcome: "expired" }, nowMs), false);
 
     assert.deepEqual(getWatchedTaskProgressRing({ status: "todo", progress: 65 }, nowMs), {
       percent: 65,
@@ -765,13 +768,26 @@ describe("Watched tasks redesign and lease expiry (mo-7gxpyg, mo-ln1rgf)", () =>
       tone: "expired",
       leaseExpired: true,
     });
-    assert.equal(getWatchedTaskProgressRing({ status: "in_progress" }, nowMs).percent, 50);
-    assert.equal(getWatchedTaskProgressRing({ status: "ready_for_test" }, nowMs).percent, 85);
+    assert.deepEqual(getWatchedTaskProgressRing({ status: "in_progress" }, nowMs), {
+      percent: 0,
+      explicit: false,
+      tone: "active",
+      leaseExpired: false,
+    });
+    assert.deepEqual(getWatchedTaskProgressRing({ status: "ready_for_test" }, nowMs), {
+      percent: 0,
+      explicit: false,
+      tone: "ready",
+      leaseExpired: false,
+    });
     assert.equal(getWatchedTaskProgressRing({ status: "done" }, nowMs).percent, 100);
+    assert.equal(getWatchedTaskProgressRing({ status: "done" }, nowMs).explicit, false);
 
     assert.equal(formatWatchedTaskPriority("p0"), "P0");
     assert.equal(getWatchedTaskPriorityTone("P0"), "p0");
     assert.equal(getWatchedTaskPriorityTone("P1"), "p1");
+    assert.equal(formatWatchedTaskEta("2026-12-31T00:05:00Z", "en-GB", nowMs), "in 5m");
+    assert.equal(formatWatchedTaskEta("2026-12-31T00:05:00Z", "th", nowMs), "อีก 5 นาที");
     assert.equal(formatWatchedTaskEta("2026-12-31T02:00:00Z", "en-GB", nowMs), "in 2h");
     assert.equal(formatWatchedTaskEta("2026-12-31T02:00:00Z", "th", nowMs), "อีก 2 ชม.");
     assert.match(formatWatchedTaskEtaDetail("2026-12-31T02:00:00Z", "en-GB", nowMs), /ICT/);
@@ -853,11 +869,174 @@ describe("Watched tasks redesign and lease expiry (mo-7gxpyg, mo-ln1rgf)", () =>
     h.reset();
   });
 
-  it("enforces overflow protection and bans thick one-sided left borders in CSS", () => {
+  it("hides progress percentage when progress is omitted from API", async () => {
+    const sample = [
+      {
+        issue_id: "mo-no-pct",
+        ref: "mo-no-pct",
+        title: "No explicit progress",
+        status: "in_progress",
+        priority: "P2",
+        url: null,
+      },
+    ];
+    const mockClient = {
+      origin: ORIGIN,
+      getCachedWatchedIssues: () => sample,
+      fetchWatchedIssues: async () => sample,
+      startLiveUpdates: () => () => {},
+    };
+    const h = makeMiniReact();
+    const Comp = createWatchedTasksComponent(h.React, h.jsx, h.jsxs, {
+      client: mockClient,
+      locale: "en-GB",
+    });
+    const tree = h.render(Comp, { threadId: "t-no-pct", locale: "en-GB" });
+    await Promise.resolve();
+    const ring = findNodes(tree, (n) => n.props?.["data-t3-wt-ring"])[0];
+    assert.equal(ring.props["data-t3-wt-progress"], undefined);
+    const row = findNodes(tree, (n) => n.props?.["data-t3-wt-item"] === "mo-no-pct")[0];
+    row.props.onClick({ preventDefault() {} });
+    const openedTree = h.render(Comp, { threadId: "t-no-pct", locale: "en-GB" });
+    const popover = findNodes(openedTree, (n) => n.props?.["data-t3-wt-popover"] === "mo-no-pct")[0];
+    assert.ok(popover);
+    assert.doesNotMatch(textOf(popover), /%/);
+    const dtLabels = findNodes(popover, (n) => n.props?.className === "t3-wt-popover-dt").map(textOf);
+    assert.equal(dtLabels.includes("Progress"), false);
+    h.reset();
+  });
+
+  it("keeps popover pinned on hover+click bubble to document, lets Ctrl+click pass through, closes unpinned on blur, and portals to document.body", async () => {
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    const listeners = new Map();
+    const fakeBody = { tagName: "BODY" };
+    const fakeRowTarget = { id: "row-target" };
+    const fakeOutsideTarget = { id: "outside-target" };
+    const fakePopoverTarget = { id: "popover-target" };
+    const fakeRowWrap = { contains: (t) => t === fakeRowTarget };
+    const fakePopoverEl = { contains: (t) => t === fakePopoverTarget };
+    const portalCalls = [];
+
+    globalThis.window = { innerWidth: 1280, innerHeight: 800 };
+    globalThis.document = {
+      body: fakeBody,
+      documentElement: { lang: "en-GB" },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn);
+      },
+      dispatch(type, evt) {
+        for (const fn of [...(listeners.get(type) ?? [])]) fn(evt);
+      },
+    };
+
+    try {
+      const sample = [
+        {
+          issue_id: "mo-pin",
+          ref: "mo-pin",
+          title: "Pin regression test",
+          status: "in_progress",
+          priority: "P1",
+          url: `${ORIGIN}/issues/mo-pin`,
+        },
+      ];
+      const mockClient = {
+        origin: ORIGIN,
+        getCachedWatchedIssues: () => sample,
+        fetchWatchedIssues: async () => sample,
+        startLiveUpdates: () => () => {},
+      };
+      const createPortal = (el, target) => {
+        portalCalls.push({ el, target });
+        return { type: "PORTAL", props: { children: el, target } };
+      };
+      const h = makeMiniReact();
+      const Comp = createWatchedTasksComponent(h.React, h.jsx, h.jsxs, {
+        client: mockClient,
+        locale: "en-GB",
+        createPortal,
+      });
+
+      const tree0 = h.render(Comp, { threadId: "t-dom", locale: "en-GB" });
+      const rowWrap0 = findNodes(tree0, (n) => n.props?.className === "t3-wt-row-wrap")[0];
+      rowWrap0.props.ref(fakeRowWrap);
+
+      // 1. Hover row -> attaches document click listener & renders unpinned tooltip in portal.
+      rowWrap0.props.onMouseEnter({ currentTarget: { getBoundingClientRect: () => ({ top: 100, left: 900, right: 1180, bottom: 140 }) } });
+      const treeHover = h.render(Comp, { threadId: "t-dom", locale: "en-GB" });
+      const hoverPopover = findNodes(treeHover, (n) => n.props?.["data-t3-wt-popover"] === "mo-pin")[0];
+      assert.ok(hoverPopover);
+      assert.equal(hoverPopover.props.role, "tooltip");
+      assert.equal(portalCalls.at(-1)?.target, fakeBody);
+      hoverPopover.props.ref && (hoverPopover.props.ref.current = fakePopoverEl);
+
+      // 2. Modified click (Ctrl+click) must NOT call preventDefault() or toggle pin.
+      const rowHover = findNodes(treeHover, (n) => n.props?.["data-t3-wt-item"] === "mo-pin")[0];
+      let ctrlPrevented = false;
+      rowHover.props.onClick({
+        ctrlKey: true,
+        button: 0,
+        target: fakeRowTarget,
+        preventDefault() { ctrlPrevented = true; },
+      });
+      assert.equal(ctrlPrevented, false);
+
+      // 3. Normal click pins popover AND bubbles to document -> must STAY pinned.
+      let normalPrevented = false;
+      rowHover.props.onClick({
+        button: 0,
+        target: fakeRowTarget,
+        currentTarget: { getBoundingClientRect: () => ({ top: 100, left: 900, right: 1180, bottom: 140 }) },
+        preventDefault() { normalPrevented = true; },
+      });
+      globalThis.document.dispatch("click", { target: fakeRowTarget });
+      assert.equal(normalPrevented, true);
+
+      const treePinned = h.render(Comp, { threadId: "t-dom", locale: "en-GB" });
+      const pinnedPopover = findNodes(treePinned, (n) => n.props?.["data-t3-wt-popover"] === "mo-pin")[0];
+      assert.ok(pinnedPopover, "popover must remain pinned after click bubbles to document");
+      assert.equal(pinnedPopover.props.role, "dialog");
+      pinnedPopover.props.ref && (pinnedPopover.props.ref.current = fakePopoverEl);
+
+      // 4. Clicking inside popover keeps it pinned.
+      globalThis.document.dispatch("click", { target: fakePopoverTarget });
+      const treeAfterPopoverClick = h.render(Comp, { threadId: "t-dom", locale: "en-GB" });
+      assert.ok(findNodes(treeAfterPopoverClick, (n) => n.props?.["data-t3-wt-popover"] === "mo-pin")[0]);
+
+      // 5. Clicking outside closes the pinned popover.
+      globalThis.document.dispatch("click", { target: fakeOutsideTarget });
+      const treeClosed = h.render(Comp, { threadId: "t-dom", locale: "en-GB" });
+      assert.equal(findNodes(treeClosed, (n) => n.props?.["data-t3-wt-popover"] === "mo-pin").length, 0);
+
+      // 6. Focus opens tooltip; blur to outside closes unpinned tooltip.
+      const rowClosed = findNodes(treeClosed, (n) => n.props?.["data-t3-wt-item"] === "mo-pin")[0];
+      rowClosed.props.onFocus({ currentTarget: { getBoundingClientRect: () => ({ top: 100, left: 900, right: 1180, bottom: 140 }) } });
+      const treeFocused = h.render(Comp, { threadId: "t-dom", locale: "en-GB" });
+      assert.ok(findNodes(treeFocused, (n) => n.props?.["data-t3-wt-popover"] === "mo-pin")[0]);
+      const rowFocused = findNodes(treeFocused, (n) => n.props?.["data-t3-wt-item"] === "mo-pin")[0];
+      rowFocused.props.onBlur({ relatedTarget: fakeOutsideTarget });
+      const treeBlurred = h.render(Comp, { threadId: "t-dom", locale: "en-GB" });
+      assert.equal(findNodes(treeBlurred, (n) => n.props?.["data-t3-wt-popover"] === "mo-pin").length, 0);
+
+      h.reset();
+    } finally {
+      globalThis.document = prevDoc;
+      globalThis.window = prevWin;
+    }
+  });
+
+  it("enforces overflow protection, max-height, and bans thick one-sided left borders in CSS", () => {
     const css = readFileSync(new URL("../src/watched-tasks.css", import.meta.url), "utf8");
     assert.doesNotMatch(css, /border-left\s*:\s*[34]px\s+solid/i);
     assert.match(css, /\.t3-wt-row-title[\s\S]*text-overflow:\s*ellipsis/);
     assert.match(css, /\.t3-wt-row-title[\s\S]*white-space:\s*nowrap/);
     assert.match(css, /\.t3-wt-row[\s\S]*min-width:\s*0/);
+    assert.match(css, /\.t3-wt-popover[\s\S]*max-height:\s*calc\(100vh - 24px\)/);
+    assert.match(css, /\.t3-wt-popover[\s\S]*overflow-y:\s*auto/);
   });
 });

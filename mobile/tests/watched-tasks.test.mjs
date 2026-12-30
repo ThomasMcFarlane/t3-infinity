@@ -115,7 +115,10 @@ describe("Android Watched Tasks helpers and parity (mo-aenf56)", () => {
     const panel = readOverlay("WatchedTasksPanel.tsx");
     assert.match(panel, /item\.issue_id \|\| item\.id/);
     assert.match(panel, /setCompletedExpanded\(false\)/);
-    assert.match(panel, /setSelectedItem\(null\)/);
+    assert.match(panel, /setSelectedTaskId\(null\)/);
+    assert.match(panel, /selectedTaskId/);
+    assert.match(panel, /items\.find\(/);
+    assert.match(panel, /ring\.explicit \?/);
     assert.match(panel, /ProgressRing/);
     assert.match(panel, /formatWatchedTaskStatus/);
     assert.match(panel, /formatWatchedTaskPriority/);
@@ -140,6 +143,8 @@ describe("Android Watched Tasks helpers and parity (mo-aenf56)", () => {
     assert.equal(isWatchedIssueLeaseExpired({ status: "todo", last_lease_outcome: "expired" }, nowMs), true);
     assert.equal(isWatchedIssueLeaseExpired({ status: "done", lease_expired: true }, nowMs), false);
     assert.equal(isWatchedIssueLeaseExpired({ status: "in_progress", lease_expires_at: "2026-12-31T02:00:00Z" }, nowMs), false);
+    assert.equal(isWatchedIssueLeaseExpired({ status: "in_progress", lease_expired: false, last_lease_outcome: "expired" }, nowMs), false);
+    assert.equal(isWatchedIssueLeaseExpired({ status: "todo", lease_expired: false, last_lease_outcome: "expired" }, nowMs), false);
 
     assert.deepEqual(getWatchedTaskProgressRing({ status: "todo", lease_expired: true, progress: 30 }, nowMs), {
       percent: 30,
@@ -147,8 +152,22 @@ describe("Android Watched Tasks helpers and parity (mo-aenf56)", () => {
       tone: "expired",
       leaseExpired: true,
     });
+    assert.deepEqual(getWatchedTaskProgressRing({ status: "in_progress" }, nowMs), {
+      percent: 0,
+      explicit: false,
+      tone: "active",
+      leaseExpired: false,
+    });
+    assert.deepEqual(getWatchedTaskProgressRing({ status: "ready_for_test" }, nowMs), {
+      percent: 0,
+      explicit: false,
+      tone: "ready",
+      leaseExpired: false,
+    });
     assert.equal(formatWatchedTaskPriority("p1"), "P1");
     assert.equal(getWatchedTaskPriorityTone("P0"), "p0");
+    assert.equal(formatWatchedTaskEta("2026-12-31T00:05:00Z", "en-GB", nowMs), "in 5m");
+    assert.equal(formatWatchedTaskEta("2026-12-31T00:05:00Z", "th", nowMs), "อีก 5 นาที");
     assert.equal(formatWatchedTaskEta("2026-12-31T03:00:00Z", "en-GB", nowMs), "in 3h");
     assert.equal(formatWatchedTaskEta("2026-12-31T03:00:00Z", "th", nowMs), "อีก 3 ชม.");
 

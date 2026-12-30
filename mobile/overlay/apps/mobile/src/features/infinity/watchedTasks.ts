@@ -199,7 +199,7 @@ export function isWatchedIssueLeaseExpired(
 ): boolean {
   if (!item || typeof item !== "object") return false;
   if (isWatchedIssueCompleted(item)) return false;
-  if (item.lease_expired === true) return true;
+  if (typeof item.lease_expired === "boolean") return item.lease_expired;
   const statusKey = String(item.status ?? "").trim().toLowerCase();
   const lastOutcome = String(item.last_lease_outcome ?? "").trim().toLowerCase();
   if (statusKey === "todo" && lastOutcome === "expired") return true;
@@ -233,21 +233,7 @@ export function getWatchedTaskProgressRing(
   } else if (isWatchedIssueCompleted(item)) {
     percent = 100;
   } else {
-    const key = String(item?.status ?? "").trim().toLowerCase();
-    if (key === "ready_for_test") percent = 85;
-    else if (key === "in_review" || key === "review") percent = 75;
-    else if (key === "in_progress" || key === "running" || key === "working") percent = 50;
-    else if (
-      key === "blocked"
-      || key === "blocked_on_owner"
-      || key === "waiting"
-      || key === "needs_input"
-      || key === "parked"
-    ) {
-      percent = 35;
-    } else {
-      percent = 0;
-    }
+    percent = 0;
   }
   const tone: WatchedTaskRingTone = leaseExpired ? "expired" : getWatchedTaskBadgeTone(item?.status);
   return { percent, explicit, tone, leaseExpired };
@@ -255,7 +241,7 @@ export function getWatchedTaskProgressRing(
 
 function formatShortDuration(absMs: number, locale: WatchedTasksLocale = "en-GB"): string {
   const mins = Math.max(1, Math.round(absMs / 60_000));
-  if (mins < 60) return locale === "th" ? `${mins} น.` : `${mins}m`;
+  if (mins < 60) return locale === "th" ? `${mins} นาที` : `${mins}m`;
   const hours = Math.round(mins / 60);
   if (hours < 24) return locale === "th" ? `${hours} ชม.` : `${hours}h`;
   const days = Math.round(hours / 24);

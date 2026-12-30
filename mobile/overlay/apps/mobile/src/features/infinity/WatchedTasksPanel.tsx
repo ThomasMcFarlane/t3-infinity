@@ -178,11 +178,11 @@ export function WatchedTasksPanel({
   const cleanThreadId = typeof threadId === "string" ? threadId.trim() : "";
   const { items, loading, syncPaused, origin, truncated } = useWatchedTasks(cleanThreadId);
   const [completedExpanded, setCompletedExpanded] = useState(false);
-  const [selectedItem, setSelectedItem] = useState<WatchedIssue | null>(null);
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
 
   useEffect(() => {
     setCompletedExpanded(false);
-    setSelectedItem(null);
+    setSelectedTaskId(null);
   }, [cleanThreadId]);
 
   if (!cleanThreadId) return null;
@@ -240,7 +240,7 @@ export function WatchedTasksPanel({
         key={`${keyPrefix}:${itemId}`}
         accessibilityRole="button"
         accessibilityLabel={`${refText} ${titleText} ${statusLabel}${ring.leaseExpired ? ` ${copy.leaseExpired}` : ""}${priorityLabel ? ` ${priorityLabel}` : ""}`}
-        onPress={() => setSelectedItem(item)}
+        onPress={() => setSelectedTaskId(itemId)}
         style={{
           flexDirection: "row",
           alignItems: "flex-start",
@@ -325,6 +325,9 @@ export function WatchedTasksPanel({
   };
 
   const renderDetailModal = () => {
+    const selectedItem = selectedTaskId
+      ? items.find((entry) => (entry.issue_id || entry.id || "") === selectedTaskId) ?? null
+      : null;
     if (!selectedItem) return null;
     const itemId = selectedItem.issue_id || selectedItem.id || "";
     const refText = selectedItem.ref || itemId;
@@ -345,12 +348,12 @@ export function WatchedTasksPanel({
         transparent
         visible
         animationType="fade"
-        onRequestClose={() => setSelectedItem(null)}
+        onRequestClose={() => setSelectedTaskId(null)}
       >
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={copy.close}
-          onPress={() => setSelectedItem(null)}
+          onPress={() => setSelectedTaskId(null)}
           style={{
             flex: 1,
             justifyContent: "flex-end",
@@ -376,7 +379,7 @@ export function WatchedTasksPanel({
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={copy.close}
-                onPress={() => setSelectedItem(null)}
+                onPress={() => setSelectedTaskId(null)}
                 style={{ paddingHorizontal: 8, paddingVertical: 4 }}
               >
                 <Text style={{ fontSize: 16, color: mutedFg }}>×</Text>
@@ -391,12 +394,14 @@ export function WatchedTasksPanel({
               {priorityLabel ? renderBadge(priorityLabel, pColors, true) : null}
             </View>
             <View style={{ gap: 6 }}>
-              <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 12 }}>
-                <Text style={{ fontSize: 12, color: mutedFg }}>{copy.progressLabel}</Text>
-                <Text style={{ fontSize: 12, fontWeight: "500", color: primaryFg, fontVariant: ["tabular-nums"] }}>
-                  {`${ring.percent}%`}
-                </Text>
-              </View>
+              {ring.explicit ? (
+                <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 12 }}>
+                  <Text style={{ fontSize: 12, color: mutedFg }}>{copy.progressLabel}</Text>
+                  <Text style={{ fontSize: 12, fontWeight: "500", color: primaryFg, fontVariant: ["tabular-nums"] }}>
+                    {`${ring.percent}%`}
+                  </Text>
+                </View>
+              ) : null}
               {etaDetail ? (
                 <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 12 }}>
                   <Text style={{ fontSize: 12, color: mutedFg }}>{copy.etaLabel}</Text>
@@ -435,7 +440,7 @@ export function WatchedTasksPanel({
                 accessibilityRole="link"
                 accessibilityLabel={copy.openInMomento}
                 onPress={() => {
-                  setSelectedItem(null);
+                  setSelectedTaskId(null);
                   void Linking.openURL(safeUrl);
                 }}
                 style={{

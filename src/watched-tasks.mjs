@@ -217,7 +217,7 @@ export function getWatchedIssueLeaseExpiresAt(item) {
 export function isWatchedIssueLeaseExpired(item, nowMs = Date.now()) {
   if (!item || typeof item !== "object") return false;
   if (isWatchedIssueCompleted(item)) return false;
-  if (item.lease_expired === true) return true;
+  if (typeof item.lease_expired === "boolean") return item.lease_expired;
   const statusKey = String(item.status ?? "").trim().toLowerCase();
   const lastOutcome = String(item.last_lease_outcome ?? "").trim().toLowerCase();
   if (statusKey === "todo" && lastOutcome === "expired") return true;
@@ -245,21 +245,7 @@ export function getWatchedTaskProgressRing(item, nowMs = Date.now()) {
   } else if (isWatchedIssueCompleted(item)) {
     percent = 100;
   } else {
-    const key = String(item?.status ?? "").trim().toLowerCase();
-    if (key === "ready_for_test") percent = 85;
-    else if (key === "in_review" || key === "review") percent = 75;
-    else if (key === "in_progress" || key === "running" || key === "working") percent = 50;
-    else if (
-      key === "blocked"
-      || key === "blocked_on_owner"
-      || key === "waiting"
-      || key === "needs_input"
-      || key === "parked"
-    ) {
-      percent = 35;
-    } else {
-      percent = 0;
-    }
+    percent = 0;
   }
   const tone = leaseExpired ? "expired" : getWatchedTaskBadgeTone(item?.status);
   return { percent, explicit, tone, leaseExpired };
@@ -267,7 +253,7 @@ export function getWatchedTaskProgressRing(item, nowMs = Date.now()) {
 
 function formatShortDuration(absMs, locale = "en-GB") {
   const mins = Math.max(1, Math.round(absMs / 60_000));
-  if (mins < 60) return locale === "th" ? `${mins} น.` : `${mins}m`;
+  if (mins < 60) return locale === "th" ? `${mins} นาที` : `${mins}m`;
   const hours = Math.round(mins / 60);
   if (hours < 24) return locale === "th" ? `${hours} ชม.` : `${hours}h`;
   const days = Math.round(hours / 24);
@@ -489,7 +475,7 @@ function renderProgressRing(ring, jsx, jsxs) {
   return jsx("span", {
     className: `t3-wt-ring-wrap t3-wt-ring--${ring.tone}`,
     "data-t3-wt-ring": ring.tone,
-    "data-t3-wt-progress": String(ring.percent),
+    ...(ring.explicit ? { "data-t3-wt-progress": String(ring.percent) } : {}),
     "aria-hidden": true,
     children: jsxs("svg", {
       className: "t3-wt-ring-svg",
@@ -535,16 +521,21 @@ function computePopoverStyle(anchorRect) {
   if (left < 12) {
     left = Math.min(vw - width - 12, Math.max(12, anchorRect.left));
   }
-  const estimatedHeight = 220;
+  const estimatedHeight = Math.min(260, Math.max(120, vh - 24));
   let top = anchorRect.top;
   if (top + estimatedHeight > vh - 12) {
     top = Math.max(12, vh - estimatedHeight - 12);
+  }
+  if (top < 12) {
+    top = 12;
   }
   return {
     position: "fixed",
     top: `${Math.round(top)}px`,
     left: `${Math.round(left)}px`,
     width: `${Math.round(width)}px`,
+    maxHeight: "calc(100vh - 24px)",
+    overflowY: "auto",
     zIndex: 80,
   };
 }
@@ -555,10 +546,11 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
     origin: explicitOrigin = null,
     locale: explicitLocale = null,
     pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
+    createPortal: explicitCreatePortal = null,
   } = options ?? {};
 
   function renderDetailPopover(item, copy, locale, allowedOrigin, opts) {
-    const { isPinned, anchorRect, onClose } = opts;
+    const { isPinned, anchorRect, onClose, popoverRef } = opts;
     const itemId = getWatchedItemId(item);
     const refText = getWatchedItemLabel(item);
     const titleText = item.title || refText;
@@ -573,6 +565,7 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
     const safeUrl = sanitizeWatchedIssueUrl(item.url, allowedOrigin);
 
     return jsxs("div", {
+      ref: popoverRef,
       className: "t3-wt-popover",
       role: isPinned ? "dialog" : "tooltip",
       "aria-label": titleText,
@@ -628,8 +621,12 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
         jsxs("dl", {
           className: "t3-wt-popover-grid",
           children: [
-            jsx("dt", { className: "t3-wt-popover-dt", children: copy.progressLabel }, "p-dt"),
-            jsx("dd", { className: "t3-wt-popover-dd", children: `${ring.percent}%` }, "p-dd"),
+            ring.explicit
+              ? jsx("dt", { className: "t3-wt-popover-dt", children: copy.progressLabel }, "p-dt")
+              : null,
+            ring.explicit
+              ? jsx("dd", { className: "t3-wt-popover-dd", children: `${ring.percent}%` }, "p-dd")
+              : null,
             etaDetail
               ? jsx("dt", { className: "t3-wt-popover-dt", children: copy.etaLabel }, "eta-dt")
               : null,
@@ -776,6 +773,9 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
       "data-t3-wt-item": itemId,
       "aria-expanded": showPopover ? "true" : "false",
       onClick: (evt) => {
+        if (evt?.metaKey || evt?.ctrlKey || evt?.shiftKey || evt?.altKey || (typeof evt?.button === "number" && evt.button !== 0)) {
+          return;
+        }
         if (safeUrl) {
           evt?.preventDefault?.();
         }
@@ -784,6 +784,11 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
       onKeyDown: handleKeyDown,
       onFocus: (evt) => {
         interaction.setHover(itemId, captureAnchor(evt));
+      },
+      onBlur: (evt) => {
+        const nextTarget = evt?.relatedTarget;
+        if (nextTarget && interaction.isInsideRowOrPopover(itemId, nextTarget)) return;
+        interaction.clearHover(itemId);
       },
       children: rowInner,
     };
@@ -801,24 +806,18 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
         type: "button",
       }, `${keyPrefix}:${itemId}`);
 
-    return jsxs("div", {
+    return jsx("div", {
       className: "t3-wt-row-wrap",
+      ref: (el) => {
+        interaction.setRowRef(itemId, el);
+      },
       onMouseEnter: (evt) => {
         interaction.setHover(itemId, captureAnchor(evt));
       },
       onMouseLeave: () => {
         interaction.clearHover(itemId);
       },
-      children: [
-        rowEl,
-        showPopover
-          ? renderDetailPopover(item, copy, locale, allowedOrigin, {
-            isPinned,
-            anchorRect: interaction.anchorRect,
-            onClose: interaction.closeAll,
-          })
-          : null,
-      ],
+      children: rowEl,
     }, `${keyPrefix}:${itemId}`);
   }
 
@@ -854,6 +853,8 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
       pinnedId: null,
       anchorRect: null,
     });
+    const rowWrapRefs = React.useRef(new Map());
+    const popoverRef = React.useRef(null);
 
     React.useEffect(() => {
       setPopoverState({ hoveredId: null, pinnedId: null, anchorRect: null });
@@ -867,7 +868,14 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
           setPopoverState({ hoveredId: null, pinnedId: null, anchorRect: null });
         }
       };
-      const onDocClick = () => {
+      const onDocClick = (evt) => {
+        const target = evt?.target;
+        if (target) {
+          const pinnedEl = popoverState.pinnedId ? rowWrapRefs.current.get(popoverState.pinnedId) : null;
+          const hoveredEl = popoverState.hoveredId ? rowWrapRefs.current.get(popoverState.hoveredId) : null;
+          if (pinnedEl?.contains?.(target) || hoveredEl?.contains?.(target)) return;
+          if (popoverRef.current?.contains?.(target)) return;
+        }
         setPopoverState((prev) => (prev.pinnedId ? { hoveredId: null, pinnedId: null, anchorRect: null } : prev));
       };
       globalThis.document.addEventListener("keydown", onKey);
@@ -1018,6 +1026,18 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
       hoveredId: popoverState.hoveredId,
       pinnedId: popoverState.pinnedId,
       anchorRect: popoverState.anchorRect,
+      setRowRef: (id, el) => {
+        if (!id) return;
+        if (el) rowWrapRefs.current.set(id, el);
+        else rowWrapRefs.current.delete(id);
+      },
+      isInsideRowOrPopover: (id, target) => {
+        if (!target) return false;
+        const rowEl = id ? rowWrapRefs.current.get(id) : null;
+        if (rowEl?.contains?.(target)) return true;
+        if (popoverRef.current?.contains?.(target)) return true;
+        return false;
+      },
       setHover: (id, rect) => {
         setPopoverState((prev) => (prev.pinnedId ? prev : { hoveredId: id, pinnedId: null, anchorRect: rect }));
       },
@@ -1036,6 +1056,29 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
 
     const { active, completed } = partitionWatchedIssues(items);
     const allowedOrigin = client.origin ?? null;
+    const activePopoverId = popoverState.pinnedId || popoverState.hoveredId;
+    const activePopoverItem = activePopoverId
+      ? items.find((entry) => getWatchedItemId(entry) === activePopoverId) ?? null
+      : null;
+    const rawPopoverEl = activePopoverItem
+      ? renderDetailPopover(activePopoverItem, copy, locale, allowedOrigin, {
+        isPinned: popoverState.pinnedId === activePopoverId,
+        anchorRect: popoverState.anchorRect,
+        onClose: interaction.closeAll,
+        popoverRef,
+      })
+      : null;
+    const createPortalFn = typeof props?.createPortal === "function"
+      ? props.createPortal
+      : (typeof explicitCreatePortal === "function"
+        ? explicitCreatePortal
+        : (typeof globalThis.ReactDOM?.createPortal === "function" ? globalThis.ReactDOM.createPortal : null));
+    const portalTarget = typeof globalThis.document?.body === "object" && globalThis.document?.body
+      ? globalThis.document.body
+      : null;
+    const popoverNode = rawPopoverEl && createPortalFn && portalTarget
+      ? createPortalFn(rawPopoverEl, portalTarget)
+      : rawPopoverEl;
 
     return jsxs("section", {
       className: "t3-rt-card t3-wt-card rounded-xl border bg-popover/95 shadow-sm",
@@ -1121,6 +1164,7 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
             children: copy.truncated(WATCHED_ISSUES_DEFAULT_LIMIT),
           }, "truncated")
           : null,
+        popoverNode,
       ],
     });
   };
