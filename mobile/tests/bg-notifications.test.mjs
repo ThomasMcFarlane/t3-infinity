@@ -632,6 +632,8 @@ test("mo-yer7x7: native module and settings expose battery-optimisation check wi
   assert.match(settings, /isIgnoringBatteryOptimizations/);
   assert.match(settings, /requestIgnoreBatteryOptimizations/);
   assert.match(settings, /bgStrings\.batteryLabel/);
+  assert.match(settings, /batteryTimerRef/);
+  assert.match(settings, /clearTimeout\(batteryTimerRef\.current\)/);
 
   const { BG_SYNC_NOTIFICATION_STRINGS } = await loadBgLogic();
   for (const locale of ["en-GB", "th"]) {
@@ -640,4 +642,73 @@ test("mo-yer7x7: native module and settings expose battery-optimisation check wi
       assert.ok(typeof strings[key] === "string" && strings[key].trim().length > 0, `Missing ${locale}.${key}`);
     }
   }
+});
+
+test("mo-yer7x7 R1: WakeLock handoff, 0ms watchdog delay, goAsync, RETRY WorkManager fallback, stale poll disconnect, default network callback, API 31 expedited guard, and interruptible backoff", () => {
+  const watchdog = readFileSync(join(SRC_DIR, "T3BgWatchdogReceiver.kt"), "utf8");
+  const service = readFileSync(join(SRC_DIR, "T3BgSyncService.kt"), "utf8");
+  const worker = readFileSync(join(SRC_DIR, "T3BgRestartWorker.kt"), "utf8");
+
+  // 1. Synchronous WakeLock acquisition before scheduling watchdog poll, released on rejection/onDestroy/finally.
+  const requestWakeBody = service.slice(
+    service.indexOf("fun requestWakeAndReconnect("),
+    service.indexOf("fun startIfAllowed("),
+  );
+  const acquireIdx = requestWakeBody.indexOf("acquireBoundedWakeLock(instance)");
+  const wakeCallIdx = requestWakeBody.indexOf("instance.wakeAndReconnect(");
+  assert.ok(acquireIdx > -1 && wakeCallIdx > acquireIdx, "requestWakeAndReconnect must acquire WakeLock before scheduling");
+  assert.match(requestWakeBody, /if \(!scheduled\)[\s\S]*releaseWakeLock\(wakeLock\)/);
+  assert.match(service, /pendingWakeLock/);
+  assert.match(service, /releasePendingWakeLock\(\)/);
+  const onDestroyBody = service.slice(
+    service.indexOf("override fun onDestroy()"),
+    service.indexOf("private fun registerDozeAndNetworkHooks()"),
+  );
+  assert.match(onDestroyBody, /releasePendingWakeLock\(\)/);
+  const scheduleBody = service.slice(
+    service.indexOf("private fun scheduleDebouncedPoll("),
+    service.indexOf("private fun scheduleSsePollRetry("),
+  );
+  assert.match(scheduleBody, /finally\s*\{[\s\S]*releaseWakeLock\(taskWakeLock\)/);
+  assert.match(scheduleBody, /catch \(_: Exception\)[\s\S]*releasePendingWakeLock\(\)[\s\S]*releaseWakeLock\(wakeLock\)/);
+
+  // 2. Watchdog ticks use 0 ms delay (no 750 ms debounce).
+  const wakeBody = service.slice(
+    service.indexOf("private fun wakeAndReconnect("),
+    service.indexOf("private fun promoteToForeground("),
+  );
+  assert.match(wakeBody, /if \(immediate\) 0L else SSE_POLL_DEBOUNCE_MS/);
+
+  // 3. goAsync() wraps WorkManager enqueue when service is not alive.
+  assert.match(watchdog, /val pendingResult = goAsync\(\)/);
+  assert.match(watchdog, /operation\.result\.addListener/);
+  assert.match(watchdog, /pendingResult\.finish\(\)/);
+
+  // 4. Watchdog RETRY triggers expedited WorkManager fallback.
+  assert.match(worker, /fun enqueueExpeditedPoll\(/);
+  assert.match(scheduleBody, /if \(immediate\)[\s\S]*T3BgRestartWorker\.enqueueExpeditedPoll\(this\)/);
+
+  // 5. disconnectPoll() restored on ACTION_REFRESH_CONFIG and stale in-flight polls (>20s).
+  assert.match(service, /activePollStartedAtElapsedMs/);
+  assert.match(service, /STALE_POLL_THRESHOLD_MS = 20_000L/);
+  assert.match(wakeBody, /SystemClock\.elapsedRealtime\(\) - pollStarted > STALE_POLL_THRESHOLD_MS[\s\S]*disconnectPoll\(\)/);
+  const onStartBody = service.slice(
+    service.indexOf("override fun onStartCommand("),
+    service.indexOf("override fun onTimeout("),
+  );
+  assert.match(onStartBody, /action == ACTION_REFRESH_CONFIG[\s\S]*disconnectPoll\(\)/);
+
+  // 6. Default network callback used on API 24+ so VPN/Tailscale routes are followed.
+  assert.match(service, /Build\.VERSION\.SDK_INT >= Build\.VERSION_CODES\.N[\s\S]*cm\.registerDefaultNetworkCallback\(networkCallback\)/);
+
+  // 7. setExpedited guarded by Build.VERSION.SDK_INT >= Build.VERSION_CODES.S (API 31+).
+  assert.match(worker, /if \(Build\.VERSION\.SDK_INT >= Build\.VERSION_CODES\.S\)[\s\S]*setExpedited\(OutOfQuotaPolicy\.RUN_AS_NON_EXPEDITED_WORK_REQUEST\)/);
+
+  // 8. Main loop backoff uses interruptible wait signalled by wake.
+  assert.match(service, /private val backoffLock = Object\(\)/);
+  assert.match(service, /private fun waitInterruptible\(/);
+  assert.match(service, /backoffLock\.wait\(/);
+  assert.match(service, /backoffLock\.notifyAll\(\)/);
+  assert.match(wakeBody, /signalBackoffWake\(\)/);
+  assert.doesNotMatch(service, /Thread\.sleep\(/);
 });

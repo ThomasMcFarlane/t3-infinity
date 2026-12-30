@@ -1,12 +1,14 @@
 package expo.modules.t3bgnotifications
 
 import android.content.Context
+import android.os.Build
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.Operation
 import androidx.work.OutOfQuotaPolicy
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
@@ -112,22 +114,28 @@ class T3BgRestartWorker(
         .build()
     }
 
+    fun enqueueExpeditedPoll(context: Context): Operation? {
+      return scheduleFallbackPoll(context, delaySeconds = 1L, expedited = true)
+    }
+
     fun scheduleFallbackPoll(
       context: Context,
       delaySeconds: Long = DEFAULT_DELAY_SECONDS,
       expedited: Boolean = false,
-    ) {
+    ): Operation? {
       val safeDelay = delaySeconds.coerceIn(1L, 900L)
       val builder = OneTimeWorkRequestBuilder<T3BgRestartWorker>()
         .setConstraints(networkConstraints())
         .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30L, TimeUnit.SECONDS)
       if (expedited && safeDelay <= 1L) {
-        builder.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+          builder.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+        }
       } else {
         builder.setInitialDelay(safeDelay.coerceIn(15L, 900L), TimeUnit.SECONDS)
       }
       val request = builder.build()
-      try {
+      return try {
         WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
           UNIQUE_ONETIME_WORK_NAME,
           ExistingWorkPolicy.REPLACE,
@@ -135,6 +143,7 @@ class T3BgRestartWorker(
         )
       } catch (_: Exception) {
         // Ignore WorkManager scheduling errors during shutdown.
+        null
       }
     }
 

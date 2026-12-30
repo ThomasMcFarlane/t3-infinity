@@ -8,6 +8,8 @@ import android.content.Intent
 import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
+import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Doze-safe watchdog receiver triggered by:
@@ -49,12 +51,37 @@ class T3BgWatchdogReceiver : BroadcastReceiver() {
         val isServiceAlive = T3BgSyncService.requestWakeAndReconnect(reason = action)
         if (!isServiceAlive) {
           // Run a direct background catch-up poll via WorkManager (expedited when allowed)
-          // without attempting a forbidden background FGS start.
-          T3BgRestartWorker.scheduleFallbackPoll(
-            context,
-            delaySeconds = if (action == ACTION_DOZE_WATCHDOG) 1L else 15L,
-            expedited = true,
-          )
+          // without attempting a forbidden background FGS start. Keep the receiver alive
+          // via goAsync() until WorkManager persists the job so AlarmManager's wake lock
+          // is not released early.
+          val pendingResult = goAsync()
+          val finished = AtomicBoolean(false)
+          val finishOnce = {
+            if (finished.compareAndSet(false, true)) {
+              try {
+                pendingResult.finish()
+              } catch (_: Exception) {
+                // Ignore finish() races.
+              }
+            }
+          }
+          try {
+            val operation = T3BgRestartWorker.scheduleFallbackPoll(
+              context,
+              delaySeconds = if (action == ACTION_DOZE_WATCHDOG) 1L else 15L,
+              expedited = true,
+            )
+            if (operation != null) {
+              operation.result.addListener(
+                Runnable { finishOnce() },
+                Executor { command -> command.run() },
+              )
+            } else {
+              finishOnce()
+            }
+          } catch (_: Exception) {
+            finishOnce()
+          }
         }
       }
     }

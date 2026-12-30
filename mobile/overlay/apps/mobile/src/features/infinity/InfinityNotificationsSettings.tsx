@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AppState, Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -71,6 +71,7 @@ export function InfinityNotificationsSettings() {
   const [batteryExempt, setBatteryExempt] = useState<boolean | null>(() =>
     isIgnoringBatteryOptimizations(),
   );
+  const batteryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     const syncBattery = () => setBatteryExempt(isIgnoringBatteryOptimizations());
@@ -78,7 +79,13 @@ export function InfinityNotificationsSettings() {
     const sub = AppState.addEventListener("change", (state) => {
       if (state === "active") syncBattery();
     });
-    return () => sub.remove();
+    return () => {
+      sub.remove();
+      if (batteryTimerRef.current !== null) {
+        clearTimeout(batteryTimerRef.current);
+        batteryTimerRef.current = null;
+      }
+    };
   }, []);
 
   const isGranted = permission.state === "granted";
@@ -208,7 +215,13 @@ export function InfinityNotificationsSettings() {
               }
               onPress={() => {
                 requestIgnoreBatteryOptimizations();
-                setTimeout(() => setBatteryExempt(isIgnoringBatteryOptimizations()), 600);
+                if (batteryTimerRef.current !== null) {
+                  clearTimeout(batteryTimerRef.current);
+                }
+                batteryTimerRef.current = setTimeout(() => {
+                  batteryTimerRef.current = null;
+                  setBatteryExempt(isIgnoringBatteryOptimizations());
+                }, 600);
               }}
             />
           ) : null}
