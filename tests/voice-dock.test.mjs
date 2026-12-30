@@ -306,6 +306,16 @@ test("mo-xaky5p: iframe voice target lifecycle, transcript routing, mic requests
       origin,
       payload: {
         protocol: "t3.widget.v1",
+        type: "t3:voice_state",
+        targetId: "q-1",
+        phase: "preparing",
+        reason: "optimistic-start",
+      },
+    },
+    {
+      origin,
+      payload: {
+        protocol: "t3.widget.v1",
         type: "t3:voice_transcript",
         targetId: "q-1",
         text: "production",
@@ -1004,13 +1014,29 @@ test("mo-hp8quu: iframe-blur never drops an active recording session and bridges
   const iframeWin = makeFakeWindow();
   const origin = "https://momento.example.test";
   let startCount = 0;
+  let phase = "idle";
+  let pendingStartResolve = null;
 
   store.registerVoiceController("env:A", {
     ownerKey: "owner:A",
-    getPhase: () => "idle",
-    start: () => { startCount += 1; },
-    stop: () => {},
-    cancel: () => {},
+    getPhase: () => phase,
+    start: () => {
+      startCount += 1;
+      phase = "preparing";
+      return new Promise((resolve) => {
+        pendingStartResolve = resolve;
+      });
+    },
+    stop: () => {
+      phase = "idle";
+      pendingStartResolve?.();
+      pendingStartResolve = null;
+    },
+    cancel: () => {
+      phase = "idle";
+      pendingStartResolve?.();
+      pendingStartResolve = null;
+    },
   });
 
   // 1. Active recording session survives iframe-blur (e.g. clicking Stop on host pill).
