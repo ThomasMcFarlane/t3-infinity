@@ -121,12 +121,33 @@ test("mo-0xg3dv: android InfinityPill, PillOverlay, and PillBar configure pointe
   );
 });
 
-test("mo-0xg3dv: android ThreadDetailScreen patch passes pointer events through full-width wrappers above pill", () => {
+test("mo-0xg3dv: android ThreadDetailScreen patch mounts InfinityPill in a box-none sibling outside ComposerPanels and subtracts pill height from maxHeight", () => {
   const patch = read("mobile/patches/16-pill-pointer-passthrough.patch");
   assert.match(patch, /^--- a\/apps\/mobile\/src\/features\/threads\/ThreadDetailScreen\.tsx/m);
   assert.match(patch, /ref=\{composerOverlayRef\}[\s\S]*?\+                pointerEvents="box-none"/);
   assert.match(patch, /className="w-full self-center"\s*\n\+                  pointerEvents="box-none"/);
-  assert.match(patch, /<ComposerPanels[\s\S]*?\+                    pointerEvents="box-none"/);
+
+  // ComposerPanels (ScrollView) must NOT have pointerEvents="box-none" (breaks Android touch scrolling).
+  assert.doesNotMatch(
+    patch,
+    /<ComposerPanels[\s\S]*?pointerEvents="box-none"/,
+    "ComposerPanels ScrollView must keep default pointerEvents=\"auto\" so tall panels scroll on Android",
+  );
+
+  // InfinityPill must be moved out of ComposerPanels into a box-none sibling wrapper View.
+  assert.match(
+    patch,
+    /\+\s*<\/ComposerPanels>\s*\n\+\s*\{!props\.draftMode \? \(\s*\n\+\s*<View\s*\n\+\s*pointerEvents="box-none"\s*\n\+\s*onLayout=\{\(event\) => \{\s*\n\+\s*infinityPillHeight\.set\(event\.nativeEvent\.layout\.height\);\s*\n\+\s*\}\}\s*\n\+\s*>\s*\n\s*<InfinityPill/,
+    "InfinityPill must be mounted in a pointerEvents=\"box-none\" sibling View directly below </ComposerPanels>",
+  );
+
+  // ComposerPanels maxHeight must subtract the measured pill height when mounted.
+  assert.match(
+    patch,
+    /\+\s*const hasInfinityPill = !props\.draftMode;\s*\n\+\s*const infinityPillHeight = useSharedValue\(0\);\s*\n\s*const composerPanelsHeightStyle = useAnimatedStyle\(\(\) => \(\{\s*\n-\s*maxHeight: pendingUserInputMaxHeight\.value \+ questionBottomInset,\s*\n\+\s*maxHeight: Math\.max\(\s*\n\+\s*0,\s*\n\+\s*pendingUserInputMaxHeight\.value \+\s*\n\+\s*questionBottomInset -\s*\n\+\s*\(hasInfinityPill \? infinityPillHeight\.value : 0\),\s*\n\+\s*\),/,
+    "composerPanelsHeightStyle must subtract infinityPillHeight when the pill is mounted",
+  );
+
   assert.match(
     patch,
     /\+                <View\s*\n\+                  pointerEvents="auto"\s*\n\+                  style=\{composerSlotHidden \? \{ display: "none" \} : undefined\}/,

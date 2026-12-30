@@ -1,6 +1,23 @@
 --- a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
 +++ b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
-@@ -2064,8 +2064,13 @@
+@@ -1408,8 +1408,15 @@ function ThreadDetailBody(
+   );
+   // A question pads itself clear of the bottom inset, below the card's own height limit.
+   const questionBottomInset = activeUserInputRequestId !== null ? composerBottomInset : 0;
++  const hasInfinityPill = !props.draftMode;
++  const infinityPillHeight = useSharedValue(0);
+   const composerPanelsHeightStyle = useAnimatedStyle(() => ({
+-    maxHeight: pendingUserInputMaxHeight.value + questionBottomInset,
++    maxHeight: Math.max(
++      0,
++      pendingUserInputMaxHeight.value +
++        questionBottomInset -
++        (hasInfinityPill ? infinityPillHeight.value : 0),
++    ),
+     flexGrow: 0,
+   }));
+   // The usage panel stacks with the composer and any approval card, so it gets
+@@ -2064,8 +2071,13 @@ function ThreadDetailBody(
                  ref={composerOverlayRef}
                  onLayout={handleComposerOverlayLayout}
                  className="w-full"
@@ -15,16 +32,30 @@
                    <FloatingWorkingControl
                      colorScheme={isDarkMode ? "dark" : "light"}
                      status={floatingStatus}
-@@ -2110,6 +2115,7 @@
-                   />
-                   <ComposerPanels
-                     className="w-full"
-+                    pointerEvents="box-none"
-                     style={Platform.OS === "android" ? composerPanelsHeightStyle : undefined}
-                     keyboardShouldPersistTaps="handled"
-                     nestedScrollEnabled
-@@ -2292,7 +2298,10 @@
-                   </ComposerPanels>
+@@ -2234,7 +2246,14 @@ function ThreadDetailBody(
+                       environmentId={props.environmentId}
+                       threadId={props.selectedThread.id}
+                     />
+-                    {!props.draftMode ? (
++                  </ComposerPanels>
++                  {!props.draftMode ? (
++                    <View
++                      pointerEvents="box-none"
++                      onLayout={(event) => {
++                        infinityPillHeight.set(event.nativeEvent.layout.height);
++                      }}
++                    >
+                       <InfinityPill
+                         key={selectedThreadKey}
+                         threadId={props.selectedThread.id}
+@@ -2288,11 +2307,14 @@ function ThreadDetailBody(
+                           ),
+                         } : undefined}
+                       />
+-                    ) : null}
+-                  </ComposerPanels>
++                    </View>
++                  ) : null}
                  </View>
  
 -                <View style={composerSlotHidden ? { display: "none" } : undefined}>
