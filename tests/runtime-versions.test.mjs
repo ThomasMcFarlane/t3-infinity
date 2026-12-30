@@ -3629,6 +3629,27 @@ describe("mo-a7rhhb runtime logo-only & manual CPU/Memory limit controls", () =>
     store.stop();
   });
 
+  test("store updateLimits rejects non-JSON HTML responses on 200 OK", async () => {
+    const store = createRuntimeVersionsStore({
+      win: {
+        location: { protocol: "http:", origin: "http://100.69.199.83:5173" },
+        __T3_INFINITY_RUNTIME_LIMITS_URL__: `http://100.69.199.83:5173${RUNTIME_LIMITS_PROXY_ENDPOINT}`,
+      },
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => {
+          throw new SyntaxError("Unexpected token '<'");
+        },
+      }),
+    });
+    const htmlRes = await store.updateLimits({ threadId: "mcp:launch:html", cpuMilli: 2500 });
+    assert.equal(htmlRes.ok, false);
+    assert.equal(htmlRes.status, 200);
+    assert.match(htmlRes.error, /invalid response/i);
+    store.stop();
+  });
+
   test("Runtime Details renders logo-only in header and +/- steppers on CPU and Memory rows", async () => {
     const payload = {
       nodes: { hq0: { t3Version: "0.2.0" } },

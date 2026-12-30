@@ -9,11 +9,22 @@
 import type { PillLocale } from "./pillI18n";
 
 export const RUNTIME_LIMITS_PROXY_ENDPOINT = "/@t3code/desktop-frontend-runtime-limits";
-export const DEFAULT_T3_INFINITY_ORIGIN = "https://t3.dynacom.dev";
+export const DEFAULT_T3_INFINITY_ORIGIN = "http://100.69.199.83:5173";
 export const T3_INFINITY_ORIGIN: string =
-  (typeof process !== "undefined" && typeof process.env?.EXPO_PUBLIC_T3_INFINITY_ORIGIN === "string"
+  (typeof process !== "undefined" && typeof process.env.EXPO_PUBLIC_T3_INFINITY_ORIGIN === "string"
     ? process.env.EXPO_PUBLIC_T3_INFINITY_ORIGIN.trim()
     : "") || DEFAULT_T3_INFINITY_ORIGIN;
+
+function isAllowedCleartextHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  if (lower === "localhost" || lower === "127.0.0.1") return true;
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(lower);
+  if (!match) return false;
+  const octets = match.slice(1).map(Number);
+  if (octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) return false;
+  const [a, b] = octets;
+  return a === 100 && b >= 64 && b <= 127;
+}
 
 function normalizeOrigin(value: unknown): string | null {
   if (typeof value !== "string") return null;
@@ -21,8 +32,12 @@ function normalizeOrigin(value: unknown): string | null {
   if (!trimmed) return null;
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
     if (parsed.username || parsed.password) return null;
+    if (parsed.protocol === "http:") {
+      if (!isAllowedCleartextHost(parsed.hostname)) return null;
+    } else if (parsed.protocol !== "https:") {
+      return null;
+    }
     return parsed.origin;
   } catch {
     return null;
@@ -459,7 +474,7 @@ export async function fetchThreadRuntimeLimits(params: {
     if (!response.ok) {
       return { ok: false, status: response.status, error: mapBrokerError(response.status, payload, copy, resolvedLocale) };
     }
-    if (payload === null) {
+    if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
       return { ok: false, status: response.status, error: copy.badGateway };
     }
     return { ok: true, status: response.status, data: payload };
@@ -519,6 +534,9 @@ export async function updateThreadRuntimeLimits(
     }
     if (!response.ok) {
       return { ok: false, status: response.status, error: mapBrokerError(response.status, payload, copy, resolvedLocale) };
+    }
+    if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
+      return { ok: false, status: response.status, error: copy.badGateway };
     }
     return { ok: true, status: response.status, data: payload };
   } catch {

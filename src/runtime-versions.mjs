@@ -2637,6 +2637,9 @@ export function createRuntimeVersionsStore({
       if (!response.ok) {
         return { ok: false, status: response.status, error: mapBrokerErrorMessage(response.status, payload) };
       }
+      if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
+        return { ok: false, status: response.status, error: "Runtime-limits proxy returned an invalid response." };
+      }
       lastSuccessAt = 0;
       void refresh();
       return { ok: true, status: response.status, data: payload };

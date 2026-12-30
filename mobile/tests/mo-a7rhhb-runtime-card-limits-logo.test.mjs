@@ -207,16 +207,30 @@ describe("mo-a7rhhb Android runtime card helpers", () => {
     assert.equal(
       resolveRuntimeLimitsBaseUrl({
         explicitBaseUrl: "https://t3.hq0.dynacom.dev",
-        configuredOrigin: "https://t3.dynacom.dev",
+        configuredOrigin: "http://100.69.199.83:5173",
       }),
-      "https://t3.dynacom.dev",
+      "http://100.69.199.83:5173",
     );
     assert.equal(
       resolveRuntimeLimitsBaseUrl({
-        explicitBaseUrl: "https://t3.dynacom.dev/some/path",
-        configuredOrigin: "https://t3.dynacom.dev",
+        explicitBaseUrl: "http://100.69.199.83:3773",
+        configuredOrigin: "http://100.69.199.83:5173",
       }),
-      "https://t3.dynacom.dev",
+      "http://100.69.199.83:5173",
+    );
+    assert.equal(
+      resolveRuntimeLimitsBaseUrl({
+        explicitBaseUrl: "https://other.example.com",
+        configuredOrigin: "http://100.69.199.83:5173",
+      }),
+      "http://100.69.199.83:5173",
+    );
+    assert.equal(
+      resolveRuntimeLimitsBaseUrl({
+        explicitBaseUrl: "http://100.69.199.83:5173/some/path",
+        configuredOrigin: "http://100.69.199.83:5173",
+      }),
+      "http://100.69.199.83:5173",
     );
     assert.equal(
       resolveRuntimeLimitsBaseUrl({
@@ -227,15 +241,43 @@ describe("mo-a7rhhb Android runtime card helpers", () => {
     );
     assert.equal(
       resolveRuntimeLimitsBaseUrl({
+        explicitBaseUrl: "http://custom-infinity.dynacom.dev",
+        configuredOrigin: "http://custom-infinity.dynacom.dev",
+      }),
+      "http://100.69.199.83:5173",
+    );
+    assert.equal(
+      resolveRuntimeLimitsBaseUrl({
+        explicitBaseUrl: "http://100.128.0.1:5173",
+        configuredOrigin: "http://100.128.0.1:5173",
+      }),
+      "http://100.69.199.83:5173",
+    );
+    assert.equal(
+      resolveRuntimeLimitsBaseUrl({
+        explicitBaseUrl: "http://100.64.0.1:5173",
+        configuredOrigin: "http://100.64.0.1:5173",
+      }),
+      "http://100.64.0.1:5173",
+    );
+    assert.equal(
+      resolveRuntimeLimitsBaseUrl({
+        explicitBaseUrl: "http://127.0.0.1:5173",
+        configuredOrigin: "http://127.0.0.1:5173",
+      }),
+      "http://127.0.0.1:5173",
+    );
+    assert.equal(
+      resolveRuntimeLimitsBaseUrl({
         explicitBaseUrl: "https://t3.hq0.dynacom.dev",
       }),
-      "https://t3.dynacom.dev",
+      "http://100.69.199.83:5173",
     );
   });
 
   test("fetchThreadRuntimeLimits rejects non-JSON HTML responses on 200 OK", async () => {
     const res = await fetchThreadRuntimeLimits({
-      baseUrl: "https://t3.dynacom.dev",
+      baseUrl: "http://100.69.199.83:5173",
       threadId: "mcp:launch:html",
       fetchImpl: async () => ({
         ok: true,
@@ -248,6 +290,38 @@ describe("mo-a7rhhb Android runtime card helpers", () => {
     assert.equal(res.ok, false);
     assert.equal(res.status, 200);
     assert.equal(res.error, getRuntimeCardCopy("en-GB").badGateway);
+  });
+
+  test("updateThreadRuntimeLimits rejects non-JSON HTML responses on 200 OK", async () => {
+    const res = await updateThreadRuntimeLimits({
+      baseUrl: "http://100.69.199.83:5173",
+      threadId: "mcp:launch:html-patch",
+      cpuMilli: 2000,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => {
+          throw new SyntaxError("Unexpected token '<'");
+        },
+      }),
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 200);
+    assert.equal(res.error, getRuntimeCardCopy("en-GB").badGateway);
+
+    const nullRes = await updateThreadRuntimeLimits({
+      baseUrl: "http://100.69.199.83:5173",
+      threadId: "mcp:launch:null-patch",
+      cpuMilli: 2000,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => null,
+      }),
+    });
+    assert.equal(nullRes.ok, false);
+    assert.equal(nullRes.status, 200);
+    assert.equal(nullRes.error, getRuntimeCardCopy("en-GB").badGateway);
   });
 
   test("mounted RuntimeCard triggers GET limits fetch and renders non-null runtime UI", async () => {
