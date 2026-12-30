@@ -3,11 +3,14 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
+  getSidebarDraggedThreadKey,
+  isSidebarThreadDrag,
   linkedSegments,
   parseThreadKey,
   placeChat,
   removeChat,
   selectChat,
+  sidebarThreadDragType,
   splitBreadcrumb,
   transposeSplit,
 } from "../src/chat-splits.mjs";
@@ -7898,4 +7901,91 @@ test("mo-t4owa4: sidebar keeps live and reconnect entries and releases departed 
   assert.equal(getThreadStatusChangedAt(updated, key, 3), first);
   partitionSidebarThreads({ allThreads: [other], active: [other], connectedEnvironmentIds: ["perf"] });
   assert.notEqual(getThreadStatusChangedAt(updated, key, 3), first);
+});
+
+test("mo-13opgr: pinned Inbox row is draggable into split panels and ignored by sidebar section drops", () => {
+  const jsx = (type, props, key) => ({ type, props, key });
+  const inboxThread = { environmentId: "hq0", id: "inbox-thread", title: "Inbox" };
+  const otherThread = { environmentId: "hq0", id: "other-thread", title: "Other", updatedAt: 1000 };
+  const inboxKey = "hq0:inbox-thread";
+  const otherKey = "hq0:other-thread";
+
+  // Seed lastInboxKey through partitionSidebarThreads just like runtime.
+  partitionSidebarThreads({
+    active: [inboxThread, otherThread],
+    allThreads: [inboxThread, otherThread],
+    connectedEnvironmentIds: ["hq0"],
+  });
+
+  // Without a key, inbox row is not draggable.
+  const keylessRow = inboxTopRow(jsx, inboxThread, { row: "child" });
+  assert.equal(keylessRow.props.draggable, false);
+  assert.equal(keylessRow.props.onDragStart, undefined);
+  assert.equal(keylessRow.props.onDragEnd, undefined);
+
+  // With a key, inbox row mirrors regular rows' drag contract.
+  const rowEl = inboxTopRow(jsx, inboxThread, { key: inboxKey, row: "child" });
+  assert.equal(rowEl.key, "trial-inbox-row");
+  assert.equal(rowEl.props["data-t3-inbox-row"], "true");
+  assert.equal(rowEl.props["data-t3-thread-key"], inboxKey);
+  assert.equal(rowEl.props["data-t3-thread-section"], "inbox");
+  assert.equal(rowEl.props.draggable, true);
+  assert.equal(typeof rowEl.props.onDragStart, "function");
+  assert.equal(typeof rowEl.props.onDragEnd, "function");
+
+  const data = new Map();
+  const dataTransfer = {
+    effectAllowed: "",
+    setData: (type, value) => data.set(type, value),
+    getData: (type) => data.get(type) ?? "",
+    get types() {
+      return [...data.keys()];
+    },
+  };
+
+  const prevWindow = globalThis.window;
+  const dispatched = [];
+  globalThis.window = {
+    dispatchEvent: (event) => dispatched.push(event),
+  };
+  try {
+    rowEl.props.onDragStart({ dataTransfer });
+    assert.equal(dataTransfer.getData(sidebarThreadDragType), inboxKey);
+    assert.equal(dataTransfer.effectAllowed, "move");
+    assert.equal(globalThis.__t3DraggedThread?.key, inboxKey);
+    assert.equal(globalThis.__t3DraggedThread?.sectionId, "inbox");
+    assert.equal(dispatched.some((e) => e.type === "t3-sidebar-thread-drag" && e.detail?.phase === "start" && e.detail?.key === inboxKey), true);
+
+    // Split workspace accepts the inbox drag event and docks it into a new panel.
+    const dropEvent = { dataTransfer };
+    assert.equal(isSidebarThreadDrag(dropEvent), true);
+    assert.equal(getSidebarDraggedThreadKey(dropEvent), inboxKey);
+
+    const initialTree = { tabs: [otherKey], selected: otherKey };
+    const dockedRight = placeChat(initialTree, inboxKey, otherKey, "right");
+    assert.equal(dockedRight.axis, "x");
+    assert.equal(dockedRight.ratio, 0.5);
+    assert.deepEqual(dockedRight.first, initialTree);
+    assert.deepEqual(dockedRight.second, { tabs: [inboxKey], selected: inboxKey });
+
+    // Accidental drop onto a sidebar section header/row never moves or unpins Inbox.
+    const nativeDrops = [];
+    setNativeThreadDropHandler((threadKey, targetSection, sourceSection) => {
+      nativeDrops.push({ threadKey, targetSection, sourceSection });
+    });
+    try {
+      assert.equal(performBulkThreadDropIntoSection([inboxKey], "settled", "inbox"), false);
+      assert.equal(performBulkThreadDropIntoSection([inboxKey], "settled", "everything"), false);
+      assert.equal(nativeDrops.length, 0);
+    } finally {
+      setNativeThreadDropHandler(null);
+    }
+
+    rowEl.props.onDragEnd();
+    assert.equal(globalThis.__t3DraggedThread, null);
+    assert.equal(dispatched.some((e) => e.type === "t3-sidebar-thread-drag" && e.detail?.phase === "end"), true);
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.__t3DraggedThread = null;
+  }
 });
