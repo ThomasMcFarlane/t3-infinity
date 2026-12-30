@@ -258,13 +258,25 @@ export function PillOverlay({
           left,
           right,
           maxHeight,
+          rowGap: hasPanel ? 0 : 4,
+          gap: hasPanel ? 0 : 4,
         }}
       >
         {children && (
-          <View className="min-h-0 min-w-0 shrink">
+          <View className="min-h-0 min-w-0 shrink" style={{ marginBottom: 0, zIndex: 0 }}>
             <Animated.View
-              className="min-h-0 min-w-0 shrink gap-2 overflow-hidden rounded-t-2xl rounded-b-none border border-b-0 border-input-border bg-grouped-card px-3 py-3"
-              style={[{ transformOrigin: "bottom center" }, panelAnimatedStyle]}
+              className="min-h-0 min-w-0 shrink gap-2 overflow-hidden rounded-t-2xl rounded-b-none border border-b-0 border-input-border bg-grouped-card px-3 pt-3 pb-0"
+              style={[
+                {
+                  transformOrigin: "bottom center",
+                  paddingBottom: 0,
+                  marginBottom: 0,
+                  borderBottomWidth: 0,
+                  borderBottomLeftRadius: 0,
+                  borderBottomRightRadius: 0,
+                },
+                panelAnimatedStyle,
+              ]}
             >
               {children}
             </Animated.View>
