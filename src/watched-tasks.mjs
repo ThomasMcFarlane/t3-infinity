@@ -319,6 +319,31 @@ export function formatWatchedTaskEtaDetail(eta, locale = "en-GB", nowMs = Date.n
   return `${rel} (${formatDualTime(parsed, locale)})`;
 }
 
+const LEASE_STATE_LABELS = Object.freeze({
+  "en-GB": Object.freeze({
+    active: "Active",
+    expired: "Lease expired",
+    released: "Released",
+    completed: "Completed",
+    reclaimed: "Reclaimed",
+  }),
+  th: Object.freeze({
+    active: "ใช้งานอยู่",
+    expired: "สิทธิ์การจองหมดอายุ",
+    released: "ปล่อยสิทธิ์แล้ว",
+    completed: "เสร็จสิ้นแล้ว",
+    reclaimed: "ดึงสิทธิ์คืนแล้ว",
+  }),
+});
+
+export function formatWatchedLeaseState(rawState, locale = "en-GB") {
+  const key = String(rawState ?? "").trim().toLowerCase();
+  if (!key) return "";
+  const dict = locale === "th" ? LEASE_STATE_LABELS.th : LEASE_STATE_LABELS["en-GB"];
+  if (Object.hasOwn(dict, key)) return dict[key];
+  return titleCaseStatus(key);
+}
+
 export function getWatchedIssueLeaseSummary(item, locale = "en-GB", nowMs = Date.now()) {
   const copy = getWatchedTasksCopy(locale);
   const expired = isWatchedIssueLeaseExpired(item, nowMs);
@@ -326,20 +351,19 @@ export function getWatchedIssueLeaseSummary(item, locale = "en-GB", nowMs = Date
     ? item.last_lease_ended_at.trim()
     : null;
   const expiresAt = getWatchedIssueLeaseExpiresAt(item);
-  const relevantTimestamp = expired ? (lastEndedAt || expiresAt) : expiresAt;
-  const parsed = relevantTimestamp ? Date.parse(relevantTimestamp) : NaN;
-  const formattedTs = Number.isFinite(parsed)
-    ? formatDualTime(parsed, locale)
-    : (relevantTimestamp || null);
-  const hasAnyLeaseInfo = Boolean(
-    expired
-    || item?.lease_state
-    || item?.last_lease_outcome
-    || lastEndedAt
-    || item?.lease
-    || expiresAt,
-  );
+  const parsedExpiresAt = expiresAt ? Date.parse(expiresAt) : NaN;
+  const hasUnexpiredLease = Number.isFinite(parsedExpiresAt) && parsedExpiresAt > nowMs;
+  const rawState = String(item?.lease_state ?? item?.lease?.state ?? "").trim();
+  const stateKey = rawState.toLowerCase();
+  const lastOutcomeKey = String(item?.last_lease_outcome ?? "").trim().toLowerCase();
+  const hasExplicitActiveState = stateKey === "active";
+
   if (expired) {
+    const relevantTimestamp = lastEndedAt || expiresAt;
+    const parsed = relevantTimestamp ? Date.parse(relevantTimestamp) : NaN;
+    const formattedTs = Number.isFinite(parsed)
+      ? formatDualTime(parsed, locale)
+      : (relevantTimestamp || null);
     return {
       expired: true,
       hasInfo: true,
@@ -350,27 +374,70 @@ export function getWatchedIssueLeaseSummary(item, locale = "en-GB", nowMs = Date
       expiresFormatted: formattedTs,
     };
   }
-  if (!hasAnyLeaseInfo) {
+
+  if (hasUnexpiredLease || hasExplicitActiveState) {
+    const stateLabel = (stateKey && stateKey !== "active")
+      ? formatWatchedLeaseState(rawState, locale)
+      : copy.leaseActive;
+    const formattedTs = Number.isFinite(parsedExpiresAt)
+      ? formatDualTime(parsedExpiresAt, locale)
+      : (expiresAt || null);
+    const rel = hasUnexpiredLease ? formatWatchedTaskEta(expiresAt, locale, nowMs) : "";
+    const detailText = rel && formattedTs
+      ? `${stateLabel} · ${copy.leaseExpiresAt(rel)} (${formattedTs})`
+      : (formattedTs ? `${stateLabel} · ${copy.leaseExpiresAt(formattedTs)}` : stateLabel);
+    return {
+      expired: false,
+      hasInfo: true,
+      stateLabel,
+      detailText,
+      expiresAt,
+      lastLeaseEndedAt: lastEndedAt,
+      expiresFormatted: formattedTs,
+    };
+  }
+
+  if (
+    isWatchedIssueCompleted(item)
+    || lastOutcomeKey === "completed"
+    || lastOutcomeKey === "released"
+    || stateKey === "completed"
+    || stateKey === "released"
+    || stateKey === "reclaimed"
+  ) {
+    const stateLabel = stateKey ? formatWatchedLeaseState(rawState, locale) : copy.leaseNone;
     return {
       expired: false,
       hasInfo: false,
-      stateLabel: copy.leaseNone,
-      detailText: copy.leaseNone,
+      stateLabel,
+      detailText: stateLabel,
       expiresAt: null,
-      lastLeaseEndedAt: null,
+      lastLeaseEndedAt: lastEndedAt,
       expiresFormatted: null,
     };
   }
-  const rawState = String(item?.lease_state ?? item?.lease?.state ?? "").trim();
-  const stateLabel = rawState ? titleCaseStatus(rawState) : copy.leaseActive;
+
+  if (rawState) {
+    const stateLabel = formatWatchedLeaseState(rawState, locale);
+    return {
+      expired: false,
+      hasInfo: true,
+      stateLabel,
+      detailText: stateLabel,
+      expiresAt: null,
+      lastLeaseEndedAt: lastEndedAt,
+      expiresFormatted: null,
+    };
+  }
+
   return {
     expired: false,
-    hasInfo: true,
-    stateLabel,
-    detailText: formattedTs ? `${stateLabel} · ${copy.leaseExpiresAt(formattedTs)}` : stateLabel,
-    expiresAt,
+    hasInfo: false,
+    stateLabel: copy.leaseNone,
+    detailText: copy.leaseNone,
+    expiresAt: null,
     lastLeaseEndedAt: lastEndedAt,
-    expiresFormatted: formattedTs,
+    expiresFormatted: null,
   };
 }
 
