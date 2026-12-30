@@ -7968,22 +7968,95 @@ test("mo-13opgr: pinned Inbox row is draggable into split panels and ignored by 
     assert.deepEqual(dockedRight.first, initialTree);
     assert.deepEqual(dockedRight.second, { tabs: [inboxKey], selected: inboxKey });
 
-    // Accidental drop onto a sidebar section header/row never moves or unpins Inbox.
+    // Accidental drop onto a sidebar section header, group row, or empty group
+    // never highlights them as drop targets or moves/unpins Inbox.
+    const targetGroup = createCustomGroup("Inbox Drag Guard Group");
+    const targetGroupSecId = customSectionId(targetGroup.id);
+    const makeDropEvent = (dt) => {
+      const event = {
+        dataTransfer: dt,
+        clientY: 20,
+        prevented: false,
+        stopped: false,
+        currentTarget: {
+          dataset: {},
+          getBoundingClientRect: () => ({ top: 0, height: 40 }),
+          removeAttribute(name) {
+            const prop = name.replace(/^data-/, "").replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+            delete this.dataset[prop];
+          },
+        },
+        preventDefault() { this.prevented = true; },
+        stopPropagation() { this.stopped = true; },
+      };
+      return event;
+    };
+
+    const sectionHeader = sectionDragWrap(jsx, targetGroupSecId, "Header");
+    const groupRow = customGroupThreadRow(jsx, otherKey, "row", targetGroup.id, { sectionRowKeys: [otherKey] });
+    const emptyGroup = customGroupEmptyRow(jsx, targetGroup.id);
+
     const nativeDrops = [];
     setNativeThreadDropHandler((threadKey, targetSection, sourceSection) => {
       nativeDrops.push({ threadKey, targetSection, sourceSection });
     });
     try {
+      for (const [label, node] of [
+        ["section header", sectionHeader],
+        ["group row", groupRow],
+        ["empty group", emptyGroup],
+      ]) {
+        const overEv = makeDropEvent(dataTransfer);
+        node.props.onDragOver(overEv);
+        assert.equal(overEv.prevented, false, `${label} must not accept Inbox dragover`);
+        assert.equal(overEv.currentTarget.dataset.t3ThreadDrop, undefined, `${label} must not highlight on Inbox dragover`);
+
+        const dropEv = makeDropEvent(dataTransfer);
+        node.props.onDrop(dropEv);
+        assert.equal(dropEv.prevented, false, `${label} must not accept Inbox drop`);
+        assert.equal(globalThis.__t3DraggedThread?.key, inboxKey, `${label} drop must not end Inbox drag`);
+      }
+
       assert.equal(performBulkThreadDropIntoSection([inboxKey], "settled", "inbox"), false);
       assert.equal(performBulkThreadDropIntoSection([inboxKey], "settled", "everything"), false);
       assert.equal(nativeDrops.length, 0);
+
+      // End Inbox drag before testing positive control.
+      rowEl.props.onDragEnd();
+      assert.equal(globalThis.__t3DraggedThread, null);
+      assert.equal(dispatched.some((e) => e.type === "t3-sidebar-thread-drag" && e.detail?.phase === "end"), true);
+
+      // Positive control: a normal non-Inbox thread drag IS accepted by all three handlers.
+      const normalData = new Map();
+      const normalDT = {
+        effectAllowed: "",
+        dropEffect: "",
+        setData: (type, value) => normalData.set(type, value),
+        getData: (type) => normalData.get(type) ?? "",
+        get types() { return [...normalData.keys()]; },
+      };
+      const thirdKey = "hq0:third-thread";
+      const normalDragWrap = threadDragWrap(jsx, thirdKey, "child", { sectionId: "settled" });
+      for (const [label, node] of [
+        ["section header", sectionHeader],
+        ["group row", groupRow],
+        ["empty group", emptyGroup],
+      ]) {
+        normalData.clear();
+        normalDragWrap.props.onDragStart({ dataTransfer: normalDT });
+        const overEv = makeDropEvent(normalDT);
+        node.props.onDragOver(overEv);
+        assert.equal(overEv.prevented, true, `${label} should accept normal thread dragover`);
+        assert.equal(overEv.currentTarget.dataset.t3ThreadDrop !== undefined, true, `${label} should highlight on normal thread dragover`);
+
+        const dropEv = makeDropEvent(normalDT);
+        node.props.onDrop(dropEv);
+        assert.equal(dropEv.prevented, true, `${label} should accept normal thread drop`);
+      }
     } finally {
       setNativeThreadDropHandler(null);
+      deleteCustomGroup(targetGroup.id);
     }
-
-    rowEl.props.onDragEnd();
-    assert.equal(globalThis.__t3DraggedThread, null);
-    assert.equal(dispatched.some((e) => e.type === "t3-sidebar-thread-drag" && e.detail?.phase === "end"), true);
   } finally {
     globalThis.window = prevWindow;
     globalThis.__t3DraggedThread = null;

@@ -7485,6 +7485,7 @@ export function sectionDragWrap(jsx, id, child) {
       if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
     },
     onDragOver: (event) => {
+      if (isInboxDrag()) return;
       if (canAcceptThreadDrop && isThreadDrag(event)) {
         event.preventDefault();
         event.stopPropagation?.();
@@ -7519,6 +7520,7 @@ export function sectionDragWrap(jsx, id, child) {
       }
     },
     onDrop: (event) => {
+      if (isInboxDrag()) return;
       if (canAcceptThreadDrop && isThreadDrag(event)) {
         const keys = getDraggedThreadKeys(event);
         const sourceSec = getDraggedThreadSection();
