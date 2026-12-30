@@ -578,11 +578,10 @@ object T3BgMomentoClient {
     if (isReadyForTestQuestion(question)) {
       return false
     }
-    if (hasExplicitStructuredApprovalKind(question)) {
-      return true
-    }
     val kind = normalizeApprovalToken(question.optString("kind", ""))
-    val hasStructuredMark = APPROVAL_HOST_CONTEXT_KINDS.contains(kind) || hasApprovalHostContext(question)
+    val hasStructuredMark = hasExplicitStructuredApprovalKind(question) ||
+      APPROVAL_HOST_CONTEXT_KINDS.contains(kind) ||
+      hasApprovalHostContext(question)
     if (hasStructuredMark) {
       return hasValidApprovalOptions(question, requireExplicitVerbs = false)
     }

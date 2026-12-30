@@ -1030,7 +1030,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
     controls?.find((c) => c?.type === "duration_select"),
   );
   const specLabel = spec
-    ? (uiLocale === "th" && spec.label === "Time limit"
+    ? (uiLocale === "th" && (spec.label === "Time limit" || spec.label === "Grant duration")
       ? pillCopy.timeLimitLabel
       : spec.label)
     : "";

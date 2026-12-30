@@ -124,7 +124,7 @@ test("mo-xexe5i: approval JSON payload parses into structured card and hides raw
 
   assert.equal(tryParseApprovalJson("Plain prompt text"), null);
   assert.equal(formatActionBadge("pod_raise"), "Pod raise");
-  assert.equal(formatGrantScope("thread_tree"), "Thread tree");
+  assert.equal(formatGrantScope("thread_tree"), "This thread & children");
 
   const now = Date.parse("2026-12-29T06:00:00Z");
   assert.deepEqual(formatExpiryCountdown("2026-12-29T06:05:30Z", now), {

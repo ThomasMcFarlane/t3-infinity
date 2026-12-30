@@ -45,7 +45,7 @@ const ACTION_LABELS = new Map<string, string>([
 const GRANT_SCOPE_LABELS = new Map<string, string>([
   ["one_shot", "One-shot"],
   ["same_thread", "Same thread"],
-  ["thread_tree", "Thread tree"],
+  ["thread_tree", "This thread & children"],
   ["thread_and_children", "This thread & children"],
   ["this_thread_and_children", "This thread & children"],
   ["thread_lineage", "This thread & children"],

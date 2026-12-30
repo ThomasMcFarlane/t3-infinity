@@ -310,12 +310,10 @@ export function filterQuestionsByScope(
   options: Context & { subtaskThreadKeys?: string[]; issueIds?: string[]; requireValidRows?: boolean },
 ): Question[];
 export function isApprovalQuestion(question: Question): boolean;
-export function isScopedDurationApproval(question: Question): boolean;
 export function resolveEffectiveApprovalControls(question: Question): Array<{
   type: string;
   id?: string;
   label?: string;
-  fallback?: boolean;
   [key: string]: unknown;
 }>;
 export function isReadyForTestQuestion(question: Question): boolean;

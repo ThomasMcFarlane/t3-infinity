@@ -60,7 +60,6 @@ import {
   isMomentoAuthError,
   isOpaqueThreadId,
   isReadyForTestQuestion,
-  isScopedDurationApproval,
   isTransientMomentoSyncError,
   parseScopedThreadId,
   partitionScopedIssues,
@@ -151,7 +150,6 @@ export {
   DEFAULT_DURATION_STOPS_SECS,
   groupReadyForTestPrompts,
   isReadyForTestQuestion,
-  isScopedDurationApproval,
   resolveCpuControlSpec,
   resolveDurationControlSpec,
   resolveEffectiveApprovalControls,
@@ -3528,7 +3526,6 @@ const PILL_COPY_BY_LOCALE = {
     increase: (label) => `Increase ${label}`,
     grantScopeLabel: "Grant scope",
     timeLimitLabel: "Time limit",
-    scopeLabel: "Scope",
     readyForTestLabel: "Ready for test",
     approve: "Approve",
     requestChanges: "Request changes",
@@ -3622,8 +3619,7 @@ const PILL_COPY_BY_LOCALE = {
     decrease: (label) => `ลด${label}`,
     increase: (label) => `เพิ่ม${label}`,
     grantScopeLabel: "ขอบเขตสิทธิ์",
-    timeLimitLabel: "จำกัดเวลา",
-    scopeLabel: "ขอบเขตสิทธิ์",
+    timeLimitLabel: "ระยะเวลา",
     readyForTestLabel: "พร้อมทดสอบ",
     approve: "อนุมัติ",
     requestChanges: "ขอแก้ไข",
@@ -6416,7 +6412,7 @@ const APPROVAL_ACTION_LABELS = Object.freeze({
 const GRANT_SCOPE_LABELS = Object.freeze({
   one_shot: "One-shot",
   same_thread: "Same thread",
-  thread_tree: "Thread tree",
+  thread_tree: "This thread & children",
 });
 
 export function formatActionBadge(action) {
@@ -16835,7 +16831,7 @@ export function NativeBottomPill({
                 const durationControl = getDurationControl(effectiveApprovalObj);
                 const durationSpec = durationControl ? resolveDurationControlSpec(durationControl) : null;
                 const durationLabel = durationSpec
-                  ? (uiLocale === "th" && durationSpec.label === "Time limit"
+                  ? (uiLocale === "th" && (durationSpec.label === "Time limit" || durationSpec.label === "Grant duration")
                     ? pillCopy.timeLimitLabel
                     : durationSpec.label)
                   : "";
@@ -17130,7 +17126,6 @@ export function NativeBottomPill({
                                 ? [jsx("div", {
                                   className: "mo-ap-control is-keyline",
                                   "data-t3-duration-control": q.id,
-                                  ...(durationControl?.fallback ? { "data-t3-duration-fallback": "true" } : {}),
                                   onClick: (event) => { event?.stopPropagation?.(); },
                                   onKeyDown: (event) => { event?.stopPropagation?.(); },
                                   children: [
@@ -17715,7 +17710,6 @@ export function NativeBottomPill({
                           ? [jsx("div", {
                             className: "mo-seg-wrap is-keyline",
                             "data-t3-grant-scope-control": q.id,
-                            ...(grantScopeControl?.fallback ? { "data-t3-grant-scope-fallback": "true" } : {}),
                             onClick: (event) => { event?.stopPropagation?.(); },
                             onKeyDown: (event) => { event?.stopPropagation?.(); },
                             children: [

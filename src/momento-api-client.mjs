@@ -203,23 +203,6 @@ const EXPLICIT_APPROVAL_KINDS = new Set([
   "gws_token",
 ]);
 
-const SCOPED_DURATION_APPROVAL_KINDS = new Set([
-  "ssh",
-  "host_ssh",
-  "host_ssh_approval",
-  "ssh_approval",
-  "ssh_extend",
-  "ssh_lease",
-  "ssh_request",
-  "pod_exec",
-  "pod_raise",
-  "host_raise",
-  "lan_egress",
-  "resource_raise",
-  "db_read",
-  "secret_request",
-]);
-
 const APPROVAL_SOURCES = new Set([
   "cloudwarden",
   "keywarden",
@@ -540,53 +523,26 @@ function hasApprovalPromptSignal(question) {
 
 /**
  * Whether a Momento question should be routed to the Approvals tab (and never Questions).
- * Structured approvals (`question.approval != null`) and explicitly typed approval records
- * (`ssh`, `host_ssh`, `pod_raise`, `host_raise`, `resource_raise`, `db_read`, `secret_request`,
- * `access_approval`, `command_approval`, `keywarden_approval`, `gws_token`, or matching
- * `host_context.approval_kind` / flags) always route to Approvals.
- * Generic `permission` / `access` / `resource` host-context markers require an unambiguous
- * binary Approve/Deny option pair so multi-scope option prompts remain explicit in Questions.
+ * Structured approvals (`question.approval != null`) always route to Approvals.
+ * All other candidates (including legacy typed records and `host_context` markers)
+ * require an unambiguous binary Approve/Deny option pair so non-binary questions stay
+ * answerable in Questions.
  * Unstructured title/`prompt.id` approval signals require explicit approval verbs.
  */
 export function isApprovalQuestion(question) {
   if (!question || typeof question !== "object") return false;
   if (question.approval != null) return true;
   if (isReadyForTestQuestion(question)) return false;
-  if (hasExplicitStructuredApprovalKind(question)) return true;
   const kind = normalizeApprovalToken(question.kind);
   const hasStructuredMark =
-    APPROVAL_HOST_CONTEXT_KINDS.has(kind)
+    hasExplicitStructuredApprovalKind(question)
+    || APPROVAL_HOST_CONTEXT_KINDS.has(kind)
     || hasApprovalHostContext(question);
   if (hasStructuredMark) {
     return resolveApprovalOptions(question) !== null;
   }
   if (hasApprovalPromptSignal(question)) {
     return resolveApprovalOptions(question, { requireExplicitVerbs: true }) !== null;
-  }
-  return false;
-}
-
-/**
- * Returns true when a question represents an SSH or resource-increase (`pod_raise` /
- * `host_raise` / `resource_raise`) approval that requires both Time limit and Scope controls.
- */
-export function isScopedDurationApproval(question) {
-  if (!question || typeof question !== "object") return false;
-  const { kinds, sources, ctx } = collectApprovalTokenCandidates(question);
-  if (kinds.some((k) => SCOPED_DURATION_APPROVAL_KINDS.has(k))) return true;
-  if (sources.some((s) => SCOPED_DURATION_APPROVAL_KINDS.has(s))) return true;
-  if (ctx) {
-    if (
-      isTruthyFlagOrPayload(ctx.ssh_approval)
-      || isTruthyFlagOrPayload(ctx.host_ssh_approval)
-      || isTruthyFlagOrPayload(ctx.ssh_lease)
-      || isTruthyFlagOrPayload(ctx.ssh_request)
-      || isTruthyFlagOrPayload(ctx.pod_raise)
-      || isTruthyFlagOrPayload(ctx.host_raise)
-      || isTruthyFlagOrPayload(ctx.resource_raise)
-    ) {
-      return true;
-    }
   }
   return false;
 }
@@ -1299,10 +1255,13 @@ export function isReadyForTestQuestion(question) {
     check(question.kind)
     || check(question.type)
     || check(question.question_kind)
+    || check(question.category)
     || check(question.host_context?.kind)
     || check(question.host_context?.type)
     || check(question.metadata?.kind)
     || check(question.metadata?.type)
+    || question.ready_for_test === true
+    || question.host_context?.ready_for_test === true
   );
 }
 
@@ -1351,8 +1310,7 @@ function validQuestionRow(row) {
     && validExpiryFields(row)
     && optionalList(row.prompts, validQuestionPrompt)
     && (row.host_context == null || (isRecord(row.host_context)
-      && optionalText(row.host_context.chat_key) && optionalText(row.host_context.kind)
-      && optionalText(row.host_context.approval_kind) && optionalText(row.host_context.source)))
+      && optionalText(row.host_context.chat_key) && optionalText(row.host_context.kind)))
     && optionalText(row.approval_kind)
     && (row.approval == null || validQuestionApproval(row.approval));
 }
@@ -3949,7 +3907,7 @@ export function resolveDurationControlSpec(control) {
   const allowCustom = control.allow_custom === true;
   const label = typeof control.label === "string" && control.label.trim()
     ? control.label.trim()
-    : "Grant duration";
+    : "Time limit";
 
   const requestedSecs = toPositiveSafeInt(control.requested_secs)
     ?? toPositiveSafeInt(control.default_secs)
@@ -4253,13 +4211,13 @@ const GRANT_SCOPE_COPY = Object.freeze({
       }),
       same_thread: Object.freeze({
         label: "This thread",
-        helperTitle: "This thread (permanent)",
-        helperDesc: "allows access in this thread until revoked.",
+        helperTitle: "This thread",
+        helperDesc: "allows access in this thread for the selected time limit.",
       }),
       thread_tree: Object.freeze({
-        label: "Thread & children",
-        helperTitle: "Thread & children (permanent)",
-        helperDesc: "allows access in this thread and child threads until revoked.",
+        label: "This thread & children",
+        helperTitle: "This thread & children",
+        helperDesc: "allows access in this thread and child threads for the selected time limit.",
       }),
       thread_and_children: Object.freeze({
         label: "This thread & children",
@@ -4293,13 +4251,13 @@ const GRANT_SCOPE_COPY = Object.freeze({
       }),
       same_thread: Object.freeze({
         label: "เธรดนี้",
-        helperTitle: "เธรดนี้ (ถาวร)",
-        helperDesc: "อนุญาตในเธรดนี้จนกว่าจะเพิกถอน",
+        helperTitle: "เธรดนี้",
+        helperDesc: "อนุญาตในเธรดนี้ตามระยะเวลาที่เลือก",
       }),
       thread_tree: Object.freeze({
         label: "เธรดนี้และเธรดลูก",
-        helperTitle: "เธรดนี้และเธรดลูก (ถาวร)",
-        helperDesc: "อนุญาตในเธรดนี้และเธรดลูกจนกว่าจะเพิกถอน",
+        helperTitle: "เธรดนี้และเธรดลูก",
+        helperDesc: "อนุญาตในเธรดนี้และเธรดลูกตามระยะเวลาที่เลือก",
       }),
       thread_and_children: Object.freeze({
         label: "เธรดนี้และเธรดลูก",
@@ -4387,7 +4345,8 @@ export function resolveGrantScopeControlSpec(control) {
   const label = typeof control.label === "string" && control.label.trim()
     ? control.label.trim()
     : GRANT_SCOPE_COPY["en-GB"].heading;
-  const defaultScope = defaultRaw ?? options[0];
+  const defaultScope = defaultRaw
+    ?? (seen.has("one_shot") ? "one_shot" : options.find((opt) => opt !== "permanent") ?? options[0]);
 
   return {
     id,

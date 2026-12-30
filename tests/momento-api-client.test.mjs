@@ -20,7 +20,6 @@ import {
   isAllowedAttachmentMimeType,
   isApprovalQuestion,
   isQuestionDetail,
-  isScopedDurationApproval,
   sanitizeAudioUrl,
   resolveCpuControlSpec,
   resolveDurationControlSpec,
@@ -1831,7 +1830,7 @@ test("mo-tp7pn0, mo-2hpb78: grant_scope_select spec parsing, defaults, overrides
   assert.equal(getGrantScopeHeading("th"), "ขอบเขตสิทธิ์");
   assert.equal(getGrantScopeOptionLabel("one_shot", "en-GB"), "One-shot");
   assert.equal(getGrantScopeOptionLabel("same_thread", "en-GB"), "This thread");
-  assert.equal(getGrantScopeOptionLabel("thread_tree", "en-GB"), "Thread & children");
+  assert.equal(getGrantScopeOptionLabel("thread_tree", "en-GB"), "This thread & children");
   assert.equal(getGrantScopeOptionLabel("one_shot", "th"), "ครั้งเดียว");
   assert.equal(getGrantScopeOptionLabel("same_thread", "th"), "เธรดนี้");
   assert.equal(getGrantScopeOptionLabel("thread_tree", "th"), "เธรดนี้และเธรดลูก");
@@ -2307,53 +2306,93 @@ test("mo-2lajwd: sign_off items never leak into Approvals via title or host_cont
   assert.equal(isApprovalQuestion(structuredApproval), true);
 });
 
-test("mo-htrf4r: ADR 0031 routing keeps all structured approvals in Approvals, never Questions", () => {
+test("mo-htrf4r: ADR 0031 routing keeps answerable approvals in Approvals and non-binary questions in Questions", () => {
+  const binaryOpts = [{
+    id: "decision",
+    allow_free_text: false,
+    options: [
+      { id: "approve", label: "Approve" },
+      { id: "deny", label: "Deny" },
+    ],
+  }];
   const multiOpts = [{
     id: "p1",
     allow_free_text: false,
     options: [
-      { id: "once", label: "Allow once" },
-      { id: "thread", label: "Allow this thread" },
-      { id: "deny", label: "Deny" },
+      { id: "pg", label: "Use Postgres" },
+      { id: "sqlite", label: "Use SQLite" },
+      { id: "defer", label: "Defer" },
     ],
   }];
 
-  const alwaysApprovalPayloads = [
-    { id: "q-ssh-bare", kind: "ssh", prompts: [] },
-    { id: "q-ssh-extend", kind: "ssh_extend", prompts: multiOpts },
-    { id: "q-ssh-lease", kind: "ssh_lease", prompts: [] },
-    { id: "q-pod-exec", kind: "pod_exec", prompts: multiOpts },
-    { id: "q-lan-egress", kind: "lan_egress", prompts: [] },
-    { id: "q-db-read-underscore", kind: "db_read", prompts: [] },
-    { id: "q-db-read-hyphen", kind: "db-read", prompts: multiOpts },
-    { id: "q-pod-raise-hyphen", kind: "pod-raise", prompts: multiOpts },
-    { id: "q-resource-raise", kind: "resource_raise", prompts: [] },
-    { id: "q-secret-request-empty", kind: "secret_request", prompts: [] },
-    { id: "q-ctx-approval-kind-ssh", host_context: { approval_kind: "ssh" }, prompts: [] },
-    { id: "q-ctx-approval-kind-pod-raise", host_context: { approval_kind: "pod_raise" }, prompts: multiOpts },
-    { id: "q-ctx-approval-kind-db-read", host_context: { approval_kind: "db-read" }, prompts: [] },
-    { id: "q-meta-approval-kind", metadata: { approval_kind: "ssh_extend" }, prompts: [] },
-    { id: "q-top-approval-kind", approval_kind: "command_approval", prompts: [] },
-    { id: "q-ctx-flag-db-read", host_context: { db_read: true }, prompts: [] },
-    { id: "q-ctx-flag-resource-raise", host_context: { resource_raise: { cpu: 4 } }, prompts: [] },
+  // Structured approvals (question.approval != null) always route to Approvals.
+  const structuredPayloads = [
     { id: "q-product-decision-with-approval", kind: "product_decision", approval: { action: "pod_raise", controls: [] }, prompts: [] },
+    { id: "q-ssh-structured", kind: "ssh", approval: { action: "ssh_lease", controls: [] }, prompts: [] },
   ];
-
-  for (const payload of alwaysApprovalPayloads) {
+  for (const payload of structuredPayloads) {
     assert.equal(isApprovalQuestion(payload), true, `Expected ${payload.id} to route to Approvals`);
   }
 
-  // sign_off without structured approval remains Ready for test, never Approvals.
-  assert.equal(isApprovalQuestion({ id: "q-signoff-db-read", kind: "sign_off", host_context: { approval_kind: "db_read" }, prompts: [] }), false);
-
-  // Scoped duration approval detection covers ADR 0031 kinds.
-  for (const kind of ["ssh", "ssh_lease", "ssh_extend", "host_ssh", "pod_exec", "pod_raise", "host_raise", "lan_egress", "db_read", "secret_request"]) {
-    assert.equal(isScopedDurationApproval({ id: `q-${kind}`, kind }), true, `Expected ${kind} to match isScopedDurationApproval`);
+  // Legacy approval cards with unambiguous binary Approve/Deny options route to Approvals.
+  const binaryApprovalPayloads = [
+    { id: "q-ssh-bin", kind: "ssh", prompts: binaryOpts },
+    { id: "q-db-read-bin", kind: "db-read", prompts: binaryOpts },
+    { id: "q-ctx-approval-kind-ssh-bin", host_context: { approval_kind: "ssh" }, prompts: binaryOpts },
+    { id: "q-ctx-flag-resource-raise-bin", host_context: { resource_raise: { cpu: 4 } }, prompts: binaryOpts },
+  ];
+  for (const payload of binaryApprovalPayloads) {
+    assert.equal(isApprovalQuestion(payload), true, `Expected ${payload.id} to route to Approvals`);
   }
-  assert.equal(isScopedDurationApproval({ id: "q-normal", kind: "product_decision" }), false);
+
+  // Non-approval questions with tool/category markers and non-binary or missing options
+  // stay in Questions (never stranded unanswerable in Approvals).
+  const stayInQuestionsPayloads = [
+    { id: "q-ssh-bare", kind: "ssh", prompts: [] },
+    { id: "q-ssh-tool-multi", host_context: { tool: "ssh" }, prompts: multiOpts },
+    { id: "q-db-read-category-multi", host_context: { category: "db_read" }, prompts: multiOpts },
+    { id: "q-db-read-multi", kind: "db_read", prompts: multiOpts },
+    { id: "q-ctx-approval-kind-pod-raise-multi", host_context: { approval_kind: "pod_raise" }, prompts: multiOpts },
+    { id: "q-meta-approval-kind-bare", metadata: { approval_kind: "ssh_extend" }, prompts: [] },
+  ];
+  for (const payload of stayInQuestionsPayloads) {
+    assert.equal(isApprovalQuestion(payload), false, `Expected ${payload.id} to stay in Questions`);
+  }
+
+  // sign_off / ready_for_test without structured approval stay out of Approvals even with approval_kind + binary options.
+  assert.equal(isApprovalQuestion({ id: "q-signoff-db-read", kind: "sign_off", host_context: { approval_kind: "db_read" }, prompts: binaryOpts }), false);
+  assert.equal(isApprovalQuestion({ id: "q-cat-signoff-ssh", category: "sign_off", approval_kind: "ssh", prompts: binaryOpts }), false);
+  assert.equal(isApprovalQuestion({ id: "q-rft-flag-ssh", ready_for_test: true, approval_kind: "ssh", prompts: binaryOpts }), false);
+  assert.equal(isApprovalQuestion({ id: "q-ctx-rft-flag-ssh", host_context: { ready_for_test: true, approval_kind: "ssh" }, prompts: binaryOpts }), false);
 });
 
-test("mo-htrf4r: ADR 0031 strict granted.* rule never synthesizes absent controls and supports permanent scope", () => {
+test("mo-htrf4r: odd host_context.source object does not reject the entire question list", async () => {
+  const oddRow = {
+    id: "q-odd-source",
+    title: "Odd source question",
+    status: "open",
+    host_context: { source: { name: "x" } },
+    prompts: [{ id: "p1", prompt: "Pick one", allow_free_text: true }],
+  };
+  const validRow = {
+    id: "q-valid",
+    title: "Valid question",
+    status: "open",
+    host_context: { source: "momento" },
+    prompts: [{ id: "p2", prompt: "Pick two", allow_free_text: true }],
+  };
+  const client = createMomentoApiClient({
+    origin: "https://momento.example.test",
+    tokenExchangeImpl: async () => ({ token: "fixture", ttl_seconds: 3600 }),
+    fetchImpl: async () => Response.json({ items: [oddRow, validRow], total: 2 }),
+  });
+  const rows = await client.listQuestions({ scope: "all" });
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].id, "q-odd-source");
+  assert.equal(rows[1].id, "q-valid");
+});
+
+test("mo-htrf4r: ADR 0031 strict granted.* rule, safe default scope, and accurate copy", () => {
   // When approval.controls is empty, resolveEffectiveApprovalControls returns []
   // and buildApprovalAnswerBody NEVER synthesizes duration_seconds or grant_scope.
   const noControlsQ = {
@@ -2422,12 +2461,54 @@ test("mo-htrf4r: ADR 0031 strict granted.* rule never synthesizes absent control
   // en-GB and th i18n parity for permanent & thread_and_children aliases.
   assert.equal(getGrantScopeOptionLabel("permanent", "en-GB"), "Permanent");
   assert.equal(getGrantScopeOptionLabel("permanent", "th"), "ถาวร");
+  assert.equal(getGrantScopeOptionLabel("thread_tree", "en-GB"), "This thread & children");
   assert.equal(getGrantScopeOptionLabel("thread_and_children", "en-GB"), "This thread & children");
   assert.equal(getGrantScopeOptionLabel("thread_and_children", "th"), "เธรดนี้และเธรดลูก");
   assert.equal(getGrantScopeOptionLabel("this_thread_and_children", "en-GB"), "This thread & children");
   assert.equal(getGrantScopeOptionLabel("thread_lineage", "en-GB"), "This thread & children");
+  assert.doesNotMatch(getGrantScopeHelper("same_thread", "en-GB").title, /permanent/i);
+  assert.doesNotMatch(getGrantScopeHelper("same_thread", "en-GB").description, /until revoked/i);
+  assert.doesNotMatch(getGrantScopeHelper("thread_tree", "en-GB").title, /permanent/i);
+  assert.doesNotMatch(getGrantScopeHelper("thread_tree", "en-GB").description, /until revoked/i);
   assert.match(getGrantScopeHelper("permanent", "en-GB").title, /Permanent/);
   assert.match(getGrantScopeHelper("permanent", "th").title, /ถาวร/);
+
+  // Missing default_scope never preselects "permanent" when non-permanent options exist.
+  assert.equal(
+    resolveGrantScopeControlSpec({
+      type: "grant_scope_select",
+      id: "grant_scope",
+      options: ["permanent", "same_thread", "one_shot"],
+    })?.defaultScope,
+    "one_shot",
+  );
+  assert.equal(
+    resolveGrantScopeControlSpec({
+      type: "grant_scope_select",
+      id: "grant_scope",
+      options: ["permanent", "same_thread"],
+    })?.defaultScope,
+    "same_thread",
+  );
+  assert.equal(
+    resolveGrantScopeControlSpec({
+      type: "grant_scope_select",
+      id: "grant_scope",
+      options: ["permanent"],
+    })?.defaultScope,
+    "permanent",
+  );
+
+  // Default duration label is "Time limit".
+  assert.equal(
+    resolveDurationControlSpec({
+      type: "duration_select",
+      id: "duration_seconds",
+      options_secs: [300, 900],
+      requested_secs: 900,
+    })?.label,
+    "Time limit",
+  );
 
   // Unknown scope values are still rejected.
   assert.equal(
