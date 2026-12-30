@@ -3814,4 +3814,128 @@ describe("mo-a7rhhb runtime logo-only & manual CPU/Memory limit controls", () =>
       globalThis.fetch = origFetch;
     }
   });
+
+  test("retains appliedLimits override across stale telemetry ticks until matching telemetry or grace expiry", async () => {
+    const store = getRuntimeVersionsStore();
+    const origFetch = globalThis.fetch;
+    const GiB = 1024 * 1024 * 1024;
+    let currentMemLimit = 4 * GiB;
+    const patchHeaders = [];
+    globalThis.fetch = async (url, init) => {
+      const href = String(url);
+      if (href.includes("runtime-limits")) {
+        if (init?.method === "PATCH") {
+          patchHeaders.push(init.headers);
+          return Response.json({
+            ok: true,
+            applied: { cpuLimitMilli: 2000, memoryLimitBytes: 5 * GiB },
+          });
+        }
+        return Response.json({
+          cpuLimitMilli: 2000,
+          memoryLimitBytes: 4 * GiB,
+          writable: true,
+        });
+      }
+      return Response.json({
+        threads: {
+          "t-stale": {
+            podName: "pod-stale",
+            node: "hq0",
+            provider: "claude",
+            resources: {
+              cpuUsedMillicores: 500,
+              cpuLimitMillicores: 2000,
+              cpuPercent: 25,
+              memoryUsedBytes: 1 * GiB,
+              memoryLimitBytes: currentMemLimit,
+              memoryPercent: Math.round((GiB / currentMemLimit) * 100),
+            },
+          },
+        },
+      });
+    };
+
+    try {
+      store.setRemoteOrigins(["https://t3.hq0.dynacom.dev"]);
+      await store.refresh();
+
+      const states = [];
+      const refs = [];
+      const effectDeps = [];
+      const effectCleanups = [];
+      let stateIdx = 0;
+      let refIdx = 0;
+      let effectIdx = 0;
+      const fakeReact = {
+        useSyncExternalStore: (_sub, getSnap) => getSnap(),
+        useState: (init) => {
+          const i = stateIdx++;
+          if (!(i in states)) states[i] = typeof init === "function" ? init() : init;
+          const setState = (val) => {
+            states[i] = typeof val === "function" ? val(states[i]) : val;
+          };
+          return [states[i], setState];
+        },
+        useRef: (init) => {
+          const i = refIdx++;
+          if (!(i in refs)) refs[i] = { current: init };
+          return refs[i];
+        },
+        useEffect: (fn, deps) => {
+          const i = effectIdx++;
+          const prev = effectDeps[i];
+          const changed = !prev || deps.length !== prev.length || deps.some((d, k) => !Object.is(d, prev[k]));
+          if (changed) {
+            effectCleanups[i]?.();
+            effectDeps[i] = deps;
+            effectCleanups[i] = fn();
+          }
+        },
+      };
+      const render = (nowOverride) => {
+        stateIdx = 0;
+        refIdx = 0;
+        effectIdx = 0;
+        const Details = createRuntimeDetailsComponent(fakeReact, fakeJsx, fakeJsx, null);
+        return Details({ threadId: "t-stale", now: nowOverride });
+      };
+
+      const t0 = Date.now();
+      const initialTree = render(t0);
+      await new Promise((r) => setTimeout(r, 10));
+      const memIncBtn = collectNodes(
+        initialTree,
+        (n) => n.props?.["data-t3-limit-action"] === "increase" && /Memory/i.test(n.props?.["aria-label"] ?? ""),
+      )[0];
+      assert.ok(memIncBtn, "expected increase memory button");
+      await memIncBtn.props.onClick();
+
+      // Verify PATCH sent X-T3-Infinity-Client: desktop and NO Authorization header
+      assert.equal(patchHeaders.length, 1);
+      assert.equal(patchHeaders[0]["X-T3-Infinity-Client"], "desktop");
+      assert.equal(patchHeaders[0].Authorization, undefined);
+
+      // Immediate telemetry tick STILL reporting 4 GiB must NOT revert displayed 5 GiB
+      await store.refresh();
+      const afterStaleTick = render(t0 + 2_000);
+      const memIncAfterStale = collectNodes(
+        afterStaleTick,
+        (n) => n.props?.["data-t3-limit-action"] === "increase" && /Memory/i.test(n.props?.["aria-label"] ?? ""),
+      )[0];
+      assert.match(memIncAfterStale.props.title ?? "", /6 GiB/);
+
+      // After grace expiry (15_000 ms), override clears back to telemetry 4 GiB (next up is 5 GiB)
+      const afterExpiry = render(t0 + 16_000);
+      const memIncAfterExpiry = collectNodes(
+        afterExpiry,
+        (n) => n.props?.["data-t3-limit-action"] === "increase" && /Memory/i.test(n.props?.["aria-label"] ?? ""),
+      )[0];
+      assert.match(memIncAfterExpiry.props.title ?? "", /5 GiB/);
+    } finally {
+      store.stop();
+      store.setRemoteOrigins([]);
+      globalThis.fetch = origFetch;
+    }
+  });
 });

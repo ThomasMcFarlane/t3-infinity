@@ -73,6 +73,9 @@ export type RuntimeCardCopy = {
   unauthorized: string;
   forbidden: string;
   serviceUnavailable: string;
+  upstreamTimeout: string;
+  invalidPayload: string;
+  badGateway: string;
   updateFailed: string;
   networkError: string;
 };
@@ -101,6 +104,9 @@ const COPY: Record<PillLocale, RuntimeCardCopy> = {
     unauthorized: "Authentication required to adjust runtime limits.",
     forbidden: "You are not authorised to adjust runtime limits.",
     serviceUnavailable: "Runtime limits service is currently unavailable.",
+    upstreamTimeout: "Timed out waiting for the resource broker.",
+    invalidPayload: "Invalid limit request.",
+    badGateway: "Resource broker returned an invalid response.",
     updateFailed: "Failed to update limit.",
     networkError: "Failed to reach runtime-limits endpoint.",
   },
@@ -127,6 +133,9 @@ const COPY: Record<PillLocale, RuntimeCardCopy> = {
     unauthorized: "ต้องยืนยันตัวตนเพื่อปรับขีดจำกัดรันไทม์",
     forbidden: "คุณไม่มีสิทธิ์ปรับขีดจำกัดรันไทม์",
     serviceUnavailable: "บริการปรับขีดจำกัดรันไทม์ไม่พร้อมใช้งานในขณะนี้",
+    upstreamTimeout: "หมดเวลารอการตอบกลับจาก Resource Broker",
+    invalidPayload: "คำขอปรับขีดจำกัดไม่ถูกต้อง",
+    badGateway: "Resource Broker ตอบกลับไม่ถูกต้อง",
     updateFailed: "ไม่สามารถอัปเดตขีดจำกัดได้",
     networkError: "ไม่สามารถเชื่อมต่อปลายทางปรับขีดจำกัดได้",
   },
@@ -295,7 +304,12 @@ export function computeNextMemoryLimit(
   return Math.max(minVal, Math.min(maxVal, next));
 }
 
-function mapBrokerError(status: number, payload: Record<string, unknown> | null, copy: RuntimeCardCopy): string {
+function mapBrokerError(
+  status: number,
+  payload: Record<string, unknown> | null,
+  copy: RuntimeCardCopy,
+  locale: PillLocale = "en-GB",
+): string {
   const code = nonEmptyString(payload?.error) ?? nonEmptyString(payload?.code);
   if (code === "limit_below_usage") return copy.limitBelowUsage;
   if (code === "out_of_bounds") return copy.outOfBounds;
@@ -304,17 +318,35 @@ function mapBrokerError(status: number, payload: Record<string, unknown> | null,
   if (code === "kube_resize_failed") return copy.kubeResizeFailed;
   if (code === "broker_unconfigured") return copy.brokerUnconfigured;
   if (code === "unauthorized") return copy.unauthorized;
-  if (code === "forbidden") return copy.forbidden;
+  if (code === "forbidden" || code === "forbidden_origin" || code === "forbidden_cross_site" || code === "forbidden_client") return copy.forbidden;
   if (code === "service_unavailable" || code === "unconfigured") return copy.serviceUnavailable;
+  if (code === "upstream_timeout") return copy.upstreamTimeout;
+  if (code === "invalid_payload" || code === "invalid_thread_id" || code === "invalid_json") return copy.invalidPayload;
+  if (code === "bad_gateway" || code === "upstream_unavailable" || code === "upstream_error") return copy.badGateway;
+  if (locale === "th") {
+    if (status === 400) return copy.invalidPayload;
+    if (status === 401) return copy.unauthorized;
+    if (status === 403) return copy.forbidden;
+    if (status === 404) return copy.podNotFound;
+    if (status === 409) return copy.limitBelowUsage;
+    if (status === 422) return copy.outOfBounds;
+    if (status === 502) return copy.badGateway;
+    if (status === 503) return copy.serviceUnavailable;
+    if (status === 504) return copy.upstreamTimeout;
+    if (status === 501) return copy.notImplemented;
+    return copy.updateFailed;
+  }
   const msg = nonEmptyString(payload?.message);
   if (msg) return msg;
+  if (status === 400) return copy.invalidPayload;
   if (status === 401) return copy.unauthorized;
   if (status === 403) return copy.forbidden;
   if (status === 404) return copy.podNotFound;
   if (status === 409) return copy.limitBelowUsage;
   if (status === 422) return copy.outOfBounds;
-  if (status === 502) return copy.kubeResizeFailed;
+  if (status === 502) return copy.badGateway;
   if (status === 503) return copy.serviceUnavailable;
+  if (status === 504) return copy.upstreamTimeout;
   if (status === 501) return copy.notImplemented;
   return code ?? copy.updateFailed;
 }
@@ -369,10 +401,14 @@ export async function fetchThreadRuntimeLimits(params: {
     ? base
     : `${base}${RUNTIME_LIMITS_PROXY_ENDPOINT}`;
   const url = `${endpoint}?threadId=${encodeURIComponent(cleanThreadId)}`;
-  const headers: Record<string, string> = { Accept: "application/json" };
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    "X-T3-Infinity-Client": "android",
+  };
   const token = nonEmptyString(params.authToken);
   if (token) headers.Authorization = `Bearer ${token}`;
 
+  const resolvedLocale: PillLocale = typeof params.locale === "string" && /^th(?:-|$)/i.test(params.locale.trim()) ? "th" : "en-GB";
   try {
     const response = await fetchFn(url, { method: "GET", headers });
     let payload: Record<string, unknown> | null = null;
@@ -382,7 +418,7 @@ export async function fetchThreadRuntimeLimits(params: {
       payload = null;
     }
     if (!response.ok) {
-      return { ok: false, status: response.status, error: mapBrokerError(response.status, payload, copy) };
+      return { ok: false, status: response.status, error: mapBrokerError(response.status, payload, copy, resolvedLocale) };
     }
     return { ok: true, status: response.status, data: payload };
   } catch {
@@ -422,12 +458,11 @@ export async function updateThreadRuntimeLimits(
   const headers: Record<string, string> = {
     Accept: "application/json",
     "Content-Type": "application/json",
+    "X-T3-Infinity-Client": "android",
   };
-  const token = nonEmptyString(params.authToken);
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
-  }
+  // Never send the read-only telemetry token on PATCH runtime-limits writes.
 
+  const resolvedLocale: PillLocale = typeof params.locale === "string" && /^th(?:-|$)/i.test(params.locale.trim()) ? "th" : "en-GB";
   try {
     const response = await fetchFn(url, {
       method: "PATCH",
@@ -441,7 +476,7 @@ export async function updateThreadRuntimeLimits(
       payload = null;
     }
     if (!response.ok) {
-      return { ok: false, status: response.status, error: mapBrokerError(response.status, payload, copy) };
+      return { ok: false, status: response.status, error: mapBrokerError(response.status, payload, copy, resolvedLocale) };
     }
     return { ok: true, status: response.status, data: payload };
   } catch {

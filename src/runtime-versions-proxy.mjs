@@ -33,11 +33,7 @@ const RUNTIME_LIMITS_ERROR_MESSAGES = Object.freeze({
   service_unavailable: "Runtime limits service is currently unavailable.",
 });
 
-const TRUSTED_OWNER_HEADERS = Object.freeze([
-  "tailscale-user-login",
-  "x-auth-request-user",
-  "cf-access-authenticated-user-email",
-]);
+const RUNTIME_LIMITS_ALLOWED_CLIENTS = new Set(["desktop", "android"]);
 
 const DYNACOM_DEV_ORIGIN_RE = /^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.dynacom\.dev(?::\d{1,5})?$/i;
 
@@ -300,21 +296,26 @@ function mapBrokerErrorPayload(status, rawPayload) {
   return result;
 }
 
-function extractTrustedOwnerIdentity(headers, allowedOwnersSet, trustProxyHeaders) {
-  if (!trustProxyHeaders && allowedOwnersSet.size === 0) return null;
-  if (!headers || typeof headers !== "object") return null;
-  for (const name of TRUSTED_OWNER_HEADERS) {
-    const raw = headers[name];
-    if (typeof raw !== "string") continue;
-    const candidate = raw.trim();
-    if (!candidate || candidate.length > 256 || hasControlChars(candidate)) continue;
-    if (allowedOwnersSet.size > 0) {
-      if (allowedOwnersSet.has(candidate.toLowerCase())) return candidate;
-      continue;
-    }
-    if (trustProxyHeaders) return candidate;
+function isSameOriginHeader(originHeader, hostHeader) {
+  if (typeof originHeader !== "string" || typeof hostHeader !== "string") return false;
+  const origin = originHeader.trim();
+  const host = hostHeader.trim().toLowerCase();
+  if (!origin || !host) return false;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    return parsed.host.toLowerCase() === host;
+  } catch {
+    return false;
   }
-  return null;
+}
+
+export function resolveRuntimeLimitsCorsOrigin(originHeader, hostHeader, allowedOrigins = []) {
+  if (typeof originHeader !== "string" || !originHeader.trim()) return null;
+  const origin = originHeader.trim();
+  if (origin === "*") return null;
+  if (isSameOriginHeader(origin, hostHeader)) return origin;
+  return resolveRuntimeVersionsCorsOrigin(origin, allowedOrigins);
 }
 
 function constantTimeBearerMatch(authHeader, expectedToken) {
@@ -800,8 +801,6 @@ export function createRuntimeLimitsProxyHandler({
   brokerTokenPath = "",
   authToken = "",
   writeAuthToken = "",
-  allowedOwners = [],
-  trustProxyHeaders = false,
   upstreamTimeoutMs = RUNTIME_VERSIONS_UPSTREAM_TIMEOUT_MS,
   fetchImpl = globalThis.fetch,
   countStatus = () => {},
@@ -812,12 +811,6 @@ export function createRuntimeLimitsProxyHandler({
   const normalizedBrokerUrl = normalizeBrokerBaseUrl(brokerUrl);
   const expectedReadToken = typeof authToken === "string" ? authToken.trim() : "";
   const expectedWriteToken = typeof writeAuthToken === "string" ? writeAuthToken.trim() : "";
-  const normalizedAllowedOwners = new Set(
-    (Array.isArray(allowedOwners) ? allowedOwners : [])
-      .map((entry) => (typeof entry === "string" ? entry.trim().toLowerCase() : ""))
-      .filter(Boolean),
-  );
-  const proxyHeadersEnabled = Boolean(trustProxyHeaders) || normalizedAllowedOwners.size > 0;
   const effectiveTimeoutMs = Number.isFinite(upstreamTimeoutMs) && upstreamTimeoutMs > 0
     ? upstreamTimeoutMs
     : RUNTIME_VERSIONS_UPSTREAM_TIMEOUT_MS;
@@ -840,8 +833,9 @@ export function createRuntimeLimitsProxyHandler({
     const requestPna = request.headers?.["access-control-request-private-network"] === "true";
     const varyHeader = "Origin, Access-Control-Request-Private-Network";
     const rawOrigin = request.headers?.origin;
-    const corsOrigin = resolveRuntimeVersionsCorsOrigin(rawOrigin, normalizedAllowedOrigins);
-    if (corsOrigin) {
+    const rawHost = request.headers?.host;
+    const corsOrigin = resolveRuntimeLimitsCorsOrigin(rawOrigin, rawHost, normalizedAllowedOrigins);
+    if (corsOrigin && corsOrigin !== "*") {
       response.setHeader("Access-Control-Allow-Origin", corsOrigin);
       response.setHeader("Vary", varyHeader);
     } else if (requestPna) {
@@ -850,10 +844,10 @@ export function createRuntimeLimitsProxyHandler({
 
     if (request.method === "OPTIONS") {
       response.writeHead(204, {
-        "Access-Control-Allow-Headers": "Authorization, Content-Type",
+        "Access-Control-Allow-Headers": "X-T3-Infinity-Client, Authorization, Content-Type",
         "Access-Control-Allow-Methods": "GET, PATCH, OPTIONS",
         "Cache-Control": "no-store",
-        ...(requestPna && corsOrigin ? { "Access-Control-Allow-Private-Network": "true" } : {}),
+        ...(requestPna && corsOrigin && corsOrigin !== "*" ? { "Access-Control-Allow-Private-Network": "true" } : {}),
         ...(isDraining() ? { Connection: "close" } : {}),
       }).end();
       return true;
@@ -876,33 +870,58 @@ export function createRuntimeLimitsProxyHandler({
     const authHeader = request.headers?.authorization;
     const matchesWriteToken = Boolean(expectedWriteToken) && constantTimeBearerMatch(authHeader, expectedWriteToken);
     const matchesReadToken = Boolean(expectedReadToken) && constantTimeBearerMatch(authHeader, expectedReadToken);
-    const verifiedOwner = extractTrustedOwnerIdentity(
-      request.headers,
-      normalizedAllowedOwners,
-      Boolean(trustProxyHeaders),
-    );
+    const clientHeader = typeof request.headers?.["x-t3-infinity-client"] === "string"
+      ? request.headers["x-t3-infinity-client"].trim().toLowerCase()
+      : "";
+    const validClientHeader = RUNTIME_LIMITS_ALLOWED_CLIENTS.has(clientHeader);
+    const secFetchSite = typeof request.headers?.["sec-fetch-site"] === "string"
+      ? request.headers["sec-fetch-site"].trim().toLowerCase()
+      : "";
 
     if (request.method === "GET") {
-      if (!expectedReadToken && !expectedWriteToken && !proxyHeadersEnabled) {
-        writeProxyJson(response, 503, { error: "unconfigured" }, { countStatus, isDraining });
+      if (!normalizedBrokerUrl) {
+        writeProxyJson(response, 503, {
+          error: "broker_unconfigured",
+          writable: false,
+          message: RUNTIME_LIMITS_ERROR_MESSAGES.broker_unconfigured,
+        }, { countStatus, isDraining });
         return true;
       }
-      if (!matchesWriteToken && !matchesReadToken && !verifiedOwner) {
-        writeProxyJson(response, 401, { error: "unauthorized", message: RUNTIME_LIMITS_ERROR_MESSAGES.unauthorized }, { countStatus, isDraining });
-        return true;
+      if (expectedReadToken || expectedWriteToken) {
+        if (!matchesWriteToken && !matchesReadToken && !validClientHeader) {
+          writeProxyJson(response, 401, { error: "unauthorized", message: RUNTIME_LIMITS_ERROR_MESSAGES.unauthorized }, { countStatus, isDraining });
+          return true;
+        }
       }
     } else if (request.method === "PATCH") {
-      // Public read-only telemetry token MUST NEVER authorise PATCH limit changes.
-      if (!expectedWriteToken && !proxyHeadersEnabled) {
-        writeProxyJson(response, 403, { error: "forbidden", message: RUNTIME_LIMITS_ERROR_MESSAGES.forbidden }, { countStatus, isDraining });
+      // CSRF & same-origin protection for Tailscale-boundary writes.
+      if (secFetchSite === "cross-site") {
+        writeProxyJson(response, 403, { error: "forbidden_cross_site", message: RUNTIME_LIMITS_ERROR_MESSAGES.forbidden }, { countStatus, isDraining });
         return true;
       }
-      if (!matchesWriteToken && !verifiedOwner) {
-        if (matchesReadToken) {
+      if (!validClientHeader) {
+        writeProxyJson(response, 403, { error: "forbidden_client", message: "Missing or invalid X-T3-Infinity-Client header." }, { countStatus, isDraining });
+        return true;
+      }
+      const rawContentType = typeof request.headers?.["content-type"] === "string"
+        ? request.headers["content-type"].trim().toLowerCase()
+        : "";
+      if (!rawContentType.startsWith("application/json")) {
+        writeProxyJson(response, 415, { error: "unsupported_media_type" }, { countStatus, isDraining });
+        return true;
+      }
+      // Read-only telemetry token MUST NEVER authorise PATCH limit changes.
+      if (expectedWriteToken) {
+        if (matchesReadToken && !matchesWriteToken) {
           writeProxyJson(response, 403, { error: "forbidden", message: RUNTIME_LIMITS_ERROR_MESSAGES.forbidden }, { countStatus, isDraining });
-        } else {
-          writeProxyJson(response, 401, { error: "unauthorized", message: RUNTIME_LIMITS_ERROR_MESSAGES.unauthorized }, { countStatus, isDraining });
+          return true;
         }
+        if (!matchesWriteToken) {
+          writeProxyJson(response, 401, { error: "unauthorized", message: RUNTIME_LIMITS_ERROR_MESSAGES.unauthorized }, { countStatus, isDraining });
+          return true;
+        }
+      } else if (matchesReadToken) {
+        writeProxyJson(response, 403, { error: "forbidden", message: RUNTIME_LIMITS_ERROR_MESSAGES.forbidden }, { countStatus, isDraining });
         return true;
       }
     }
@@ -916,6 +935,7 @@ export function createRuntimeLimitsProxyHandler({
     if (!normalizedBrokerUrl) {
       writeProxyJson(response, 503, {
         error: "broker_unconfigured",
+        writable: false,
         message: RUNTIME_LIMITS_ERROR_MESSAGES.broker_unconfigured,
       }, { countStatus, isDraining });
       return true;
@@ -923,11 +943,6 @@ export function createRuntimeLimitsProxyHandler({
 
     let requestBody = undefined;
     if (request.method === "PATCH") {
-      const contentType = String(request.headers?.["content-type"] ?? "").split(";", 1)[0].trim().toLowerCase();
-      if (contentType && contentType !== "application/json") {
-        writeProxyJson(response, 415, { error: "unsupported_media_type" }, { countStatus, isDraining });
-        return true;
-      }
       const parsedBody = await readBoundedJsonBody(request, MAX_RUNTIME_LIMITS_BODY_BYTES);
       if (!parsedBody.ok) {
         writeProxyJson(response, parsedBody.status, { error: parsedBody.error }, { countStatus, isDraining });
@@ -940,7 +955,7 @@ export function createRuntimeLimitsProxyHandler({
       }
       requestBody = JSON.stringify({
         ...validation.value,
-        actor: verifiedOwner || "t3-infinity-owner",
+        actor: "t3-infinity-owner",
       });
     }
 
@@ -992,7 +1007,10 @@ export function createRuntimeLimitsProxyHandler({
             // Never fail the request because refresh hook threw.
           }
         }
-        writeProxyJson(response, status, payload ?? { ok: true }, { countStatus, isDraining });
+        const responsePayload = request.method === "GET" && isPlainObject(payload)
+          ? { ...payload, writable: true }
+          : (payload ?? { ok: true, ...(request.method === "GET" ? { writable: true } : {}) });
+        writeProxyJson(response, status, responsePayload, { countStatus, isDraining });
         return true;
       }
       writeProxyJson(

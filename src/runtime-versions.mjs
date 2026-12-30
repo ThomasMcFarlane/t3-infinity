@@ -18,6 +18,7 @@ export const RUNTIME_MEMORY_LIMIT_MIN_BYTES = 512 * 1024 * 1024;
 export const RUNTIME_MEMORY_LIMIT_MAX_BYTES = 64 * 1024 * 1024 * 1024;
 export const RUNTIME_MEMORY_LIMIT_STEP_SMALL_BYTES = 512 * 1024 * 1024;
 export const RUNTIME_MEMORY_LIMIT_STEP_LARGE_BYTES = 1024 * 1024 * 1024;
+export const APPLIED_LIMITS_GRACE_MS = 15_000;
 export const RUNTIME_VERSIONS_POLL_INTERVAL_MS = 60_000;
 export const RUNTIME_VERSIONS_FAILURE_BACKOFF_MS = 15_000;
 export const RUNTIME_VERSIONS_FETCH_TIMEOUT_MS = 20_000;
@@ -1946,6 +1947,9 @@ export function createRuntimeVersionsStore({
     ? Math.floor(threadCacheMaxEntries)
     : RUNTIME_VERSIONS_THREAD_CACHE_MAX_ENTRIES;
   let discoveredPrimaryToken = nonEmptyString(win?.__T3_INFINITY_RUNTIME_VERSIONS_TOKEN__) ?? null;
+  let discoveredLimitsEnabled = typeof win?.__T3_INFINITY_RUNTIME_LIMITS_ENABLED__ === "boolean"
+    ? win.__T3_INFINITY_RUNTIME_LIMITS_ENABLED__
+    : null;
   let configLookupDone = Boolean(discoveredPrimaryUrl && discoveredLimitsUrl);
   let sameOriginBackoffUntil = 0;
   let inFlight = null;
@@ -2243,7 +2247,15 @@ export function createRuntimeVersionsStore({
       if (url) discoveredPrimaryUrl = url;
       if (limitsUrl) discoveredLimitsUrl = limitsUrl;
       if (token) discoveredPrimaryToken = token;
-      return { url: discoveredPrimaryUrl, limitsUrl: discoveredLimitsUrl, token: discoveredPrimaryToken };
+      if (typeof cfg?.runtimeLimitsEnabled === "boolean") {
+        discoveredLimitsEnabled = cfg.runtimeLimitsEnabled;
+      }
+      return {
+        url: discoveredPrimaryUrl,
+        limitsUrl: discoveredLimitsUrl,
+        token: discoveredPrimaryToken,
+        limitsEnabled: discoveredLimitsEnabled,
+      };
     } catch {
       return { url: null, limitsUrl: null, token: null };
     } finally {
@@ -2503,7 +2515,10 @@ export function createRuntimeVersionsStore({
     }
     const baseUrl = await resolveLimitsProxyUrl();
     const targetUrl = `${baseUrl}?threadId=${encodeURIComponent(cleanThreadId)}`;
-    const headers = { Accept: "application/json" };
+    const headers = {
+      Accept: "application/json",
+      "X-T3-Infinity-Client": "desktop",
+    };
     if (discoveredPrimaryToken) {
       headers.Authorization = `Bearer ${discoveredPrimaryToken}`;
     }
@@ -2591,10 +2606,9 @@ export function createRuntimeVersionsStore({
     const headers = {
       Accept: "application/json",
       "Content-Type": "application/json",
+      "X-T3-Infinity-Client": "desktop",
     };
-    if (discoveredPrimaryToken) {
-      headers.Authorization = `Bearer ${discoveredPrimaryToken}`;
-    }
+    // Never send the read-only telemetry token on PATCH runtime-limits writes.
 
     const controller = typeof AbortController === "function" ? new AbortController() : null;
     let timeoutId = null;
@@ -2636,6 +2650,10 @@ export function createRuntimeVersionsStore({
     }
   }
 
+  function isLimitsEnabled() {
+    return discoveredLimitsEnabled !== false;
+  }
+
   return {
     subscribe,
     getSnapshot,
@@ -2646,6 +2664,7 @@ export function createRuntimeVersionsStore({
     refresh,
     fetchLimits,
     updateLimits,
+    isLimitsEnabled,
     stop: stopPolling,
   };
 }
@@ -3378,6 +3397,7 @@ function renderDetailsSection(
     error: null,
     bounds: null,
     appliedLimits: null,
+    limitsWritable: null,
   };
   const [rawLimitState, setRawLimitState] = hasStateHook
     ? React.useState(emptyLimitState)
@@ -3401,19 +3421,16 @@ function renderDetailsSection(
   const limitError = activeLimitState.error;
   const brokerBounds = activeLimitState.bounds;
   const rawAppliedLimits = activeLimitState.appliedLimits;
+  const nowForApplied = typeof nowOverride === "number" && Number.isFinite(nowOverride) ? nowOverride : clockNow;
+  const appliedMatchesCpu = !rawAppliedLimits?.cpuLimitMillicores
+    || toNonNegativeNumber(currentResources?.cpuLimitMillicores) === rawAppliedLimits.cpuLimitMillicores;
+  const appliedMatchesMem = !rawAppliedLimits?.memoryLimitBytes
+    || toNonNegativeNumber(currentResources?.memoryLimitBytes) === rawAppliedLimits.memoryLimitBytes;
+  const telemetryMatchesApplied = Boolean(currentResources && appliedMatchesCpu && appliedMatchesMem);
+  const appliedGraceExpired = typeof rawAppliedLimits?.appliedAtMs === "number"
+    && (nowForApplied - rawAppliedLimits.appliedAtMs) >= APPLIED_LIMITS_GRACE_MS;
   const isAppliedLimitsStale = Boolean(
-    rawAppliedLimits && (
-      (
-        currentTelemetryReceivedAtMs !== null
-        && rawAppliedLimits.telemetryReceivedAtMs !== null
-        && currentTelemetryReceivedAtMs > rawAppliedLimits.telemetryReceivedAtMs
-      )
-      || (
-        currentTelemetrySnapshot !== null
-        && rawAppliedLimits.telemetrySnapshot !== null
-        && currentTelemetrySnapshot !== rawAppliedLimits.telemetrySnapshot
-      )
-    ),
+    rawAppliedLimits && (telemetryMatchesApplied || appliedGraceExpired),
   );
   const appliedLimits = isAppliedLimitsStale ? null : rawAppliedLimits;
 
@@ -3427,6 +3444,7 @@ function renderDetailsSection(
             error: null,
             bounds: null,
             appliedLimits: null,
+            limitsWritable: null,
           };
       if (limitThreadKeyRef.current !== targetKey) {
         return prev;
@@ -3450,6 +3468,7 @@ function renderDetailsSection(
         error: null,
         bounds: null,
         appliedLimits: null,
+        limitsWritable: null,
       });
       if (!info || info.idle || !info.thread?.resources || !threadId) return undefined;
       let cancelled = false;
@@ -3457,18 +3476,27 @@ function renderDetailsSection(
       const store = getRuntimeVersionsStore();
       void store.fetchLimits(threadId, controller ? { signal: controller.signal } : undefined).then((res) => {
         if (cancelled || limitReqGenRef.current !== myGen || limitThreadKeyRef.current !== myThreadKey) return;
-        if (!res?.ok || !isPlainObject(res.data)) return;
+        if (!res?.ok) {
+          if (res?.status === 503) {
+            updateLimitStateForThread(myThreadKey, () => ({ limitsWritable: false }));
+          }
+          return;
+        }
+        if (!isPlainObject(res.data)) return;
         const nextBounds = isPlainObject(res.data.bounds) ? res.data.bounds : undefined;
         const cpuLimitMilli = toNonNegativeNumber(res.data.cpuLimitMilli);
         const memoryLimitBytes = toNonNegativeNumber(res.data.memoryLimitBytes);
+        const writable = typeof res.data.writable === "boolean" ? res.data.writable : undefined;
         const snap = latestTelemetryRef.current;
         updateLimitStateForThread(myThreadKey, (prev) => ({
           ...(nextBounds !== undefined ? { bounds: nextBounds } : {}),
+          ...(writable !== undefined ? { limitsWritable: writable } : {}),
           ...(cpuLimitMilli || memoryLimitBytes
             ? {
                 appliedLimits: {
                   cpuLimitMillicores: cpuLimitMilli,
                   memoryLimitBytes,
+                  appliedAtMs: Date.now(),
                   telemetryReceivedAtMs: snap.receivedAtMs,
                   telemetrySnapshot: snap.snapshot,
                 },
@@ -3574,7 +3602,13 @@ function renderDetailsSection(
   const resourceItems = buildResourceItems(effectiveResources);
   const nodeDiskItems = buildNodeDiskItems(node, { compact: false });
   const allResourceItems = [...resourceItems, ...nodeDiskItems];
-  const canAdjustLimits = !info.idle && Boolean(effectiveResources);
+  const storeLimitsEnabled = typeof getRuntimeVersionsStore().isLimitsEnabled === "function"
+    ? getRuntimeVersionsStore().isLimitsEnabled()
+    : true;
+  const canAdjustLimits = !info.idle
+    && Boolean(effectiveResources)
+    && storeLimitsEnabled
+    && activeLimitState.limitsWritable !== false;
   const applyLimitUpdate = async (kind, nextValue) => {
     if (limitPendingKind || nextValue === null) return;
     const opThreadKey = threadKey;
@@ -3604,6 +3638,7 @@ function renderDetailsSection(
                 appliedLimits: {
                   cpuLimitMillicores: toNonNegativeNumber(applied.cpuLimitMilli),
                   memoryLimitBytes: toNonNegativeNumber(applied.memoryLimitBytes),
+                  appliedAtMs: nowMs,
                   telemetryReceivedAtMs: snap.receivedAtMs,
                   telemetrySnapshot: snap.snapshot,
                 },

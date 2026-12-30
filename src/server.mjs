@@ -36,6 +36,7 @@ import {
   createRuntimeVersionsProxyHandler,
   deriveRuntimeLimitsUrl,
   deriveRuntimeVersionsUrl,
+  normalizeBrokerBaseUrl,
   parseUpstreamUrls,
 } from "./runtime-versions-proxy.mjs";
 
@@ -48,8 +49,8 @@ const {
   T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM_TOKEN, T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM_TIMEOUT_MS,
   T3_INFINITY_RUNTIME_VERSIONS_STALE_MS, T3_INFINITY_RUNTIME_VERSIONS_CACHE_TTL_MS,
   T3_INFINITY_RUNTIME_VERSIONS_REFRESH_INTERVAL_MS, T3_INFINITY_RESOURCE_BROKER_URL,
-  T3_INFINITY_RESOURCE_BROKER_TOKEN_PATH, T3_INFINITY_RUNTIME_LIMITS_TOKEN,
-  T3_INFINITY_RUNTIME_LIMITS_ALLOWED_OWNERS, T3_INFINITY_RUNTIME_LIMITS_TRUST_PROXY_HEADERS,
+  T3_INFINITY_RESOURCE_BROKER_TOKEN_PATH, T3_INFINITY_RESOURCE_BROKER_TOKEN_FILE,
+  T3_INFINITY_RUNTIME_LIMITS_TOKEN, T3_INFINITY_ALLOWED_ORIGINS,
   TELEMETRY_ORIGIN,
 } = process.env;
 function parseOptionalPositiveMs(raw) {
@@ -167,16 +168,17 @@ const runtimeVersionsAuthToken = typeof T3_INFINITY_RUNTIME_VERSIONS_TOKEN === "
 const runtimeLimitsAuthToken = typeof T3_INFINITY_RUNTIME_LIMITS_TOKEN === "string"
   ? T3_INFINITY_RUNTIME_LIMITS_TOKEN.trim()
   : "";
-const runtimeLimitsAllowedOwners = typeof T3_INFINITY_RUNTIME_LIMITS_ALLOWED_OWNERS === "string"
-  ? T3_INFINITY_RUNTIME_LIMITS_ALLOWED_OWNERS.split(",").map((entry) => entry.trim()).filter(Boolean)
-  : [];
-const runtimeLimitsTrustProxyHeaders = /^(?:1|true|yes)$/i.test(
-  typeof T3_INFINITY_RUNTIME_LIMITS_TRUST_PROXY_HEADERS === "string"
-    ? T3_INFINITY_RUNTIME_LIMITS_TRUST_PROXY_HEADERS.trim()
-    : "",
+const resourceBrokerTokenPath = (
+  (typeof T3_INFINITY_RESOURCE_BROKER_TOKEN_PATH === "string" && T3_INFINITY_RESOURCE_BROKER_TOKEN_PATH.trim())
+  || (typeof T3_INFINITY_RESOURCE_BROKER_TOKEN_FILE === "string" && T3_INFINITY_RESOURCE_BROKER_TOKEN_FILE.trim())
+  || ""
 );
+const runtimeLimitsEnabled = Boolean(normalizeBrokerBaseUrl(T3_INFINITY_RESOURCE_BROKER_URL ?? ""));
+const explicitAllowedOrigins = typeof T3_INFINITY_ALLOWED_ORIGINS === "string"
+  ? T3_INFINITY_ALLOWED_ORIGINS.split(",").map((entry) => entry.trim()).filter(Boolean)
+  : [];
 const runtimeVersionsUpstreams = parseUpstreamUrls(T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM);
-const runtimeVersionsAllowedOrigins = [TELEMETRY_ORIGIN, PERF_REPORT_ORIGIN].filter(Boolean);
+const runtimeVersionsAllowedOrigins = [TELEMETRY_ORIGIN, PERF_REPORT_ORIGIN, ...explicitAllowedOrigins].filter(Boolean);
 const handleRuntimeVersionsProxyRequest = createRuntimeVersionsProxyHandler({
   upstreams: runtimeVersionsUpstreams,
   cacheTtlMs: parseOptionalPositiveMs(T3_INFINITY_RUNTIME_VERSIONS_CACHE_TTL_MS),
@@ -191,11 +193,9 @@ const handleRuntimeVersionsProxyRequest = createRuntimeVersionsProxyHandler({
 });
 const handleRuntimeLimitsProxyRequest = createRuntimeLimitsProxyHandler({
   brokerUrl: T3_INFINITY_RESOURCE_BROKER_URL ?? "",
-  brokerTokenPath: T3_INFINITY_RESOURCE_BROKER_TOKEN_PATH ?? "",
+  brokerTokenPath: resourceBrokerTokenPath,
   authToken: runtimeVersionsAuthToken,
   writeAuthToken: runtimeLimitsAuthToken,
-  allowedOwners: runtimeLimitsAllowedOwners,
-  trustProxyHeaders: runtimeLimitsTrustProxyHeaders,
   upstreamTimeoutMs: parseOptionalPositiveMs(T3_INFINITY_RUNTIME_VERSIONS_UPSTREAM_TIMEOUT_MS),
   countStatus: count,
   isDraining: () => draining,
@@ -407,6 +407,7 @@ function loadRuntimeConfig() {
     telemetryUrl,
     runtimeVersionsUrl,
     runtimeLimitsUrl,
+    runtimeLimitsEnabled,
     runtimeVersionsToken,
   };
 }

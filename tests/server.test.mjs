@@ -763,7 +763,7 @@ test("GET /t3-infinity-config.json returns signed 200 empty defaultWidgets when 
     assert.equal(res.headers.get("cache-control"), "no-store");
 
     const bodyText = await res.text();
-    assert.deepEqual(JSON.parse(bodyText), { defaultWidgets: [], rightPanels: [] });
+    assert.deepEqual(JSON.parse(bodyText), { defaultWidgets: [], rightPanels: [], runtimeLimitsEnabled: false });
 
     const instance = res.headers.get(challengeHeader);
     const sig = Buffer.from(res.headers.get(proofHeader), "base64url");
@@ -794,7 +794,7 @@ test("signed config exposes only valid collector URLs and honours the environmen
       assert.equal(res.status, 200);
       assert.ok(res.headers.get(proofHeader));
       assert.deepEqual(await res.json(), {
-        defaultWidgets: [], rightPanels: [], ...(value === endpoint ? { perfReportUrl: endpoint } : {}),
+        defaultWidgets: [], rightPanels: [], runtimeLimitsEnabled: false, ...(value === endpoint ? { perfReportUrl: endpoint } : {}),
       });
     });
   }
@@ -874,6 +874,7 @@ test("GET /t3-infinity-config.json loads T3_INFINITY_CONFIG_FILE, merges T3_INFI
       const payload = await res.json();
       assert.deepEqual(payload, {
         rightPanels: [],
+        runtimeLimitsEnabled: false,
         defaultWidgets: [
           {
             widgetId: "board-dock",

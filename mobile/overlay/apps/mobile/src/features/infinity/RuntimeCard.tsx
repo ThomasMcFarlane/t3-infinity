@@ -67,6 +67,7 @@ export function RuntimeCard({
   const [appliedCpuLimit, setAppliedCpuLimit] = useState<number | null>(null);
   const [appliedMemLimit, setAppliedMemLimit] = useState<number | null>(null);
   const [fetchedProvider, setFetchedProvider] = useState<string | null>(null);
+  const [limitsWritable, setLimitsWritable] = useState<boolean | null>(null);
 
   useEffect(() => {
     setPendingKind(null);
@@ -75,6 +76,7 @@ export function RuntimeCard({
     setAppliedCpuLimit(null);
     setAppliedMemLimit(null);
     setFetchedProvider(null);
+    setLimitsWritable(null);
     if (idle || !limitsBaseUrl || !threadId) return undefined;
     let cancelled = false;
     void fetchThreadRuntimeLimits({
@@ -83,7 +85,15 @@ export function RuntimeCard({
       authToken: limitsAuthToken,
       locale,
     }).then((res) => {
-      if (cancelled || !res.ok || !res.data) return;
+      if (cancelled) return;
+      if (!res.ok) {
+        if (res.status === 503) setLimitsWritable(false);
+        return;
+      }
+      if (!res.data) return;
+      if (typeof res.data.writable === "boolean") {
+        setLimitsWritable(res.data.writable);
+      }
       if (res.data.bounds && typeof res.data.bounds === "object") {
         setBounds(res.data.bounds as RuntimeLimitBounds);
       }
@@ -105,7 +115,10 @@ export function RuntimeCard({
   const brand = resolveRuntimeBrand({ provider: provider ?? fetchedProvider, cli });
   const cpuLimit = appliedCpuLimit ?? resources?.cpuLimitMillicores ?? null;
   const memLimit = appliedMemLimit ?? resources?.memoryLimitBytes ?? null;
-  const canAdjust = !idle && Boolean(limitsBaseUrl) && (Boolean(cpuLimit && cpuLimit > 0) || Boolean(memLimit && memLimit > 0));
+  const canAdjust = !idle
+    && Boolean(limitsBaseUrl)
+    && limitsWritable !== false
+    && (Boolean(cpuLimit && cpuLimit > 0) || Boolean(memLimit && memLimit > 0));
 
   if (!brand && !cpuLimit && !memLimit) {
     return null;

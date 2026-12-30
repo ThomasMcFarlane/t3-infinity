@@ -106,6 +106,7 @@ describe("mo-a7rhhb Android runtime card helpers", () => {
     );
     assert.equal(calls[0].init.method, "GET");
     assert.equal(calls[0].init.headers.Authorization, "Bearer tok-123");
+    assert.equal(calls[0].init.headers["X-T3-Infinity-Client"], "android");
 
     const patchRes = await updateThreadRuntimeLimits({
       baseUrl: "https://t3-infinity.dynacom.dev",
@@ -119,6 +120,8 @@ describe("mo-a7rhhb Android runtime card helpers", () => {
     assert.equal(patchRes.status, 409);
     assert.match(patchRes.error, /below current usage/i);
     assert.equal(calls[1].init.method, "PATCH");
+    assert.equal(calls[1].init.headers["X-T3-Infinity-Client"], "android");
+    assert.equal(calls[1].init.headers.Authorization, undefined);
     assert.deepEqual(JSON.parse(calls[1].init.body), { cpuMilli: 1500 });
   });
 
@@ -156,16 +159,37 @@ describe("mo-a7rhhb Android runtime card helpers", () => {
     });
     assert.equal(res.ok, false);
     assert.equal(res.error, thCopy.limitBelowUsage);
+
+    const extraCases = [
+      { status: 504, payload: { error: "upstream_timeout", message: "Timed out" }, expected: thCopy.upstreamTimeout },
+      { status: 400, payload: { error: "invalid_payload", message: "Bad payload" }, expected: thCopy.invalidPayload },
+      { status: 502, payload: { error: "bad_gateway", message: "Bad gateway" }, expected: thCopy.badGateway },
+      { status: 500, payload: { error: "mystery_error", message: "Raw English server text" }, expected: thCopy.updateFailed },
+    ];
+    for (const c of extraCases) {
+      const r = await updateThreadRuntimeLimits({
+        baseUrl: "https://t3-infinity.dynacom.dev",
+        threadId: "mcp:launch:th",
+        cpuMilli: 500,
+        locale: "th-TH",
+        fetchImpl: async () => ({ ok: false, status: c.status, json: async () => c.payload }),
+      });
+      assert.equal(r.ok, false);
+      assert.equal(r.error, c.expected, `expected Thai copy for ${c.payload.error}`);
+    }
   });
 
-  test("mounts Android RuntimeCard via numbered mobile patch alongside WatchedTasksPanel", () => {
+  test("mounts Android RuntimeCard via numbered mobile patch with real props alongside WatchedTasksPanel", () => {
     const patch = readFileSync(
       resolve(repoRoot, "mobile/patches/16-runtime-card.patch"),
       "utf8",
     );
     assert.match(patch, /a\/apps\/mobile\/src\/features\/threads\/ThreadAgentsSheet\.tsx/);
     assert.match(patch, /import \{ RuntimeCard \} from "\.\.\/infinity\/RuntimeCard"/);
-    assert.match(patch, /<RuntimeCard\b/);
+    assert.match(patch, /usePreparedConnection\(target\.environmentId\)/);
+    assert.match(patch, /environmentId=\{target\.environmentId\}/);
+    assert.match(patch, /provider=\{runtimeProvider\}/);
+    assert.match(patch, /limitsBaseUrl=\{limitsBaseUrl\}/);
     assert.match(patch, /<WatchedTasksPanel\b/);
 
     const verifyScript = readFileSync(
@@ -173,5 +197,46 @@ describe("mo-a7rhhb Android runtime card helpers", () => {
       "utf8",
     );
     assert.match(verifyScript, /<RuntimeCard\\b/);
+    assert.match(verifyScript, /limitsBaseUrl/);
+  });
+
+  test("mounted RuntimeCard triggers GET limits fetch and renders non-null runtime UI", async () => {
+    const cardSource = readFileSync(
+      resolve(repoRoot, "mobile/overlay/apps/mobile/src/features/infinity/RuntimeCard.tsx"),
+      "utf8",
+    );
+    assert.match(cardSource, /fetchThreadRuntimeLimits/);
+    assert.match(cardSource, /limitsWritable !== false/);
+
+    const calls = [];
+    const mockFetch = async (url, init) => {
+      calls.push({ url, init });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          provider: "claude",
+          cpuLimitMilli: 2000,
+          memoryLimitBytes: 4 * 1024 ** 3,
+          writable: true,
+          bounds: { minCpuMilli: 500, maxCpuMilli: 8000 },
+        }),
+      };
+    };
+
+    const res = await fetchThreadRuntimeLimits({
+      baseUrl: "http://100.64.0.10:5173",
+      threadId: "mcp:launch:mounted",
+      locale: "en-GB",
+      fetchImpl: mockFetch,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].init.method, "GET");
+    assert.equal(calls[0].init.headers["X-T3-Infinity-Client"], "android");
+    assert.equal(res.data?.provider, "claude");
+    assert.equal(res.data?.writable, true);
+    const brand = resolveRuntimeBrand({ provider: res.data?.provider });
+    assert.ok(brand && brand.brand === "claude");
   });
 });
