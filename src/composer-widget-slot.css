@@ -7,6 +7,20 @@
   overflow-y: visible;
 }
 
+/* Pass pointer and wheel events through upstream T3 host wrappers when they
+ * contain the widget slot, while keeping sibling panels and the composer
+ * interactive (mo-0xg3dv). */
+[data-chat-composer-stack="true"]:has(> * > .t3-composer-widget-slot),
+[data-chat-composer-stack="true"] > :has(> .t3-composer-widget-slot),
+[data-chat-composer-stack="true"]:has(> .t3-composer-widget-slot) {
+  pointer-events: none;
+}
+
+[data-chat-composer-stack="true"] > :not(:has(> .t3-composer-widget-slot)):not(.t3-composer-widget-slot),
+[data-chat-composer-stack="true"] > * > :not(.t3-composer-widget-slot) {
+  pointer-events: auto;
+}
+
 .t3-composer-widget-slot {
   position: relative;
   display: flex;

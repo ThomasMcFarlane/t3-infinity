@@ -15,7 +15,7 @@ test("mo-sagzhh: PillOverlay enforces inline zero gap and flat bottom seam betwe
   // Panel wrapper must have zero bottom margin and sit beneath PillBar's top border.
   assert.match(
     overlay,
-    /<View className="min-h-0 min-w-0 shrink" style=\{\{ marginBottom: 0, zIndex: 0 \}\}>/,
+    /<View pointerEvents="box-none" className="min-h-0 min-w-0 shrink" style=\{\{ marginBottom: 0, zIndex: 0 \}\}>/,
   );
 
   // Panel Animated.View must enforce zero bottom padding and inline flat borderless bottom
