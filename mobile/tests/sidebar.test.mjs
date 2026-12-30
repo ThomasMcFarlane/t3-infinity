@@ -22,6 +22,7 @@ import {
   needsInput,
   organise,
   pinInboxRowFirst,
+  selectFallbackInboxThread,
   selectInboxRow,
   unhideItem,
   usesCustomLayout,
@@ -577,4 +578,103 @@ test("pinInboxRowFirst pins Inbox to top of flat native list and supports fallba
     withFallback.map((r) => r.item.thread.id),
     ["inbox-1", "a", "z"],
   );
+});
+
+test("selectFallbackInboxThread filters by environmentId and picks most recent across hosts (mo-3qf8br)", () => {
+  const hq0Inbox = thread("inbox-hq0", {
+    environmentId: "hq0",
+    projectId: "proj-a",
+    title: "Inbox",
+    updatedAt: "2026-02-02T00:00:00Z",
+  });
+  const hq1Inbox = thread("inbox-hq1", {
+    environmentId: "hq1",
+    projectId: "proj-b",
+    title: "Inbox",
+    updatedAt: "2026-02-01T00:00:00Z",
+  });
+  const other = thread("other", {
+    environmentId: "hq1",
+    title: "Regular",
+    updatedAt: "2026-03-01T00:00:00Z",
+  });
+
+  // (a) Filtering to hq1 when Inbox is only on hq0 returns null.
+  assert.equal(selectFallbackInboxThread([hq0Inbox, other], "hq1"), null);
+
+  // (b) Filtering to hq1 when both hq0 and hq1 have Inbox returns hq1's Inbox even if older.
+  assert.equal(selectFallbackInboxThread([hq0Inbox, hq1Inbox, other], "hq1")?.id, "inbox-hq1");
+
+  // (c) environmentId === null returns the most recent Inbox across all hosts.
+  assert.equal(selectFallbackInboxThread([hq0Inbox, hq1Inbox, other], null)?.id, "inbox-hq0");
+});
+
+test("pinInboxRowFirst clears group-rail styling and forces variant card on promoted row (mo-3qf8br)", () => {
+  const first = thread("a", { title: "Alpha" });
+  const inbox = thread("inbox-1", { title: "Inbox" });
+  const map = new Map([first, inbox].map((t) => [keyOf(t), t]));
+  const groupedInboxRow = {
+    type: "list-thread",
+    key: keyOf(inbox),
+    item: {
+      thread: inbox,
+      pinned: false,
+      variant: "grouped",
+      outline: { id: "g1" },
+      groupEnd: true,
+      groupActive: true,
+    },
+  };
+
+  const pinned = pinInboxRowFirst([row(first), groupedInboxRow], map);
+  assert.equal(pinned[0].item.thread.id, "inbox-1");
+  assert.equal(pinned[0].item.variant, "card");
+  assert.equal("outline" in pinned[0].item, false);
+  assert.equal("groupEnd" in pinned[0].item, false);
+  assert.equal("groupActive" in pinned[0].item, false);
+});
+
+test("organise excludes pinned Inbox from Settled section count (mo-3qf8br)", () => {
+  const inbox = thread("inbox-settled", { title: "Inbox", updatedAt: "2026-01-01T00:00:00Z" });
+  const settledOther = thread("settled-other", {
+    title: "Settled Other",
+    updatedAt: "2026-01-02T00:00:00Z",
+  });
+  const items = [
+    { type: "list-settled-shelf", key: "settled-shelf" },
+    row(inbox),
+    row(settledOther),
+  ];
+  const map = new Map([inbox, settledOther].map((t) => [keyOf(t), t]));
+  const result = organise(
+    items,
+    map,
+    { ...defaults(), sections: { settled: { collapsed: false } } },
+    new Map(),
+    new Map(),
+    null,
+    null,
+    2,
+  );
+  assert.equal(result.rows[0].type, "list-thread");
+  assert.equal(result.rows[0].item.thread.id, "inbox-settled");
+  const settledSection = result.ordered.find((s) => s.key === "settled");
+  assert.equal(settledSection?.count, 1);
+  assert.deepEqual(
+    settledSection?.rows.map((r) => r.item.thread.id),
+    ["settled-other"],
+  );
+
+  // When Inbox is the only settled thread, Settled count drops to 0 and shelf is omitted.
+  const onlyInboxResult = organise(
+    [{ type: "list-settled-shelf", key: "settled-shelf" }, row(inbox)],
+    new Map([[keyOf(inbox), inbox]]),
+    defaults(),
+    new Map(),
+    new Map(),
+    null,
+    null,
+    1,
+  );
+  assert.equal(onlyInboxResult.ordered.some((s) => s.key === "settled"), false);
 });

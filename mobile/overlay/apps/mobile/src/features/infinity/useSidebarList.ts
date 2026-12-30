@@ -38,6 +38,7 @@ import {
   organise,
   pinInboxRowFirst,
   projectKeyOf,
+  selectFallbackInboxThread,
   usesCustomLayout,
   type Preferences,
   type Project,
@@ -276,15 +277,7 @@ export function useSidebarList(
         isInboxThread(item.item.thread),
     );
     if (present) return null;
-    const candidates = threads
-      .filter((t) => !t.archivedAt && isInboxThread(t))
-      .sort(
-        (a, b) =>
-          (Date.parse(b.updatedAt) || Date.parse(b.createdAt) || 0) -
-            (Date.parse(a.updatedAt) || Date.parse(a.createdAt) || 0) ||
-          keyOf(a).localeCompare(keyOf(b)),
-      );
-    const top = candidates[0];
+    const top = selectFallbackInboxThread(threads, options.environmentId);
     if (!top) return null;
     const built = buildThreadListRowItems({
       items: [
@@ -303,7 +296,15 @@ export function useSidebarList(
     });
     const row = built.find((item) => item.type === "list-thread");
     return row ?? null;
-  }, [searching, prefs.needsInput, native.items, threads, options.queuedThreadKeys, resolve]);
+  }, [
+    searching,
+    prefs.needsInput,
+    native.items,
+    threads,
+    options.environmentId,
+    options.queuedThreadKeys,
+    resolve,
+  ]);
   const { rows, owners, ordered } = useMemo(() => {
     if (custom) {
       const result = organise(

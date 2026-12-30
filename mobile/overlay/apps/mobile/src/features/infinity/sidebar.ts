@@ -180,6 +180,31 @@ export function selectInboxRow(
 }
 
 /**
+ * Selects the most recent non-archived Inbox thread across unscoped threads,
+ * optionally constrained to a single environment when filtering by host.
+ * Intentionally does NOT filter by project (matches Desktop's unscoped Inbox).
+ */
+export function selectFallbackInboxThread<T extends StatusThread>(
+  threads: readonly T[],
+  environmentId: string | null,
+): T | null {
+  const candidates = threads
+    .filter(
+      (t) =>
+        !t.archivedAt &&
+        isInboxThread(t) &&
+        (environmentId === null || t.environmentId === environmentId),
+    )
+    .sort(
+      (a, b) =>
+        (timestamp(b.updatedAt) || timestamp(b.createdAt) || 0) -
+          (timestamp(a.updatedAt) || timestamp(a.createdAt) || 0) ||
+        keyOf(a).localeCompare(keyOf(b)),
+    );
+  return candidates[0] ?? null;
+}
+
+/**
  * Pins the Inbox thread row to the very top of a flat/native list while preserving
  * the relative order of all other rows and avoiding duplicate Inbox entries.
  */
@@ -195,7 +220,24 @@ export function pinInboxRowFirst(
   const rest = items.filter(
     (item) => !(item.type === "list-thread" && keyOf(item.item.thread) === picked.inboxKey),
   );
-  return [picked.inboxRow, ...rest];
+  const {
+    outline: _outline,
+    groupEnd: _groupEnd,
+    groupActive: _groupActive,
+    ...itemProps
+  } = picked.inboxRow.item as Row["item"] & {
+    outline?: unknown;
+    groupEnd?: unknown;
+    groupActive?: unknown;
+  };
+  const topRow: Row = {
+    ...picked.inboxRow,
+    item: {
+      ...itemProps,
+      variant: "card",
+    } as Row["item"],
+  };
+  return [topRow, ...rest];
 }
 
 export const keyOf = (t: Pick<Thread, "environmentId" | "id">) => t.environmentId + ":" + t.id;
@@ -611,6 +653,7 @@ export function organise(
   const pending = sections.get("pending")!;
   const leading: ThreadListRowItem[] = [];
   let shelf = "everything";
+  let inboxWasInSettled = false;
   for (const item of items) {
     if (item.type === "list-pending") {
       leading.push(item);
@@ -621,7 +664,10 @@ export function organise(
     if (item.type === "list-settled-shelf") shelf = "settled";
     if (item.type !== "list-thread") continue;
     const key = keyOf(item.item.thread);
-    if (key === inboxKey) continue;
+    if (key === inboxKey) {
+      if (shelf === "settled") inboxWasInSettled = true;
+      continue;
+    }
     const thread = threads.get(key) ?? item.item.thread;
     const projKey = projectKeyOf(thread);
     if (hiddenThreads.has(key) || hiddenProjects.has(projKey)) continue;
@@ -652,6 +698,7 @@ export function organise(
     if (hiddenSections.has(section.key)) continue;
     section.rows.push({ ...item, item: { ...item.item, thread } });
   }
+  const effectiveSettledCount = inboxWasInSettled ? Math.max(0, settledCount - 1) : settledCount;
   const ordered = [...sections.values()]
     .filter((section) => {
       if (hiddenSections.has(section.key)) return false;
@@ -663,7 +710,7 @@ export function organise(
       }
       return (
         section.rows.length ||
-        (section.key === "settled" && settledCount > 0) ||
+        (section.key === "settled" && effectiveSettledCount > 0) ||
         section.group
       );
     })
@@ -680,7 +727,7 @@ export function organise(
     attention,
   );
   for (const s of ordered) {
-    s.count = s.key === "settled" ? settledCount : s.rows.length;
+    s.count = s.key === "settled" ? effectiveSettledCount : s.rows.length;
     const settings = prefs.sections[s.key] ?? {};
     sortRows(s, settings, times);
     rows.push(s);
