@@ -1383,4 +1383,136 @@ describe("createEnvironmentsDrawerComponents UI & overload relieve action", () =
       rtStore.stop();
     }
   });
+
+  test("mo-k41ts8: CPU and RAM detail text is inline hover-reveal between bar and percentage with equal gap and zero extra gap when hidden", () => {
+    const { React, jsx, jsxs } = makeFakeReact();
+    const storage = makeMemoryStorage({ [STORAGE_KEY_OPEN]: "true" });
+    const controller = createDrawerStateController(storage);
+
+    const GIB = 1024 ** 3;
+    const telemetryMap = extractEnvironmentTelemetryMap({
+      nodes: {
+        hq0: {
+          cpuPercent: 24.5,
+          cpuUsedMillicores: 31300,
+          cpuLimitMillicores: 128000,
+          memoryPercent: 37.3,
+          memoryUsedBytes: Math.round(93.8 * GIB),
+          memoryLimitBytes: Math.round(251.5 * GIB),
+          disks: [
+            {
+              mountpoint: "/home/Storage/Projects/repositories",
+              usedBytes: 180 * GIB,
+              availableBytes: 320 * GIB,
+              totalBytes: 500 * GIB,
+              percent: 36,
+            },
+          ],
+        },
+      },
+    });
+    const fakeStore = {
+      getSnapshot: () => telemetryMap,
+      subscribe: () => () => {},
+      refresh: async () => telemetryMap,
+    };
+
+    const { PersistentEnvironmentsPanel } = createEnvironmentsDrawerComponents({
+      React,
+      jsx,
+      jsxs,
+      useEnvironments: () => ({
+        environments: [
+          {
+            environmentId: "env-hq0",
+            label: "hq0",
+            displayUrl: "https://t3.hq0.dynacom.dev",
+            entry: { enabled: true, target: { _tag: "BearerConnectionTarget", connectionId: "remote:hq0" } },
+            connection: { phase: "connected" },
+          },
+        ],
+      }),
+      usePrimaryEnvironmentId: () => "env-local",
+      controller,
+      telemetryStore: fakeStore,
+    });
+
+    const tree = PersistentEnvironmentsPanel();
+    const hq0Row = findAll(tree, (n) => n.props["data-t3i-env-row"] === "env-hq0")[0];
+    assert.ok(hq0Row);
+
+    const metrics = findAll(hq0Row, (n) => n.props["data-t3i-env-metric"] !== undefined);
+    assert.deepEqual(
+      metrics.map((m) => m.props["data-t3i-env-metric"]),
+      ["cpu", "ram", "disk-home-storage-projects-repositories"],
+    );
+
+    // CPU and RAM use inline hover-reveal between bar and percentage
+    for (const [metricGroup, expectedId, expectedDetail] of [
+      [metrics[0], "cpu", "31.3 / 128 cores"],
+      [metrics[1], "ram", "93.8 / 251.5 GiB"],
+    ]) {
+      assert.match(metricGroup.props.className, /t3i-env-drawer__metric-group--inline/);
+      assert.equal(metricGroup.props.tabIndex, 0);
+      assert.match(metricGroup.props.title, new RegExp(expectedDetail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+
+      // No stacked below-bar detail for CPU/RAM
+      const stackedDetails = findAll(metricGroup, (n) =>
+        typeof n.props.className === "string" && n.props.className.split(/\s+/).includes("t3i-env-drawer__metric-detail"));
+      assert.equal(stackedDetails.length, 0);
+
+      // Exact inline order: [label, track, inline-detail, value]
+      const row = findAll(metricGroup, (n) => n.props.className === "t3i-env-drawer__metric")[0];
+      assert.ok(row);
+      const children = Array.isArray(row.props.children) ? row.props.children.filter(Boolean) : [row.props.children];
+      assert.equal(children.length, 4);
+      assert.match(children[0].props.className, /t3i-env-drawer__metric-label/);
+      assert.match(children[1].props.className, /t3i-env-drawer__metric-track/);
+      assert.equal(children[2].props.className, "t3i-env-drawer__metric-inline-detail");
+      assert.equal(children[2].props["data-t3i-env-metric-detail"], expectedId);
+      assert.equal(children[2].props.children, expectedDetail);
+      assert.equal(children[3].props.className, "t3i-env-drawer__metric-value");
+    }
+
+    // Disk bar keeps stacked below-bar detail unchanged
+    const diskBar = metrics[2];
+    assert.doesNotMatch(diskBar.props.className, /t3i-env-drawer__metric-group--inline/);
+    assert.equal(diskBar.props.tabIndex, undefined);
+    const diskStackedDetails = findAll(diskBar, (n) => n.props.className === "t3i-env-drawer__metric-detail");
+    assert.equal(diskStackedDetails.length, 1);
+    const diskInlineDetails = findAll(diskBar, (n) => n.props.className === "t3i-env-drawer__metric-inline-detail");
+    assert.equal(diskInlineDetails.length, 0);
+
+    // CSS contract: hidden by default with zero double-gap, per-row hover/focus-visible reveals
+    // detail with equal spacing on both sides and smooth reduced-motion-safe transition.
+    const css = readFileSync(new URL("../src/environments-drawer.css", import.meta.url), "utf8");
+    assert.match(css, /\.t3i-env-drawer__metric\s*\{[^}]*--t3i-env-metric-gap:\s*6px;/);
+    assert.match(css, /\.t3i-env-drawer__metric\s*\{[^}]*gap:\s*var\(--t3i-env-metric-gap\);/);
+    assert.match(
+      css,
+      /\.t3i-env-drawer__metric-inline-detail\s*\{[^}]*max-width:\s*0;[^}]*margin-left:\s*calc\(var\(--t3i-env-metric-gap\)\s*\*\s*-1\);[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;[^}]*opacity:\s*0;[^}]*pointer-events:\s*none;/,
+    );
+    assert.match(css, /\.t3i-env-drawer__metric-inline-detail\s*\{[^}]*transition:\s*max-width\s+160ms\s+ease,\s*opacity\s+160ms\s+ease,\s*margin-left\s+160ms\s+ease;/);
+    assert.match(
+      css,
+      /\.t3i-env-drawer__metric-group--inline:hover\s+\.t3i-env-drawer__metric-inline-detail,\s*\.t3i-env-drawer__metric-group--inline:focus-visible\s+\.t3i-env-drawer__metric-inline-detail\s*\{[^}]*max-width:\s*140px;[^}]*opacity:\s*0\.76;[^}]*margin-left:\s*0;/,
+    );
+    assert.doesNotMatch(
+      css,
+      /\.t3i-env-drawer__metric-group--inline:focus-within/,
+      ":focus-within must not reveal inline detail (keeps row stuck open after click)",
+    );
+    assert.match(
+      css,
+      /\.t3i-env-drawer__metric-group--inline:hover\s+\.t3i-env-drawer__metric-value,\s*\.t3i-env-drawer__metric-group--inline:focus-visible\s+\.t3i-env-drawer__metric-value\s*\{[^}]*flex:\s*0\s+0\s+auto;[^}]*min-width:\s*0;/,
+      "percentage box must hug digits on hover/focus-visible so visible gaps match 6px",
+    );
+    assert.match(
+      css,
+      /\.t3i-env-drawer__metric-group--inline:focus-visible\s*\{[^}]*outline-offset:\s*-(?:1|1\.5|2)px;/,
+      "negative outline-offset prevents focus ring clipping under overflow-x: clip",
+    );
+    assert.match(css, /\.t3i-env-drawer__metric-group--inline\s+\.t3i-env-drawer__metric-track\s*\{[^}]*min-width:\s*24px;/);
+    assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.t3i-env-drawer__metric-inline-detail\s*\{[^}]*transition:\s*none;/);
+  });
 });

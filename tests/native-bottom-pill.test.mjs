@@ -8252,7 +8252,7 @@ test("mo-tda0su: expanded native bottom pill opens out of document flow as an up
   assert.match(openShellBody, /left:\s*0/);
   assert.match(openShellBody, /right:\s*0/);
   assert.match(openShellBody, /margin-inline:\s*auto/);
-  assert.match(openShellBody, /max-height:\s*min\(72vh,\s*calc\(100dvh\s*-\s*180px\)\)/);
+  assert.match(openShellBody, /max-height:\s*min\(\s*72vh,\s*calc\(100dvh\s*-\s*180px\),\s*var\(--t3-pill-shell-available-height,/);
   assert.doesNotMatch(openShellBody, /max-height:\s*100%/);
 
   // The overlay retains its open bounds throughout the exit animation.
@@ -23913,4 +23913,16 @@ test("N1 (mo-fnly1k): seedInboxQuestions never resurrects pruned, dropped, answe
 
   const ids = store.getInbox().rawQuestions.map((q) => q.id).sort();
   assert.deepEqual(ids, ["q-fresh", "q-open"]);
+});
+
+test("mo-61es77 R2 B3: native-bottom-pill CSS overrides inner list max-height on short panes", () => {
+  const css = fs.readFileSync(new URL("../src/native-bottom-pill.css", import.meta.url), "utf8");
+  assert.match(
+    css,
+    /\.t3-native-bottom-pill\s+\.ast-shell\[data-short-pane="true"\]\s+\.ast-panel\.is-popup-list\s*>\s*\.ast-list[\s\S]*?flex:\s*none;[\s\S]*?max-height:\s*none;[\s\S]*?overflow:\s*visible;/,
+  );
+  assert.match(
+    css,
+    /\.t3-native-bottom-pill\s+\.ast-shell\[data-short-pane="true"\]\s+\.ast-panel\.is-popup-list\s*\{[\s\S]*?padding-top:\s*min\(10px/,
+  );
 });
