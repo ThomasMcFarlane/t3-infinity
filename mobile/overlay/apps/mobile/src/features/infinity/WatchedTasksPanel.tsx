@@ -253,7 +253,7 @@ export function WatchedTasksPanel({
     const pColors = priorityColors(getWatchedTaskPriorityTone(item.priority), dark);
     const expiredColors = badgeColors("expired", dark);
     const waitingColors = badgeColors("waiting", dark);
-    const ring = getWatchedTaskProgressRing(item, nowMs, hasChildren ? node.children : null);
+    const ring = getWatchedTaskProgressRing(item, nowMs, hasChildren ? node : null);
     const iconTooltip = formatWatchedTaskIconTooltip(item, ring, locale);
     const etaText = formatWatchedTaskEta(item.eta, locale, nowMs);
     const openQuestions = Number(item.open_question_count) > 0 ? Math.floor(item.open_question_count) : 0;
@@ -405,10 +405,29 @@ export function WatchedTasksPanel({
     );
   };
 
+  const findTreeNode = (
+    nodes: ReadonlyArray<WatchedIssueTreeNode<WatchedIssue>>,
+    targetId: string,
+  ): WatchedIssueTreeNode<WatchedIssue> | null => {
+    for (const entry of nodes) {
+      if ((entry.item.issue_id || entry.item.id || "") === targetId) return entry;
+      if (entry.children.length > 0) {
+        const nested = findTreeNode(entry.children, targetId);
+        if (nested) return nested;
+      }
+    }
+    return null;
+  };
+
   const renderDetailModal = () => {
-    const selectedItem = selectedTaskId
-      ? items.find((entry) => (entry.issue_id || entry.id || "") === selectedTaskId) ?? null
+    const selectedNode = selectedTaskId
+      ? findTreeNode(active, selectedTaskId) ?? findTreeNode(completed, selectedTaskId)
       : null;
+    const selectedItem = selectedNode
+      ? selectedNode.item
+      : (selectedTaskId
+        ? items.find((entry) => (entry.issue_id || entry.id || "") === selectedTaskId) ?? null
+        : null);
     if (!selectedItem) return null;
     const itemId = selectedItem.issue_id || selectedItem.id || "";
     const refText = selectedItem.ref || itemId;
@@ -418,9 +437,13 @@ export function WatchedTasksPanel({
     const priorityLabel = formatWatchedTaskPriority(selectedItem.priority);
     const pColors = priorityColors(getWatchedTaskPriorityTone(selectedItem.priority), dark);
     const expiredColors = badgeColors("expired", dark);
-    const ring = getWatchedTaskProgressRing(selectedItem);
-    const leaseSummary = getWatchedIssueLeaseSummary(selectedItem, locale);
-    const etaDetail = formatWatchedTaskEtaDetail(selectedItem.eta, locale);
+    const ring = getWatchedTaskProgressRing(
+      selectedItem,
+      nowMs,
+      selectedNode && selectedNode.childCount > 0 ? selectedNode : null,
+    );
+    const leaseSummary = getWatchedIssueLeaseSummary(selectedItem, locale, nowMs);
+    const etaDetail = formatWatchedTaskEtaDetail(selectedItem.eta, locale, nowMs);
     const openQuestions = Number(selectedItem.open_question_count) > 0 ? Math.floor(selectedItem.open_question_count) : 0;
     const safeUrl = safeWatchedTaskUrl(selectedItem.url, origin);
 
@@ -475,7 +498,7 @@ export function WatchedTasksPanel({
               {priorityLabel ? renderBadge(priorityLabel, pColors, true) : null}
             </View>
             <View style={{ gap: 6 }}>
-              {ring.explicit ? (
+              {ring.explicit || ring.fromChildren ? (
                 <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 12 }}>
                   <Text style={{ fontSize: 12, color: mutedFg }}>{copy.progressLabel}</Text>
                   <Text style={{ fontSize: 12, fontWeight: "500", color: primaryFg, fontVariant: ["tabular-nums"] }}>

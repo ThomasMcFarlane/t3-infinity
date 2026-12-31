@@ -121,7 +121,8 @@ describe("Android Watched Tasks helpers and parity (mo-aenf56)", () => {
     assert.match(panel, /setSelectedTaskId\(null\)/);
     assert.match(panel, /selectedTaskId/);
     assert.match(panel, /items\.find\(/);
-    assert.match(panel, /ring\.explicit \?/);
+    assert.match(panel, /ring\.explicit \|\| ring\.fromChildren \?/);
+    assert.match(panel, /getWatchedIssueLeaseSummary\(selectedItem, locale, nowMs\)/);
     assert.match(panel, /ProgressRing/);
     assert.match(panel, /formatWatchedTaskStatus/);
     assert.match(panel, /formatWatchedTaskPriority/);
@@ -300,5 +301,37 @@ describe("Android Watched Tasks helpers and parity (mo-aenf56)", () => {
     const releasedStateTh = getWatchedIssueLeaseSummary({ status: "todo", lease_state: "released" }, "th", nowMs);
     assert.equal(releasedStateTh.hasInfo, false);
     assert.equal(releasedStateTh.stateLabel, "ปล่อยสิทธิ์แล้ว");
+  });
+
+  it("computes 0/1 and 0% rollup on 3-level tree (active epic -> done child -> active grandchild)", () => {
+    const nowMs = Date.parse("2026-12-31T00:00:00Z");
+    const items = [
+      { issue_id: "epic-3", ref: "0.400", kind: "epic", title: "3-level epic", status: "in_progress" },
+      { issue_id: "child-done", ref: "0.401", parent_id: "epic-3", title: "Done child with active grandchild", status: "done" },
+      { issue_id: "grand-active", ref: "0.402", parent_id: "child-done", title: "Active grandchild", status: "in_progress" },
+    ];
+    const { active } = buildWatchedIssuesTree(items);
+    assert.equal(active.length, 1);
+    assert.equal(active[0].childCount, 1);
+    assert.equal(active[0].doneChildCount, 0);
+    assert.equal(active[0].activeChildCount, 1);
+
+    const ringFromNode = getWatchedTaskProgressRing(active[0].item, nowMs, active[0]);
+    assert.deepEqual(ringFromNode, {
+      percent: 0,
+      explicit: false,
+      tone: "active",
+      leaseExpired: false,
+      fromChildren: true,
+    });
+    const ringFromChildren = getWatchedTaskProgressRing(active[0].item, nowMs, active[0].children);
+    assert.deepEqual(ringFromChildren, {
+      percent: 0,
+      explicit: false,
+      tone: "active",
+      leaseExpired: false,
+      fromChildren: true,
+    });
+    assert.equal(formatWatchedTaskIconTooltip(active[0].item, ringFromNode, "en-GB"), "In Progress · 0%");
   });
 });

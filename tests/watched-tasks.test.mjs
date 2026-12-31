@@ -1057,7 +1057,8 @@ describe("Watched tasks redesign and lease expiry (mo-7gxpyg, mo-ln1rgf)", () =>
       rowWrap0.props.ref(fakeRowWrap);
 
       // 1. Hover row -> attaches document click listener & renders unpinned tooltip in portal.
-      rowWrap0.props.onMouseEnter({ currentTarget: { getBoundingClientRect: () => ({ top: 100, left: 900, right: 1180, bottom: 140 }) } });
+      const row0 = findNodes(tree0, (n) => n.props?.["data-t3-wt-item"] === "mo-pin")[0];
+      row0.props.onMouseEnter({ currentTarget: { getBoundingClientRect: () => ({ top: 100, left: 900, right: 1180, bottom: 140 }) } });
       const treeHover = h.render(Comp, { threadId: "t-dom", locale: "en-GB" });
       const hoverPopover = findNodes(treeHover, (n) => n.props?.["data-t3-wt-popover"] === "mo-pin")[0];
       assert.ok(hoverPopover);
@@ -1217,6 +1218,35 @@ describe("Collapsible Epic -> Subtasks tree and Option B layout (mo-qawcbq)", ()
       leaseExpired: false,
     });
     assert.equal(formatWatchedTaskIconTooltip({ status: "in_progress", progress: 40 }, explicit, "en-GB"), "In Progress · 40%");
+
+    // 3-level tree: active epic -> done child -> active grandchild => 0/1 and 0% (NOT 100%).
+    const threeLevel = [
+      { issue_id: "epic-3", ref: "0.400", kind: "epic", title: "3-level epic", status: "in_progress" },
+      { issue_id: "child-done", ref: "0.401", parent_id: "epic-3", title: "Done child with active grandchild", status: "done" },
+      { issue_id: "grand-active", ref: "0.402", parent_id: "child-done", title: "Active grandchild", status: "in_progress" },
+    ];
+    const threeTree = buildWatchedIssuesTree(threeLevel);
+    assert.equal(threeTree.active.length, 1);
+    assert.equal(threeTree.active[0].childCount, 1);
+    assert.equal(threeTree.active[0].doneChildCount, 0);
+    assert.equal(threeTree.active[0].activeChildCount, 1);
+    const threeRingFromNode = getWatchedTaskProgressRing(threeTree.active[0].item, nowMs, threeTree.active[0]);
+    assert.deepEqual(threeRingFromNode, {
+      percent: 0,
+      explicit: false,
+      tone: "active",
+      leaseExpired: false,
+      fromChildren: true,
+    });
+    const threeRingFromChildren = getWatchedTaskProgressRing(threeTree.active[0].item, nowMs, threeTree.active[0].children);
+    assert.deepEqual(threeRingFromChildren, {
+      percent: 0,
+      explicit: false,
+      tone: "active",
+      leaseExpired: false,
+      fromChildren: true,
+    });
+    assert.equal(formatWatchedTaskIconTooltip(threeTree.active[0].item, threeRingFromNode, "en-GB"), "In Progress · 0%");
   });
 
   it("renders epics collapsed by default everywhere and toggles subtasks without pinning popover", async () => {
@@ -1260,6 +1290,57 @@ describe("Collapsible Epic -> Subtasks tree and Option B layout (mo-qawcbq)", ()
     assert.equal(findNodes(expandedTree, (n) => n.props?.["data-t3-wt-item"] === "sub-ui-1").length, 1);
     assert.equal(findNodes(expandedTree, (n) => n.props?.["data-t3-wt-item"] === "sub-ui-2").length, 1);
     assert.equal(findNodes(expandedTree, (n) => n.props?.["data-t3-wt-popover"]).length, 0);
+
+    // Keyboard Space and Enter on chevron: defaultPrevented stays false, propagation stops, popover stays closed.
+    const expandedToggle = findNodes(expandedTree, (n) => n.props?.["data-t3-wt-tree-toggle"] === "epic-ui")[0];
+    const epicRow = findNodes(expandedTree, (n) => n.props?.["data-t3-wt-item"] === "epic-ui")[0];
+    const makeKeyEvent = (key) => {
+      const evt = {
+        key,
+        defaultPrevented: false,
+        stopped: false,
+        target: {
+          getAttribute: (name) => (name === "data-t3-wt-tree-toggle" ? "epic-ui" : null),
+          closest: (sel) => (sel === "[data-t3-wt-tree-toggle]" ? {} : null),
+        },
+        preventDefault() { this.defaultPrevented = true; },
+        stopPropagation() { this.stopped = true; },
+      };
+      return evt;
+    };
+    const spaceEvt = makeKeyEvent(" ");
+    expandedToggle.props.onKeyDown(spaceEvt);
+    assert.equal(spaceEvt.defaultPrevented, false);
+    assert.equal(spaceEvt.stopped, true);
+    epicRow.props.onKeyDown(spaceEvt);
+    assert.equal(spaceEvt.defaultPrevented, false);
+    const enterEvt = makeKeyEvent("Enter");
+    expandedToggle.props.onKeyDown(enterEvt);
+    assert.equal(enterEvt.defaultPrevented, false);
+    assert.equal(enterEvt.stopped, true);
+    epicRow.props.onKeyDown(enterEvt);
+    assert.equal(enterEvt.defaultPrevented, false);
+    const afterKeysTree = h.render(Comp, { threadId: "inbox", locale: "en-GB" });
+    assert.equal(findNodes(afterKeysTree, (n) => n.props?.["data-t3-wt-popover"]).length, 0);
+
+    // Native activation via onClick toggles aria-expanded back to false.
+    const toggleAgain = findNodes(afterKeysTree, (n) => n.props?.["data-t3-wt-tree-toggle"] === "epic-ui")[0];
+    toggleAgain.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    const collapsedAgainTree = h.render(Comp, { threadId: "inbox", locale: "en-GB" });
+    assert.equal(
+      findNodes(collapsedAgainTree, (n) => n.props?.["data-t3-wt-tree-toggle"] === "epic-ui")[0].props["aria-expanded"],
+      "false",
+    );
+
+    // Hovering parent row directly shows popover with derived rollup progress percentage (1/2 = 50%).
+    const parentRow = findNodes(collapsedAgainTree, (n) => n.props?.["data-t3-wt-item"] === "epic-ui")[0];
+    parentRow.props.onMouseEnter({
+      currentTarget: { getBoundingClientRect: () => ({ top: 100, left: 900, right: 1180, bottom: 140 }) },
+    });
+    const hoveredParentTree = h.render(Comp, { threadId: "inbox", locale: "en-GB" });
+    const parentPopover = findNodes(hoveredParentTree, (n) => n.props?.["data-t3-wt-popover"] === "epic-ui")[0];
+    assert.ok(parentPopover);
+    assert.match(textOf(parentPopover), /50%/);
 
     // Switching thread resets expanded state back to collapsed by default.
     const otherThreadTree = h.render(Comp, { threadId: "thread-other", locale: "en-GB" });

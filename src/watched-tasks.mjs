@@ -9,7 +9,6 @@ import {
   isWatchedIssueCompleted,
   isWatchedIssueIgnoredEvent,
   isWatchedIssueRefreshEvent,
-  partitionWatchedIssues,
   sanitizeWatchedIssueUrl,
   validateMomentoOrigin,
 } from "./momento-api-client.mjs";
@@ -238,6 +237,16 @@ export function isWatchedIssueLeaseExpired(item, nowMs = Date.now()) {
   return false;
 }
 
+function hasActiveDescendantNode(node) {
+  const kids = node && typeof node === "object" && Array.isArray(node.children) ? node.children : null;
+  if (!kids || kids.length === 0) return false;
+  for (const child of kids) {
+    const childItem = child && typeof child === "object" && "item" in child ? child.item : child;
+    if (!isWatchedIssueCompleted(childItem) || hasActiveDescendantNode(child)) return true;
+  }
+  return false;
+}
+
 export function getWatchedTaskProgressRing(item, nowMs = Date.now(), children = null) {
   const leaseExpired = isWatchedIssueLeaseExpired(item, nowMs);
   const rawProgress = item?.progress ?? item?.progress_pct;
@@ -251,11 +260,21 @@ export function getWatchedTaskProgressRing(item, nowMs = Date.now(), children = 
     percent = Math.max(0, Math.min(100, Math.round(num)));
   } else if (isWatchedIssueCompleted(item)) {
     percent = 100;
+  } else if (
+    children
+    && !Array.isArray(children)
+    && typeof children === "object"
+    && typeof children.childCount === "number"
+    && children.childCount > 0
+  ) {
+    const doneCount = typeof children.doneChildCount === "number" ? children.doneChildCount : 0;
+    percent = Math.round((doneCount / children.childCount) * 100);
+    fromChildren = true;
   } else if (Array.isArray(children) && children.length > 0) {
     let doneCount = 0;
     for (const child of children) {
       const childItem = child && typeof child === "object" && "item" in child ? child.item : child;
-      if (isWatchedIssueCompleted(childItem)) doneCount += 1;
+      if (isWatchedIssueCompleted(childItem) && !hasActiveDescendantNode(child)) doneCount += 1;
     }
     percent = Math.round((doneCount / children.length) * 100);
     fromChildren = true;
@@ -742,7 +761,7 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
   } = options ?? {};
 
   function renderDetailPopover(item, copy, locale, allowedOrigin, opts) {
-    const { isPinned, anchorRect, onClose, popoverRef } = opts;
+    const { isPinned, anchorRect, onClose, popoverRef, node = null, nowMs = Date.now() } = opts;
     const itemId = getWatchedItemId(item);
     const refText = getWatchedItemLabel(item);
     const titleText = item.title || refText;
@@ -750,9 +769,10 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
     const statusTone = getWatchedTaskBadgeTone(item.status);
     const priorityLabel = formatWatchedTaskPriority(item.priority);
     const priorityTone = getWatchedTaskPriorityTone(item.priority);
-    const ring = getWatchedTaskProgressRing(item);
-    const leaseSummary = getWatchedIssueLeaseSummary(item, locale);
-    const etaDetail = formatWatchedTaskEtaDetail(item.eta, locale);
+    const ring = getWatchedTaskProgressRing(item, nowMs, node && node.childCount > 0 ? node : null);
+    const showProgress = Boolean(ring.explicit || ring.fromChildren);
+    const leaseSummary = getWatchedIssueLeaseSummary(item, locale, nowMs);
+    const etaDetail = formatWatchedTaskEtaDetail(item.eta, locale, nowMs);
     const openQuestions = Number(item.open_question_count) > 0 ? Math.floor(item.open_question_count) : 0;
     const safeUrl = sanitizeWatchedIssueUrl(item.url, allowedOrigin);
 
@@ -813,10 +833,10 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
         jsxs("dl", {
           className: "t3-wt-popover-grid",
           children: [
-            ring.explicit
+            showProgress
               ? jsx("dt", { className: "t3-wt-popover-dt", children: copy.progressLabel }, "p-dt")
               : null,
-            ring.explicit
+            showProgress
               ? jsx("dd", { className: "t3-wt-popover-dd", children: `${ring.percent}%` }, "p-dd")
               : null,
             etaDetail
@@ -866,7 +886,7 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
     const titleText = item.title || refText;
     const priorityLabel = formatWatchedTaskPriority(item.priority);
     const priorityTone = getWatchedTaskPriorityTone(item.priority);
-    const ring = getWatchedTaskProgressRing(item, Date.now(), hasChildren ? children : null);
+    const ring = getWatchedTaskProgressRing(item, Date.now(), hasChildren ? node : null);
     const iconTooltip = formatWatchedTaskIconTooltip(item, ring, locale);
     const etaText = formatWatchedTaskEta(item.eta, locale);
     const safeUrl = sanitizeWatchedIssueUrl(item.url, allowedOrigin);
@@ -912,6 +932,11 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
                         evt?.preventDefault?.();
                         evt?.stopPropagation?.();
                         interaction.toggleParentExpanded(itemId);
+                      },
+                      onKeyDown: (evt) => {
+                        if (evt?.key === "Enter" || evt?.key === " ") {
+                          evt?.stopPropagation?.();
+                        }
                       },
                       children: [
                         jsx("span", {
@@ -985,6 +1010,9 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
     const indentStyle = depth > 0 ? { paddingLeft: `${Math.min(depth, 4) * 1.125 + 0.375}rem` } : undefined;
 
     const handleKeyDown = (evt) => {
+      if (evt?.target?.closest?.("[data-t3-wt-tree-toggle]") || evt?.target?.getAttribute?.("data-t3-wt-tree-toggle")) {
+        return;
+      }
       if (evt?.key === "Escape") {
         interaction.closeAll();
       } else if (evt?.key === "Enter" || evt?.key === " ") {
@@ -1019,6 +1047,12 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
         if (nextTarget && interaction.isInsideRowOrPopover(itemId, nextTarget)) return;
         interaction.clearHover(itemId);
       },
+      onMouseEnter: (evt) => {
+        interaction.setHover(itemId, captureAnchor(evt));
+      },
+      onMouseLeave: () => {
+        interaction.clearHover(itemId);
+      },
       children: rowInner,
     };
 
@@ -1040,12 +1074,6 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
       "data-t3-wt-depth": String(depth),
       ref: (el) => {
         interaction.setRowRef(itemId, el);
-      },
-      onMouseEnter: (evt) => {
-        interaction.setHover(itemId, captureAnchor(evt));
-      },
-      onMouseLeave: () => {
-        interaction.clearHover(itemId);
       },
       children: [
         rowEl,
@@ -1308,17 +1336,30 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
     };
 
     const { active, completed } = buildWatchedIssuesTree(items);
+    const nowMs = Date.now();
+    const treeNodeById = new Map();
+    const indexTreeNodes = (list) => {
+      for (const n of list) {
+        treeNodeById.set(getWatchedItemId(n.item), n);
+        if (Array.isArray(n.children) && n.children.length > 0) indexTreeNodes(n.children);
+      }
+    };
+    indexTreeNodes(active);
+    indexTreeNodes(completed);
     const allowedOrigin = client.origin ?? null;
     const activePopoverId = popoverState.pinnedId || popoverState.hoveredId;
-    const activePopoverItem = activePopoverId
-      ? items.find((entry) => getWatchedItemId(entry) === activePopoverId) ?? null
-      : null;
+    const activePopoverNode = activePopoverId ? treeNodeById.get(activePopoverId) ?? null : null;
+    const activePopoverItem = activePopoverNode
+      ? activePopoverNode.item
+      : (activePopoverId ? items.find((entry) => getWatchedItemId(entry) === activePopoverId) ?? null : null);
     const rawPopoverEl = activePopoverItem
       ? renderDetailPopover(activePopoverItem, copy, locale, allowedOrigin, {
         isPinned: popoverState.pinnedId === activePopoverId,
         anchorRect: popoverState.anchorRect,
         onClose: interaction.closeAll,
         popoverRef,
+        node: activePopoverNode,
+        nowMs,
       })
       : null;
     const createPortalFn = typeof props?.createPortal === "function"

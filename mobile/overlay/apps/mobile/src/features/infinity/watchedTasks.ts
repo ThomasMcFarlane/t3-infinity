@@ -237,10 +237,32 @@ export interface WatchedTaskProgressRingResult {
   fromChildren?: boolean;
 }
 
+export type WatchedIssueChildLike =
+  | { status?: string | null }
+  | { item: { status?: string | null }; children?: ReadonlyArray<WatchedIssueChildLike> };
+
+export interface WatchedIssueNodeLike {
+  childCount?: number;
+  doneChildCount?: number;
+  children?: ReadonlyArray<WatchedIssueChildLike>;
+}
+
+function hasActiveDescendantNode(node: unknown): boolean {
+  const kids = node && typeof node === "object" && "children" in node && Array.isArray((node as WatchedIssueNodeLike).children)
+    ? (node as WatchedIssueNodeLike).children!
+    : null;
+  if (!kids || kids.length === 0) return false;
+  for (const child of kids) {
+    const childItem = child && typeof child === "object" && "item" in child ? child.item : child;
+    if (!isWatchedIssueCompleted(childItem) || hasActiveDescendantNode(child)) return true;
+  }
+  return false;
+}
+
 export function getWatchedTaskProgressRing(
   item: Partial<WatchedIssue> | null | undefined,
   nowMs: number = Date.now(),
-  children?: ReadonlyArray<{ status?: string | null } | { item: { status?: string | null } }> | null,
+  children?: ReadonlyArray<WatchedIssueChildLike> | WatchedIssueNodeLike | null,
 ): WatchedTaskProgressRingResult {
   const leaseExpired = isWatchedIssueLeaseExpired(item, nowMs);
   const rawProgress = item?.progress ?? item?.progress_pct;
@@ -252,11 +274,21 @@ export function getWatchedTaskProgressRing(
     percent = Math.max(0, Math.min(100, Math.round(num)));
   } else if (isWatchedIssueCompleted(item)) {
     percent = 100;
+  } else if (
+    children
+    && !Array.isArray(children)
+    && typeof children === "object"
+    && typeof children.childCount === "number"
+    && children.childCount > 0
+  ) {
+    const doneCount = typeof children.doneChildCount === "number" ? children.doneChildCount : 0;
+    percent = Math.round((doneCount / children.childCount) * 100);
+    fromChildren = true;
   } else if (Array.isArray(children) && children.length > 0) {
     let doneCount = 0;
     for (const child of children) {
       const childItem = child && typeof child === "object" && "item" in child ? child.item : child;
-      if (isWatchedIssueCompleted(childItem)) doneCount += 1;
+      if (isWatchedIssueCompleted(childItem) && !hasActiveDescendantNode(child)) doneCount += 1;
     }
     percent = Math.round((doneCount / children.length) * 100);
     fromChildren = true;
