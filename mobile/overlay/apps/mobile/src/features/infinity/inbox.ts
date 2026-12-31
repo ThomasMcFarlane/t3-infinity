@@ -1,5 +1,14 @@
 import type { createMomentoApiClient, filterQuestionsByScope, Question } from "./momento-api-client.mjs";
 
+function isAdrRefreshEvent(evt: unknown, eventName?: string | null): boolean {
+  const e = evt && typeof evt === "object" ? (evt as Record<string, unknown>) : null;
+  const rawType =
+    (typeof e?.kind === "string" && e.kind.trim()) ||
+    (typeof e?.type === "string" && e.type.trim()) ||
+    (typeof eventName === "string" ? eventName.trim() : "");
+  return rawType.toLowerCase().startsWith("adr.");
+}
+
 type Client = Pick<
   ReturnType<typeof createMomentoApiClient>,
   "listQuestions" | "startLiveUpdates" | "resetAuthBackoff"
@@ -318,6 +327,7 @@ export function createInbox(
   const maxFeeds = options.maxFeeds && options.maxFeeds > 0 ? Math.floor(options.maxFeeds) : DEFAULT_MAX_FEEDS;
   const listeners = new Set<Listener>();
   const feedListeners = new Set<Listener>();
+  const adrRefreshListeners = new Set<Listener>();
   const feedByKey = new Map<string, FeedEntry>();
   const feeds = new Set<(signal: AbortSignal, source?: RefreshSource) => void>();
   let snapshot: Snapshot = { questions: [] };
@@ -449,6 +459,12 @@ export function createInbox(
         update();
       },
       onRefresh: update,
+      onEvent(evt, _id, eventName) {
+        if (signal.aborted) return;
+        if (isAdrRefreshEvent(evt, eventName)) {
+          for (const listener of adrRefreshListeners) listener();
+        }
+      },
       onError(error) {
         // Polling can succeed while the event stream is still unauthorised.
         if (signal.aborted || !isAuthError(error)) return;
@@ -474,6 +490,12 @@ export function createInbox(
       listeners.add(listener);
       return () => {
         listeners.delete(listener);
+      };
+    },
+    subscribeAdrRefresh(listener: Listener) {
+      adrRefreshListeners.add(listener);
+      return () => {
+        adrRefreshListeners.delete(listener);
       };
     },
     getFeed<TFeed = unknown>(key: string): TFeed | undefined {

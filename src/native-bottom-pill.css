@@ -38,6 +38,7 @@
   --ast-amber: var(--warning, #d97706);
   --ast-amber-text: color-mix(in srgb, var(--ast-amber) 46%, var(--ast-text));
   --ast-red: var(--danger, var(--destructive, var(--error, #dc2626)));
+  --ast-purple: var(--accent-purple, #7c3aed);
   --ast-shadow-open: var(--shadow-2, 0 12px 30px rgba(0, 0, 0, 0.12));
   --ast-shadow-closed: 0 6px 18px rgba(0, 0, 0, 0.10);
   --ast-rad-box: 14px;
@@ -100,6 +101,7 @@
   --ast-amber: var(--warning, #d4b04a);
   --ast-amber-text: color-mix(in srgb, var(--ast-amber) 80%, var(--ast-text));
   --ast-red: var(--danger, var(--destructive, var(--error, #e8747c)));
+  --ast-purple: var(--accent-purple, #a78bfa);
   --ast-shadow-open: var(--shadow-2, 0 12px 30px rgba(0, 0, 0, 0.42));
   --ast-shadow-closed: 0 6px 18px rgba(0, 0, 0, 0.34);
 }
@@ -3373,6 +3375,10 @@
   color: var(--ast-amber-text);
 }
 
+.t3-native-bottom-pill .c-purple {
+  color: var(--ast-purple);
+}
+
 .t3-native-bottom-pill .c-muted {
   color: var(--ast-muted);
 }
@@ -5098,4 +5104,233 @@
   font-size: 12px;
   color: var(--ast-muted);
   overflow-wrap: anywhere;
+}
+
+/* ---- ADR List & Detail Pop-Up (mo-5423ni) ---- */
+.t3-native-bottom-pill .mo-rft-icon {
+  color: var(--ast-green);
+}
+
+.t3-native-bottom-pill .mo-adr-icon {
+  color: var(--ast-purple);
+}
+
+.t3-native-bottom-pill .mo-adr-list {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.t3-native-bottom-pill .mo-adr-row {
+  display: flex;
+  align-items: flex-start;
+  width: 100%;
+  min-width: 0;
+  text-align: left;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--ast-hair);
+  padding: 10px 12px;
+  cursor: pointer;
+  color: var(--ast-text);
+  font: inherit;
+  overflow-x: clip;
+}
+
+.t3-native-bottom-pill .mo-adr-row:last-child {
+  border-bottom: none;
+}
+
+.t3-native-bottom-pill .mo-adr-row:hover {
+  background: var(--ast-fill);
+}
+
+.t3-native-bottom-pill .mo-adr-row-title-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.t3-native-bottom-pill .mo-adr-proj-ico {
+  flex: 0 0 auto;
+  border-radius: 3px;
+  object-fit: contain;
+}
+
+.t3-native-bottom-pill .mo-adr-row-title {
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ast-text);
+  overflow-wrap: anywhere;
+}
+
+.t3-native-bottom-pill .mo-adr-row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+  min-width: 0;
+}
+
+.t3-native-bottom-pill .mo-adr-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border: 1px solid var(--ast-hair);
+  border-radius: 999px;
+  background: var(--ast-soft);
+  color: var(--ast-muted);
+  font-size: 11px;
+  line-height: 1.4;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.t3-native-bottom-pill .mo-adr-chip.is-warn {
+  color: var(--ast-amber-text);
+  border-color: color-mix(in srgb, var(--ast-amber) 45%, transparent);
+  background: color-mix(in srgb, var(--ast-amber) 12%, var(--ast-soft));
+}
+
+.t3-native-bottom-pill .mo-adr-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px 12px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: clip;
+}
+
+.t3-native-bottom-pill .mo-adr-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.t3-native-bottom-pill .mo-adr-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ast-text);
+  overflow-wrap: anywhere;
+}
+
+.t3-native-bottom-pill .mo-adr-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.t3-native-bottom-pill .mo-adr-source,
+.t3-native-bottom-pill .mo-adr-notes,
+.t3-native-bottom-pill .mo-adr-links {
+  font-size: 12px;
+  color: var(--ast-muted);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.t3-native-bottom-pill .mo-adr-ext-link {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--ast-muted);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.t3-native-bottom-pill .mo-adr-ext-link:hover {
+  color: var(--ast-text);
+  text-decoration: underline;
+}
+
+.t3-native-bottom-pill .mo-adr-ref-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  color: var(--ast-text);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.t3-native-bottom-pill .mo-adr-conflicts {
+  border: 1px solid color-mix(in srgb, var(--ast-amber) 45%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--ast-amber) 10%, var(--ast-soft));
+  color: var(--ast-amber-text);
+  padding: 8px 10px;
+  font-size: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.t3-native-bottom-pill .mo-adr-conflicts ul {
+  margin: 4px 0 0;
+  padding-left: 16px;
+}
+
+.t3-native-bottom-pill .mo-adr-comment-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.t3-native-bottom-pill .mo-adr-comment-label {
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--ast-muted);
+}
+
+.t3-native-bottom-pill .mo-adr-comment-input {
+  width: 100%;
+  box-sizing: border-box;
+  min-width: 0;
+  border: 1px solid var(--ast-hair-strong);
+  border-radius: var(--ast-rad-ctl);
+  padding: 6px 8px;
+  background: var(--ast-soft);
+  color: var(--ast-text);
+  font: inherit;
+  font-size: 12px;
+  resize: vertical;
+}
+
+.t3-native-bottom-pill .mo-adr-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid color-mix(in srgb, var(--ast-red) 45%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--ast-red) 10%, var(--ast-soft));
+  color: color-mix(in srgb, var(--ast-red) 78%, var(--ast-text));
+  font-size: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.t3-native-bottom-pill .mo-adr-notice {
+  padding: 6px 8px;
+  border: 1px solid var(--ast-hair-strong);
+  border-radius: 8px;
+  background: var(--ast-soft);
+  color: var(--ast-text);
+  font-size: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.t3-native-bottom-pill .mo-adr-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding-top: 4px;
 }

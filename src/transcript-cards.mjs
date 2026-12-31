@@ -862,7 +862,15 @@ export function highlightAndScrollCard(el, {
   if (pill && typeof MutationObserverImpl === "function") {
     try {
       pillObserver = new MutationObserverImpl(() => {
-        ensureCardAbovePill();
+        if (typeof requestAnimationFrameImpl === "function") {
+          if (rafId !== null) return;
+          rafId = requestAnimationFrameImpl(() => {
+            rafId = null;
+            ensureCardAbovePill();
+          });
+        } else {
+          ensureCardAbovePill();
+        }
       });
       pillObserver.observe(pill, {
         attributes: true,
@@ -1700,9 +1708,29 @@ function isEditableTarget(node) {
   return Boolean(el.closest?.('textarea, input, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]'));
 }
 
+const IGNORED_TRANSCRIPT_SUBTREE_SELECTORS = [
+  "[data-t3-card-host]",
+  "[data-t3-native-bottom-pill]",
+  "[data-sidebar-row]",
+  "[data-chat-composer-stack]",
+  ".t3-composer-voice-dock",
+  "[data-t3-voice-status-docked]",
+  "[data-t3-composer-widget-slot]",
+  "[data-t3-runtime-status]",
+  "[data-t3-runtime-resources]",
+  "[data-t3-transcript-rail]",
+];
+
+function isIgnoredTranscriptSubtree(target) {
+  if (!target || typeof target.closest !== "function") return false;
+  for (let i = 0; i < IGNORED_TRANSCRIPT_SUBTREE_SELECTORS.length; i += 1) {
+    if (target.closest(IGNORED_TRANSCRIPT_SUBTREE_SELECTORS[i])) return true;
+  }
+  return false;
+}
+
 function affectsTranscriptCards(record, target, row) {
-  if (target.closest?.("[data-t3-card-host]") || target.closest?.("[data-t3-native-bottom-pill]")
-    || target.closest?.("[data-sidebar-row]") || isEditableTarget(target)) return false;
+  if (isIgnoredTranscriptSubtree(target) || isEditableTarget(target)) return false;
   if (record.type === "childList" && record.addedNodes.length === 1 && !record.removedNodes.length
     && record.addedNodes[0].matches?.("[data-t3-card-host]")) return false;
   if (target.matches?.(SOURCE_SELECTOR) || target.closest?.(SOURCE_SELECTOR)) return true;
@@ -1813,7 +1841,7 @@ export function startTranscriptCardObserver({
     if (targetCard && cardReconcilers.has(targetCard)) {
       return;
     }
-    if (isEditableTarget(event?.target)) {
+    if (isEditableTarget(event?.target) || isIgnoredTranscriptSubtree(event?.target)) {
       return;
     }
     runScan();
