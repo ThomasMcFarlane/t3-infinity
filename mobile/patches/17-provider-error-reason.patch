@@ -1,0 +1,92 @@
+diff --git a/packages/client-runtime/src/work-log/presentation.ts b/packages/client-runtime/src/work-log/presentation.ts
+index 4fb8204..1a94a92 100644
+--- a/packages/client-runtime/src/work-log/presentation.ts
++++ b/packages/client-runtime/src/work-log/presentation.ts
+@@ -103,18 +103,77 @@ export function contextCompactionLabel(
+     : resolve(msg("Context compacted"));
+ }
+ 
++const GENERIC_PROVIDER_ERROR_DETAILS = new Set([
++  "",
++  "provider turn failed",
++  "provider turn failed.",
++  "turn execution failed",
++  "turn execution failed.",
++  "provider error",
++  "provider error.",
++  "unknown error",
++  "unknown error.",
++]);
++
++function isGenericProviderErrorDetail(text: string): boolean {
++  return GENERIC_PROVIDER_ERROR_DETAILS.has(text.trim().replace(/\s+/g, " ").toLowerCase());
++}
++
++function resolveProviderErrorDetail(
++  item: Extract<OrchestrationV2TurnItem, { readonly type: "error" }>,
++): string {
++  const failure = item.failure as unknown as Record<string, unknown>;
++  const record = item as unknown as Record<string, unknown>;
++  const cause = failure?.["cause"];
++  const itemError = record["error"];
++  const candidates: readonly unknown[] = [
++    failure?.["message"],
++    failure?.["detail"],
++    failure?.["reason"],
++    typeof cause === "string"
++      ? cause
++      : cause && typeof cause === "object"
++        ? (cause as Record<string, unknown>)["message"]
++        : undefined,
++    failure?.["raw"],
++    failure?.["error"],
++    record["detail"],
++    record["reason"],
++    typeof itemError === "string"
++      ? itemError
++      : itemError && typeof itemError === "object"
++        ? (itemError as Record<string, unknown>)["message"]
++        : undefined,
++    record["message"],
++  ];
++  let firstNonEmpty = "";
++  for (const candidate of candidates) {
++    if (typeof candidate !== "string") continue;
++    const trimmed = candidate.trim();
++    if (!trimmed) continue;
++    if (!firstNonEmpty) firstNonEmpty = trimmed;
++    if (!isGenericProviderErrorDetail(trimmed)) return trimmed;
++  }
++  const code = typeof failure?.["code"] === "string" ? failure["code"].trim() : "";
++  if (code && !isGenericProviderErrorDetail(code)) {
++    return firstNonEmpty ? `${firstNonEmpty} (${code})` : code;
++  }
++  return firstNonEmpty || item.failure.message;
++}
++
+ export function providerErrorPresentation(
+   item: Extract<OrchestrationV2TurnItem, { readonly type: "error" }>,
+   resolve: M = mSource,
+   locale?: string,
+ ): { readonly label: string; readonly detail: string } {
++  const detail = resolveProviderErrorDetail(item);
+   if (item.retry === undefined) {
+     return {
+       label:
+         item.failure.class === "usage_limit"
+           ? resolve(msg("Usage limit reached"))
+           : item.title?.trim() || resolve(msg("Provider error")),
+-      detail: item.failure.message,
++      detail,
+     };
+   }
+   const progress =
+@@ -166,7 +225,7 @@ export function providerErrorPresentation(
+       : "";
+   return {
+     label,
+-    detail: `${item.failure.message}${retryDelay}`,
++    detail: `${detail}${retryDelay}`,
+   };
+ }
+ 

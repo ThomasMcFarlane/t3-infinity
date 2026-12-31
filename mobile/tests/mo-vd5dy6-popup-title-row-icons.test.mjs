@@ -25,5 +25,8 @@ test("mo-vd5dy6: Android InfinityPill list rows render ProjectAvatar only and om
   assert.match(src, /const isProjectIconRow =\s*row\.tab === "ready_for_test" \|\| row\.tab === "input" \|\| row\.tab === "approval" \|\| row\.tab === "adr";/);
   assert.doesNotMatch(src, /<ReadyForTestIcon\b/);
   assert.doesNotMatch(src, /<AdrIcon\b/);
-  assert.match(src, /isOwnLive \? \([\s\S]*?<ProviderIcon[\s\S]*?\) : isProjectIconRow \? \(\s*rowProjectKey \? \(\s*<RowProjectAvatar/);
+  assert.match(
+    src,
+    /isOwnLive \? \([\s\S]*?<ProviderIcon[\s\S]*?\) : isProjectIconRow \? \(\s*<View className="shrink-0 flex-row items-center gap-1\.5">\s*<View className="w-2\.5 shrink-0 items-center justify-center">\s*\{isUnread && <RowStatusDot color=\{accentColor\(row\.tab\)\} \/>\}\s*<\/View>\s*\{rowProjectKey \? \(\s*<RowProjectAvatar/,
+  );
 });
