@@ -4800,13 +4800,6 @@
   color: var(--ast-sec);
   flex: none;
 }
-.t3-native-bottom-pill .mo-rft-row-ico {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  flex: 0 0 16px;
-}
 .t3-native-bottom-pill .mo-rft-header-badge {
   display: inline-flex;
   align-items: center;

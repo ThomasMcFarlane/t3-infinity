@@ -20,8 +20,9 @@ test("mo-vd5dy6: Android InfinityPill renders bucket type icons in title bar for
 
 test("mo-vd5dy6: Android InfinityPill list rows render ProjectAvatar only and omit RFT/question/approval type icons", () => {
   const src = readFileSync(new URL("InfinityPill.tsx", INFINITY_DIR), "utf8");
+  assert.match(src, /function RowProjectAvatar\(/);
+  assert.match(src, /<ProjectAvatar\s+project=\{\{ displayKey: projectKey, iconUrl \}\}/);
   assert.match(src, /const isProjectIconRow =\s*row\.tab === "ready_for_test" \|\| row\.tab === "input" \|\| row\.tab === "approval";/);
-  assert.match(src, /<ProjectAvatar\s+project=\{\{ displayKey: rowProjectKey, iconUrl: rowIconUrl \}\}/);
   assert.doesNotMatch(src, /<ReadyForTestIcon\b/);
-  assert.match(src, /isOwnLive \? \([\s\S]*?<ProviderIcon[\s\S]*?\) : isProjectIconRow \? \(\s*rowProjectKey \? \(\s*<ProjectAvatar/);
+  assert.match(src, /isOwnLive \? \([\s\S]*?<ProviderIcon[\s\S]*?\) : isProjectIconRow \? \(\s*rowProjectKey \? \(\s*<RowProjectAvatar/);
 });

@@ -152,6 +152,37 @@ function RowStatusDot({ color }: { color: string }) {
   );
 }
 
+function RowProjectAvatar({
+  projectKey,
+  directIconUrl,
+  iconSources,
+  canonicalProjectGroupIndex,
+  resolveMobileIconUrl,
+  dark,
+}: {
+  projectKey: string;
+  directIconUrl: unknown;
+  iconSources: ReadonlyArray<Record<string, string | null | undefined>>;
+  canonicalProjectGroupIndex: ReturnType<typeof buildCanonicalProjectIconGroupIndex>;
+  resolveMobileIconUrl: (url: unknown) => string | null;
+  dark: boolean;
+}) {
+  const canonicalKey = canonicalizeProjectKey(projectKey);
+  const envProjects = canonicalKey
+    ? matchCanonicalEnvironmentProjects(canonicalKey, canonicalProjectGroupIndex)
+    : [];
+  const iconUrl =
+    resolveMobileIconUrl(directIconUrl) ??
+    resolveStrictCanonicalProjectIconUrl(projectKey, iconSources, resolveMobileIconUrl);
+  return (
+    <ProjectAvatar
+      project={{ displayKey: projectKey, iconUrl }}
+      envProjects={envProjects}
+      dark={dark}
+    />
+  );
+}
+
 export function InfinityPill(props: Props) {
   const { questions, feed, paused, retrying, focused, refresh, resolve, projectIcons: hookProjectIcons } = useMomento(props);
   const globalMomentoSnapshot = useSyncExternalStore(subscribeMomento, getMomentoSnapshot);
@@ -910,26 +941,12 @@ export function InfinityPill(props: Props) {
                     const isUnread = !isOwnLive && seen[row.id] !== row.revision;
                     const showDivider = idx < visible.length - 1;
                     const rowProjectKey = row.project.trim();
-                    const rowCanonicalKey = isProjectIconRow && rowProjectKey
-                      ? canonicalizeProjectKey(rowProjectKey)
-                      : null;
-                    const rowEnvProjects = rowCanonicalKey
-                      ? matchCanonicalEnvironmentProjects(rowCanonicalKey, canonicalProjectGroupIndex)
-                      : [];
-                    const rowIconUrl = isProjectIconRow && rowProjectKey
-                      ? resolveMobileIconUrl(
-                          row.question?.project_icon_url ??
-                            row.question?.icon_url ??
-                            row.task?.project_icon_url ??
-                            row.task?.icon_url ??
-                            null,
-                        ) ??
-                        resolveStrictCanonicalProjectIconUrl(
-                          rowProjectKey,
-                          mergedIconSources,
-                          resolveMobileIconUrl,
-                        )
-                      : null;
+                    const rowDirectIconUrl =
+                      row.question?.project_icon_url ??
+                      row.question?.icon_url ??
+                      row.task?.project_icon_url ??
+                      row.task?.icon_url ??
+                      null;
                     const metaParts = isCurrentTurn
                       ? [row.project, pillCopy.currentTurn]
                       : [row.project, ...(isRftRow ? [pillCopy.readyForTestLabel] : []), ...(row.severity && row.severity !== "Normal" ? [row.severity] : [])];
@@ -946,9 +963,12 @@ export function InfinityPill(props: Props) {
                           </View>
                         ) : isProjectIconRow ? (
                           rowProjectKey ? (
-                            <ProjectAvatar
-                              project={{ displayKey: rowProjectKey, iconUrl: rowIconUrl }}
-                              envProjects={rowEnvProjects}
+                            <RowProjectAvatar
+                              projectKey={rowProjectKey}
+                              directIconUrl={rowDirectIconUrl}
+                              iconSources={mergedIconSources}
+                              canonicalProjectGroupIndex={canonicalProjectGroupIndex}
+                              resolveMobileIconUrl={resolveMobileIconUrl}
                               dark={dark}
                             />
                           ) : null
