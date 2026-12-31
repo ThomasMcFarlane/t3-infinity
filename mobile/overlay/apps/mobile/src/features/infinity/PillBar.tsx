@@ -1,5 +1,13 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { ActivityIndicator, Pressable, StyleSheet, View } from "react-native";
+import { Pressable, StyleSheet, View } from "react-native";
+import Animated, {
+  Easing,
+  cancelAnimation,
+  useAnimatedStyle,
+  useSharedValue,
+  withRepeat,
+  withTiming,
+} from "react-native-reanimated";
 import { Circle, Path, Rect, Svg } from "react-native-svg";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useControlTheme } from "../../components/ui/useControlTheme";
@@ -7,6 +15,7 @@ import { ProviderIcon } from "../../components/ProviderIcon";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { elapsed, type Tab } from "./attention";
 import { getPillCopy } from "./pillI18n";
+import { useReduceMotion } from "./PillOverlay";
 
 export const titles = {
   own: "Running",
@@ -111,26 +120,158 @@ type ActivityProps = {
   startedAt?: string | null;
 };
 
-function ActivityLabel({ compact, running, provider, activity, startedAt }: ActivityProps & { compact: boolean }) {
+const RING_STROKE_WIDTH = 1.5;
+const RING_SPIN_DURATION_MS = 1400;
+
+function ActiveAgentRing({
+  size,
+  running,
+  reduceMotion,
+  children,
+}: {
+  size: number;
+  running?: boolean;
+  reduceMotion: boolean;
+  children: ReactNode;
+}) {
   const dark = useControlTheme().colorScheme === "dark";
+  const green = dark ? "#39c678" : "#168042";
+  const trackColor = running
+    ? (dark ? "rgba(57, 198, 120, 0.36)" : "rgba(22, 128, 66, 0.36)")
+    : (dark ? "rgba(255, 255, 255, 0.22)" : "rgba(0, 0, 0, 0.20)");
+  const center = size / 2;
+  const radius = center - RING_STROKE_WIDTH / 2 - 0.25;
+  const circumference = 2 * Math.PI * radius;
+  const arcLength = circumference * 0.25;
+  const gapLength = Math.max(1, circumference - arcLength);
+  const spin = useSharedValue(0);
+
+  useEffect(() => {
+    if (!running || reduceMotion) {
+      cancelAnimation(spin);
+      spin.set(0);
+      return;
+    }
+    spin.set(0);
+    spin.set(
+      withRepeat(
+        withTiming(360, {
+          duration: RING_SPIN_DURATION_MS,
+          easing: Easing.linear,
+        }),
+        -1,
+        false,
+      ),
+    );
+    return () => {
+      cancelAnimation(spin);
+    };
+  }, [running, reduceMotion, spin]);
+
+  const arcStyle = useAnimatedStyle(() => ({
+    transform: [{ rotate: `${spin.value}deg` }],
+  }));
+
+  return (
+    <View
+      testID="pill-active-agent-ring"
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
+      style={{
+        width: size,
+        height: size,
+        borderRadius: size / 2,
+        position: "relative",
+        flexShrink: 0,
+        alignItems: "center",
+        justifyContent: "center",
+        overflow: "visible",
+      }}
+    >
+      <Svg
+        width={size}
+        height={size}
+        viewBox={`0 0 ${size} ${size}`}
+        style={StyleSheet.absoluteFill}
+        pointerEvents="none"
+      >
+        <Circle
+          cx={center}
+          cy={center}
+          r={radius}
+          fill="none"
+          stroke={trackColor}
+          strokeWidth={RING_STROKE_WIDTH}
+        />
+      </Svg>
+      {running && (
+        <Animated.View
+          testID="pill-active-agent-ring-arc"
+          pointerEvents="none"
+          style={[
+            StyleSheet.absoluteFill,
+            {
+              width: size,
+              height: size,
+              alignItems: "center",
+              justifyContent: "center",
+            },
+            arcStyle,
+          ]}
+        >
+          <Svg
+            width={size}
+            height={size}
+            viewBox={`0 0 ${size} ${size}`}
+            pointerEvents="none"
+          >
+            <Circle
+              cx={center}
+              cy={center}
+              r={radius}
+              fill="none"
+              stroke={green}
+              strokeWidth={RING_STROKE_WIDTH}
+              strokeLinecap="round"
+              strokeDasharray={`${arcLength.toFixed(2)} ${gapLength.toFixed(2)}`}
+            />
+          </Svg>
+        </Animated.View>
+      )}
+      <View
+        testID="pill-active-agent-ring-mark"
+        style={{
+          position: "relative",
+          zIndex: 1,
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        {children}
+      </View>
+    </View>
+  );
+}
+
+function ActivityLabel({ compact, running, provider, activity, startedAt }: ActivityProps & { compact: boolean }) {
+  const reduceMotion = useReduceMotion() === true;
   if (running && compact) {
     return (
       <>
-        <View className="size-5 items-center justify-center rounded-full border border-emerald-500">
+        <ActiveAgentRing size={22} running reduceMotion={reduceMotion}>
           <ProviderIcon provider={provider} size={12} />
-        </View>
+        </ActiveAgentRing>
         <Text numberOfLines={1} className="min-w-0 shrink text-sm">Working…</Text>
       </>
     );
   }
   return (
     <>
-      <View className="size-6 items-center justify-center rounded-full border border-emerald-500">
+      <ActiveAgentRing size={24} running={running} reduceMotion={reduceMotion}>
         <ProviderIcon provider={provider} size={14} />
-      </View>
+      </ActiveAgentRing>
       {running && (
         <>
-          <ActivityIndicator size="small" color={dark ? "#39c678" : "#168042"} />
           <Text numberOfLines={1} className="min-w-0 shrink text-sm">
             {activity || "Working"}
           </Text>
@@ -299,17 +440,17 @@ export function PillBar({
         </Pressable>
       )}
       {voiceDock}
-      {toggle && (
+      {expanded && toggle && (
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={expanded ? "Collapse alerts" : "Expand alerts"}
-          accessibilityState={{ expanded }}
+          accessibilityLabel="Collapse alerts"
+          accessibilityState={{ expanded: true }}
           onPress={toggle}
           className={`${button} items-center justify-center`}
         >
           <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
             <Path
-              d={expanded ? "M5 9l7 7 7-7" : "M5 15l7-7 7 7"}
+              d="M5 9l7 7 7-7"
               stroke={colors["--color-foreground-muted"]}
               strokeWidth={2}
               strokeLinecap="round"

@@ -410,11 +410,12 @@ test("Desktop NativeBottomPill Inbox popover: portal render, toggle ON/OFF witho
       return tree;
     };
 
-    // Expand pill and open Approvals tab (default).
+    // Expand pill via Approvals tab (no chevron while collapsed, mo-xtph1x).
     let tree = render();
-    const toggleBtn = walkTree(tree, (n) => n.props?.["data-t3-pill-toggle"] === "true")[0];
-    assert.ok(toggleBtn);
-    toggleBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    assert.equal(walkTree(tree, (n) => n.props?.["data-t3-pill-toggle"] === "true").length, 0);
+    const approvalTab = walkTree(tree, (n) => n.props?.["data-t3-pill-tab"] === "approval")[0];
+    assert.ok(approvalTab);
+    approvalTab.props.onClick({ preventDefault() {}, stopPropagation() {} });
     tree = render();
 
     // Open Projects popover.
@@ -604,9 +605,10 @@ test("Desktop portalled popover renders real icon img and monogram badge cleanly
       return tree;
     };
     let tree = render();
-    const expandBtn = walkTree(tree, (n) => n.props?.["data-t3-pill-toggle"] === "true")[0];
-    assert.ok(expandBtn);
-    expandBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    assert.equal(walkTree(tree, (n) => n.props?.["data-t3-pill-toggle"] === "true").length, 0);
+    const firstTab = walkTree(tree, (n) => Boolean(n.props?.["data-t3-pill-tab"]))[0];
+    assert.ok(firstTab);
+    firstTab.props.onClick({ preventDefault() {}, stopPropagation() {} });
     tree = render();
     const toggleBtn = walkTree(tree, (n) => n.props?.["data-t3-pill-project-filter-toggle"] === "true")[0];
     assert.ok(toggleBtn);
@@ -673,10 +675,12 @@ test("Desktop direct-open to filtered-out question or approval renders detail vi
       return tree;
     };
 
-    // Expand pill, filter to orgb/beta (which empties the Prompts tab).
+    // Expand pill via tab (no chevron while collapsed, mo-xtph1x), filter to orgb/beta (which empties the Prompts tab).
     let tree = render();
-    const expandBtn = walkTree(tree, (n) => n.props?.["data-t3-pill-toggle"] === "true")[0];
-    expandBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    assert.equal(walkTree(tree, (n) => n.props?.["data-t3-pill-toggle"] === "true").length, 0);
+    const expandApprovalTab = walkTree(tree, (n) => n.props?.["data-t3-pill-tab"] === "approval")[0];
+    assert.ok(expandApprovalTab);
+    expandApprovalTab.props.onClick({ preventDefault() {}, stopPropagation() {} });
     tree = render();
     const projBtn = walkTree(tree, (n) => n.props?.["data-t3-pill-project-filter-toggle"] === "true")[0];
     projBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
