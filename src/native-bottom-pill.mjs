@@ -2622,6 +2622,9 @@ function renderInlineMarkdown(jsx, source, options = {}) {
   return nodes.length === 1 ? nodes[0] : nodes;
 }
 
+const MAX_TABLE_COLUMNS = 64;
+const MAX_TABLE_CELLS = 4000;
+
 function splitRawTableCells(line) {
   const trimmed = line.trim();
   const hasLeadingPipe = trimmed.startsWith("|");
@@ -2634,24 +2637,52 @@ function splitRawTableCells(line) {
     }
     if (backslashes % 2 === 0) end -= 1;
   }
+  const lastBacktickRunStart = new Map();
+  for (let p = start; p < end; ) {
+    if (trimmed[p] === "`") {
+      let runEnd = p;
+      while (runEnd < end && trimmed[runEnd] === "`") runEnd += 1;
+      lastBacktickRunStart.set(runEnd - p, p);
+      p = runEnd;
+    } else {
+      p += 1;
+    }
+  }
   const cells = [];
   let current = "";
-  let inCode = false;
+  let inCodeTickLen = 0;
   let i = start;
   while (i < end) {
     const ch = trimmed[i];
-    if (ch === "\\" && i + 1 < end && (trimmed[i + 1] === "|" || trimmed[i + 1] === "\\")) {
-      current += trimmed[i + 1];
-      i += 2;
-      continue;
+    if (ch === "\\" && i + 1 < end) {
+      if (trimmed[i + 1] === "\\") {
+        current += "\\\\";
+        i += 2;
+        continue;
+      }
+      if (trimmed[i + 1] === "|") {
+        current += "|";
+        i += 2;
+        continue;
+      }
     }
     if (ch === "`") {
-      inCode = !inCode;
-      current += ch;
-      i += 1;
+      let runEnd = i;
+      while (runEnd < end && trimmed[runEnd] === "`") runEnd += 1;
+      const tickLen = runEnd - i;
+      if (inCodeTickLen === 0) {
+        const lastStart = lastBacktickRunStart.get(tickLen) ?? -1;
+        if (lastStart > i) {
+          inCodeTickLen = tickLen;
+        }
+      } else if (inCodeTickLen === tickLen) {
+        inCodeTickLen = 0;
+      }
+      current += trimmed.slice(i, runEnd);
+      i = runEnd;
       continue;
     }
-    if (ch === "|" && !inCode) {
+    if (ch === "|" && inCodeTickLen === 0) {
       cells.push(current.trim());
       current = "";
       i += 1;
@@ -2669,7 +2700,7 @@ function parseTableAlignments(line) {
   const trimmed = line.trim();
   if (!trimmed.includes("|")) return null;
   const cells = splitRawTableCells(trimmed);
-  if (cells.length === 0) return null;
+  if (cells.length === 0 || cells.length > MAX_TABLE_COLUMNS) return null;
   if (cells.length === 1 && !trimmed.startsWith("|") && !trimmed.endsWith("|")) return null;
   const alignments = [];
   for (const cell of cells) {
@@ -2975,53 +3006,63 @@ export function renderQuestionMarkdown(jsx, text, {
     // GFM Table
     if (line.includes("|") && i + 1 < lines.length) {
       const alignments = parseTableAlignments(lines[i + 1]);
-      if (alignments) {
+      if (alignments && alignments.length <= MAX_TABLE_COLUMNS) {
+        const colCount = alignments.length;
         const headers = splitTableRow(line);
-        if (headers.length === alignments.length) {
-          i += 2;
-          const bodyRows = [];
-          while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
-            bodyRows.push(splitTableRow(lines[i]));
-            i += 1;
+        if (headers.length === colCount) {
+          let endIdx = i + 2;
+          const rawBodyLines = [];
+          let exceededBounds = false;
+          while (endIdx < lines.length && lines[endIdx].trim() && lines[endIdx].includes("|")) {
+            if ((rawBodyLines.length + 2) * colCount > MAX_TABLE_CELLS) {
+              exceededBounds = true;
+              break;
+            }
+            rawBodyLines.push(lines[endIdx]);
+            endIdx += 1;
           }
-          const alignStyle = (ci) => {
-            const align = alignments[ci] ?? "left";
-            return align === "left" ? undefined : { textAlign: align };
-          };
-          blocks.push(
-            jsx("div", {
-              className: "qm-table-wrap",
-              children: jsx("table", {
-                children: [
-                  jsx("thead", {
-                    children: jsx("tr", {
-                      children: headers.map((cell, ci) => {
-                        const style = alignStyle(ci);
-                        return jsx("th", {
-                          ...(style ? { style } : {}),
-                          children: renderInlineMarkdown(jsx, cell, { ...inlineOpts, keyPrefix: `${key}-th${bIdx}-${ci}` }),
-                        }, `th-${ci}`);
-                      }),
-                    }, "tr"),
-                  }, "thead"),
-                  jsx("tbody", {
-                    children: bodyRows.map((row, ri) =>
-                      jsx("tr", {
-                        children: headers.map((_, ci) => {
+          if (!exceededBounds) {
+            i = endIdx;
+            const bodyRows = rawBodyLines.map((rowLine) => splitTableRow(rowLine));
+            const alignStyle = (ci) => {
+              const align = alignments[ci] ?? "left";
+              return align === "left" ? undefined : { textAlign: align };
+            };
+            blocks.push(
+              jsx("div", {
+                className: "qm-table-wrap",
+                children: jsx("table", {
+                  children: [
+                    jsx("thead", {
+                      children: jsx("tr", {
+                        children: headers.map((cell, ci) => {
                           const style = alignStyle(ci);
-                          return jsx("td", {
+                          return jsx("th", {
                             ...(style ? { style } : {}),
-                            children: renderInlineMarkdown(jsx, row[ci] ?? "", { ...inlineOpts, keyPrefix: `${key}-td${bIdx}-${ri}-${ci}` }),
-                          }, `td-${ci}`);
+                            children: renderInlineMarkdown(jsx, cell, { ...inlineOpts, keyPrefix: `${key}-th${bIdx}-${ci}` }),
+                          }, `th-${ci}`);
                         }),
-                      }, `tr-${ri}`),
-                    ),
-                  }, "tbody"),
-                ],
-              }, "tbl"),
-            }, `${key}-tbl-${bIdx++}`),
-          );
-          continue;
+                      }, "tr"),
+                    }, "thead"),
+                    jsx("tbody", {
+                      children: bodyRows.map((row, ri) =>
+                        jsx("tr", {
+                          children: headers.map((_, ci) => {
+                            const style = alignStyle(ci);
+                            return jsx("td", {
+                              ...(style ? { style } : {}),
+                              children: renderInlineMarkdown(jsx, row[ci] ?? "", { ...inlineOpts, keyPrefix: `${key}-td${bIdx}-${ri}-${ci}` }),
+                            }, `td-${ci}`);
+                          }),
+                        }, `tr-${ri}`),
+                      ),
+                    }, "tbody"),
+                  ],
+                }, "tbl"),
+              }, `${key}-tbl-${bIdx++}`),
+            );
+            continue;
+          }
         }
       }
     }

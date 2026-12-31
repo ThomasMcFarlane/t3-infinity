@@ -3,7 +3,12 @@ import { Alert, Linking, ScrollView, View } from "react-native";
 import { AppText as Text } from "../../components/ui/AppText";
 import { parseT3ThreadHref } from "./t3-composer-bridge.mjs";
 import { elapsed } from "./attention";
-import { parseInlineMarkdown, parseMarkdownBlocks, type InlineNode } from "./markdown";
+import {
+  computeMobileTableColumnWidths,
+  parseInlineMarkdown,
+  parseMarkdownBlocks,
+  type InlineNode,
+} from "./markdown";
 
 export const ThreadLink = createContext<
   (params: { environmentId: string; threadId: string }) => void
@@ -318,6 +323,11 @@ export function QuestionText({
             );
           case "table": {
             const colCount = block.alignments.length;
+            const colWidths = computeMobileTableColumnWidths(block.headers, block.rows);
+            const cellWidthStyle = (ci: number) => ({
+              width: colWidths[ci] ?? 88,
+              flexShrink: 0,
+            });
             const textAlignStyle = (ci: number) => ({
               textAlign: block.alignments[ci] ?? "left",
             } as const);
@@ -340,7 +350,7 @@ export function QuestionText({
                           className={`min-w-0 justify-center px-2.5 py-1.5 ${
                             ci < colCount - 1 ? "border-r border-input-border/50" : ""
                           }`}
-                          style={{ minWidth: 88, maxWidth: 220, flexShrink: 0 }}
+                          style={cellWidthStyle(ci)}
                         >
                           <Text
                             selectable
@@ -365,7 +375,7 @@ export function QuestionText({
                             className={`min-w-0 justify-center px-2.5 py-1.5 ${
                               ci < colCount - 1 ? "border-r border-input-border/40" : ""
                             }`}
-                            style={{ minWidth: 88, maxWidth: 220, flexShrink: 0 }}
+                            style={cellWidthStyle(ci)}
                           >
                             <Text
                               selectable

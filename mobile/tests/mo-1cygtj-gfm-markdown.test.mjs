@@ -3,6 +3,9 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
+  MAX_TABLE_CELLS,
+  MAX_TABLE_COLUMNS,
+  computeMobileTableColumnWidths,
   parseInlineMarkdown,
   parseMarkdownBlocks,
   parseTableDelimiterRow,
@@ -150,6 +153,77 @@ test("mo-1cygtj mobile: table parsing resists ReDoS on long adversarial delimite
   assert.equal(parseMarkdownBlocks(`| a | b |\n${longDashes}`)[0].type, "paragraph");
   const elapsedMs = Date.now() - start;
   assert.ok(elapsedMs < 200, `Expected fast parse (<200ms), got ${elapsedMs}ms`);
+});
+
+test("mo-1cygtj mobile: computeMobileTableColumnWidths produces shared deterministic widths across header and rows", () => {
+  const md = [
+    "| ID | Description | Notes |",
+    "| --- | --- | --- |",
+    "| 1 | Short | ok |",
+    "| 2 | **This is a much longer description** | line1<br>longest line in notes column<br>end |",
+    "| 3 | x | [Docs](https://example.com) |",
+  ].join("\n");
+  const blocks = parseMarkdownBlocks(md);
+  assert.equal(blocks.length, 1);
+  const table = blocks[0];
+  assert.equal(table.type, "table");
+
+  const widths = computeMobileTableColumnWidths(table.headers, table.rows);
+  assert.equal(widths.length, 3);
+  // Short column clamps to minimum 88.
+  assert.equal(widths[0], 88);
+  // Longer columns scale beyond 88 and clamp at 240.
+  assert.ok(widths[1] > widths[0], `expected col 1 (${widths[1]}) > col 0 (${widths[0]})`);
+  assert.ok(widths[1] <= 240, `expected col 1 (${widths[1]}) <= 240`);
+  assert.ok(widths[2] > widths[0], `expected col 2 (${widths[2]}) > col 0 (${widths[0]})`);
+  assert.ok(widths[2] <= 240, `expected col 2 (${widths[2]}) <= 240`);
+
+  // Verify very long single-line content clamps at 240.
+  const longWidths = computeMobileTableColumnWidths(
+    [[{ type: "text", text: "a".repeat(200) }]],
+    [[[{ type: "text", text: "b" }]]],
+  );
+  assert.deepEqual(longWidths, [240]);
+
+  const src = readFileSync(new URL("QuestionText.tsx", INFINITY_DIR), "utf8");
+  assert.match(src, /computeMobileTableColumnWidths\(block\.headers,\s*block\.rows\)/);
+  assert.match(src, /width:\s*colWidths\[ci\]\s*\?\?\s*88/);
+  assert.doesNotMatch(src, /minWidth:\s*88,\s*maxWidth:\s*220/);
+});
+
+test("mo-1cygtj mobile: adversarial wide table is bounded and rejected cleanly without OOM", () => {
+  const header = `|${Array.from({ length: 400 }, () => "a").join("|")}|`;
+  const delim = `|${Array.from({ length: 400 }, () => "---").join("|")}|`;
+  const rows = Array.from({ length: 1000 }, () => "|").join("\n");
+  const adversarial = `${header}\n${delim}\n${rows}`;
+  assert.ok(adversarial.length > 4000);
+  const start = Date.now();
+  const blocks = parseMarkdownBlocks(adversarial);
+  const elapsedMs = Date.now() - start;
+  assert.ok(elapsedMs < 50, `Expected fast parse (<50ms), got ${elapsedMs}ms`);
+  assert.ok(blocks.every((b) => b.type !== "table"), "must reject adversarial wide table");
+
+  // Cell-count bound with valid column count (<= MAX_TABLE_COLUMNS)
+  const cols = 40;
+  const okHeader = `|${Array.from({ length: cols }, (_, idx) => `H${idx}`).join("|")}|`;
+  const okDelim = `|${Array.from({ length: cols }, () => "---").join("|")}|`;
+  const manyRows = Array.from({ length: Math.ceil(MAX_TABLE_CELLS / cols) + 5 }, () => "|").join("\n");
+  const cellBounded = `${okHeader}\n${okDelim}\n${manyRows}`;
+  assert.ok(MAX_TABLE_COLUMNS >= cols);
+  const t2 = Date.now();
+  const blocks2 = parseMarkdownBlocks(cellBounded);
+  const elapsed2 = Date.now() - t2;
+  assert.ok(elapsed2 < 50, `Expected fast cell-bounded parse (<50ms), got ${elapsed2}ms`);
+  assert.ok(blocks2.every((b) => b.type !== "table"), "must reject table exceeding MAX_TABLE_CELLS");
+});
+
+test("mo-1cygtj mobile: preserves backslashes in paths and handles unmatched backticks in table cells", () => {
+  assert.deepEqual(splitTableRow("| \\\\server\\share | a \\| b |"), [
+    "\\\\server\\share",
+    "a | b",
+  ]);
+  assert.deepEqual(splitTableRow("| 5` tall | b | c |"), ["5` tall", "b", "c"]);
+  assert.deepEqual(splitTableRow("| `a | b` | c |"), ["`a | b`", "c"]);
 });
 
 test("mo-1cygtj mobile: QuestionText renders tables horizontally scrollable and blockquotes without thick left borders", () => {

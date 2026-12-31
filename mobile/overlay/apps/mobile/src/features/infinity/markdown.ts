@@ -144,6 +144,55 @@ const HR_RE = /^(?:-{3,}|\*{3,}|_{3,})$/;
 const TABLE_ALIGN_CELL_RE = /^:?-{1,}:?$/;
 const BR_TAG_RE = /<br\s*\/?>/gi;
 
+export const MAX_TABLE_COLUMNS = 64;
+export const MAX_TABLE_CELLS = 4000;
+
+function inlineNodesToPlainText(nodes: InlineNode[]): string {
+  let out = "";
+  for (const node of nodes) {
+    switch (node.type) {
+      case "text":
+      case "code":
+      case "link":
+        out += node.text;
+        break;
+      case "bold":
+      case "italic":
+      case "strike":
+        out += inlineNodesToPlainText(node.children);
+        break;
+    }
+  }
+  return out;
+}
+
+export function computeMobileTableColumnWidths(
+  headers: InlineNode[][],
+  rows: InlineNode[][][],
+): number[] {
+  let colCount = headers.length;
+  for (const row of rows) {
+    if (row.length > colCount) colCount = row.length;
+  }
+  const widths: number[] = [];
+  for (let ci = 0; ci < colCount; ci += 1) {
+    let maxChars = 0;
+    const measureCell = (cell: InlineNode[] | undefined) => {
+      if (!cell || cell.length === 0) return;
+      const plain = inlineNodesToPlainText(cell);
+      for (const part of plain.split("\n")) {
+        if (part.length > maxChars) maxChars = part.length;
+      }
+    };
+    measureCell(headers[ci]);
+    for (const row of rows) {
+      measureCell(row[ci]);
+    }
+    widths.push(Math.min(240, Math.max(88, Math.ceil(maxChars * 7.5 + 24))));
+  }
+  return widths;
+}
+
 function splitRawTableCells(line: string): string[] {
   const trimmed = line.trim();
   const hasLeadingPipe = trimmed.startsWith("|");
@@ -156,24 +205,52 @@ function splitRawTableCells(line: string): string[] {
     }
     if (backslashes % 2 === 0) end -= 1;
   }
+  const lastBacktickRunStart = new Map<number, number>();
+  for (let p = start; p < end; ) {
+    if (trimmed[p] === "`") {
+      let runEnd = p;
+      while (runEnd < end && trimmed[runEnd] === "`") runEnd += 1;
+      lastBacktickRunStart.set(runEnd - p, p);
+      p = runEnd;
+    } else {
+      p += 1;
+    }
+  }
   const cells: string[] = [];
   let current = "";
-  let inCode = false;
+  let inCodeTickLen = 0;
   let i = start;
   while (i < end) {
     const ch = trimmed[i] ?? "";
-    if (ch === "\\" && i + 1 < end && (trimmed[i + 1] === "|" || trimmed[i + 1] === "\\")) {
-      current += trimmed[i + 1];
-      i += 2;
-      continue;
+    if (ch === "\\" && i + 1 < end) {
+      if (trimmed[i + 1] === "\\") {
+        current += "\\\\";
+        i += 2;
+        continue;
+      }
+      if (trimmed[i + 1] === "|") {
+        current += "|";
+        i += 2;
+        continue;
+      }
     }
     if (ch === "`") {
-      inCode = !inCode;
-      current += ch;
-      i += 1;
+      let runEnd = i;
+      while (runEnd < end && trimmed[runEnd] === "`") runEnd += 1;
+      const tickLen = runEnd - i;
+      if (inCodeTickLen === 0) {
+        const lastStart = lastBacktickRunStart.get(tickLen) ?? -1;
+        if (lastStart > i) {
+          inCodeTickLen = tickLen;
+        }
+      } else if (inCodeTickLen === tickLen) {
+        inCodeTickLen = 0;
+      }
+      current += trimmed.slice(i, runEnd);
+      i = runEnd;
       continue;
     }
-    if (ch === "|" && !inCode) {
+    if (ch === "|" && inCodeTickLen === 0) {
       cells.push(current.trim());
       current = "";
       i += 1;
@@ -195,7 +272,7 @@ export function parseTableDelimiterRow(line: string | undefined): TableAlign[] |
   const trimmed = line.trim();
   if (!trimmed.includes("|")) return null;
   const rawCells = splitRawTableCells(trimmed);
-  if (rawCells.length === 0) return null;
+  if (rawCells.length === 0 || rawCells.length > MAX_TABLE_COLUMNS) return null;
   if (rawCells.length === 1 && !trimmed.startsWith("|") && !trimmed.endsWith("|")) return null;
   const alignments: TableAlign[] = [];
   for (const cell of rawCells) {
@@ -298,28 +375,39 @@ export function parseMarkdownBlocks(source: string): MarkdownBlock[] {
 
     const tableAlignments = isTableStartAt(lines, i);
     if (tableAlignments) {
-      const headerCells = splitTableRow(line);
       const colCount = tableAlignments.length;
-      i += 2;
-      const bodyRows: InlineNode[][][] = [];
-      while (i < lines.length) {
-        const rowLine = lines[i] ?? "";
+      const rawBodyLines: string[] = [];
+      let endIdx = i + 2;
+      let exceededBounds = colCount > MAX_TABLE_COLUMNS;
+      while (endIdx < lines.length) {
+        const rowLine = lines[endIdx] ?? "";
         if (!rowLine.trim() || !rowLine.includes("|")) break;
-        const cells = splitTableRow(rowLine);
-        const normalizedRow: InlineNode[][] = [];
-        for (let ci = 0; ci < colCount; ci += 1) {
-          normalizedRow.push(parseInlineMarkdown(cells[ci] ?? ""));
+        if ((rawBodyLines.length + 2) * colCount > MAX_TABLE_CELLS) {
+          exceededBounds = true;
+          break;
         }
-        bodyRows.push(normalizedRow);
-        i += 1;
+        rawBodyLines.push(rowLine);
+        endIdx += 1;
       }
-      blocks.push({
-        type: "table",
-        alignments: tableAlignments,
-        headers: headerCells.map((cell) => parseInlineMarkdown(cell)),
-        rows: bodyRows,
-      });
-      continue;
+      if (!exceededBounds) {
+        const headerCells = splitTableRow(line);
+        const bodyRows: InlineNode[][][] = rawBodyLines.map((rowLine) => {
+          const cells = splitTableRow(rowLine);
+          const normalizedRow: InlineNode[][] = [];
+          for (let ci = 0; ci < colCount; ci += 1) {
+            normalizedRow.push(parseInlineMarkdown(cells[ci] ?? ""));
+          }
+          return normalizedRow;
+        });
+        blocks.push({
+          type: "table",
+          alignments: tableAlignments,
+          headers: headerCells.map((cell) => parseInlineMarkdown(cell)),
+          rows: bodyRows,
+        });
+        i = endIdx;
+        continue;
+      }
     }
 
     const unorderedMatch = line.match(UNORDERED_LIST_RE);

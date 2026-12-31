@@ -24184,6 +24184,52 @@ test("mo-1cygtj desktop: renderQuestionMarkdown wraps GFM tables with alignments
   const css = fs.readFileSync(new URL("../src/native-bottom-pill.css", import.meta.url), "utf8");
   assert.match(css, /\.t3-native-bottom-pill \.question-markdown \.qm-table-wrap[\s\S]*?overflow-x:\s*auto/);
   assert.match(css, /\.t3-native-bottom-pill \.question-markdown \.qm-table-wrap[\s\S]*?min-width:\s*0/);
+  assert.match(css, /\.t3-native-bottom-pill \.question-markdown table\s*\{[^}]*width:\s*max-content/);
+  assert.match(css, /\.t3-native-bottom-pill \.question-markdown th,\s*\.t3-native-bottom-pill \.question-markdown td\s*\{[^}]*overflow-wrap:\s*break-word/);
+  assert.match(css, /\.t3-native-bottom-pill \.question-markdown li\.qm-task-item\s*\{[^}]*flex-wrap:\s*wrap/);
+  assert.match(css, /\.t3-native-bottom-pill \.question-markdown li\.qm-task-item > ul,\s*\.t3-native-bottom-pill \.question-markdown li\.qm-task-item > ol\s*\{[^}]*flex-basis:\s*100%/);
   assert.match(css, /\.t3-native-bottom-pill \.question-markdown blockquote\s*\{[^}]*border:\s*1px solid/);
   assert.doesNotMatch(css, /\.t3-native-bottom-pill \.question-markdown blockquote\s*\{[^}]*border-left:\s*[234]px/);
+});
+
+test("mo-1cygtj desktop: bounds adversarial tables, preserves backslashes, and ignores unmatched backticks", () => {
+  const collectAll = (node, pred, out = []) => {
+    if (!node || typeof node !== "object") return out;
+    if (Array.isArray(node)) {
+      for (const child of node) collectAll(child, pred, out);
+      return out;
+    }
+    if (pred(node)) out.push(node);
+    if (node.props?.children !== undefined) collectAll(node.props.children, pred, out);
+    return out;
+  };
+
+  // Adversarial wide table must be rejected fast without expanding cells.
+  const header = `|${Array.from({ length: 400 }, () => "a").join("|")}|`;
+  const delim = `|${Array.from({ length: 400 }, () => "---").join("|")}|`;
+  const rows = Array.from({ length: 1000 }, () => "|").join("\n");
+  const adversarial = `${header}\n${delim}\n${rows}`;
+  assert.ok(adversarial.length > 4000);
+  const t0 = Date.now();
+  const advTree = renderQuestionMarkdown(jsx, adversarial, {}, "mo-1cygtj-adv");
+  const elapsedMs = Date.now() - t0;
+  assert.ok(elapsedMs < 50, `Expected fast desktop parse (<50ms), got ${elapsedMs}ms`);
+  assert.equal(findOne(advTree, (n) => n.props?.className === "qm-table-wrap"), null);
+
+  // Backslash preservation & unmatched vs matched backticks.
+  const md = [
+    "| Path | Spec | Notes |",
+    "| --- | --- | --- |",
+    "| `\\\\server\\share` | 5` tall | a \\| b |",
+    "| `a | b` | ok | end |",
+  ].join("\n");
+  const tree = renderQuestionMarkdown(jsx, md, {}, "mo-1cygtj-edge");
+  const tds = collectAll(tree, (n) => n.type === "td");
+  assert.equal(tds.length, 6);
+  const pathCode = findOne(tds[0], (n) => n.type === "code");
+  assert.equal(pathCode?.props?.children, "\\\\server\\share");
+  assert.equal(tds[1].props?.children, "5` tall");
+  assert.equal(tds[2].props?.children, "a | b");
+  const codeCell = findOne(tds[3], (n) => n.type === "code");
+  assert.equal(codeCell?.props?.children, "a | b");
 });
