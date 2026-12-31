@@ -409,6 +409,16 @@ function formatReadOnlyControlRow(control: unknown): ApprovalDetailRow | null {
     if (options.length > 0) parts.push(options.join(" / "));
     return parts.length ? { label: label ?? "Grant scope", value: parts.join(" · ") } : null;
   }
+  if (type === "secret_intake") {
+    const secretName = asNonEmptyString(control.secret_name);
+    const project = asNonEmptyString(control.project);
+    const format = asNonEmptyString(control.format);
+    const parts: string[] = [];
+    if (secretName) parts.push(secretName);
+    if (project) parts.push(project);
+    if (format) parts.push(format);
+    return parts.length ? { label: label ?? "Secret intake", value: parts.join(" · ") } : null;
+  }
   return null;
 }
 

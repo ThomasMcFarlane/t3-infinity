@@ -24141,6 +24141,156 @@ test("mo-vd5dy6: Desktop popup title bars show bucket type icon and list rows sh
   }
 });
 
+test("mo-1cygtj desktop: renderQuestionMarkdown wraps GFM tables with alignments, supports escaped pipes/code pipes, and renders task lists", () => {
+  const collectAll = (node, pred, out = []) => {
+    if (!node || typeof node !== "object") return out;
+    if (Array.isArray(node)) {
+      for (const child of node) collectAll(child, pred, out);
+      return out;
+    }
+    if (pred(node)) out.push(node);
+    if (node.props?.children !== undefined) collectAll(node.props.children, pred, out);
+    return out;
+  };
+  const md = [
+    "| Name | State | Score |",
+    "| :--- | :---: | ---: |",
+    "| `a\\|b` | **ok** | ~~1~~ 9 |",
+    "| esc \\| pipe | [docs](https://example.com) | 10 |",
+    "",
+    "- [x] Done task",
+    "- [ ] Open task",
+  ].join("\n");
+  const tree = renderQuestionMarkdown(jsx, md, {}, "mo-1cygtj");
+  const wrap = findOne(tree, (n) => n.props?.className === "qm-table-wrap");
+  assert.ok(wrap, "table must be wrapped in .qm-table-wrap for horizontal scroll");
+  const ths = collectAll(wrap, (n) => n.type === "th");
+  assert.equal(ths.length, 3);
+  assert.equal(ths[0].props?.style, undefined);
+  assert.deepEqual(ths[1].props?.style, { textAlign: "center" });
+  assert.deepEqual(ths[2].props?.style, { textAlign: "right" });
+  const tds = collectAll(wrap, (n) => n.type === "td");
+  assert.equal(tds.length, 6);
+  const codeNode = findOne(tds[0], (n) => n.type === "code");
+  assert.equal(codeNode?.props?.children, "a|b");
+  assert.equal(tds[3].props?.children, "esc | pipe");
+
+  const taskItems = collectAll(tree, (n) => n.type === "li" && n.props?.className === "qm-task-item");
+  assert.equal(taskItems.length, 2);
+  const checkboxes = collectAll(tree, (n) => n.type === "input" && n.props?.type === "checkbox");
+  assert.equal(checkboxes[0].props?.checked, true);
+  assert.equal(checkboxes[1].props?.checked, false);
+
+  const css = fs.readFileSync(new URL("../src/native-bottom-pill.css", import.meta.url), "utf8");
+  assert.match(css, /\.t3-native-bottom-pill \.question-markdown \.qm-table-wrap[\s\S]*?overflow-x:\s*auto/);
+  assert.match(css, /\.t3-native-bottom-pill \.question-markdown \.qm-table-wrap[\s\S]*?min-width:\s*0/);
+  assert.match(css, /\.t3-native-bottom-pill \.question-markdown table\s*\{[^}]*width:\s*max-content/);
+  assert.match(css, /\.t3-native-bottom-pill \.question-markdown th,\s*\.t3-native-bottom-pill \.question-markdown td\s*\{[^}]*overflow-wrap:\s*break-word/);
+  assert.match(css, /\.t3-native-bottom-pill \.question-markdown li\.qm-task-item\s*\{[^}]*flex-wrap:\s*wrap/);
+  assert.match(css, /\.t3-native-bottom-pill \.question-markdown li\.qm-task-item > ul,\s*\.t3-native-bottom-pill \.question-markdown li\.qm-task-item > ol\s*\{[^}]*flex-basis:\s*100%/);
+  assert.match(css, /\.t3-native-bottom-pill \.question-markdown blockquote\s*\{[^}]*border:\s*1px solid/);
+  assert.doesNotMatch(css, /\.t3-native-bottom-pill \.question-markdown blockquote\s*\{[^}]*border-left:\s*[234]px/);
+});
+
+test("mo-1cygtj desktop: bounds adversarial tables, preserves backslashes, and ignores unmatched backticks", () => {
+  const collectAll = (node, pred, out = []) => {
+    if (!node || typeof node !== "object") return out;
+    if (Array.isArray(node)) {
+      for (const child of node) collectAll(child, pred, out);
+      return out;
+    }
+    if (pred(node)) out.push(node);
+    if (node.props?.children !== undefined) collectAll(node.props.children, pred, out);
+    return out;
+  };
+
+  // Adversarial wide table must be rejected fast without expanding cells.
+  const header = `|${Array.from({ length: 400 }, () => "a").join("|")}|`;
+  const delim = `|${Array.from({ length: 400 }, () => "---").join("|")}|`;
+  const rows = Array.from({ length: 1000 }, () => "|").join("\n");
+  const adversarial = `${header}\n${delim}\n${rows}`;
+  assert.ok(adversarial.length > 4000);
+  const t0 = Date.now();
+  const advTree = renderQuestionMarkdown(jsx, adversarial, {}, "mo-1cygtj-adv");
+  const elapsedMs = Date.now() - t0;
+  assert.ok(elapsedMs < 50, `Expected fast desktop parse (<50ms), got ${elapsedMs}ms`);
+  assert.equal(findOne(advTree, (n) => n.props?.className === "qm-table-wrap"), null);
+
+  // Backslash preservation & unmatched vs matched backticks.
+  const md = [
+    "| Path | Spec | Notes |",
+    "| --- | --- | --- |",
+    "| `\\\\server\\share` | 5` tall | a \\| b |",
+    "| `a | b` | ok | end |",
+  ].join("\n");
+  const tree = renderQuestionMarkdown(jsx, md, {}, "mo-1cygtj-edge");
+  const tds = collectAll(tree, (n) => n.type === "td");
+  assert.equal(tds.length, 6);
+  const pathCode = findOne(tds[0], (n) => n.type === "code");
+  assert.equal(pathCode?.props?.children, "\\\\server\\share");
+  assert.equal(tds[1].props?.children, "5` tall");
+  assert.equal(tds[2].props?.children, "a | b");
+  const codeCell = findOne(tds[3], (n) => n.type === "code");
+  assert.equal(codeCell?.props?.children, "a | b");
+});
+
+test("mo-1cygtj desktop: enforces per-document MAX_TABLE_CELLS budget across repeated tables", () => {
+  const collectAll = (node, pred, out = []) => {
+    if (!node || typeof node !== "object") return out;
+    if (Array.isArray(node)) {
+      for (const child of node) collectAll(child, pred, out);
+      return out;
+    }
+    if (pred(node)) out.push(node);
+    if (node.props?.children !== undefined) collectAll(node.props.children, pred, out);
+    return out;
+  };
+
+  const cols = 40;
+  const rows = 99;
+  const header = `|${Array.from({ length: cols }, (_, idx) => `H${idx}`).join("|")}|`;
+  const delim = `|${Array.from({ length: cols }, () => "---").join("|")}|`;
+  const body = Array.from({ length: rows }, (_, r) => `|${Array.from({ length: cols }, (_, c) => `r${r}c${c}`).join("|")}|`).join("\n");
+  const singleTable = `${header}\n${delim}\n${body}`;
+  const md = Array.from({ length: 11 }, () => singleTable).join("\n\n");
+
+  const start = Date.now();
+  const tree = renderQuestionMarkdown(jsx, md, {}, "mo-1cygtj-budget");
+  const elapsedMs = Date.now() - start;
+
+  const tables = collectAll(tree, (n) => n.props?.className === "qm-table-wrap");
+  const thCount = collectAll(tree, (n) => n.type === "th").length;
+  const tdCount = collectAll(tree, (n) => n.type === "td").length;
+  const totalCells = thCount + tdCount;
+
+  assert.equal(tables.length, 1, "only the first 40x100 table (4000 cells) fits in the per-document budget");
+  assert.ok(totalCells <= 4000, `total table cells (${totalCells}) must not exceed 4000`);
+  assert.equal(collectAll(tree, (n) => n.type === "p").length, 10, "rejected tables must fall back to paragraphs");
+  assert.ok(elapsedMs < 500, `Expected fast parse (<500ms), got ${elapsedMs}ms`);
+});
+
+test("mo-1cygtj desktop: rejected pipe-delimiter flood parses in linear time as paragraph", () => {
+  const collectAll = (node, pred, out = []) => {
+    if (!node || typeof node !== "object") return out;
+    if (Array.isArray(node)) {
+      for (const child of node) collectAll(child, pred, out);
+      return out;
+    }
+    if (pred(node)) out.push(node);
+    if (node.props?.children !== undefined) collectAll(node.props.children, pred, out);
+    return out;
+  };
+
+  const flood = "|-|\n".repeat(25000);
+  const start = Date.now();
+  const tree = renderQuestionMarkdown(jsx, flood, {}, "mo-1cygtj-flood");
+  const elapsedMs = Date.now() - start;
+
+  assert.equal(collectAll(tree, (n) => n.props?.className === "qm-table-wrap").length, 0);
+  assert.equal(collectAll(tree, (n) => n.type === "p").length, 1);
+  assert.ok(elapsedMs < 500, `Expected linear-time parse (<500ms), got ${elapsedMs}ms`);
+});
+
 test("mo-84q815: Desktop/Web pill rows show bucket-coloured seen/unseen dot, clear on open, persist, and re-mark unread on revision change", (t) => {
   const css = fs.readFileSync(new URL("../src/native-bottom-pill.css", import.meta.url), "utf8");
   assert.match(css, /\.t3-native-bottom-pill\s+\.ast-seen-dot-slot\s*\{[\s\S]*?width:\s*10px;/);

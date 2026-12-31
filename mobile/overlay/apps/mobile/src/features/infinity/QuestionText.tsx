@@ -3,7 +3,12 @@ import { Alert, Linking, ScrollView, View } from "react-native";
 import { AppText as Text } from "../../components/ui/AppText";
 import { parseT3ThreadHref } from "./t3-composer-bridge.mjs";
 import { elapsed } from "./attention";
-import { parseInlineMarkdown, parseMarkdownBlocks, type InlineNode } from "./markdown";
+import {
+  computeMobileTableColumnWidths,
+  parseInlineMarkdown,
+  parseMarkdownBlocks,
+  type InlineNode,
+} from "./markdown";
 
 export const ThreadLink = createContext<
   (params: { environmentId: string; threadId: string }) => void
@@ -307,23 +312,118 @@ export function QuestionText({
             );
           case "blockquote":
             return (
-              <View key={key} className="min-w-0 border-l-2 border-input-border pl-2.5">
+              <View
+                key={key}
+                className="min-w-0 rounded-lg border border-input-border/60 bg-subtle/40 px-3 py-2"
+              >
                 <Text selectable className="min-w-0 shrink text-sm leading-5 text-foreground-muted">
                   {renderInlineNodes(block.children, navigate, key)}
                 </Text>
               </View>
             );
+          case "table": {
+            const colCount = block.alignments.length;
+            const colWidths = computeMobileTableColumnWidths(block.headers, block.rows);
+            const cellWidthStyle = (ci: number) => ({
+              width: colWidths[ci] ?? 88,
+              flexShrink: 0,
+            });
+            const textAlignStyle = (ci: number) => ({
+              textAlign: block.alignments[ci] ?? "left",
+            } as const);
+            return (
+              <View
+                key={key}
+                className="min-w-0 overflow-hidden rounded-xl border border-input-border/70 bg-subtle/40"
+              >
+                <ScrollView
+                  horizontal
+                  nestedScrollEnabled
+                  showsHorizontalScrollIndicator
+                  contentContainerStyle={{ minWidth: "100%" }}
+                >
+                  <View className="min-w-0 flex-col">
+                    <View className="flex-row border-b border-input-border/70 bg-subtle/90">
+                      {block.headers.map((headerCells, ci) => (
+                        <View
+                          key={`${key}-th-${ci}`}
+                          className={`min-w-0 justify-center px-2.5 py-1.5 ${
+                            ci < colCount - 1 ? "border-r border-input-border/50" : ""
+                          }`}
+                          style={cellWidthStyle(ci)}
+                        >
+                          <Text
+                            selectable
+                            className="min-w-0 font-t3-bold text-xs leading-4 text-foreground"
+                            style={textAlignStyle(ci)}
+                          >
+                            {renderInlineNodes(headerCells, navigate, `${key}-th-${ci}`)}
+                          </Text>
+                        </View>
+                      ))}
+                    </View>
+                    {block.rows.map((row, ri) => (
+                      <View
+                        key={`${key}-tr-${ri}`}
+                        className={`flex-row ${
+                          ri < block.rows.length - 1 ? "border-b border-input-border/50" : ""
+                        }`}
+                      >
+                        {block.alignments.map((_, ci) => (
+                          <View
+                            key={`${key}-td-${ri}-${ci}`}
+                            className={`min-w-0 justify-center px-2.5 py-1.5 ${
+                              ci < colCount - 1 ? "border-r border-input-border/40" : ""
+                            }`}
+                            style={cellWidthStyle(ci)}
+                          >
+                            <Text
+                              selectable
+                              className="min-w-0 text-xs leading-4 text-foreground"
+                              style={textAlignStyle(ci)}
+                            >
+                              {renderInlineNodes(row[ci] ?? [], navigate, `${key}-td-${ri}-${ci}`)}
+                            </Text>
+                          </View>
+                        ))}
+                      </View>
+                    ))}
+                  </View>
+                </ScrollView>
+              </View>
+            );
+          }
           case "list":
             return (
               <View key={key} className="min-w-0 gap-1 pl-1">
                 {block.items.map((item, itemIdx) => (
                   <View key={`${key}-li-${itemIdx}`} className="min-w-0 flex-row items-start gap-1.5">
-                    <Text className="shrink-0 text-sm leading-5 text-foreground-muted">
-                      {item.marker}
-                    </Text>
+                    {item.checked !== undefined ? (
+                      <View
+                        accessibilityRole="checkbox"
+                        accessibilityState={{ checked: item.checked }}
+                        className={`mt-0.5 size-4 shrink-0 items-center justify-center rounded border ${
+                          item.checked
+                            ? "border-primary bg-primary"
+                            : "border-input-border bg-card"
+                        }`}
+                      >
+                        {item.checked && (
+                          <Text className="text-[10px] font-t3-bold leading-none text-primary-foreground">
+                            ✓
+                          </Text>
+                        )}
+                      </View>
+                    ) : (
+                      <Text className="shrink-0 text-sm leading-5 text-foreground-muted">
+                        {item.marker}
+                      </Text>
+                    )}
                     <Text
                       selectable
-                      className={`min-w-0 flex-1 ${className ?? "text-sm leading-5 text-foreground"}`}
+                      className={`min-w-0 flex-1 ${className ?? "text-sm leading-5 text-foreground"} ${
+                        item.checked ? "text-foreground-muted line-through" : ""
+                      }`}
                     >
                       {renderInlineNodes(item.children, navigate, `${key}-li-${itemIdx}`)}
                     </Text>

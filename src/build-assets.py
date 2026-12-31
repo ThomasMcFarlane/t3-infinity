@@ -1265,7 +1265,7 @@ def main(argv=None):
         'import "./renderer-telemetry.mjs";\nimport "./perf-capture.mjs";\nimport "./popup-visible-items.mjs";\n' + main_bundle.read_text(),
     )
 
-    for module in ("structured-envelopes", "stop-hook-event", "transcript-card-common", "event-answers", "rail-source", "provider-error-dedup"):
+    for module in ("structured-envelopes", "stop-hook-event", "transcript-card-common", "event-answers", "rail-source", "provider-error-dedup", "secret-intake"):
         add_module(f"{module}.mjs", f"{module}.mjs")
     legacy = dist / "assets" / "legacy"
     legacy.mkdir(exist_ok=True)
