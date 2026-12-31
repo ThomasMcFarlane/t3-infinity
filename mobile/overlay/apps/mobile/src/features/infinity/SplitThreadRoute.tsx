@@ -1,6 +1,7 @@
-import { useNavigation } from "@react-navigation/native";
-import type { ComponentProps } from "react";
-import { SafeAreaView } from "react-native-safe-area-context";
+import { useIsFocused, useNavigation } from "@react-navigation/native";
+import { useState, type ComponentProps } from "react";
+import { View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { useMobileNavigationTheme } from "../../lib/useMobileNavigationTheme";
 import { useDestinationThreadShells } from "../../state/entities";
@@ -33,19 +34,27 @@ function LiveWorkspace({
 }) {
   const { layout } = useAdaptiveWorkspaceLayout();
   const navigation = useNavigation();
+  const focused = useIsFocused();
   const goBack = useAndroidWorkspaceBack();
   const { colors } = useMobileNavigationTheme();
+  const insets = useSafeAreaInsets();
   const shells = useDestinationThreadShells();
+  const [multi, setMulti] = useState(false);
   return (
-    <SafeAreaView
-      edges={layout.usesSplitView ? ["top"] : []}
-      style={{ flex: 1, backgroundColor: colors.card }}
+    <View
+      style={{
+        flex: 1,
+        backgroundColor: colors.card,
+        paddingTop: layout.usesSplitView && multi ? insets.top : 0,
+      }}
     >
       <MobileSplitWorkspace
         expanded={layout.usesSplitView}
+        focused={focused}
         active={{ environmentId, threadId }}
         colors={colors}
         onBack={goBack}
+        onMultiChange={setMulti}
         choices={shells
           .filter((t) => t.archivedAt === null)
           .map((t) => ({
@@ -83,6 +92,6 @@ function LiveWorkspace({
           )
         }
       />
-    </SafeAreaView>
+    </View>
   );
 }

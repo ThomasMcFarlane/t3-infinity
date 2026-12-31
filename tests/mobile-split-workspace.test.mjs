@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   canFitTree,
@@ -175,4 +176,174 @@ test("partial keyboard overlap clamps smoothly and ignores non-positive heights"
   const insetGap = paneBottomGap(840, 24, { left: 0, top: 0, width: 700, height: 400 }, true, true);
   assert.equal(insetGap, 416);
   assert.equal(effectiveKeyboardHeight(300, insetGap), 0);
+});
+
+import {
+  dispatchSidebarThreadDrag,
+  getActiveSidebarDrag,
+  getSplitCopy,
+  isDragThresholdMet,
+  isPointInBounds,
+  isSplitWorkspaceActive,
+  MIN_DRAG_DISTANCE,
+  nextDragState,
+  openThreadInSplit,
+  registerSplitWorkspace,
+  resolveSplitLocale,
+  SPLIT_EDGE_ACTIONS,
+  subscribeSidebarDrag,
+  subscribeSplitWorkspace,
+} from "../mobile/overlay/apps/mobile/src/features/infinity/mobileSplitBridge.ts";
+
+test("mobileSplitBridge routes open commands and sidebar drags and cleans up on unregister", () => {
+  const availability = [];
+  const dragEvents = [];
+  const unsubAvail = subscribeSplitWorkspace(() => availability.push(isSplitWorkspaceActive()));
+  const unsubDrag = subscribeSidebarDrag(() => dragEvents.push(getActiveSidebarDrag()));
+
+  assert.equal(isSplitWorkspaceActive(), false);
+  assert.equal(openThreadInSplit(b, "right"), false);
+  assert.equal(dispatchSidebarThreadDrag({ phase: "move", thread: b, title: "B", x: 500, y: 120 }), false);
+  assert.equal(getActiveSidebarDrag()?.title, "B");
+  assert.equal(dispatchSidebarThreadDrag({ phase: "cancel", thread: b, title: "B", x: 0, y: 0 }), false);
+  assert.equal(getActiveSidebarDrag(), null);
+
+  const received = [];
+  const unregister = registerSplitWorkspace({
+    onOpen: (thread, edge) => received.push({ kind: "open", thread, edge }),
+    onDrag: (event) => received.push({ kind: "drag", event }),
+  });
+  assert.equal(isSplitWorkspaceActive(), true);
+  assert.deepEqual(availability, [true]);
+
+  for (const edge of ["left", "right", "top", "bottom"]) {
+    assert.equal(openThreadInSplit(b, edge), true);
+    assert.equal(SPLIT_EDGE_ACTIONS[edge], `Open in ${edge[0].toUpperCase()}${edge.slice(1)}`);
+  }
+  assert.equal(received.length, 4);
+
+  assert.equal(dispatchSidebarThreadDrag({ phase: "move", thread: c, title: "C", x: 600, y: 300 }), true);
+  assert.equal(getActiveSidebarDrag()?.thread, c);
+  assert.equal(dispatchSidebarThreadDrag({ phase: "drop", thread: c, title: "C", x: 600, y: 300 }), true);
+  assert.equal(getActiveSidebarDrag(), null);
+  assert.equal(received.length, 6);
+
+  unregister();
+  assert.equal(isSplitWorkspaceActive(), false);
+  assert.deepEqual(availability, [true, false]);
+  assert.ok(dragEvents.length >= 4);
+
+  unsubAvail();
+  unsubDrag();
+});
+
+test("mobileSplitBridge uses a LIFO handler stack so unregistering a stacked workspace restores the previous one (B1)", () => {
+  const availability = [];
+  const unsub = subscribeSplitWorkspace(() => availability.push(isSplitWorkspaceActive()));
+  const eventsA = [];
+  const eventsB = [];
+
+  const unregisterA = registerSplitWorkspace({
+    onOpen: (thread, edge) => eventsA.push({ kind: "open", thread, edge }),
+    onDrag: (event) => eventsA.push({ kind: "drag", event }),
+  });
+  assert.equal(isSplitWorkspaceActive(), true);
+
+  const unregisterB = registerSplitWorkspace({
+    onOpen: (thread, edge) => eventsB.push({ kind: "open", thread, edge }),
+    onDrag: (event) => eventsB.push({ kind: "drag", event }),
+  });
+  assert.equal(isSplitWorkspaceActive(), true);
+
+  // While B is on top, actions route to B.
+  assert.equal(openThreadInSplit(b, "right"), true);
+  assert.equal(eventsB.length, 1);
+  assert.equal(eventsA.length, 0);
+
+  // Unregistering B while a drag is active clears the drag chip and restores A.
+  dispatchSidebarThreadDrag({ phase: "move", thread: c, title: "C", x: 500, y: 200 });
+  assert.notEqual(getActiveSidebarDrag(), null);
+  unregisterB();
+  assert.equal(getActiveSidebarDrag(), null);
+  assert.equal(isSplitWorkspaceActive(), true);
+
+  // Subsequent actions route back to A.
+  assert.equal(openThreadInSplit(c, "left"), true);
+  assert.equal(eventsA.length, 1);
+  assert.deepEqual(eventsA[0], { kind: "open", thread: c, edge: "left" });
+
+  // Double-unregistering B is a safe no-op.
+  unregisterB();
+  assert.equal(isSplitWorkspaceActive(), true);
+
+  unregisterA();
+  assert.equal(isSplitWorkspaceActive(), false);
+  assert.deepEqual(availability, [true, false]);
+  unsub();
+});
+
+test("drag threshold and workspace bounds checks prevent accidental drops (S1)", () => {
+  assert.equal(MIN_DRAG_DISTANCE, 6);
+  assert.equal(isDragThresholdMet(0, 0), false);
+  assert.equal(isDragThresholdMet(3, 4), false); // hypot = 5 < 6
+  assert.equal(isDragThresholdMet(6, 0), true);
+  assert.equal(isDragThresholdMet(0, -6), true);
+  assert.equal(isDragThresholdMet(4, 5), true); // hypot > 6
+
+  assert.equal(isPointInBounds(100, 100, 100, 50, 400, 600), true);
+  assert.equal(isPointInBounds(500, 650, 100, 50, 400, 600), true);
+  assert.equal(isPointInBounds(99, 100, 100, 50, 400, 600), false);
+  assert.equal(isPointInBounds(501, 100, 100, 50, 400, 600), false);
+  assert.equal(isPointInBounds(200, 49, 100, 50, 400, 600), false);
+  assert.equal(isPointInBounds(200, 651, 100, 50, 400, 600), false);
+  assert.equal(isPointInBounds(NaN, 100, 100, 50, 400, 600), false);
+  assert.equal(isPointInBounds(100, 100, 100, 50, 0, 600), false);
+});
+
+test("nextDragState preserves reference identity when target and edge are unchanged (S4)", () => {
+  const dropLeft = { target: a, edge: "left" };
+  const initial = nextDragState(null, null);
+  assert.deepEqual(initial, { drop: null });
+  assert.equal(nextDragState(initial, null), initial);
+
+  const leftState = nextDragState(initial, dropLeft);
+  assert.equal(nextDragState(leftState, { target: { ...a }, edge: "left" }), leftState);
+
+  const rightState = nextDragState(leftState, { target: a, edge: "right" });
+  assert.notEqual(rightState, leftState);
+  assert.equal(rightState.drop.edge, "right");
+
+  const otherTarget = nextDragState(rightState, { target: b, edge: "right" });
+  assert.notEqual(otherTarget, rightState);
+  assert.equal(otherTarget.drop.target, b);
+});
+
+test("getSplitCopy provides en-GB and Thai translations for split actions (S5)", () => {
+  assert.equal(resolveSplitLocale("en-GB"), "en-GB");
+  assert.equal(resolveSplitLocale("th"), "th");
+  assert.equal(resolveSplitLocale("th-TH"), "th");
+
+  const en = getSplitCopy("en-GB");
+  assert.equal(en.splitPane, "Split pane");
+  assert.deepEqual(en.edges, SPLIT_EDGE_ACTIONS);
+  assert.equal(en.dragHandleLabel("Alpha"), "Drag Alpha to split pane");
+
+  const th = getSplitCopy("th");
+  assert.equal(th.splitPane, "แบ่งหน้าต่าง");
+  assert.equal(th.edges.left, "เปิดทางซ้าย");
+  assert.equal(th.edges.right, "เปิดทางขวา");
+  assert.equal(th.edges.top, "เปิดด้านบน");
+  assert.equal(th.edges.bottom, "เปิดด้านล่าง");
+  assert.equal(th.dragHandleLabel("Alpha"), "ลาก Alpha เพื่อแบ่งหน้าต่าง");
+
+  const workspaceSource = readFileSync(
+    new URL(
+      "../mobile/overlay/apps/mobile/src/features/infinity/MobileSplitWorkspace.tsx",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  assert.match(workspaceSource, /getSplitCopy\(sidebarLocale\)/);
+  assert.match(workspaceSource, /\{splitCopy\.edges\[edge\]\}/);
+  assert.doesNotMatch(workspaceSource, /SPLIT_EDGE_ACTIONS/);
 });

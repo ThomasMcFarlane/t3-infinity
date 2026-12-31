@@ -1,0 +1,95 @@
+diff --git a/apps/mobile/src/features/threads/thread-list-items.tsx b/apps/mobile/src/features/threads/thread-list-items.tsx
+--- a/apps/mobile/src/features/threads/thread-list-items.tsx
++++ b/apps/mobile/src/features/threads/thread-list-items.tsx
+@@ -1,5 +1,15 @@
+ import { ThreadRowAttentionBadges } from "../infinity/ThreadRowAttentionBadges";
+ import type { RowAttentionSummary } from "../infinity/rowAttention";
++import {
++  getSplitCopy,
++  isSplitWorkspaceActive,
++  openThreadInSplit,
++  subscribeSplitWorkspace,
++} from "../infinity/mobileSplitBridge";
++import {
++  readSidebarLocale,
++  subscribeSidebarLocale,
++} from "../infinity/useSidebarList";
+ import {
+   threadGroupRowLayout,
+   type ThreadGroupDestination,
+@@ -71,6 +81,7 @@ import {
+   useMemo,
+   useRef,
+   useState,
++  useSyncExternalStore,
+   type ComponentProps,
+   type ReactNode,
+ } from "react";
+@@ -1563,6 +1574,16 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
+   const metrics = useThreadRowMetrics();
+   const gt = useGT();
+   const m = useMessages();
++  const splitWorkspaceActive = useSyncExternalStore(
++    subscribeSplitWorkspace,
++    isSplitWorkspaceActive,
++    isSplitWorkspaceActive,
++  );
++  const sidebarLocale = useSyncExternalStore(
++    subscribeSidebarLocale,
++    readSidebarLocale,
++    readSidebarLocale,
++  );
+   const {
+     thread,
+     variant,
+@@ -1976,7 +1997,25 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
+       ...action,
+       title: m(action.title),
+     });
++    const splitCopy = getSplitCopy(sidebarLocale);
++    const splitMenuItems: MenuAction[] =
++      sidebarPane && splitWorkspaceActive && !selectionMode
++        ? [
++            {
++              id: "split-pane",
++              title: splitCopy.splitPane,
++              image: "square.split.2x1",
++              subactions: [
++                { id: "split:left", title: splitCopy.edges.left },
++                { id: "split:right", title: splitCopy.edges.right },
++                { id: "split:top", title: splitCopy.edges.top },
++                { id: "split:bottom", title: splitCopy.edges.bottom },
++              ],
++            },
++          ]
++        : [];
+     const quickTail: MenuAction[] = [
++      ...splitMenuItems,
+       ...(onStartMultiSelect
+         ? [
+             {
+@@ -2134,6 +2173,10 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
+     secondaryMetaItems,
+     snoozePresetActions,
+     snoozedRow,
++    selectionMode,
++    sidebarLocale,
++    sidebarPane,
++    splitWorkspaceActive,
+     gt,
+     m,
+     swipeActions.secondary,
+@@ -2148,6 +2191,13 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
+         onStartMultiSelect?.(thread);
+         return;
+       }
++      if (nativeEvent.event.startsWith("split:")) {
++        const edge = nativeEvent.event.slice("split:".length);
++        if (edge === "left" || edge === "right" || edge === "top" || edge === "bottom") {
++          openThreadInSplit({ environmentId: thread.environmentId, threadId: thread.id }, edge);
++        }
++        return;
++      }
+       if (nativeEvent.event === "new-thread-on-branch") onNewThreadOnBranch(thread);
+       if (nativeEvent.event === "group:new") addThreadToNewGroup(thread, m);
+       if (nativeEvent.event === "group:remove") removeThreadFromGroup(thread, m);

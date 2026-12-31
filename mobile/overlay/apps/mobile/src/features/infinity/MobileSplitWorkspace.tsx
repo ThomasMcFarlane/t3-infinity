@@ -1,22 +1,33 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ComponentRef, type ReactNode } from "react";
 import {
-  BackHandler,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ComponentRef,
+  type ReactNode,
+} from "react";
+import {
   PanResponder,
-  Platform,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
   useWindowDimensions,
   View,
 } from "react-native";
+import {
+  getSplitCopy,
+  isDragThresholdMet,
+  isPointInBounds,
+  nextDragState,
+  registerSplitWorkspace,
+} from "./mobileSplitBridge";
 import { PaneBackActionContext, PaneBottomGapContext, PaneVisibleContext } from "./paneVisits";
 import {
   canFitTree,
   close,
   dragRatio,
   edgeAt,
-  edges,
   grip,
   keyOf,
   layoutTree,
@@ -32,27 +43,24 @@ import {
   type Thread,
   type Tree,
 } from "./splitTree";
+import { readSidebarLocale, subscribeSidebarLocale } from "./useSidebarList";
 
 type Colors = { text: string; primary: string; background: string; card: string; border: string };
 type Choice = Thread & { title: string };
 type Props = {
   active: Thread;
   expanded: boolean;
+  focused?: boolean;
   choices: readonly Choice[];
   colors: Colors;
   onSelect: (thread: Thread) => void;
   onBack?: () => void;
+  onMultiChange?: (multi: boolean) => void;
   renderThread: (
     thread: Thread,
     embedded: boolean,
     openThread: (target: Thread) => void,
   ) => ReactNode;
-};
-const actions = {
-  left: "Open in Left",
-  right: "Open in Right",
-  top: "Open in Top",
-  bottom: "Open in Bottom",
 };
 
 // PanResponder stores the cumulative touch history in the responder itself.
@@ -163,7 +171,7 @@ function Handle({
     onPanResponderGrant: () => onStart?.(),
     onPanResponderMove: (_, g) => drag(thread, g.moveX, g.moveY, false),
     onPanResponderRelease: (_, g) => {
-      if (g.dx || g.dy) drag(thread, g.moveX, g.moveY, true);
+      if (isDragThresholdMet(g.dx, g.dy)) drag(thread, g.moveX, g.moveY, true);
       else cancel();
     },
     onPanResponderTerminate: cancel,
@@ -179,123 +187,28 @@ function Handle({
   );
 }
 
-function Picker({
-  choices,
-  target,
-  colors,
-  dragging,
-  onDragStart,
-  drag,
-  cancel,
-  open,
-  dismiss,
-}: {
-  choices: readonly Choice[];
-  target: Thread;
-  colors: Colors;
-  dragging: boolean;
-  onDragStart?: () => void;
-  drag: Drag;
-  cancel: () => void;
-  open: (source: Thread, edge: Edge) => void;
-  dismiss: () => void;
-}) {
-  const [selected, select] = useState<Choice | null>(null);
-  const available = choices.filter((t) => !same(t, target));
-  useEffect(() => {
-    if (Platform.OS !== "android") return;
-    const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
-      dismiss();
-      return true;
-    });
-    return () => subscription.remove();
-  }, [dismiss]);
-  return (
-    <View
-      style={[StyleSheet.absoluteFill, styles.centre, dragging && styles.invisible]}
-      accessibilityViewIsModal
-      onAccessibilityEscape={dismiss}
-    >
-      <Pressable
-        accessibilityLabel="Dismiss split menu"
-        onPress={dismiss}
-        style={[StyleSheet.absoluteFill, { backgroundColor: colors.text, opacity: 0.22 }]}
-      />
-      <View style={[styles.menu, { backgroundColor: colors.card, borderColor: colors.border }]}>
-        <View style={styles.row}>
-          {selected && (
-            <Control
-              color={colors.primary}
-              label="All threads"
-              text="‹"
-              press={() => select(null)}
-            />
-          )}
-          <Text numberOfLines={1} style={[styles.title, { color: colors.text }]}>
-            {selected?.title ?? "Split with another thread"}
-          </Text>
-          <Control color={colors.text} label="Close split menu" text="×" press={dismiss} />
-        </View>
-        <ScrollView keyboardShouldPersistTaps="handled">
-          {selected
-            ? edges.map((edge) => (
-                <Pressable
-                  key={edge}
-                  accessibilityRole="button"
-                  onPress={() => open(selected, edge)}
-                  style={[
-                    styles.row,
-                    { borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.border },
-                  ]}
-                >
-                  <Text style={[styles.title, { color: colors.text }]}>{actions[edge]}</Text>
-                </Pressable>
-              ))
-            : available.map((thread) => (
-                <View key={keyOf(thread)} style={styles.row}>
-                  <Handle
-                    thread={thread}
-                    color={colors.primary}
-                    onStart={onDragStart}
-                    drag={drag}
-                    cancel={cancel}
-                  />
-                  <Pressable
-                    style={[styles.flex, styles.row]}
-                    accessibilityRole="button"
-                    onPress={() => select(thread)}
-                  >
-                    <Text numberOfLines={1} style={[styles.title, { color: colors.text }]}>
-                      {thread.title}
-                    </Text>
-                    <Text style={{ color: colors.primary }}>›</Text>
-                  </Pressable>
-                </View>
-              ))}
-          {!available.length && (
-            <Text style={{ color: colors.text }}>No other threads available</Text>
-          )}
-        </ScrollView>
-      </View>
-    </View>
-  );
-}
-
 export function MobileSplitWorkspace({
   active,
   expanded,
+  focused = true,
   colors,
   choices,
   renderThread,
   onSelect,
   onBack,
+  onMultiChange,
 }: Props) {
   const { height: windowHeight } = useWindowDimensions();
+  const sidebarLocale = useSyncExternalStore(
+    subscribeSidebarLocale,
+    readSidebarLocale,
+    readSidebarLocale,
+  );
+  const splitCopy = getSplitCopy(sidebarLocale);
   const [state, setState] = useState<{ tree: Tree; current: Thread }>({
     tree: active,
     current: active,
   });
-  const [picker, setPicker] = useState<Thread | null>(null);
   const [dragging, setDragging] = useState<{ drop: Drop | null } | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
   const [originState, setOriginState] = useState({ x: 0, y: 0 });
@@ -307,10 +220,8 @@ export function MobileSplitWorkspace({
   if (!same(state.current, active)) {
     setState({ tree, current: active });
     setDragging(null);
-    setPicker(null);
   }
-  if (!expanded && (picker || dragging)) {
-    setPicker(null);
+  if ((!expanded || !focused) && dragging) {
     setDragging(null);
   }
 
@@ -330,7 +241,6 @@ export function MobileSplitWorkspace({
   const multi = panes.length > 1;
   const cancel = () => setDragging(null);
   function commit(next: Tree, selected: Thread) {
-    setPicker(null);
     setState({ tree: next, current: selected });
     if (!same(selected, active)) onSelect(selected);
   }
@@ -344,19 +254,68 @@ export function MobileSplitWorkspace({
   };
   const drag: Drag = (source, x, y, release) => {
     let drop: Drop | null = null;
-    for (const { thread, box } of display.panes) {
-      if (same(source, thread)) continue;
-      const edge = edgeAt(box, x - origin.current.x, y - origin.current.y);
-      if (edge) {
-        drop = { target: thread, edge };
-        break;
+    if (isPointInBounds(x, y, origin.current.x, origin.current.y, size.width, size.height)) {
+      for (const { thread, box } of display.panes) {
+        if (same(source, thread)) continue;
+        const edge = edgeAt(box, x - origin.current.x, y - origin.current.y);
+        if (edge) {
+          drop = { target: thread, edge };
+          break;
+        }
       }
     }
     if (release) {
       cancel();
       if (drop) commit(place(tree, source, drop.target, drop.edge), source);
-    } else setDragging({ drop });
+    } else setDragging((prev) => nextDragState(prev, drop));
   };
+
+  useEffect(() => {
+    onMultiChange?.(multi);
+  }, [multi, onMultiChange]);
+
+  const bridgeRef = useRef({
+    onOpen: (source: Thread, edge: Edge) => {
+      commit(place(tree, source, active, edge), source);
+    },
+    onDrag: (event: { phase: "move" | "drop" | "cancel"; thread: Thread; x: number; y: number }) => {
+      if (event.phase === "cancel") {
+        cancel();
+        return;
+      }
+      if (event.phase === "move" && !dragging) {
+        measureOrigin();
+      }
+      drag(event.thread, event.x, event.y, event.phase === "drop");
+    },
+  });
+  useLayoutEffect(() => {
+    bridgeRef.current = {
+      onOpen: (source, edge) => {
+        commit(place(tree, source, active, edge), source);
+      },
+      onDrag: (event) => {
+        if (event.phase === "cancel") {
+          cancel();
+          return;
+        }
+        if (event.phase === "move" && !dragging) {
+          measureOrigin();
+        }
+        drag(event.thread, event.x, event.y, event.phase === "drop");
+      },
+    };
+  });
+
+  useEffect(() => {
+    if (!expanded || !focused) return;
+    measureOrigin();
+    return registerSplitWorkspace({
+      onOpen: (source, edge) => bridgeRef.current.onOpen(source, edge),
+      onDrag: (event) => bridgeRef.current.onDrag(event),
+    });
+  }, [expanded, focused]);
+
   return (
     <View
       ref={root}
@@ -393,7 +352,7 @@ export function MobileSplitWorkspace({
               { backgroundColor: colors.background },
             ]}
           >
-            {expanded && (
+            {expanded && multi && (
               <View
                 style={[
                   styles.row,
@@ -404,15 +363,13 @@ export function MobileSplitWorkspace({
                   },
                 ]}
               >
-                {multi && (
-                  <Handle
-                    thread={thread}
-                    color={colors.text}
-                    onStart={measureOrigin}
-                    drag={drag}
-                    cancel={cancel}
-                  />
-                )}
+                <Handle
+                  thread={thread}
+                  color={colors.text}
+                  onStart={measureOrigin}
+                  drag={drag}
+                  cancel={cancel}
+                />
                 <Pressable
                   accessibilityRole="button"
                   accessibilityState={{ selected }}
@@ -426,28 +383,15 @@ export function MobileSplitWorkspace({
                     {title}
                   </Text>
                 </Pressable>
-                {expanded && (
-                  <Control
-                    label="Split thread"
-                    text="◫"
-                    color={colors.primary}
-                    press={() => {
-                      setDragging(null);
-                      setPicker(thread);
-                    }}
-                  />
-                )}
-                {expanded && multi && (
-                  <Control
-                    label="Close pane"
-                    text="×"
-                    color={colors.text}
-                    press={() => {
-                      const next = close(tree, thread);
-                      commit(next, selected ? threads(next)[0]! : active);
-                    }}
-                  />
-                )}
+                <Control
+                  label="Close pane"
+                  text="×"
+                  color={colors.text}
+                  press={() => {
+                    const next = close(tree, thread);
+                    commit(next, selected ? threads(next)[0]! : active);
+                  }}
+                />
               </View>
             )}
             <View style={styles.flex} onTouchStart={() => !selected && onSelect(thread)}>
@@ -481,7 +425,7 @@ export function MobileSplitWorkspace({
                 <Text
                   style={[styles.preview, { backgroundColor: colors.card, color: colors.text }]}
                 >
-                  {actions[edge]}
+                  {splitCopy.edges[edge]}
                 </Text>
               </View>
             )}
@@ -500,22 +444,6 @@ export function MobileSplitWorkspace({
             }
           />
         ))}
-      {picker && (
-        <Picker
-          choices={choices}
-          target={picker}
-          colors={colors}
-          dragging={!!dragging}
-          onDragStart={measureOrigin}
-          drag={drag}
-          cancel={cancel}
-          dismiss={() => {
-            setDragging(null);
-            setPicker(null);
-          }}
-          open={(source, edge) => commit(place(tree, source, picker, edge), source)}
-        />
-      )}
     </View>
   );
 }
@@ -530,8 +458,6 @@ const styles = StyleSheet.create({
   control: { width: grip, height: grip, flexShrink: 1 },
   vertical: { width: 3, height: grip, borderRadius: 2 },
   horizontal: { height: 3, width: grip, borderRadius: 2 },
-  invisible: { opacity: 0 },
-  menu: { width: "80%", maxHeight: "80%", borderRadius: 18, padding: 12, borderWidth: 1 },
   preview: { padding: 8, borderRadius: 8, fontWeight: "600", textAlign: "center" },
   left: { top: 0, bottom: 0, left: 0, width: "50%" },
   right: { top: 0, bottom: 0, right: 0, width: "50%" },
