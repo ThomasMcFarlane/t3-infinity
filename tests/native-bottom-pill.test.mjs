@@ -764,14 +764,12 @@ test("mo-lsmwj9 + mo-sgieg3: NativeBottomPill renders inline voice dock right of
   assert.ok(collapsedBar, "pill bar must render in collapsed state");
   assert.equal(collapsedBar.props.role, "tablist");
   const barChildren = collapsedBar.props.children;
-  const approvalsBtn = barChildren.at(-3);
+  const approvalsBtn = barChildren.at(-2);
   assert.equal(approvalsBtn.props["data-t3-pill-tab"], "approval");
   assert.equal(approvalsBtn.props["data-t3-pill-approval-amber"], "true");
-  assert.equal(barChildren.at(-2).props["data-t3-native-voice-dock"], "true");
-  assert.equal(barChildren.at(-2).props["data-voice-dock-active"], "true");
-  assert.equal(barChildren.at(-1).props["data-t3-pill-toggle"], "true");
-  assert.equal(barChildren.at(-1).props["aria-expanded"], "false");
-  assert.equal(barChildren.at(-1).props["aria-label"], "Expand");
+  assert.equal(barChildren.at(-1).props["data-t3-native-voice-dock"], "true");
+  assert.equal(barChildren.at(-1).props["data-voice-dock-active"], "true");
+  assert.equal(findOne(collapsedBar, (n) => n.props?.["data-t3-pill-toggle"] === "true"), null, "mo-xtph1x: no chevron while collapsed");
 
   // 2. Click Approvals tab -> expanded state, inline voice dock right of Approvals and left of collapse chevron!
   approvalsBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
@@ -785,7 +783,7 @@ test("mo-lsmwj9 + mo-sgieg3: NativeBottomPill renders inline voice dock right of
   assert.equal(expChildren[expChildren.length - 1].props["data-t3-pill-toggle"], "true");
 
   assert.equal(expChildren.at(-1).props["aria-expanded"], "true");
-  assert.deepEqual(expChildren.map(child => child.key), barChildren.map(child => child.key));
+  assert.deepEqual(expChildren.slice(0, -1).map(child => child.key), barChildren.map(child => child.key));
   // 3. Thread switch resets expanded -> false
   renderPill({ context: { chatKey: "hq0:t-2", threadId: "t-2", environmentId: "hq0", scope: "thread" } });
   const afterSwitch = renderPill({ context: { chatKey: "hq0:t-2", threadId: "t-2", environmentId: "hq0", scope: "thread" } });
@@ -1911,17 +1909,17 @@ test("mo-1qcpsl: mixed degraded + local T3 host approvals renders only Approvals
   assert.equal(findOne(mixedTree, (n) => n.props?.className === "t3-np-paused-reason")?.props?.children, "Reason: Failed to fetch");
 
   assert.ok(findOne(bar, (n) => n.props?.["data-t3-native-voice-dock"] === "true"));
-  assert.equal(findOne(bar, (n) => n.props?.["data-t3-pill-toggle"] === "true").props["aria-expanded"], "false");
+  assert.equal(findOne(bar, (n) => n.props?.["data-t3-pill-toggle"] === "true"), null, "mo-xtph1x: chevron hidden while collapsed");
 
   const stripOrder = (tree) => findOne(tree, (n) => n.props?.["data-t3-pill-bar"]).props.children
     .map((n) => n.props["data-t3-pill-tab"] || n.props.className);
-  assert.deepEqual(stripOrder(mixedTree), ["approval", "t3-np-paused-control", "t3-composer-voice-dock t3-np-voice-dock", "ast-chev"]);
+  assert.deepEqual(stripOrder(mixedTree), ["approval", "t3-np-paused-control", "t3-composer-voice-dock t3-np-voice-dock"]);
   assert.ok(mixedTree.props.children.some((n) => n.props.role === "tooltip"));
 
   // Expanding via Approvals tab opens the Approvals list first; clicking the row opens the local host approval card.
   tabs[0].props.onClick({ preventDefault() {}, stopPropagation() {} });
   const expandedTree = renderPill();
-  assert.deepEqual(stripOrder(expandedTree), stripOrder(mixedTree), "expansion keeps the same in-flow dock and chevron");
+  assert.deepEqual(stripOrder(expandedTree), [...stripOrder(mixedTree), "ast-chev"], "expansion keeps the same in-flow dock and reveals collapse chevron");
   assert.equal(expandedTree.props["data-expanded"], "true");
   assert.ok(findOne(expandedTree, (n) => n.props?.["data-t3-pill-toggle"] === "true"));
   const detailTree = openApprovalRow(expandedTree, renderPill, "host:req-local-1");
@@ -2007,8 +2005,8 @@ test("mo-1qcpsl: refresh failure with cached Momento items keeps items visible a
   assert.deepEqual(tabs.map((n) => n.props["data-t3-pill-tab"]), ["input", "approval"]);
   const bar = findOne(pausedTree, (n) => n.props?.["data-t3-pill-bar"]);
   assert.deepEqual(bar.props.children.map((n) => n.props["data-t3-pill-tab"] || n.props.className),
-    ["input", "approval", "t3-np-paused-control", "t3-composer-voice-dock t3-np-voice-dock", "ast-chev"],
-    "mo-b2j0lj: all attention controls precede pause, voice and chevron");
+    ["input", "approval", "t3-np-paused-control", "t3-composer-voice-dock t3-np-voice-dock"],
+    "mo-b2j0lj + mo-xtph1x: all attention controls precede pause and voice; chevron hidden while collapsed");
   host.cleanup();
 });
 
@@ -8379,7 +8377,7 @@ test("mo-ug8ly5 / mo-z8aefy / mo-o882kq: all tabs open lists first with one or m
       findOne(child, (n) => n.props?.["data-t3-pill-tab"])?.props["data-t3-pill-tab"] ?? child.props.className);
     assert.deepEqual(order, [
       "own", "ast-div", "waiting", "input", "approval",
-      "t3-np-paused-control", "t3-composer-voice-dock t3-np-voice-dock", "ast-chev",
+      "t3-np-paused-control", "t3-composer-voice-dock t3-np-voice-dock",
     ], label);
     assert.equal(collectText(findOne(bar, (n) => n.props?.className === "lbl")), "Working...");
 
