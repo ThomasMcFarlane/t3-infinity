@@ -7,6 +7,7 @@
     { "from": "src/inbox-project-filter.mjs", "to": "apps/mobile/src/features/infinity/inbox-project-filter.mjs" },
     { "from": "src/mobile-sidebar-parity.mjs", "to": "apps/mobile/src/features/infinity/mobile-sidebar-parity.mjs" },
     { "from": "src/stop-hook-event.mjs", "to": "apps/mobile/src/features/infinity/stop-hook-event.mjs" },
-    { "from": "src/lightbox-zoom.mjs", "to": "apps/mobile/src/features/infinity/lightbox-zoom.mjs" }
+    { "from": "src/lightbox-zoom.mjs", "to": "apps/mobile/src/features/infinity/lightbox-zoom.mjs" },
+    { "from": "src/provider-error-dedup.mjs", "to": "apps/mobile/src/features/infinity/provider-error-dedup.mjs" }
   ]
 }

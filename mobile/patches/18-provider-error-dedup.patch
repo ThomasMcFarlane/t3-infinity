@@ -1,0 +1,61 @@
+diff --git a/apps/mobile/src/features/threads/ThreadFeed.tsx b/apps/mobile/src/features/threads/ThreadFeed.tsx
+index eec7d62..3fabce8 100644
+--- a/apps/mobile/src/features/threads/ThreadFeed.tsx
++++ b/apps/mobile/src/features/threads/ThreadFeed.tsx
+@@ -368,6 +368,7 @@ import { resolveThreadFeedFixedItemSize } from "./thread-feed-item-size";
+ import { htmlRenderFrameHeight } from "@t3tools/shared/htmlRender";
+ import { htmlRenderRowHeight, ThreadHtmlRender } from "./HtmlRenderWebView";
+ import { ThreadMcpApp } from "./McpAppWebView";
++import { deduplicateProviderErrorEntries } from "../infinity/provider-error-dedup.mjs";
+ import { assetEnvironment, useAssetUrl, useRefreshAssetUrl } from "../../state/assets";
+ import { useAtomQueryRunner } from "../../state/use-atom-query-runner";
+ import {
+@@ -4711,10 +4712,12 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
+   // extraData makes LegendList recheck fixed sizes for every row, including offscreen ones.
+   const presentedFeed = useMemo(
+     () =>
+-      appendGuestPendingMessages(
+-        appendPendingTurn(basePresentedFeed, { zen: props.toolCallVisibility === "zen" }, m),
+-        guestShare,
+-        m,
++      deduplicateProviderErrorEntries(
++        appendGuestPendingMessages(
++          appendPendingTurn(basePresentedFeed, { zen: props.toolCallVisibility === "zen" }, m),
++          guestShare,
++          m,
++        ),
+       ),
+     [appendPendingTurn, basePresentedFeed, props.toolCallVisibility, m, guestShare],
+   );
+diff --git a/apps/mobile/src/features/threads/thread-work-log.tsx b/apps/mobile/src/features/threads/thread-work-log.tsx
+index a6c0a25..bf7bce5 100644
+--- a/apps/mobile/src/features/threads/thread-work-log.tsx
++++ b/apps/mobile/src/features/threads/thread-work-log.tsx
+@@ -1265,6 +1265,7 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
+           minute: "2-digit",
+         })} (${new Intl.DateTimeFormat().resolvedOptions().timeZone})`
+       : null;
++    const failureDetail = row.workEntry.detail?.trim() || failureItem.failure.message;
+     const label = warning
+       ? resetTime
+         ? gt`Usage limit reached. Retry after ${{ resetTime }}.`
+@@ -1275,7 +1276,7 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
+         accessibilityLabel={
+           warning
+             ? label
+-            : gt`${{ summary: row.summary }}: ${{ message: failureItem.failure.message }}`
++            : gt`${{ summary: row.summary }}: ${{ message: failureDetail }}`
+         }
+         accessibilityHint={gt`Long press to copy.`}
+         onLongPress={() => props.onCopyRow({ row, fetchedItem: null, isRead: false })}
+@@ -1316,8 +1317,8 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
+             </Text>
+           </View>
+           {!warning ? (
+-            <Text selectable className="ml-7 text-sm text-foreground">
+-              {failureItem.failure.message}
++            <Text selectable className="ml-7 min-w-0 shrink text-sm text-foreground">
++              {failureDetail}
+             </Text>
+           ) : null}
+           {failureItem.failure.code === ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE &&

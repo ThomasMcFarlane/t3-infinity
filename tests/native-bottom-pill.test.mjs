@@ -24140,3 +24140,404 @@ test("mo-vd5dy6: Desktop popup title bars show bucket type icon and list rows sh
     assert.ok(findOne(apRow, (n) => typeof n.props?.className === "string" && n.props.className.includes("ast-project-icon")), `${mode.label}: approval row must render project icon`);
   }
 });
+
+test("mo-84q815: Desktop/Web pill rows show bucket-coloured seen/unseen dot, clear on open, persist, and re-mark unread on revision change", (t) => {
+  const css = fs.readFileSync(new URL("../src/native-bottom-pill.css", import.meta.url), "utf8");
+  assert.match(css, /\.t3-native-bottom-pill\s+\.ast-seen-dot-slot\s*\{[\s\S]*?width:\s*10px;/);
+  assert.match(css, /\.t3-native-bottom-pill\s+\.ast-seen-dot\.is-ready_for_test\s*\{\s*background:\s*var\(--ast-green\);/);
+  assert.match(css, /\.t3-native-bottom-pill\s+\.ast-seen-dot\.is-input\s*\{\s*background:\s*var\(--ast-blue\);/);
+  assert.match(css, /\.t3-native-bottom-pill\s+\.ast-seen-dot\.is-approval\s*\{\s*background:\s*var\(--ast-amber\);/);
+  assert.match(css, /\.t3-native-bottom-pill\s+\.ast-seen-dot\.is-adr\s*\{\s*background:\s*var\(--ast-purple\);/);
+  assert.match(css, /\.t3-native-bottom-pill\s+\.ast-row-main\s+b\s*\{\s*font-weight:\s*600;/);
+  assert.match(css, /\.t3-native-bottom-pill\s+\.ast-row\.is-read\s+\.ast-row-main\s+b\s*\{\s*font-weight:\s*500;/);
+  assert.match(css, /\.t3-native-bottom-pill\s+\.ast-row\.is-unread\s+\.ast-row-main\s+b\s*\{\s*font-weight:\s*700;/);
+  assert.match(css, /\.t3-native-bottom-pill\s+\.mo-adr-row\.is-unread\s+\.mo-adr-row-title\s*\{\s*font-weight:\s*700;/);
+
+  const backing = new Map();
+  const prevWindow = globalThis.window;
+  const mockLocalStorage = {
+    getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+    setItem: (k, v) => { backing.set(k, String(v)); },
+    removeItem: (k) => { backing.delete(k); },
+  };
+  globalThis.window = prevWindow
+    ? Object.assign(Object.create(prevWindow), { localStorage: mockLocalStorage })
+    : { localStorage: mockLocalStorage };
+  t.after(() => {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  });
+
+  const makeItems = (rev) => ({
+    rft: {
+      id: "moq-84q-rft",
+      status: "open",
+      kind: "sign_off",
+      project: "DynacomSolutions/alpha",
+      thread_id: "thr-alpha",
+      title: "Verify RFT seen dot",
+      updated_at: `2026-12-31T10:0${rev}:00Z`,
+      prompts: [{ id: "p1", prompt: "Check screenshot", options: [{ id: "ok", label: "Approve" }] }],
+    },
+    q: {
+      id: "moq-84q-q",
+      status: "open",
+      kind: "question",
+      project: "DynacomSolutions/beta",
+      thread_id: "thr-beta",
+      title: "Verify question seen dot",
+      updated_at: `2026-12-31T10:0${rev}:00Z`,
+      prompts: [{ id: "p1", prompt: "Pick option", options: [{ id: "a", label: "A" }] }],
+    },
+    ap: {
+      id: "moq-84q-ap",
+      status: "open",
+      kind: "approval",
+      project: "DynacomSolutions/gamma",
+      thread_id: "thr-gamma",
+      title: "Verify approval seen dot",
+      updated_at: `2026-12-31T10:0${rev}:00Z`,
+      approval: { title: "Verify approval seen dot", action: "db_read" },
+    },
+    adr: {
+      id: "adr-84q-1",
+      adr_number: 42,
+      title: "Verify ADR seen dot",
+      project: "DynacomSolutions/delta",
+      status: "proposed",
+      revision: rev,
+      summary: "Summary",
+      updated_at: `2026-12-31T10:0${rev}:00Z`,
+    },
+  });
+
+  const projectIcons = {
+    "DynacomSolutions/alpha": "https://example.test/icons/alpha.png",
+    "DynacomSolutions/beta": "https://example.test/icons/beta.png",
+    "DynacomSolutions/gamma": "https://example.test/icons/gamma.png",
+    "DynacomSolutions/delta": "https://example.test/icons/delta.png",
+  };
+
+  const mountPill = (items) => {
+    const questions = [items.rft, items.q, items.ap];
+    const adrs = [items.adr];
+    const host = makeStatefulReact();
+    t.after(() => host.cleanup());
+    const client = {
+      async listQuestions() { return { questions }; },
+      async listIssues() { return { issues: [] }; },
+      async listAdrs() { return { adrs }; },
+      async getAdr(id) { return { ...items.adr, id, body_markdown: "# ADR" }; },
+      async getProjectIcons() { return projectIcons; },
+    };
+    const render = () => {
+      host.reset();
+      const tree = NativeBottomPill({
+        React: host.React,
+        jsx,
+        apiClient: client,
+        momentoOrigin: "https://example.test",
+        allowedIconOrigins: ["https://example.test"],
+        disableLiveUpdates: true,
+        context: {
+          environmentId: "hq0",
+          threadId: "thr-alpha",
+          chatKey: "hq0:thr-alpha",
+          scope: "inbox",
+          projectIcons,
+        },
+        initialQuestions: questions,
+        initialAdrs: adrs,
+        initialExpanded: false,
+      });
+      host.flush();
+      return tree;
+    };
+    const openTab = (tabName) => {
+      const tree = render();
+      const btn = findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === tabName);
+      assert.ok(btn, `expected ${tabName} tab button`);
+      btn.props.onClick?.({ stopPropagation() {}, preventDefault() {} });
+      return render();
+    };
+    return { render, openTab };
+  };
+
+  const checkBuckets = (items, expectedUnread) => {
+    const { render, openTab } = mountPill(items);
+    const checks = [
+      { tab: "ready_for_test", rowPred: (n) => n.props?.["data-t3-pill-question-row"] === items.rft.id },
+      { tab: "input", rowPred: (n) => n.props?.["data-t3-pill-question-row"] === items.q.id },
+      { tab: "approval", rowPred: (n) => n.props?.["data-t3-pill-approval-id"] === items.ap.id },
+      { tab: "adr", rowPred: (n) => n.props?.["data-t3-pill-adr-row"] === items.adr.id },
+    ];
+    for (const c of checks) {
+      const tree = openTab(c.tab);
+      const row = findOne(tree, c.rowPred);
+      assert.ok(row, `${c.tab}: row must render`);
+      // Bucket icon in header only; no bucket/prompt-type icons on row
+      assert.equal(findOne(row, (n) => n.props?.["data-t3-rft-icon"] === "true"), null, `${c.tab}: no RFT icon on row`);
+      assert.equal(findOne(row, (n) => n.type === "svg" && n.props?.className === "c-blue"), null, `${c.tab}: no question icon on row`);
+      assert.equal(findOne(row, (n) => n.type === "svg" && n.props?.className === "c-amber"), null, `${c.tab}: no approval icon on row`);
+      assert.equal(findOne(row, (n) => n.type === "svg" && n.props?.className === "c-purple"), null, `${c.tab}: no ADR icon on row`);
+      const dot = findOne(row, (n) => n.props?.["data-t3-pill-unread-dot"] === c.tab);
+      if (expectedUnread) {
+        assert.ok(dot, `${c.tab}: unseen dot must render`);
+        assert.equal(row.props?.["data-t3-pill-row-unread"], "true", `${c.tab}: row must carry unread attribute`);
+        row.props.onClick?.({ stopPropagation() {}, preventDefault() {} });
+        const detailTree = render();
+        const backBtn = findOne(
+          detailTree,
+          (n) => n.props?.["data-t3-pill-back-list"] === "true" || n.props?.["data-t3-pill-adr-back"] === "true",
+        );
+        assert.ok(backBtn, `${c.tab}: detail view must render back button`);
+        backBtn.props.onClick?.({ stopPropagation() {}, preventDefault() {} });
+        const listAfter = render();
+        const rowAfter = findOne(listAfter, c.rowPred);
+        assert.ok(rowAfter, `${c.tab}: row must still render after opening`);
+        assert.equal(findOne(rowAfter, (n) => n.props?.["data-t3-pill-unread-dot"] === c.tab), null, `${c.tab}: dot must clear after opening`);
+      } else {
+        assert.equal(dot, null, `${c.tab}: dot must stay cleared when persisted as seen`);
+      }
+    }
+  };
+
+  // First visit: all 4 unread, opening each clears dot and persists in localStorage
+  checkBuckets(makeItems(1), true);
+  const persisted = JSON.parse(backing.get("t3.infinity.attention.seen") ?? "{}");
+  assert.equal(persisted["question:moq-84q-rft"], "2026-12-31T10:01:00Z");
+  assert.equal(persisted["question:moq-84q-q"], "2026-12-31T10:01:00Z");
+  assert.equal(persisted["question:moq-84q-ap"], "2026-12-31T10:01:00Z");
+  assert.equal(persisted["adr:adr-84q-1"], "1");
+
+  // Remount with same revisions: stays seen
+  checkBuckets(makeItems(1), false);
+
+  // Remount with new revisions: re-marks all 4 unread
+  checkBuckets(makeItems(2), true);
+});
+
+test("mo-84q815: two mounted pills sharing storage both clear unread dot when opening the same item", (t) => {
+  const backing = new Map();
+  const prevWindow = globalThis.window;
+  const mockLocalStorage = {
+    getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+    setItem: (k, v) => { backing.set(k, String(v)); },
+    removeItem: (k) => { backing.delete(k); },
+  };
+  globalThis.window = prevWindow
+    ? Object.assign(Object.create(prevWindow), { localStorage: mockLocalStorage })
+    : { localStorage: mockLocalStorage };
+  t.after(() => {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  });
+
+  const sharedQuestion = {
+    id: "moq-84q-split",
+    status: "open",
+    kind: "question",
+    project: "DynacomSolutions/alpha",
+    thread_id: "thr-split",
+    title: "Split pane seen dot",
+    updated_at: "2026-12-31T11:00:00Z",
+    prompts: [{ id: "p1", prompt: "Choose", options: [{ id: "a", label: "A" }] }],
+  };
+
+  const mountPill = () => {
+    const host = makeStatefulReact();
+    t.after(() => host.cleanup());
+    const client = {
+      async listQuestions() { return { questions: [sharedQuestion] }; },
+      async listIssues() { return { issues: [] }; },
+      async listAdrs() { return { adrs: [] }; },
+      async getProjectIcons() { return {}; },
+    };
+    const render = () => {
+      host.reset();
+      const tree = NativeBottomPill({
+        React: host.React,
+        jsx,
+        apiClient: client,
+        momentoOrigin: "https://example.test",
+        allowedIconOrigins: ["https://example.test"],
+        disableLiveUpdates: true,
+        context: {
+          environmentId: "hq0",
+          threadId: "thr-split",
+          chatKey: "hq0:thr-split",
+          scope: "inbox",
+        },
+        initialQuestions: [sharedQuestion],
+        initialAdrs: [],
+        initialExpanded: false,
+      });
+      host.flush();
+      return tree;
+    };
+    const openInputTab = () => {
+      const tree = render();
+      const btn = findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "input");
+      assert.ok(btn, "expected input tab button");
+      btn.props.onClick?.({ stopPropagation() {}, preventDefault() {} });
+      return render();
+    };
+    return { render, openInputTab };
+  };
+
+  // Mount both pills before either opens the item so both start with empty local state
+  const pillA = mountPill();
+  const pillB = mountPill();
+  const rowPred = (n) => n.props?.["data-t3-pill-question-row"] === sharedQuestion.id;
+
+  const listA1 = pillA.openInputTab();
+  const listB1 = pillB.openInputTab();
+  const rowA1 = findOne(listA1, rowPred);
+  const rowB1 = findOne(listB1, rowPred);
+  assert.ok(rowA1 && rowB1, "both pills should render the question row");
+  assert.ok(findOne(rowA1, (n) => n.props?.["data-t3-pill-unread-dot"] === "input"), "pill A starts unread");
+  assert.ok(findOne(rowB1, (n) => n.props?.["data-t3-pill-unread-dot"] === "input"), "pill B starts unread");
+  assert.match(rowB1.props.className, /\bis-unread\b/, "pill B starts with is-unread class");
+
+  // Open in pill A (writes rev to shared localStorage)
+  rowA1.props.onClick?.({ stopPropagation() {}, preventDefault() {} });
+  const detailA = pillA.render();
+  const backA = findOne(detailA, (n) => n.props?.["data-t3-pill-back-list"] === "true");
+  assert.ok(backA, "pill A should open detail");
+  backA.props.onClick?.({ stopPropagation() {}, preventDefault() {} });
+  const rowA2 = findOne(pillA.render(), rowPred);
+  assert.equal(findOne(rowA2, (n) => n.props?.["data-t3-pill-unread-dot"] === "input"), null, "pill A dot cleared");
+  assert.match(rowA2.props.className, /\bis-read\b/, "pill A has is-read class");
+
+  // Now open the same item in pill B (localStorage already has rev, pill B's prev state does not)
+  rowB1.props.onClick?.({ stopPropagation() {}, preventDefault() {} });
+  const detailB = pillB.render();
+  const backB = findOne(detailB, (n) => n.props?.["data-t3-pill-back-list"] === "true");
+  assert.ok(backB, "pill B should open detail");
+  backB.props.onClick?.({ stopPropagation() {}, preventDefault() {} });
+  const rowB2 = findOne(pillB.render(), rowPred);
+  assert.equal(findOne(rowB2, (n) => n.props?.["data-t3-pill-unread-dot"] === "input"), null, "pill B dot must clear even when storage already has rev");
+  assert.equal(rowB2.props?.["data-t3-pill-row-unread"], undefined, "pill B unread attribute must clear");
+  assert.doesNotMatch(rowB2.props.className, /\bis-unread\b/, "pill B must drop is-unread class");
+  assert.match(rowB2.props.className, /\bis-read\b/, "pill B must gain is-read class");
+});
+
+test("mo-84q815: Desktop deep-link openPillItem marks question and host approval rows seen", (t) => {
+  const backing = new Map();
+  const prevWindow = globalThis.window;
+  const mockLocalStorage = {
+    getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+    setItem: (k, v) => { backing.set(k, String(v)); },
+    removeItem: (k) => { backing.delete(k); },
+  };
+  globalThis.window = prevWindow
+    ? Object.assign(Object.create(prevWindow), { localStorage: mockLocalStorage })
+    : { localStorage: mockLocalStorage };
+  t.after(() => {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  });
+
+  const question = {
+    id: "moq-84q-deeplink",
+    status: "open",
+    kind: "question",
+    project: "DynacomSolutions/alpha",
+    thread_id: "thr-dl",
+    chat_key: "hq0:thr-dl",
+    thread_key: "hq0:thr-dl",
+    title: "Deep link question",
+    updated_at: "2026-12-31T12:00:00Z",
+    prompts: [{ id: "p1", prompt: "Pick", options: [{ id: "ok", label: "OK" }] }],
+  };
+  const hostApproval = {
+    requestId: "req-84q-host",
+    requestKind: "command",
+    threadId: "thr-dl",
+    environmentId: "hq0",
+    chatKey: "hq0:thr-dl",
+    projectKey: "DynacomSolutions/alpha",
+    title: "Approve host command",
+    command: "ls -la",
+    createdAt: "2026-12-31T12:01:00Z",
+    canRespond: true,
+  };
+
+  const host = makeStatefulReact();
+  t.after(() => host.cleanup());
+  const hostApprovalsStore = {
+    subscribeApprovals() { return () => {}; },
+    getApprovalsForScope() { return [hostApproval]; },
+    getApprovalsForChat() { return [hostApproval]; },
+    setFrameStatus() {},
+    removeFrame() {},
+  };
+  const client = {
+    async listQuestions() { return { questions: [question] }; },
+    async listIssues() { return { issues: [] }; },
+    async listAdrs() { return { adrs: [] }; },
+    async getProjectIcons() { return {}; },
+  };
+  const render = () => {
+    host.reset();
+    const tree = NativeBottomPill({
+      React: host.React,
+      jsx,
+      apiClient: client,
+      hostApprovalsStore,
+      momentoOrigin: "https://example.test",
+      allowedIconOrigins: ["https://example.test"],
+      disableLiveUpdates: true,
+      context: {
+        environmentId: "hq0",
+        threadId: "thr-dl",
+        chatKey: "hq0:thr-dl",
+        scope: "inbox",
+      },
+      initialQuestions: [question],
+      initialAdrs: [],
+      initialExpanded: false,
+    });
+    host.flush();
+    return tree;
+  };
+
+  // Initial mount so openPillItem listener is registered
+  render();
+
+  // Deep-link to question marks it seen
+  requestOpenPillItem({
+    kind: "question",
+    id: question.id,
+    chatKey: "hq0:thr-dl",
+  });
+  let tree = render();
+  const qBack = findOne(tree, (n) => n.props?.["data-t3-pill-back-list"] === "true");
+  assert.ok(qBack, "question deep-link should open detail view");
+  qBack.props.onClick?.({ stopPropagation() {}, preventDefault() {} });
+  tree = render();
+  const qRow = findOne(tree, (n) => n.props?.["data-t3-pill-question-row"] === question.id);
+  assert.ok(qRow, "question row should render after back");
+  assert.equal(findOne(qRow, (n) => n.props?.["data-t3-pill-unread-dot"] === "input"), null, "question dot must clear after deep-link open");
+  assert.match(qRow.props.className, /\bis-read\b/, "question row must be marked is-read");
+
+  // Deep-link to host approval marks it seen
+  requestOpenPillItem({
+    kind: "approval",
+    id: hostApproval.requestId,
+    chatKey: "hq0:thr-dl",
+  });
+  tree = render();
+  const apBack = findOne(tree, (n) => n.props?.["data-t3-pill-back-list"] === "true");
+  assert.ok(apBack, "host approval deep-link should open detail view");
+  apBack.props.onClick?.({ stopPropagation() {}, preventDefault() {} });
+  tree = render();
+  const apRow = findOne(tree, (n) => n.props?.["data-t3-pill-approval-id"] === hostApproval.requestId);
+  assert.ok(apRow, "host approval row should render after back");
+  assert.equal(findOne(apRow, (n) => n.props?.["data-t3-pill-unread-dot"] === "approval"), null, "host approval dot must clear after deep-link open");
+  assert.match(apRow.props.className, /\bis-read\b/, "host approval row must be marked is-read");
+
+  const persisted = JSON.parse(backing.get("t3.infinity.attention.seen") ?? "{}");
+  assert.equal(persisted["question:moq-84q-deeplink"], "2026-12-31T12:00:00Z");
+  assert.equal(persisted["host:req-84q-host"], "2026-12-31T12:01:00Z");
+});
