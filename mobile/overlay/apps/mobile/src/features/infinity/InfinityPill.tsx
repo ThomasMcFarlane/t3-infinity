@@ -64,18 +64,20 @@ import {
   type ThreadWorkingLatch,
 } from "./attention";
 import { Choice, pruneApprovalReasonDrafts, QuestionDetail, expired } from "./QuestionDetail";
-import { PillBar, ReadyForTestIcon } from "./PillBar";
+import { PillBar, SymbolIcon } from "./PillBar";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { getPillCopy } from "./pillI18n";
-import { InboxProjectsButton, InboxProjectsPicker } from "./InboxProjectsPicker";
+import { InboxProjectsButton, InboxProjectsPicker, ProjectAvatar } from "./InboxProjectsPicker";
 import {
   buildInboxProjectCatalog,
+  canonicalizeProjectKey,
   filterInboxProjectsByQuery,
   getInboxFilterStrings,
   isInboxFilterScope,
   matchesSelectedProjects,
   readPersistedInboxProjectFilter,
   resolveInboxFilterLocale,
+  resolveStrictCanonicalProjectIconUrl,
   sanitizeInboxIconUrl,
   toggleSelectedProjectKey,
   writePersistedInboxProjectFilter,
@@ -795,8 +797,8 @@ export function InfinityPill(props: Props) {
                   </>
                 ) : (
                   <View className="min-w-0 flex-1 flex-row items-center gap-1.5 px-1">
-                    {current.tab === "ready_for_test" ? (
-                      <ReadyForTestIcon size={13} />
+                    {current.tab === "ready_for_test" || current.tab === "input" || current.tab === "approval" ? (
+                      <SymbolIcon tab={current.tab} />
                     ) : (
                       <RowStatusDot color={accentColor(current.tab)} />
                     )}
@@ -901,10 +903,33 @@ export function InfinityPill(props: Props) {
                 ) : visible.length ? (
                   visible.map((row, idx) => {
                     const isOwnLive = row.tab === "own";
+                    const isProjectIconRow =
+                      row.tab === "ready_for_test" || row.tab === "input" || row.tab === "approval";
                     const isRftRow = Boolean(row.question && isReadyForTestQuestion(row.question));
                     const isCurrentTurn = row.id.startsWith("run:");
                     const isUnread = !isOwnLive && seen[row.id] !== row.revision;
                     const showDivider = idx < visible.length - 1;
+                    const rowProjectKey = row.project.trim();
+                    const rowCanonicalKey = isProjectIconRow && rowProjectKey
+                      ? canonicalizeProjectKey(rowProjectKey)
+                      : null;
+                    const rowEnvProjects = rowCanonicalKey
+                      ? matchCanonicalEnvironmentProjects(rowCanonicalKey, canonicalProjectGroupIndex)
+                      : [];
+                    const rowIconUrl = isProjectIconRow && rowProjectKey
+                      ? resolveMobileIconUrl(
+                          row.question?.project_icon_url ??
+                            row.question?.icon_url ??
+                            row.task?.project_icon_url ??
+                            row.task?.icon_url ??
+                            null,
+                        ) ??
+                        resolveStrictCanonicalProjectIconUrl(
+                          rowProjectKey,
+                          mergedIconSources,
+                          resolveMobileIconUrl,
+                        )
+                      : null;
                     const metaParts = isCurrentTurn
                       ? [row.project, pillCopy.currentTurn]
                       : [row.project, ...(isRftRow ? [pillCopy.readyForTestLabel] : []), ...(row.severity && row.severity !== "Normal" ? [row.severity] : [])];
@@ -919,10 +944,14 @@ export function InfinityPill(props: Props) {
                           <View className="size-6 shrink-0 items-center justify-center rounded-full border border-emerald-500">
                             <ProviderIcon provider={activeProvider} size={13} />
                           </View>
-                        ) : isRftRow ? (
-                          <View className="w-4 shrink-0 items-center justify-center">
-                            <ReadyForTestIcon size={13} />
-                          </View>
+                        ) : isProjectIconRow ? (
+                          rowProjectKey ? (
+                            <ProjectAvatar
+                              project={{ displayKey: rowProjectKey, iconUrl: rowIconUrl }}
+                              envProjects={rowEnvProjects}
+                              dark={dark}
+                            />
+                          ) : null
                         ) : (
                           <View className="w-2.5 shrink-0 items-center justify-center">
                             {isUnread && <RowStatusDot color={accentColor(row.tab)} />}

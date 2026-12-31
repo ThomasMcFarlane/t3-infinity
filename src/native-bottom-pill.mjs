@@ -15100,7 +15100,9 @@ export function NativeBottomPill({
       const tabHeaderTitle = isInboxPill
         ? (isRftTab ? inboxFilterStrings.readyForTestLabel : inboxFilterStrings.questionsLabel)
         : (isRftTab ? pillCopy.readyForTestLabel : pillCopy.tabQuestions);
-      const tabHeaderIcon = isRftTab ? renderReadyForTestIcon(jsx, "rft-head-ico") : null;
+      const tabHeaderIcon = isRftTab
+        ? renderReadyForTestIcon(jsx, "rft-head-ico")
+        : renderQuestionIcon(jsx, "q-head-ico");
       const tabSelectedQuestion = selectedInputQuestion && (
         isRftTab ? isReadyForTestQuestion(selectedInputQuestion) : !isReadyForTestQuestion(selectedInputQuestion)
       )
@@ -15191,13 +15193,6 @@ export function NativeBottomPill({
                   }
                 },
                 children: [
-                  ...(isRft
-                    ? [jsx("span", {
-                      className: "ast-row-ico mo-rft-row-ico",
-                      "aria-hidden": "true",
-                      children: renderReadyForTestIcon(jsx, "rft-ico"),
-                    }, "rft-ico")]
-                    : []),
                   jsx("span", {
                     className: "ast-row-main",
                     children: [
@@ -16341,9 +16336,30 @@ export function NativeBottomPill({
     } else if (renderTab === "approval") {
       const hostItems = visibleEnrichedHostApprovals;
       const totalApprovalCards = hostItems.length + visibleMomentoApprovals.length;
+      const approvalHeaderIcon = renderApprovalIcon(jsx, "ap-head-ico");
+      const approvalHeaderTitle = isInboxPill
+        ? inboxFilterStrings.approvalsLabel
+        : pillCopy.tabApprovals;
+      const renderApprovalHeader = (count) => (
+        isInboxPill
+          ? renderInboxProjectsHeader(approvalHeaderTitle, count, approvalHeaderIcon)
+          : jsx("div", {
+            className: "ast-head t3-np-tab-head",
+            "data-t3-pill-tab-head": "approval",
+            children: [
+              jsx("span", {
+                className: "ast-head-title",
+                children: [
+                  approvalHeaderIcon,
+                  `${approvalHeaderTitle} (${count})`,
+                ],
+              }, "title"),
+            ],
+          }, "tab-head-approval")
+      );
       if (!selectedApprovalEntry && totalApprovalCards === 0) {
         panelChildren = [
-          ...(isInboxPill ? [renderInboxProjectsHeader(inboxFilterStrings.approvalsLabel, 0)] : []),
+          renderApprovalHeader(0),
           jsx("div", {
             className: "ast-empty",
             "data-t3-pill-empty-state": "approval",
@@ -16503,7 +16519,7 @@ export function NativeBottomPill({
         });
 
         panelChildren = [
-          ...(isInboxPill ? [renderInboxProjectsHeader(inboxFilterStrings.approvalsLabel, totalApprovalCards)] : []),
+          renderApprovalHeader(totalApprovalCards),
           ...(errorMessage
             ? [jsx("div", { className: "ast-qerror", role: "alert", children: errorMessage }, "a-err")]
             : []),
