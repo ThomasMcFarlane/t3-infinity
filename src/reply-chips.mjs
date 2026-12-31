@@ -1156,6 +1156,9 @@ export function resolveReplyTarget(reply, timelineEntries, assistantMessageId = 
 
   if (typeof assistantMessageId === "string" && assistantMessageId.length > 0) {
     const assistantIndex = entries.findIndex((entry) => {
+      if (entry?.kind === "sent-message" && entry.id === assistantMessageId) {
+        return true;
+      }
       const msg = extractEntryMessage(entry);
       return msg?.role === "assistant" && msg?.id === assistantMessageId;
     });
