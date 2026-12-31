@@ -1,6 +1,6 @@
 import { File, Paths } from "expo-file-system";
 import { VideoView, useVideoPlayer } from "expo-video";
-import { type ComponentRef, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type ComponentRef, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Image,
   Modal,
@@ -265,6 +265,36 @@ function getLightboxItemKey(item: ResolvedImageItem): string {
   return item.itemKey ?? item.url;
 }
 
+type LightboxPanHandlers = Parameters<typeof PanResponder.create>[0];
+
+function createLightboxPan(handlers: LightboxPanHandlers) {
+  const responder = PanResponder.create({
+    onStartShouldSetPanResponder: (evt, gs) => handlers.onStartShouldSetPanResponder?.(evt, gs) ?? false,
+    onStartShouldSetPanResponderCapture: (evt, gs) => handlers.onStartShouldSetPanResponderCapture?.(evt, gs) ?? false,
+    onMoveShouldSetPanResponder: (evt, gs) => handlers.onMoveShouldSetPanResponder?.(evt, gs) ?? false,
+    onMoveShouldSetPanResponderCapture: (evt, gs) => handlers.onMoveShouldSetPanResponderCapture?.(evt, gs) ?? false,
+    onPanResponderTerminationRequest: (evt, gs) => handlers.onPanResponderTerminationRequest?.(evt, gs) ?? true,
+    onPanResponderGrant: (evt, gs) => handlers.onPanResponderGrant?.(evt, gs),
+    onPanResponderMove: (evt, gs) => handlers.onPanResponderMove?.(evt, gs),
+    onPanResponderRelease: (evt, gs) => handlers.onPanResponderRelease?.(evt, gs),
+    onPanResponderTerminate: (evt, gs) => handlers.onPanResponderTerminate?.(evt, gs),
+  });
+  return {
+    responder,
+    update(next: LightboxPanHandlers) {
+      handlers = next;
+    },
+  };
+}
+
+function useLightboxPan(handlers: LightboxPanHandlers) {
+  const [pan] = useState(() => createLightboxPan(handlers));
+  useLayoutEffect(() => {
+    pan.update(handlers);
+  });
+  return pan.responder.panHandlers;
+}
+
 export function ImageGalleryLightbox({
   items,
   initialUrl,
@@ -361,9 +391,7 @@ export function ImageGalleryLightbox({
     [applyZoom, width, stageHeight],
   );
 
-  const panResponder = useMemo(
-    () =>
-      PanResponder.create({
+  const panHandlers = useLightboxPan({
         onStartShouldSetPanResponder: (evt) => {
           const touches = evt.nativeEvent?.touches ?? [];
           return touches.length >= 2 || isZoomed(zoomRef.current.scale);
@@ -386,9 +414,11 @@ export function ImageGalleryLightbox({
         onPanResponderGrant: (evt) => {
           const touches = evt.nativeEvent?.touches ?? [];
           const cur = zoomRef.current;
-          if (touches.length >= 2) {
-            const dist = getTouchDistance(touches[0], touches[1]);
-            const mid = getTouchMidpoint(touches[0], touches[1]);
+          const t0 = touches[0];
+          const t1 = touches[1];
+          if (touches.length >= 2 && t0 && t1) {
+            const dist = getTouchDistance(t0, t1);
+            const mid = getTouchMidpoint(t0, t1);
             gestureRef.current = {
               mode: "pinch",
               startScale: cur.scale,
@@ -422,9 +452,11 @@ export function ImageGalleryLightbox({
         onPanResponderMove: (evt, gs) => {
           const touches = evt.nativeEvent?.touches ?? [];
           const g = gestureRef.current;
-          if (touches.length >= 2) {
-            const dist = Math.max(1, getTouchDistance(touches[0], touches[1]));
-            const mid = getTouchMidpoint(touches[0], touches[1]);
+          const t0 = touches[0];
+          const t1 = touches[1];
+          if (touches.length >= 2 && t0 && t1) {
+            const dist = Math.max(1, getTouchDistance(t0, t1));
+            const mid = getTouchMidpoint(t0, t1);
             if (g.mode !== "pinch") {
               const cur = zoomRef.current;
               gestureRef.current = {
@@ -508,9 +540,7 @@ export function ImageGalleryLightbox({
         onPanResponderTerminate: () => {
           gestureRef.current.mode = "none";
         },
-      }),
-    [applyZoom, width, stageHeight, topInset],
-  );
+  });
 
   const handleStageTap = useCallback(
     (evt: { nativeEvent?: { pageX?: number; pageY?: number } }) => {
@@ -643,7 +673,7 @@ export function ImageGalleryLightbox({
 
         <View
           className="min-w-0 flex-1 items-center justify-center overflow-hidden"
-          {...panResponder.panHandlers}
+          {...panHandlers}
         >
           <ScrollView
             ref={scrollRef}

@@ -45,7 +45,9 @@ test("mo-vwbcks: mobile pillI18n provides en-GB and th zoom control strings", ()
 test("mo-vwbcks: Android QuestionMedia wires pinch-to-zoom, double-tap, drag-to-pan, paging lock, and zoom controls", () => {
   const src = readFileSync(join(infinityDir, "QuestionMedia.tsx"), "utf8");
   assert.match(src, /from "\.\/lightbox-zoom\.mjs"/);
-  assert.match(src, /PanResponder\.create\(/);
+  assert.match(src, /useLightboxPan\(/);
+  assert.match(src, /const t0 = touches\[0\];/);
+  assert.match(src, /const t1 = touches\[1\];/);
   assert.match(src, /getTouchDistance/);
   assert.match(src, /getTouchMidpoint/);
   assert.match(src, /isDoubleTap/);
@@ -73,7 +75,10 @@ test("mo-vwbcks: Desktop/Web pill and right-panel lightboxes wire zoom controls,
     assert.ok(src.includes("data-t3-pill-lightbox-zoom-out"), `${label} must render zoom out button`);
     assert.ok(src.includes("data-t3-pill-lightbox-zoom-reset"), `${label} must render zoom reset button`);
     assert.ok(src.includes("data-t3-pill-lightbox-zoom-in"), `${label} must render zoom in button`);
-    assert.ok(src.includes("onWheel"), `${label} must handle wheel zoom`);
+    assert.ok(src.includes('addEventListener("wheel", onWheel, { passive: false })'), `${label} must attach non-passive native wheel listener`);
+    assert.ok(!src.includes("onWheel:"), `${label} must not use passive React onWheel handler`);
+    assert.ok(src.includes("hasZoomModifier"), `${label} must guard zoom keyboard shortcuts against Ctrl/Meta/Alt`);
+    assert.ok(src.includes("lightboxViewportRef"), `${label} must track untransformed viewport ref for bounds and wheel`);
     assert.ok(src.includes("onDoubleClick"), `${label} must handle double-click zoom`);
     assert.ok(src.includes("onPointerDown"), `${label} must handle pointer pan start`);
     assert.ok(src.includes("setPointerCapture"), `${label} must capture pointer while panning`);
@@ -88,5 +93,6 @@ test("mo-vwbcks: Desktop/Web pill and right-panel lightboxes wire zoom controls,
   assert.match(css, /\.mo-preview-lightbox-img\.is-panning/);
   assert.match(css, /cursor:\s*grabbing;/);
   assert.match(css, /\.mo-preview-lightbox-zoom-controls/);
+  assert.match(css, /\.mo-preview-lightbox-img[\s\S]*?max-height:\s*calc\(92vh - 116px\)/);
   assert.doesNotMatch(css, /border-left:\s*[34]px\s+solid/);
 });

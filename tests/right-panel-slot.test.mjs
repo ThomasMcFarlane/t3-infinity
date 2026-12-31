@@ -4518,3 +4518,277 @@ test("mo-iljuv3: lightbox keyboard navigation cycles Tab/Shift+Tab through Close
     globalThis.document = origDocument;
   }
 });
+
+test("mo-vwbcks: RightPanelSurfaceFrame image lightbox clamps pan using untransformed dimensions, attaches non-passive wheel listener, guards modifier zoom keys, and clears backdrop-suppress flag", () => {
+  const windowListeners = new Map();
+  const fakeIframeWin = { postMessage() {} };
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+  const origCreateObjectURL = globalThis.URL.createObjectURL;
+  const origRevokeObjectURL = globalThis.URL.revokeObjectURL;
+
+  const docBody = { nodeType: 1 };
+  globalThis.window = {
+    innerWidth: 1280,
+    innerHeight: 720,
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+      windowListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      windowListeners.get(type)?.delete(fn);
+    },
+  };
+  globalThis.document = {
+    body: docBody,
+    activeElement: null,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  function findNode(node, predicate) {
+    if (!node || typeof node !== "object") return null;
+    if (predicate(node)) return node;
+    const ch = node.props?.children;
+    if (Array.isArray(ch)) {
+      for (const item of ch) {
+        const found = findNode(item, predicate);
+        if (found) return found;
+      }
+    } else if (ch) {
+      return findNode(ch, predicate);
+    }
+    return null;
+  }
+
+  try {
+    const portalNodes = [];
+    const states = [];
+    const refs = [];
+    const effects = [];
+    let stateIdx = 0;
+    let refIdx = 0;
+    let effectIdx = 0;
+    const React = {
+      useState(init) {
+        const idx = stateIdx++;
+        if (!(idx in states)) states[idx] = typeof init === "function" ? init() : init;
+        return [states[idx], (next) => { states[idx] = typeof next === "function" ? next(states[idx]) : next; }];
+      },
+      useRef(init) {
+        const idx = refIdx++;
+        if (!(idx in refs)) refs[idx] = { current: init };
+        return refs[idx];
+      },
+      useCallback(fn) { return fn; },
+      useMemo(fn) { return fn(); },
+      useSyncExternalStore(_sub, get) { return get(); },
+      useEffect(fn, deps) {
+        const idx = effectIdx++;
+        const prev = effects[idx];
+        const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length
+          || deps.some((d, i) => !Object.is(d, prev.deps[i]));
+        if (changed) {
+          prev?.cleanup?.();
+          const cleanup = fn();
+          effects[idx] = { deps, cleanup: typeof cleanup === "function" ? cleanup : null };
+        }
+      },
+    };
+    const jsx = (type, props, key) => ({ type, props: props ?? {}, key });
+    const createPortal = (node, container) => {
+      portalNodes.push({ node, container });
+      return { type: "__PORTAL__", props: { node, container } };
+    };
+    const panel = {
+      id: "momento",
+      title: "Momento",
+      url: "https://momento.dynacom.dev/embed/panel",
+      widgetProtocol: true,
+    };
+    const render = () => {
+      portalNodes.length = 0;
+      stateIdx = 0;
+      refIdx = 0;
+      effectIdx = 0;
+      return RightPanelSurfaceFrame({
+        React,
+        jsx,
+        createPortal,
+        surface: { id: "custom-panel:momento", kind: "custom-panel", panelId: "momento", title: "Momento" },
+        visible: true,
+        chatKey: "hq0:thr-zoom",
+        environmentId: "hq0",
+        threadId: "thr-zoom",
+        panels: [panel],
+        panelsLoaded: true,
+        theme: "dark",
+      });
+    };
+
+    const tree = render();
+    const children = Array.isArray(tree.props.children) ? tree.props.children : [tree.props.children];
+    const iframe = children.find((c) => c?.type === "iframe");
+    iframe.props.ref({ contentWindow: fakeIframeWin });
+
+    for (const listener of windowListeners.get("message") ?? []) {
+      listener({
+        origin: "https://momento.dynacom.dev",
+        source: fakeIframeWin,
+        data: {
+          protocol: WIDGET_PROTOCOL,
+          type: "t3:open_lightbox",
+          src: "https://momento.dynacom.dev/api/attachment/shot.png",
+          kind: "image",
+          alt: "Screenshot",
+        },
+      });
+    }
+
+    // Open the lightbox via postMessage, then render with refs populated before effects flush (matching React commit order).
+    const deferredEffects = [];
+    React.useEffect = (fn, deps) => {
+      const idx = effectIdx++;
+      const prev = effects[idx];
+      const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length
+        || deps.some((d, i) => !Object.is(d, prev.deps[i]));
+      if (changed) {
+        deferredEffects.push(() => {
+          prev?.cleanup?.();
+          const cleanup = fn();
+          effects[idx] = { deps, cleanup: typeof cleanup === "function" ? cleanup : null };
+        });
+      }
+    };
+    const flushEffects = () => {
+      while (deferredEffects.length > 0) {
+        const job = deferredEffects.shift();
+        job();
+      }
+    };
+
+    render();
+    let dialogEl = portalNodes.map((p) => p.node).find((n) => n?.type === "dialog");
+    assert.ok(dialogEl, "image lightbox dialog should render");
+
+    let viewportNode = findNode(dialogEl, (n) => n.props?.className?.includes("mo-preview-lightbox-viewport"));
+    let imgNode = findNode(dialogEl, (n) => n.type === "img");
+    assert.ok(viewportNode, "viewport node must exist");
+    assert.ok(imgNode, "image node must exist");
+    assert.equal(viewportNode.props.onWheel, undefined, "viewport must not use passive React onWheel");
+
+    // Mock untransformed viewport/image (400x300) and a scaled image rect (1000x750 at 2.5x).
+    const vpWheelHandlers = [];
+    const vpWheelOptions = [];
+    const fakeViewportEl = {
+      clientWidth: 400,
+      clientHeight: 300,
+      getBoundingClientRect: () => ({ left: 100, top: 50, width: 400, height: 300 }),
+      addEventListener(type, fn, opts) {
+        if (type === "wheel") {
+          vpWheelHandlers.push(fn);
+          vpWheelOptions.push(opts);
+        }
+      },
+      removeEventListener(type, fn) {
+        if (type === "wheel") {
+          const idx = vpWheelHandlers.indexOf(fn);
+          if (idx >= 0) vpWheelHandlers.splice(idx, 1);
+        }
+      },
+    };
+    const fakeImgEl = {
+      offsetWidth: 400,
+      offsetHeight: 300,
+      getBoundingClientRect: () => ({ left: -200, top: -175, width: 1000, height: 750 }),
+      setPointerCapture() {},
+      releasePointerCapture() {},
+    };
+    viewportNode.props.ref.current = fakeViewportEl;
+    imgNode.props.ref.current = fakeImgEl;
+
+    flushEffects();
+    assert.equal(vpWheelHandlers.length, 1, "native wheel listener should attach to viewport ref");
+    assert.equal(vpWheelOptions[0]?.passive, false, "wheel listener must be non-passive");
+
+    // Ctrl+ / Meta- / Alt+0 must be ignored so browser zoom shortcuts still work.
+    const dispatchKey = (key, mods = {}) => {
+      let prevented = false;
+      const ev = {
+        key,
+        ...mods,
+        preventDefault() { prevented = true; },
+        stopPropagation() {},
+      };
+      for (const listener of windowListeners.get("keydown") ?? []) listener(ev);
+      return prevented;
+    };
+    assert.equal(dispatchKey("+", { ctrlKey: true }), false);
+    assert.equal(dispatchKey("-", { metaKey: true }), false);
+    assert.equal(dispatchKey("0", { altKey: true }), false);
+
+    // Double-click zooms to 2.5x.
+    imgNode.props.onDoubleClick({
+      clientX: 300,
+      clientY: 200,
+      currentTarget: fakeImgEl,
+      preventDefault() {},
+      stopPropagation() {},
+    });
+    render();
+    dialogEl = portalNodes.map((p) => p.node).find((n) => n?.type === "dialog");
+    imgNode = findNode(dialogEl, (n) => n.type === "img");
+    assert.equal(dialogEl.props["data-t3-pill-lightbox-zoom"], "250%");
+
+    // Drag far beyond bounds: maxOffsetX = (2.5 - 1) * 400 / 2 = 300, maxOffsetY = (2.5 - 1) * 300 / 2 = 225.
+    imgNode.props.onPointerDown({
+      pointerId: 1,
+      button: 0,
+      clientX: 300,
+      clientY: 200,
+      currentTarget: fakeImgEl,
+      preventDefault() {},
+      stopPropagation() {},
+    });
+    imgNode.props.onPointerMove({
+      pointerId: 1,
+      clientX: 2000,
+      clientY: -2000,
+      currentTarget: fakeImgEl,
+    });
+    render();
+    dialogEl = portalNodes.map((p) => p.node).find((n) => n?.type === "dialog");
+    imgNode = findNode(dialogEl, (n) => n.type === "img");
+    assert.equal(
+      imgNode.props.style.transform,
+      "translate3d(300.00px, -225.00px, 0px) scale(2.5000)",
+      "pan limits must use untransformed 400x300 dimensions, not scaled 1000x750 rect",
+    );
+
+    // Finish drag (sets suppress flag), then start another pointerDown (must clear suppress flag).
+    imgNode.props.onPointerUp({ pointerId: 1, currentTarget: fakeImgEl });
+    imgNode.props.onPointerDown({
+      pointerId: 2,
+      button: 0,
+      clientX: 300,
+      clientY: 200,
+      currentTarget: fakeImgEl,
+      preventDefault() {},
+      stopPropagation() {},
+    });
+    imgNode.props.onPointerUp({ pointerId: 2, currentTarget: fakeImgEl });
+    dialogEl.props.onClick({ stopPropagation() {} });
+    render();
+    dialogEl = portalNodes.map((p) => p.node).find((n) => n?.type === "dialog");
+    assert.equal(dialogEl, undefined, "next backdrop click must close lightbox after suppress flag is cleared");
+
+    // Cleanup removes wheel listener.
+    for (const e of effects) e?.cleanup?.();
+    assert.equal(vpWheelHandlers.length, 0, "wheel listener must be removed on cleanup");
+  } finally {
+    globalThis.URL.createObjectURL = origCreateObjectURL;
+    globalThis.URL.revokeObjectURL = origRevokeObjectURL;
+    globalThis.window = origWindow;
+    globalThis.document = origDocument;
+  }
+});

@@ -77,7 +77,7 @@ test("mo-vwbcks: zoomAtPoint anchors focal point and resets offsets at fit scale
   assert.deepEqual(reset, { scale: 1, offsetX: 0, offsetY: 0 });
 });
 
-test("mo-vwbcks: stepZoomScale and wheelZoomScale respect direction and bounds", () => {
+test("mo-vwbcks: stepZoomScale and wheelZoomScale respect direction, smoothness, and bounds", () => {
   assert.equal(stepZoomScale(1, 1), 1.5);
   assert.equal(stepZoomScale(1, -1), 1);
   assert.equal(stepZoomScale(4.8, 1), LIGHTBOX_ZOOM_MAX);
@@ -87,6 +87,17 @@ test("mo-vwbcks: stepZoomScale and wheelZoomScale respect direction and bounds",
   assert.ok(wheelZoomScale(2, 100) < 2);
   assert.equal(wheelZoomScale(2, 0), 2);
   assert.equal(wheelZoomScale(2, NaN), 2);
+
+  // Micro trackpad pinch events zoom smoothly instead of jumping straight to max.
+  let micro = 1;
+  for (let i = 0; i < 12; i += 1) {
+    micro = wheelZoomScale(micro, -4);
+  }
+  assert.ok(micro > 1.05 && micro < 1.35, `expected smooth micro zoom, got ${micro}`);
+
+  // Huge delta spikes are clamped per event.
+  assert.equal(wheelZoomScale(1, -10000), wheelZoomScale(1, -120));
+  assert.equal(wheelZoomScale(3, 10000), wheelZoomScale(3, 120));
 });
 
 test("mo-vwbcks: toggleZoomAtPoint toggles between fit and zoomed scale", () => {

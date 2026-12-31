@@ -8,6 +8,8 @@ export const LIGHTBOX_ZOOM_MAX = 5;
 export const LIGHTBOX_ZOOM_STEP = 0.5;
 export const LIGHTBOX_ZOOM_TOGGLE = 2.5;
 export const LIGHTBOX_ZOOM_WHEEL_FACTOR = 1.15;
+export const LIGHTBOX_ZOOM_WHEEL_SENSITIVITY = 0.0025;
+export const LIGHTBOX_ZOOM_WHEEL_MAX_DELTA = 120;
 export const LIGHTBOX_DOUBLE_TAP_MS = 300;
 export const LIGHTBOX_DOUBLE_TAP_DISTANCE = 32;
 
@@ -135,7 +137,8 @@ export function wheelZoomScale(
   currentScale,
   deltaY,
   {
-    factor = LIGHTBOX_ZOOM_WHEEL_FACTOR,
+    sensitivity = LIGHTBOX_ZOOM_WHEEL_SENSITIVITY,
+    maxDelta = LIGHTBOX_ZOOM_WHEEL_MAX_DELTA,
     minScale = LIGHTBOX_ZOOM_MIN,
     maxScale = LIGHTBOX_ZOOM_MAX,
   } = {},
@@ -143,8 +146,10 @@ export function wheelZoomScale(
   const cur = clampZoomScale(currentScale, minScale, maxScale);
   const dy = toFiniteNumber(deltaY, 0);
   if (dy === 0) return cur;
-  const safeFactor = Math.max(1.01, toFiniteNumber(factor, LIGHTBOX_ZOOM_WHEEL_FACTOR));
-  const multiplier = dy < 0 ? safeFactor : 1 / safeFactor;
+  const safeSensitivity = Math.max(0.0001, toFiniteNumber(sensitivity, LIGHTBOX_ZOOM_WHEEL_SENSITIVITY));
+  const safeMaxDelta = Math.max(1, toFiniteNumber(maxDelta, LIGHTBOX_ZOOM_WHEEL_MAX_DELTA));
+  const clampedDelta = Math.max(-safeMaxDelta, Math.min(safeMaxDelta, dy));
+  const multiplier = Math.exp(-clampedDelta * safeSensitivity);
   return clampZoomScale(cur * multiplier, minScale, maxScale);
 }
 

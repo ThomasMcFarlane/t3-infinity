@@ -8742,6 +8742,7 @@ export function NativeBottomPill({
   const lightboxZoomInBtnRef = useRef(null);
   const lightboxPrevBtnRef = useRef(null);
   const lightboxNextBtnRef = useRef(null);
+  const lightboxViewportRef = useRef(null);
   const lightboxImgRef = useRef(null);
   const lightboxZoomRef = useRef(lightboxZoom);
   const lightboxPanDragRef = useRef(null);
@@ -9874,19 +9875,31 @@ export function NativeBottomPill({
     const initial = createInitialZoomState();
     lightboxZoomRef.current = initial;
     lightboxPanDragRef.current = null;
+    lightboxSuppressBackdropClickRef.current = false;
     setLightboxPanning(false);
     setLightboxZoom(initial);
   };
 
   const getLightboxViewportSize = (targetEl) => {
-    const el = targetEl ?? lightboxImgRef.current;
-    const rect = el?.getBoundingClientRect?.();
-    if (rect && rect.width > 0 && rect.height > 0) {
-      return { width: rect.width, height: rect.height, left: rect.left, top: rect.top };
+    const vpEl = targetEl ?? lightboxViewportRef.current;
+    const imgEl = lightboxImgRef.current;
+    const rect = vpEl?.getBoundingClientRect?.();
+    const rawW = (imgEl?.offsetWidth > 0 ? imgEl.offsetWidth : 0)
+      || (vpEl?.clientWidth > 0 ? vpEl.clientWidth : 0)
+      || (rect && rect.width > 0 ? rect.width : 0);
+    const rawH = (imgEl?.offsetHeight > 0 ? imgEl.offsetHeight : 0)
+      || (vpEl?.clientHeight > 0 ? vpEl.clientHeight : 0)
+      || (rect && rect.height > 0 ? rect.height : 0);
+    if (rawW > 0 && rawH > 0) {
+      const left = rect && Number.isFinite(rect.left) ? rect.left : 0;
+      const top = rect && Number.isFinite(rect.top) ? rect.top : 0;
+      const centerX = rect && Number.isFinite(rect.width) && rect.width > 0 ? left + rect.width / 2 : left + rawW / 2;
+      const centerY = rect && Number.isFinite(rect.height) && rect.height > 0 ? top + rect.height / 2 : top + rawH / 2;
+      return { width: rawW, height: rawH, left, top, centerX, centerY };
     }
     const vw = typeof globalThis?.window?.innerWidth === "number" ? globalThis.window.innerWidth : 960;
     const vh = typeof globalThis?.window?.innerHeight === "number" ? globalThis.window.innerHeight : 640;
-    return { width: vw, height: vh, left: 0, top: 0 };
+    return { width: vw, height: vh, left: 0, top: 0, centerX: vw / 2, centerY: vh / 2 };
   };
 
   const applyLightboxZoom = (nextState) => {
@@ -9934,6 +9947,7 @@ export function NativeBottomPill({
         lightboxCloseBtnRef.current?.focus?.();
       }
     } else if (!isLightboxOpen && wasOpen) {
+      lightboxSuppressBackdropClickRef.current = false;
       if (dlg && dlg.open && typeof dlg.close === "function") {
         try {
           dlg.close();
@@ -9961,6 +9975,36 @@ export function NativeBottomPill({
       }
     };
   }, [isLightboxOpen]);
+
+  // Attach a non-passive wheel listener so pinch/Ctrl+wheel zooms the image instead of the page.
+  const isImageLightboxActive = Boolean(lightbox && lightbox.kind !== "html");
+  useEffect(() => {
+    if (!isImageLightboxActive) return undefined;
+    const vpEl = lightboxViewportRef.current;
+    if (!vpEl || typeof vpEl.addEventListener !== "function") return undefined;
+    const onWheel = (event) => {
+      if (!event || !Number.isFinite(event.deltaY) || event.deltaY === 0) return;
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      const vp = getLightboxViewportSize(vpEl);
+      const focalX = typeof event.clientX === "number" ? event.clientX - vp.centerX : 0;
+      const focalY = typeof event.clientY === "number" ? event.clientY - vp.centerY : 0;
+      const cur = lightboxZoomRef.current;
+      const nextScale = wheelZoomScale(cur.scale, event.deltaY);
+      applyLightboxZoom(
+        zoomAtPoint(cur, nextScale, {
+          focalX,
+          focalY,
+          viewportWidth: vp.width,
+          viewportHeight: vp.height,
+        }),
+      );
+    };
+    vpEl.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      vpEl.removeEventListener?.("wheel", onWheel);
+    };
+  }, [isImageLightboxActive, lightboxIndexKey]);
 
   // Trap Tab/ArrowLeft/ArrowRight/Space/Enter and close lightbox on Escape even if focus moved outside the pill root.
   useEffect(() => {
@@ -10006,8 +10050,9 @@ export function NativeBottomPill({
         }
         return;
       }
+      const hasZoomModifier = Boolean(event?.ctrlKey || event?.metaKey || event?.altKey);
       if (key === "+" || key === "=") {
-        if (lightbox.kind !== "html") {
+        if (lightbox.kind !== "html" && !hasZoomModifier) {
           event?.preventDefault?.();
           event?.stopPropagation?.();
           stepLightboxZoom(1);
@@ -10015,7 +10060,7 @@ export function NativeBottomPill({
         return;
       }
       if (key === "-" || key === "_") {
-        if (lightbox.kind !== "html") {
+        if (lightbox.kind !== "html" && !hasZoomModifier) {
           event?.preventDefault?.();
           event?.stopPropagation?.();
           stepLightboxZoom(-1);
@@ -10023,7 +10068,7 @@ export function NativeBottomPill({
         return;
       }
       if (key === "0") {
-        if (lightbox.kind !== "html") {
+        if (lightbox.kind !== "html" && !hasZoomModifier) {
           event?.preventDefault?.();
           event?.stopPropagation?.();
           resetLightboxZoom();
@@ -15314,8 +15359,9 @@ export function NativeBottomPill({
         focusables[nextIdx]?.focus?.();
         return;
       }
+      const hasZoomModifier = Boolean(event?.ctrlKey || event?.metaKey || event?.altKey);
       if (key === "+" || key === "=") {
-        if (lightbox.kind !== "html") {
+        if (lightbox.kind !== "html" && !hasZoomModifier) {
           event?.preventDefault?.();
           event?.stopPropagation?.();
           stepLightboxZoom(1);
@@ -15323,7 +15369,7 @@ export function NativeBottomPill({
         return;
       }
       if (key === "-" || key === "_") {
-        if (lightbox.kind !== "html") {
+        if (lightbox.kind !== "html" && !hasZoomModifier) {
           event?.preventDefault?.();
           event?.stopPropagation?.();
           stepLightboxZoom(-1);
@@ -15331,7 +15377,7 @@ export function NativeBottomPill({
         return;
       }
       if (key === "0") {
-        if (lightbox.kind !== "html") {
+        if (lightbox.kind !== "html" && !hasZoomModifier) {
           event?.preventDefault?.();
           event?.stopPropagation?.();
           resetLightboxZoom();
@@ -19672,26 +19718,6 @@ export function NativeBottomPill({
           }, "lb-top"),
           jsx("div", {
             className: "mo-preview-lightbox-stage",
-            onWheel: lightboxIsImage
-              ? (event) => {
-                if (!event || !Number.isFinite(event.deltaY) || event.deltaY === 0) return;
-                event.preventDefault?.();
-                event.stopPropagation?.();
-                const vp = getLightboxViewportSize(event.currentTarget);
-                const focalX = typeof event.clientX === "number" ? event.clientX - (vp.left + vp.width / 2) : 0;
-                const focalY = typeof event.clientY === "number" ? event.clientY - (vp.top + vp.height / 2) : 0;
-                const cur = lightboxZoomRef.current;
-                const nextScale = wheelZoomScale(cur.scale, event.deltaY);
-                applyLightboxZoom(
-                  zoomAtPoint(cur, nextScale, {
-                    focalX,
-                    focalY,
-                    viewportWidth: vp.width,
-                    viewportHeight: vp.height,
-                  }),
-                );
-              }
-              : undefined,
             children: [
               ...(lightboxHasGallery
                 ? [jsx("button", {
@@ -19714,6 +19740,7 @@ export function NativeBottomPill({
                   style: safeLightbox.aspectRatio ? { aspectRatio: safeLightbox.aspectRatio } : undefined,
                 }, "lb-iframe")]
                 : [jsx("div", {
+                  ref: lightboxViewportRef,
                   className: `mo-preview-lightbox-viewport${lightboxIsZoomed ? " is-zoomed" : ""}${lightboxPanning ? " is-panning" : ""}`,
                   children: jsx("img", {
                     ref: lightboxImgRef,
@@ -19728,9 +19755,9 @@ export function NativeBottomPill({
                     onDoubleClick: (event) => {
                       event?.preventDefault?.();
                       event?.stopPropagation?.();
-                      const vp = getLightboxViewportSize(event?.currentTarget);
-                      const focalX = typeof event?.clientX === "number" ? event.clientX - (vp.left + vp.width / 2) : 0;
-                      const focalY = typeof event?.clientY === "number" ? event.clientY - (vp.top + vp.height / 2) : 0;
+                      const vp = getLightboxViewportSize();
+                      const focalX = typeof event?.clientX === "number" ? event.clientX - vp.centerX : 0;
+                      const focalY = typeof event?.clientY === "number" ? event.clientY - vp.centerY : 0;
                       applyLightboxZoom(
                         toggleZoomAtPoint(lightboxZoomRef.current, {
                           focalX,
@@ -19741,6 +19768,7 @@ export function NativeBottomPill({
                       );
                     },
                     onPointerDown: (event) => {
+                      lightboxSuppressBackdropClickRef.current = false;
                       const cur = lightboxZoomRef.current;
                       if (!isZoomed(cur.scale)) return;
                       if (typeof event?.button === "number" && event.button !== 0) return;
@@ -19766,7 +19794,7 @@ export function NativeBottomPill({
                       if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
                         drag.moved = true;
                       }
-                      const vp = getLightboxViewportSize(event?.currentTarget);
+                      const vp = getLightboxViewportSize();
                       const cur = lightboxZoomRef.current;
                       const clamped = clampPanOffset(
                         drag.startOffsetX + dx,
