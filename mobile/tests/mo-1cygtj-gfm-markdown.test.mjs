@@ -243,3 +243,36 @@ test("mo-1cygtj mobile: QuestionText renders tables horizontally scrollable and 
   const adrSrc = readFileSync(new URL("AdrDetail.tsx", INFINITY_DIR), "utf8");
   assert.match(adrSrc, /<QuestionText>\{editedMarkdown \|\| active\.summary \|\| copy\.mdrEmptyPreview\}<\/QuestionText>/);
 });
+
+test("mo-1cygtj mobile: enforces per-document MAX_TABLE_CELLS budget across repeated tables", () => {
+  const cols = 40;
+  const rows = 99;
+  const header = `|${Array.from({ length: cols }, (_, idx) => `H${idx}`).join("|")}|`;
+  const delim = `|${Array.from({ length: cols }, () => "---").join("|")}|`;
+  const body = Array.from({ length: rows }, (_, r) => `|${Array.from({ length: cols }, (_, c) => `r${r}c${c}`).join("|")}|`).join("\n");
+  const singleTable = `${header}\n${delim}\n${body}`;
+  const md = Array.from({ length: 11 }, () => singleTable).join("\n\n");
+
+  const start = Date.now();
+  const blocks = parseMarkdownBlocks(md);
+  const elapsedMs = Date.now() - start;
+
+  const tables = blocks.filter((b) => b.type === "table");
+  const totalCells = tables.reduce((sum, t) => sum + t.headers.length + t.rows.reduce((rSum, r) => rSum + r.length, 0), 0);
+
+  assert.equal(tables.length, 1, "only the first 40x100 table (4000 cells) fits in the per-document budget");
+  assert.ok(totalCells <= MAX_TABLE_CELLS, `total table cells (${totalCells}) must not exceed MAX_TABLE_CELLS (${MAX_TABLE_CELLS})`);
+  assert.equal(blocks.filter((b) => b.type === "paragraph").length, 10, "rejected tables must fall back to paragraphs");
+  assert.ok(elapsedMs < 500, `Expected fast parse (<500ms), got ${elapsedMs}ms`);
+});
+
+test("mo-1cygtj mobile: rejected pipe-delimiter flood parses in linear time as paragraph", () => {
+  const flood = "|-|\n".repeat(25000);
+  const start = Date.now();
+  const blocks = parseMarkdownBlocks(flood);
+  const elapsedMs = Date.now() - start;
+
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].type, "paragraph");
+  assert.ok(elapsedMs < 500, `Expected linear-time parse (<500ms), got ${elapsedMs}ms`);
+});

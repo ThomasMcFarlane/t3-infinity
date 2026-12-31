@@ -24233,3 +24233,60 @@ test("mo-1cygtj desktop: bounds adversarial tables, preserves backslashes, and i
   const codeCell = findOne(tds[3], (n) => n.type === "code");
   assert.equal(codeCell?.props?.children, "a | b");
 });
+
+test("mo-1cygtj desktop: enforces per-document MAX_TABLE_CELLS budget across repeated tables", () => {
+  const collectAll = (node, pred, out = []) => {
+    if (!node || typeof node !== "object") return out;
+    if (Array.isArray(node)) {
+      for (const child of node) collectAll(child, pred, out);
+      return out;
+    }
+    if (pred(node)) out.push(node);
+    if (node.props?.children !== undefined) collectAll(node.props.children, pred, out);
+    return out;
+  };
+
+  const cols = 40;
+  const rows = 99;
+  const header = `|${Array.from({ length: cols }, (_, idx) => `H${idx}`).join("|")}|`;
+  const delim = `|${Array.from({ length: cols }, () => "---").join("|")}|`;
+  const body = Array.from({ length: rows }, (_, r) => `|${Array.from({ length: cols }, (_, c) => `r${r}c${c}`).join("|")}|`).join("\n");
+  const singleTable = `${header}\n${delim}\n${body}`;
+  const md = Array.from({ length: 11 }, () => singleTable).join("\n\n");
+
+  const start = Date.now();
+  const tree = renderQuestionMarkdown(jsx, md, {}, "mo-1cygtj-budget");
+  const elapsedMs = Date.now() - start;
+
+  const tables = collectAll(tree, (n) => n.props?.className === "qm-table-wrap");
+  const thCount = collectAll(tree, (n) => n.type === "th").length;
+  const tdCount = collectAll(tree, (n) => n.type === "td").length;
+  const totalCells = thCount + tdCount;
+
+  assert.equal(tables.length, 1, "only the first 40x100 table (4000 cells) fits in the per-document budget");
+  assert.ok(totalCells <= 4000, `total table cells (${totalCells}) must not exceed 4000`);
+  assert.equal(collectAll(tree, (n) => n.type === "p").length, 10, "rejected tables must fall back to paragraphs");
+  assert.ok(elapsedMs < 500, `Expected fast parse (<500ms), got ${elapsedMs}ms`);
+});
+
+test("mo-1cygtj desktop: rejected pipe-delimiter flood parses in linear time as paragraph", () => {
+  const collectAll = (node, pred, out = []) => {
+    if (!node || typeof node !== "object") return out;
+    if (Array.isArray(node)) {
+      for (const child of node) collectAll(child, pred, out);
+      return out;
+    }
+    if (pred(node)) out.push(node);
+    if (node.props?.children !== undefined) collectAll(node.props.children, pred, out);
+    return out;
+  };
+
+  const flood = "|-|\n".repeat(25000);
+  const start = Date.now();
+  const tree = renderQuestionMarkdown(jsx, flood, {}, "mo-1cygtj-flood");
+  const elapsedMs = Date.now() - start;
+
+  assert.equal(collectAll(tree, (n) => n.props?.className === "qm-table-wrap").length, 0);
+  assert.equal(collectAll(tree, (n) => n.type === "p").length, 1);
+  assert.ok(elapsedMs < 500, `Expected linear-time parse (<500ms), got ${elapsedMs}ms`);
+});

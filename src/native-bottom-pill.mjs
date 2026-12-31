@@ -2778,6 +2778,7 @@ export function renderQuestionMarkdown(jsx, text, {
   const lines = !raw.includes("\n") && !raw.includes("```") && /\\n(?:\d+[.)]|[-*])\s/.test(raw)
     ? raw.split("\\n") : raw.split("\n");
   const blocks = [];
+  let remainingTableCells = MAX_TABLE_CELLS;
   let i = 0;
   let bIdx = 0;
 
@@ -3012,16 +3013,19 @@ export function renderQuestionMarkdown(jsx, text, {
         if (headers.length === colCount) {
           let endIdx = i + 2;
           const rawBodyLines = [];
-          let exceededBounds = false;
-          while (endIdx < lines.length && lines[endIdx].trim() && lines[endIdx].includes("|")) {
-            if ((rawBodyLines.length + 2) * colCount > MAX_TABLE_CELLS) {
-              exceededBounds = true;
-              break;
+          let exceededBounds = colCount > remainingTableCells;
+          if (!exceededBounds) {
+            while (endIdx < lines.length && lines[endIdx].trim() && lines[endIdx].includes("|")) {
+              if ((rawBodyLines.length + 2) * colCount > remainingTableCells) {
+                exceededBounds = true;
+                break;
+              }
+              rawBodyLines.push(lines[endIdx]);
+              endIdx += 1;
             }
-            rawBodyLines.push(lines[endIdx]);
-            endIdx += 1;
           }
           if (!exceededBounds) {
+            remainingTableCells -= (rawBodyLines.length + 1) * colCount;
             i = endIdx;
             const bodyRows = rawBodyLines.map((rowLine) => splitTableRow(rowLine));
             const alignStyle = (ci) => {
@@ -3063,6 +3067,16 @@ export function renderQuestionMarkdown(jsx, text, {
             );
             continue;
           }
+          while (endIdx < lines.length && lines[endIdx].trim() && lines[endIdx].includes("|")) {
+            endIdx += 1;
+          }
+          blocks.push(
+            jsx("p", {
+              children: renderInlineMarkdown(jsx, lines.slice(i, endIdx).join("\n"), { ...inlineOpts, keyPrefix: `${key}-p${bIdx}` }),
+            }, `${key}-p-${bIdx++}`),
+          );
+          i = endIdx;
+          continue;
         }
       }
     }

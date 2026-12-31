@@ -317,6 +317,7 @@ export function parseMarkdownBlocks(source: string): MarkdownBlock[] {
       : normalized.split("\n");
 
   const blocks: MarkdownBlock[] = [];
+  let remainingTableCells = MAX_TABLE_CELLS;
   let i = 0;
 
   while (i < lines.length) {
@@ -378,18 +379,21 @@ export function parseMarkdownBlocks(source: string): MarkdownBlock[] {
       const colCount = tableAlignments.length;
       const rawBodyLines: string[] = [];
       let endIdx = i + 2;
-      let exceededBounds = colCount > MAX_TABLE_COLUMNS;
-      while (endIdx < lines.length) {
-        const rowLine = lines[endIdx] ?? "";
-        if (!rowLine.trim() || !rowLine.includes("|")) break;
-        if ((rawBodyLines.length + 2) * colCount > MAX_TABLE_CELLS) {
-          exceededBounds = true;
-          break;
+      let exceededBounds = colCount > MAX_TABLE_COLUMNS || colCount > remainingTableCells;
+      if (!exceededBounds) {
+        while (endIdx < lines.length) {
+          const rowLine = lines[endIdx] ?? "";
+          if (!rowLine.trim() || !rowLine.includes("|")) break;
+          if ((rawBodyLines.length + 2) * colCount > remainingTableCells) {
+            exceededBounds = true;
+            break;
+          }
+          rawBodyLines.push(rowLine);
+          endIdx += 1;
         }
-        rawBodyLines.push(rowLine);
-        endIdx += 1;
       }
       if (!exceededBounds) {
+        remainingTableCells -= (rawBodyLines.length + 1) * colCount;
         const headerCells = splitTableRow(line);
         const bodyRows: InlineNode[][][] = rawBodyLines.map((rowLine) => {
           const cells = splitTableRow(rowLine);
@@ -408,6 +412,17 @@ export function parseMarkdownBlocks(source: string): MarkdownBlock[] {
         i = endIdx;
         continue;
       }
+      while (endIdx < lines.length) {
+        const rowLine = lines[endIdx] ?? "";
+        if (!rowLine.trim() || !rowLine.includes("|")) break;
+        endIdx += 1;
+      }
+      blocks.push({
+        type: "paragraph",
+        children: parseInlineMarkdown(lines.slice(i, endIdx).join("\n")),
+      });
+      i = endIdx;
+      continue;
     }
 
     const unorderedMatch = line.match(UNORDERED_LIST_RE);
