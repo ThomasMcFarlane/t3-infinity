@@ -3,10 +3,13 @@ import { describe, test } from "node:test";
 import { createRuntimeVersionsTelemetryAdapter, createEnvironmentTelemetryStore } from "../src/environments-drawer.mjs";
 
 import {
+  RUNTIME_LIMITS_PROXY_ENDPOINT,
   RUNTIME_VERSIONS_PATH,
   RUNTIME_VERSIONS_SAME_ORIGIN_PATH,
   RUNTIME_VERSIONS_THREAD_CACHE_MAX_ENTRIES,
   RUNTIME_VERSIONS_THREAD_CACHE_TTL_MS,
+  computeNextCpuLimit,
+  computeNextMemoryLimit,
   createRuntimeDetailsComponent,
   createRuntimeTooltipComponent,
   createRuntimeVersionsStore,
@@ -27,6 +30,8 @@ import {
   httpOrigin,
   isCliComponentKey,
   normalizeRuntimeVersionsPayload,
+  renderRuntimeLogo,
+  resolveRuntimeBrand,
   resolveRuntimeVersionsUrl,
 } from "../src/runtime-versions.mjs";
 
@@ -2042,7 +2047,12 @@ describe("node disk usage, multi-disk array, and t3Version (mo-p9c4y9)", () => {
       const tipText = collectAllText(tip);
       assert.match(tipText, /T3 0\.1\.19/);
       assert.match(tipText, /img 91b04a167bee/);
-      assert.match(tipText, /agy/);
+      // mo-a7rhhb: runtime/provider is rendered as logo only with accessible aria-label/title
+      const tipLogos = collectNodes(tip, (n) => n.props?.["data-t3-runtime-brand"]);
+      assert.ok(tipLogos.length > 0, "expected runtime logo in tooltip");
+      assert.equal(tipLogos[0].props["data-t3-runtime-brand"], "gemini");
+      assert.match(tipLogos[0].props["aria-label"], /agy/);
+      assert.match(tipLogos[0].props.title, /agy/);
       assert.match(tipText, /Agent Disk/);
       assert.match(tipText, /180 GiB · 320 GiB free/);
       assert.match(tipText, /91 GiB · 9 GiB free/);
@@ -3539,6 +3549,520 @@ describe("mo-kaj2gq live thread keys, cross-node K8s scheduling, stale retention
       store.setRemoteOrigins([]);
       globalThis.fetch = origFetch;
       globalThis.window = origWindow;
+    }
+  });
+});
+
+describe("mo-a7rhhb runtime logo-only & manual CPU/Memory limit controls", () => {
+  test("resolveRuntimeBrand and renderRuntimeLogo handle all providers with accessible labels", () => {
+    const brands = [
+      [{ provider: "codex", cli: { name: "codex", version: "1.0.0" } }, "codex", /Codex \(codex 1\.0\.0\)/],
+      [{ provider: "claude" }, "claude", /Claude/],
+      [{ provider: "gemini" }, "gemini", /Gemini/],
+      [{ cli: { name: "agy", version: "2.3.4" } }, "antigravity", /Antigravity \(agy 2\.3\.4\)/],
+      [{ provider: "opencode" }, "opencode", /OpenCode/],
+      [{ provider: "cursor" }, "cursor", /Cursor/],
+      [{ provider: "grok" }, "grok", /Grok/],
+      [{ provider: "custom-runtime" }, "unknown", /custom-runtime/],
+    ];
+    for (const [thread, expectedBrand, expectedLabel] of brands) {
+      const info = resolveRuntimeBrand(thread);
+      assert.ok(info);
+      assert.equal(info.brand, expectedBrand);
+      assert.match(info.tooltip, expectedLabel);
+      const node = renderRuntimeLogo(fakeJsx, thread);
+      assert.equal(node.props.role, "img");
+      assert.equal(node.props["data-t3-runtime-brand"], expectedBrand);
+      assert.match(node.props["aria-label"], expectedLabel);
+      assert.match(node.props.title, expectedLabel);
+    }
+  });
+
+  test("computeNextCpuLimit and computeNextMemoryLimit clamp to broker bounds", () => {
+    const bounds = {
+      minCpuMilli: 1000,
+      maxCpuMilli: 4000,
+      cpuStepMilli: 500,
+      minMemoryBytes: 1024 ** 3,
+      maxMemoryBytes: 8 * 1024 ** 3,
+    };
+    assert.equal(computeNextCpuLimit(2000, 1, bounds), 2500);
+    assert.equal(computeNextCpuLimit(4000, 1, bounds), 4000);
+    assert.equal(computeNextCpuLimit(1000, -1, bounds), 1000);
+    assert.equal(computeNextMemoryLimit(2 * 1024 ** 3, -1, bounds), 1.5 * 1024 ** 3);
+    assert.equal(computeNextMemoryLimit(1024 ** 3, -1, bounds), 1024 ** 3);
+    assert.equal(computeNextMemoryLimit(8 * 1024 ** 3, 1, bounds), 8 * 1024 ** 3);
+  });
+
+  test("store fetchLimits and updateLimits use GET/PATCH broker proxy contract", async () => {
+    const calls = [];
+    const store = createRuntimeVersionsStore({
+      win: {
+        location: { protocol: "https:", origin: "https://t3-infinity.dynacom.dev" },
+        __T3_INFINITY_RUNTIME_LIMITS_URL__: `https://t3-infinity.dynacom.dev${RUNTIME_LIMITS_PROXY_ENDPOINT}`,
+        __T3_INFINITY_RUNTIME_VERSIONS_TOKEN__: "test-tok",
+      },
+      fetchImpl: async (url, init) => {
+        calls.push({ url, init });
+        if (init.method === "GET") {
+          return Response.json({
+            cpuLimitMilli: 2000,
+            memoryLimitBytes: 4 * 1024 ** 3,
+            bounds: { minCpuMilli: 500, maxCpuMilli: 8000, cpuStepMilli: 500 },
+          });
+        }
+        return Response.json({ ok: true, applied: { cpuLimitMilli: 2500, memoryLimitBytes: 4 * 1024 ** 3 } });
+      },
+    });
+    const got = await store.fetchLimits("mcp:launch:123");
+    assert.equal(got.ok, true);
+    assert.equal(calls[0].init.method, "GET");
+    assert.equal(
+      calls[0].url,
+      `https://t3-infinity.dynacom.dev${RUNTIME_LIMITS_PROXY_ENDPOINT}?threadId=mcp%3Alaunch%3A123`,
+    );
+
+    const patched = await store.updateLimits({ threadId: "mcp:launch:123", cpuMilli: 2500 });
+    assert.equal(patched.ok, true);
+    assert.equal(calls[1].init.method, "PATCH");
+    assert.deepEqual(JSON.parse(calls[1].init.body), { cpuMilli: 2500 });
+    store.stop();
+  });
+
+  test("store updateLimits rejects non-JSON HTML responses on 200 OK", async () => {
+    const store = createRuntimeVersionsStore({
+      win: {
+        location: { protocol: "http:", origin: "http://100.69.199.83:5173" },
+        __T3_INFINITY_RUNTIME_LIMITS_URL__: `http://100.69.199.83:5173${RUNTIME_LIMITS_PROXY_ENDPOINT}`,
+      },
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => {
+          throw new SyntaxError("Unexpected token '<'");
+        },
+      }),
+    });
+    const htmlRes = await store.updateLimits({ threadId: "mcp:launch:html", cpuMilli: 2500 });
+    assert.equal(htmlRes.ok, false);
+    assert.equal(htmlRes.status, 200);
+    assert.match(htmlRes.error, /invalid response/i);
+    store.stop();
+  });
+
+  test("Runtime Details renders logo-only in header and +/- steppers on CPU and Memory rows", async () => {
+    const payload = {
+      nodes: { hq0: { t3Version: "0.2.0" } },
+      threads: {
+        "t-ctrl": {
+          podName: "agent-run-ctrl",
+          node: "hq0",
+          provider: "codex",
+          cli: { name: "codex", version: "1.4.0" },
+          resources: {
+            cpuUsedMillicores: 1000,
+            cpuLimitMillicores: 4000,
+            cpuPercent: 25,
+            memoryUsedBytes: 2 * 1024 ** 3,
+            memoryLimitBytes: 8 * 1024 ** 3,
+            memoryPercent: 25,
+          },
+        },
+      },
+    };
+    const store = getRuntimeVersionsStore();
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async () => Response.json(payload);
+    try {
+      store.setRemoteOrigins(["https://t3.hq0.dynacom.dev"]);
+      await store.refresh();
+      const fakeReact = {
+        useSyncExternalStore: (_sub, getSnap) => getSnap(),
+        useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+        useEffect: () => {},
+      };
+      const Details = createRuntimeDetailsComponent(fakeReact, fakeJsx, fakeJsx, null);
+      const tree = Details({ threadId: "t-ctrl" });
+      assert.ok(tree);
+      const logos = collectNodes(tree, (n) => n.props?.["data-t3-runtime-brand"] === "codex");
+      assert.ok(logos.length > 0, "expected codex logo in Runtime card header");
+      const buttons = collectNodes(tree, (n) => n.props?.["data-t3-limit-action"]);
+      assert.equal(buttons.length, 4, "expected − and + buttons on both CPU and Memory rows");
+      assert.ok(buttons.some((b) => b.props["aria-label"] === "Decrease CPU limit"));
+      assert.ok(buttons.some((b) => b.props["aria-label"] === "Increase CPU limit"));
+      assert.ok(buttons.some((b) => b.props["aria-label"] === "Decrease Memory limit"));
+      assert.ok(buttons.some((b) => b.props["aria-label"] === "Increase Memory limit"));
+    } finally {
+      store.stop();
+      store.setRemoteOrigins([]);
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("switching from Thread A (8 vCPU / 16 GiB) to Thread B (2 vCPU / 4 GiB, GET 404) isolates limits state and ignores late responses", async () => {
+    const GiB = 1024 ** 3;
+    const store = getRuntimeVersionsStore();
+    const origFetch = globalThis.fetch;
+    let resolveThreadAGet;
+    const patchCalls = [];
+    const telemetryA = {
+      nodes: { hq0: { t3Version: "0.2.0" } },
+      threads: {
+        "t-a": {
+          podName: "pod-a",
+          node: "hq0",
+          provider: "codex",
+          resources: {
+            cpuUsedMillicores: 2000,
+            cpuLimitMillicores: 8000,
+            cpuPercent: 25,
+            memoryUsedBytes: 4 * GiB,
+            memoryLimitBytes: 16 * GiB,
+            memoryPercent: 25,
+          },
+        },
+        "t-b": {
+          podName: "pod-b",
+          node: "hq0",
+          provider: "claude",
+          resources: {
+            cpuUsedMillicores: 500,
+            cpuLimitMillicores: 2000,
+            cpuPercent: 25,
+            memoryUsedBytes: 1 * GiB,
+            memoryLimitBytes: 4 * GiB,
+            memoryPercent: 25,
+          },
+        },
+      },
+    };
+    globalThis.fetch = async (url, init) => {
+      const href = String(url);
+      if (href.includes("runtime-limits")) {
+        if (init?.method === "PATCH") {
+          patchCalls.push({ url: href, body: JSON.parse(init.body) });
+          return Response.json({ ok: true, applied: { cpuLimitMilli: 2000, memoryLimitBytes: 3 * GiB } });
+        }
+        if (href.includes("threadId=t-a")) {
+          return new Promise((resolve) => {
+            resolveThreadAGet = resolve;
+          });
+        }
+        return Response.json({ error: "thread_pod_not_found" }, { status: 404 });
+      }
+      return Response.json(telemetryA);
+    };
+
+    try {
+      store.setRemoteOrigins(["https://t3.hq0.dynacom.dev"]);
+      await store.refresh();
+
+      // Lightweight persistent hook harness simulating an unkeyed reused ChatView
+      const states = [];
+      const refs = [];
+      const effectDeps = [];
+      const effectCleanups = [];
+      let stateIdx = 0;
+      let refIdx = 0;
+      let effectIdx = 0;
+      const fakeReact = {
+        useSyncExternalStore: (_sub, getSnap) => getSnap(),
+        useState: (init) => {
+          const i = stateIdx++;
+          if (!(i in states)) states[i] = typeof init === "function" ? init() : init;
+          const setState = (val) => {
+            states[i] = typeof val === "function" ? val(states[i]) : val;
+          };
+          return [states[i], setState];
+        },
+        useRef: (init) => {
+          const i = refIdx++;
+          if (!(i in refs)) refs[i] = { current: init };
+          return refs[i];
+        },
+        useEffect: (fn, deps) => {
+          const i = effectIdx++;
+          const prev = effectDeps[i];
+          const changed = !prev || deps.length !== prev.length || deps.some((d, k) => !Object.is(d, prev[k]));
+          if (changed) {
+            effectCleanups[i]?.();
+            effectDeps[i] = deps;
+            effectCleanups[i] = fn();
+          }
+        },
+      };
+      const render = (tid) => {
+        stateIdx = 0;
+        refIdx = 0;
+        effectIdx = 0;
+        const Details = createRuntimeDetailsComponent(fakeReact, fakeJsx, fakeJsx, null);
+        return Details({ threadId: tid });
+      };
+
+      // Mount Thread A (GET hangs)
+      render("t-a");
+      await new Promise((r) => setTimeout(r, 10));
+      assert.ok(resolveThreadAGet, "expected in-flight GET for Thread A");
+
+      // Switch to Thread B (GET 404)
+      const treeB = render("t-b");
+      assert.ok(treeB);
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Late GET response from Thread A resolves with 16 GiB / 8 vCPU
+      resolveThreadAGet(Response.json({
+        cpuLimitMilli: 8000,
+        memoryLimitBytes: 16 * GiB,
+        bounds: { minMemoryBytes: 512 * 1024 ** 2, maxMemoryBytes: 64 * GiB },
+      }));
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Re-render Thread B: decreasing memory MUST target Thread B (4 GiB -> 3 GiB), NOT Thread A (15 GiB)
+      const treeBAfterLateA = render("t-b");
+      const memDecBtn = collectNodes(
+        treeBAfterLateA,
+        (n) => n.props?.["data-t3-limit-action"] === "decrease" && /Memory/i.test(n.props?.["aria-label"] ?? ""),
+      )[0];
+      assert.ok(memDecBtn, "expected decrease memory button on Thread B");
+      assert.match(memDecBtn.props.title ?? "", /3 GiB/);
+      await memDecBtn.props.onClick();
+      assert.equal(patchCalls.length, 1);
+      assert.ok(patchCalls[0].url.includes("threadId=t-b"));
+      assert.equal(patchCalls[0].body.memoryBytes, 3 * GiB);
+    } finally {
+      store.stop();
+      store.setRemoteOrigins([]);
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("retains appliedLimits override across stale telemetry ticks until matching telemetry or grace expiry", async () => {
+    const store = getRuntimeVersionsStore();
+    const origFetch = globalThis.fetch;
+    const GiB = 1024 * 1024 * 1024;
+    let currentMemLimit = 4 * GiB;
+    const patchHeaders = [];
+    globalThis.fetch = async (url, init) => {
+      const href = String(url);
+      if (href.includes("runtime-limits")) {
+        if (init?.method === "PATCH") {
+          patchHeaders.push(init.headers);
+          return Response.json({
+            ok: true,
+            applied: { cpuLimitMilli: 2000, memoryLimitBytes: 5 * GiB },
+          });
+        }
+        return Response.json({
+          cpuLimitMilli: 2000,
+          memoryLimitBytes: 4 * GiB,
+          writable: true,
+        });
+      }
+      return Response.json({
+        threads: {
+          "t-stale": {
+            podName: "pod-stale",
+            node: "hq0",
+            provider: "claude",
+            resources: {
+              cpuUsedMillicores: 500,
+              cpuLimitMillicores: 2000,
+              cpuPercent: 25,
+              memoryUsedBytes: 1 * GiB,
+              memoryLimitBytes: currentMemLimit,
+              memoryPercent: Math.round((GiB / currentMemLimit) * 100),
+            },
+          },
+        },
+      });
+    };
+
+    try {
+      store.setRemoteOrigins(["https://t3.hq0.dynacom.dev"]);
+      await store.refresh();
+
+      const states = [];
+      const refs = [];
+      const effectDeps = [];
+      const effectCleanups = [];
+      let stateIdx = 0;
+      let refIdx = 0;
+      let effectIdx = 0;
+      const fakeReact = {
+        useSyncExternalStore: (_sub, getSnap) => getSnap(),
+        useState: (init) => {
+          const i = stateIdx++;
+          if (!(i in states)) states[i] = typeof init === "function" ? init() : init;
+          const setState = (val) => {
+            states[i] = typeof val === "function" ? val(states[i]) : val;
+          };
+          return [states[i], setState];
+        },
+        useRef: (init) => {
+          const i = refIdx++;
+          if (!(i in refs)) refs[i] = { current: init };
+          return refs[i];
+        },
+        useEffect: (fn, deps) => {
+          const i = effectIdx++;
+          const prev = effectDeps[i];
+          const changed = !prev || deps.length !== prev.length || deps.some((d, k) => !Object.is(d, prev[k]));
+          if (changed) {
+            effectCleanups[i]?.();
+            effectDeps[i] = deps;
+            effectCleanups[i] = fn();
+          }
+        },
+      };
+      const render = (nowOverride) => {
+        stateIdx = 0;
+        refIdx = 0;
+        effectIdx = 0;
+        const Details = createRuntimeDetailsComponent(fakeReact, fakeJsx, fakeJsx, null);
+        return Details({ threadId: "t-stale", now: nowOverride });
+      };
+
+      const t0 = Date.now();
+      const initialTree = render(t0);
+      await new Promise((r) => setTimeout(r, 10));
+      const memIncBtn = collectNodes(
+        initialTree,
+        (n) => n.props?.["data-t3-limit-action"] === "increase" && /Memory/i.test(n.props?.["aria-label"] ?? ""),
+      )[0];
+      assert.ok(memIncBtn, "expected increase memory button");
+      await memIncBtn.props.onClick();
+
+      // Verify PATCH sent X-T3-Infinity-Client: desktop and NO Authorization header
+      assert.equal(patchHeaders.length, 1);
+      assert.equal(patchHeaders[0]["X-T3-Infinity-Client"], "desktop");
+      assert.equal(patchHeaders[0].Authorization, undefined);
+
+      // Immediate telemetry tick STILL reporting 4 GiB must NOT revert displayed 5 GiB
+      await store.refresh();
+      const afterStaleTick = render(t0 + 2_000);
+      const memIncAfterStale = collectNodes(
+        afterStaleTick,
+        (n) => n.props?.["data-t3-limit-action"] === "increase" && /Memory/i.test(n.props?.["aria-label"] ?? ""),
+      )[0];
+      assert.match(memIncAfterStale.props.title ?? "", /6 GiB/);
+
+      // After grace expiry (15_000 ms), override clears back to telemetry 4 GiB (next up is 5 GiB)
+      const afterExpiry = render(t0 + 16_000);
+      const memIncAfterExpiry = collectNodes(
+        afterExpiry,
+        (n) => n.props?.["data-t3-limit-action"] === "increase" && /Memory/i.test(n.props?.["aria-label"] ?? ""),
+      )[0];
+      assert.match(memIncAfterExpiry.props.title ?? "", /5 GiB/);
+    } finally {
+      store.stop();
+      store.setRemoteOrigins([]);
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("stamps appliedAtMs with Date.now() on PATCH success even after idle render", async () => {
+    const store = getRuntimeVersionsStore();
+    const origFetch = globalThis.fetch;
+    const GiB = 1024 * 1024 * 1024;
+    globalThis.fetch = async (url, init) => {
+      const href = String(url);
+      if (href.includes("runtime-limits")) {
+        if (init?.method === "PATCH") {
+          return Response.json({
+            ok: true,
+            applied: { cpuLimitMilli: 2000, memoryLimitBytes: 5 * GiB },
+          });
+        }
+        return Response.json({ writable: true, bounds: {} });
+      }
+      return Response.json({
+        threads: {
+          "t-idle-patch": {
+            podName: "pod-idle-patch",
+            node: "hq0",
+            provider: "claude",
+            resources: {
+              cpuUsedMillicores: 500,
+              cpuLimitMillicores: 2000,
+              cpuPercent: 25,
+              memoryUsedBytes: 1 * GiB,
+              memoryLimitBytes: 4 * GiB,
+              memoryPercent: 25,
+            },
+          },
+        },
+      });
+    };
+
+    try {
+      store.setRemoteOrigins(["https://t3.hq0.dynacom.dev"]);
+      await store.refresh();
+
+      const states = [];
+      const refs = [];
+      const effectDeps = [];
+      const effectCleanups = [];
+      let stateIdx = 0;
+      let refIdx = 0;
+      let effectIdx = 0;
+      const fakeReact = {
+        useSyncExternalStore: (_sub, getSnap) => getSnap(),
+        useState: (init) => {
+          const i = stateIdx++;
+          if (!(i in states)) states[i] = typeof init === "function" ? init() : init;
+          const setState = (val) => {
+            states[i] = typeof val === "function" ? val(states[i]) : val;
+          };
+          return [states[i], setState];
+        },
+        useRef: (init) => {
+          const i = refIdx++;
+          if (!(i in refs)) refs[i] = { current: init };
+          return refs[i];
+        },
+        useEffect: (fn, deps) => {
+          const i = effectIdx++;
+          const prev = effectDeps[i];
+          const changed = !prev || deps.length !== prev.length || deps.some((d, k) => !Object.is(d, prev[k]));
+          if (changed) {
+            effectCleanups[i]?.();
+            effectDeps[i] = deps;
+            effectCleanups[i] = fn();
+          }
+        },
+      };
+      const render = (nowOverride) => {
+        stateIdx = 0;
+        refIdx = 0;
+        effectIdx = 0;
+        const Details = createRuntimeDetailsComponent(fakeReact, fakeJsx, fakeJsx, null);
+        return Details({ threadId: "t-idle-patch", now: nowOverride });
+      };
+
+      const now = Date.now();
+      // Simulate a component that last rendered 30s ago before the user clicked +
+      render(now - 30_000);
+      await new Promise((r) => setTimeout(r, 20));
+      const staleTree = render(now - 30_000);
+      const memIncBtn = collectNodes(
+        staleTree,
+        (n) => n.props?.["data-t3-limit-action"] === "increase" && /Memory/i.test(n.props?.["aria-label"] ?? ""),
+      )[0];
+      assert.ok(memIncBtn, "expected increase memory button");
+      memIncBtn.props.onClick();
+      await new Promise((r) => setTimeout(r, 50));
+
+      // Immediately after PATCH, override must still be active (next step is 6 GiB, NOT 5 GiB).
+      const rightAfter = render(now + 500);
+      const memIncRightAfter = collectNodes(
+        rightAfter,
+        (n) => n.props?.["data-t3-limit-action"] === "increase" && /Memory/i.test(n.props?.["aria-label"] ?? ""),
+      )[0];
+      assert.match(memIncRightAfter.props.title ?? "", /6 GiB/);
+    } finally {
+      store.stop();
+      store.setRemoteOrigins([]);
+      globalThis.fetch = origFetch;
     }
   });
 });

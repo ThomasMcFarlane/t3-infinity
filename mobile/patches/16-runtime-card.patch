@@ -1,0 +1,52 @@
+--- a/apps/mobile/src/features/threads/ThreadAgentsSheet.tsx
++++ b/apps/mobile/src/features/threads/ThreadAgentsSheet.tsx
+@@ -57,11 +57,13 @@
+ } from "./SubagentRow";
+ import { SUBAGENT_TONE_TEXT_CLASS, SubagentStatusDot } from "./SubagentStatusDot";
+ import { resolveSubagentRowPresentation } from "./threadAgentsPresentation";
++import { RuntimeCard } from "../infinity/RuntimeCard";
++import { resolveRuntimeLimitsBaseUrl } from "../infinity/runtimeLimits";
+ import { WatchedTasksPanel } from "../infinity/WatchedTasksPanel";
+ import { useVisibleElapsedClock } from "./use-visible-second-clock";
+ import { useSubagentStop } from "./useSubagentStop";
+ import { MetaSeparator, ThreadWorkflowGroup } from "./ThreadWorkflowGroup";
+ import { ScreenContent } from "../../components/ui/ScreenContent";
+ import { useLinkedThreadReach } from "../../state/linkedThread";
+ 
+ import { useOpenThreadInspector } from "./thread-inspector-navigation";
+@@ -323,9 +325,19 @@
+   const descendantShells = useAtomValue(environmentThreadShells.descendantSubagentsAtom(target));
+   const parentShell = useQuietThreadShell(target)?.source ?? null;
+   const serverConfig = useEnvironmentServerConfig(target.environmentId);
++  const limitsBaseUrl = resolveRuntimeLimitsBaseUrl();
+   const allProjects = useProjects();
+ 
+   const providerLookup = buildSubagentProviderLookup(serverConfig);
++  const parentProviderEntry =
++    parentShell !== null
++      ? providerLookup.byInstanceId.get(parentShell.providerInstanceId)?.provider
++      : undefined;
++  const runtimeProvider =
++    parentProviderEntry?.driver ??
++    parentShell?.modelSelection.instanceId ??
++    parentShell?.providerInstanceId ??
++    null;
+   const projectsById = new Map<ProjectId, OrchestrationProjectShell>();
+   for (const project of allProjects) {
+     if (project.environmentId === target.environmentId) {
+@@ -429,7 +441,14 @@
+       nestedScrollEnabled
+       data={listItems}
+       ListHeaderComponent={
+-        <View style={{ marginBottom: 12 }}>
++        <View style={{ gap: 12, marginBottom: 12 }}>
++          <RuntimeCard
++            key={`rt-${target.threadId}`}
++            threadId={target.threadId}
++            environmentId={target.environmentId}
++            provider={runtimeProvider}
++            limitsBaseUrl={limitsBaseUrl}
++          />
+           <WatchedTasksPanel key={target.threadId} threadId={target.threadId} />
+         </View>
+       }
