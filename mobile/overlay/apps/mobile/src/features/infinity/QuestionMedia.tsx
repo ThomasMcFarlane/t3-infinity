@@ -1,10 +1,9 @@
 import { File, Paths } from "expo-file-system";
 import { VideoView, useVideoPlayer } from "expo-video";
-import { type ComponentRef, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type ComponentRef, useCallback, useEffect, useRef, useState } from "react";
 import {
   Image,
   Modal,
-  PanResponder,
   Platform,
   Pressable,
   ScrollView,
@@ -12,25 +11,21 @@ import {
   View,
   useWindowDimensions,
 } from "react-native";
+import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { AppText } from "../../components/ui/AppText";
 import { uuidv4 } from "../../lib/uuid";
 import {
   LIGHTBOX_ZOOM_MAX,
   LIGHTBOX_ZOOM_MIN,
-  clampPanOffset,
   createInitialZoomState,
   formatZoomPercent,
-  getTouchDistance,
-  getTouchMidpoint,
-  isDoubleTap,
   isZoomed,
   stepZoomScale,
-  toggleZoomAtPoint,
   zoomAtPoint,
-  type LightboxTapRecord,
   type LightboxZoomState,
 } from "./lightbox-zoom.mjs";
+import { ZoomableLightboxImage } from "./ZoomableLightboxImage";
 import {
   collectAuthorizedMediaEntries,
   collectOrderedPromptMediaItems,
@@ -265,36 +260,6 @@ function getLightboxItemKey(item: ResolvedImageItem): string {
   return item.itemKey ?? item.url;
 }
 
-type LightboxPanHandlers = Parameters<typeof PanResponder.create>[0];
-
-function createLightboxPan(handlers: LightboxPanHandlers) {
-  const responder = PanResponder.create({
-    onStartShouldSetPanResponder: (evt, gs) => handlers.onStartShouldSetPanResponder?.(evt, gs) ?? false,
-    onStartShouldSetPanResponderCapture: (evt, gs) => handlers.onStartShouldSetPanResponderCapture?.(evt, gs) ?? false,
-    onMoveShouldSetPanResponder: (evt, gs) => handlers.onMoveShouldSetPanResponder?.(evt, gs) ?? false,
-    onMoveShouldSetPanResponderCapture: (evt, gs) => handlers.onMoveShouldSetPanResponderCapture?.(evt, gs) ?? false,
-    onPanResponderTerminationRequest: (evt, gs) => handlers.onPanResponderTerminationRequest?.(evt, gs) ?? true,
-    onPanResponderGrant: (evt, gs) => handlers.onPanResponderGrant?.(evt, gs),
-    onPanResponderMove: (evt, gs) => handlers.onPanResponderMove?.(evt, gs),
-    onPanResponderRelease: (evt, gs) => handlers.onPanResponderRelease?.(evt, gs),
-    onPanResponderTerminate: (evt, gs) => handlers.onPanResponderTerminate?.(evt, gs),
-  });
-  return {
-    responder,
-    update(next: LightboxPanHandlers) {
-      handlers = next;
-    },
-  };
-}
-
-function useLightboxPan(handlers: LightboxPanHandlers) {
-  const [pan] = useState(() => createLightboxPan(handlers));
-  useLayoutEffect(() => {
-    pan.update(handlers);
-  });
-  return pan.responder.panHandlers;
-}
-
 export function ImageGalleryLightbox({
   items,
   initialUrl,
@@ -331,36 +296,13 @@ export function ImageGalleryLightbox({
   const lastScrolledIndexRef = useRef<number>(-1);
   const [zoom, setZoom] = useState<LightboxZoomState>(() => createInitialZoomState());
   const zoomRef = useRef<LightboxZoomState>(zoom);
-  const lastTapRef = useRef<LightboxTapRecord | null>(null);
-  const gestureRef = useRef<{
-    mode: "none" | "pan" | "pinch";
-    startScale: number;
-    startOffsetX: number;
-    startOffsetY: number;
-    startDist: number;
-    startMidX: number;
-    startMidY: number;
-    startPageX: number;
-    startPageY: number;
-    moved: boolean;
-  }>({
-    mode: "none",
-    startScale: LIGHTBOX_ZOOM_MIN,
-    startOffsetX: 0,
-    startOffsetY: 0,
-    startDist: 0,
-    startMidX: 0,
-    startMidY: 0,
-    startPageX: 0,
-    startPageY: 0,
-    moved: false,
-  });
 
   useEffect(() => {
     zoomRef.current = zoom;
   }, [zoom]);
 
   const stageHeight = Math.max(200, height - topInset - bottomInset - 140);
+  const stageWidth = Math.max(100, width - 24);
   const zoomed = isZoomed(zoom.scale);
 
   const applyZoom = useCallback((next: LightboxZoomState) => {
@@ -383,187 +325,12 @@ export function ImageGalleryLightbox({
       const nextScale = stepZoomScale(cur.scale, direction);
       applyZoom(
         zoomAtPoint(cur, nextScale, {
-          viewportWidth: width,
+          viewportWidth: stageWidth,
           viewportHeight: stageHeight,
         }),
       );
     },
-    [applyZoom, width, stageHeight],
-  );
-
-  const panHandlers = useLightboxPan({
-        onStartShouldSetPanResponder: (evt) => {
-          const touches = evt.nativeEvent?.touches ?? [];
-          return touches.length >= 2 || isZoomed(zoomRef.current.scale);
-        },
-        onStartShouldSetPanResponderCapture: (evt) => {
-          const touches = evt.nativeEvent?.touches ?? [];
-          return touches.length >= 2;
-        },
-        onMoveShouldSetPanResponder: (evt, gs) => {
-          const touches = evt.nativeEvent?.touches ?? [];
-          if (touches.length >= 2) return true;
-          return isZoomed(zoomRef.current.scale) && (Math.abs(gs.dx) > 4 || Math.abs(gs.dy) > 4);
-        },
-        onMoveShouldSetPanResponderCapture: (evt) => {
-          const touches = evt.nativeEvent?.touches ?? [];
-          return touches.length >= 2;
-        },
-        onPanResponderTerminationRequest: () =>
-          gestureRef.current.mode === "none" && !isZoomed(zoomRef.current.scale),
-        onPanResponderGrant: (evt) => {
-          const touches = evt.nativeEvent?.touches ?? [];
-          const cur = zoomRef.current;
-          const t0 = touches[0];
-          const t1 = touches[1];
-          if (touches.length >= 2 && t0 && t1) {
-            const dist = getTouchDistance(t0, t1);
-            const mid = getTouchMidpoint(t0, t1);
-            gestureRef.current = {
-              mode: "pinch",
-              startScale: cur.scale,
-              startOffsetX: cur.offsetX,
-              startOffsetY: cur.offsetY,
-              startDist: Math.max(1, dist),
-              startMidX: mid.x,
-              startMidY: mid.y,
-              startPageX: mid.x,
-              startPageY: mid.y,
-              moved: true,
-            };
-          } else {
-            const touch = touches[0];
-            const px = touch?.pageX ?? evt.nativeEvent?.pageX ?? width / 2;
-            const py = touch?.pageY ?? evt.nativeEvent?.pageY ?? stageHeight / 2;
-            gestureRef.current = {
-              mode: isZoomed(cur.scale) ? "pan" : "none",
-              startScale: cur.scale,
-              startOffsetX: cur.offsetX,
-              startOffsetY: cur.offsetY,
-              startDist: 0,
-              startMidX: px,
-              startMidY: py,
-              startPageX: px,
-              startPageY: py,
-              moved: false,
-            };
-          }
-        },
-        onPanResponderMove: (evt, gs) => {
-          const touches = evt.nativeEvent?.touches ?? [];
-          const g = gestureRef.current;
-          const t0 = touches[0];
-          const t1 = touches[1];
-          if (touches.length >= 2 && t0 && t1) {
-            const dist = Math.max(1, getTouchDistance(t0, t1));
-            const mid = getTouchMidpoint(t0, t1);
-            if (g.mode !== "pinch") {
-              const cur = zoomRef.current;
-              gestureRef.current = {
-                mode: "pinch",
-                startScale: cur.scale,
-                startOffsetX: cur.offsetX,
-                startOffsetY: cur.offsetY,
-                startDist: dist,
-                startMidX: mid.x,
-                startMidY: mid.y,
-                startPageX: mid.x,
-                startPageY: mid.y,
-                moved: true,
-              };
-              return;
-            }
-            const nextScale = g.startScale * (dist / g.startDist);
-            const focalX = mid.x - width / 2;
-            const focalY = mid.y - (topInset + 52 + stageHeight / 2);
-            const baseState: LightboxZoomState = {
-              scale: g.startScale,
-              offsetX: g.startOffsetX + (mid.x - g.startMidX),
-              offsetY: g.startOffsetY + (mid.y - g.startMidY),
-            };
-            applyZoom(
-              zoomAtPoint(baseState, nextScale, {
-                focalX,
-                focalY,
-                viewportWidth: width,
-                viewportHeight: stageHeight,
-              }),
-            );
-            gestureRef.current.moved = true;
-            return;
-          }
-          if (g.mode === "pan" && isZoomed(zoomRef.current.scale)) {
-            if (Math.abs(gs.dx) > 4 || Math.abs(gs.dy) > 4) {
-              gestureRef.current.moved = true;
-            }
-            const clamped = clampPanOffset(
-              g.startOffsetX + gs.dx,
-              g.startOffsetY + gs.dy,
-              zoomRef.current.scale,
-              width,
-              stageHeight,
-            );
-            applyZoom({
-              scale: zoomRef.current.scale,
-              offsetX: clamped.offsetX,
-              offsetY: clamped.offsetY,
-            });
-          }
-        },
-        onPanResponderRelease: (evt) => {
-          const g = gestureRef.current;
-          gestureRef.current.mode = "none";
-          if (g.moved) {
-            return;
-          }
-          const touch = evt.nativeEvent;
-          const x = touch?.pageX ?? g.startPageX;
-          const y = touch?.pageY ?? g.startPageY;
-          const now = Date.now();
-          const tap: LightboxTapRecord = { time: now, x, y };
-          if (isDoubleTap(lastTapRef.current, tap)) {
-            lastTapRef.current = null;
-            const focalX = x - width / 2;
-            const focalY = y - (topInset + 52 + stageHeight / 2);
-            applyZoom(
-              toggleZoomAtPoint(zoomRef.current, {
-                focalX,
-                focalY,
-                viewportWidth: width,
-                viewportHeight: stageHeight,
-              }),
-            );
-          } else {
-            lastTapRef.current = tap;
-          }
-        },
-        onPanResponderTerminate: () => {
-          gestureRef.current.mode = "none";
-        },
-  });
-
-  const handleStageTap = useCallback(
-    (evt: { nativeEvent?: { pageX?: number; pageY?: number } }) => {
-      const x = evt.nativeEvent?.pageX ?? width / 2;
-      const y = evt.nativeEvent?.pageY ?? topInset + 52 + stageHeight / 2;
-      const tap: LightboxTapRecord = { time: Date.now(), x, y };
-      if (isDoubleTap(lastTapRef.current, tap)) {
-        lastTapRef.current = null;
-        const focalX = x - width / 2;
-        const focalY = y - (topInset + 52 + stageHeight / 2);
-        applyZoom(
-          toggleZoomAtPoint(zoomRef.current, {
-            focalX,
-            focalY,
-            viewportWidth: width,
-            viewportHeight: stageHeight,
-          }),
-        );
-      } else {
-        lastTapRef.current = tap;
-      }
-    },
-    [applyZoom, width, stageHeight, topInset],
+    [applyZoom, stageWidth, stageHeight],
   );
 
   const goTo = useCallback(
@@ -598,6 +365,7 @@ export function ImageGalleryLightbox({
       animationType="fade"
       onRequestClose={handleClose}
     >
+      <GestureHandlerRootView style={{ flex: 1 }}>
       <View
         className="flex-1 bg-black/95"
         style={{
@@ -671,10 +439,7 @@ export function ImageGalleryLightbox({
           </View>
         </View>
 
-        <View
-          className="min-w-0 flex-1 items-center justify-center overflow-hidden"
-          {...panHandlers}
-        >
+        <View className="min-w-0 flex-1 items-center justify-center overflow-hidden">
           <ScrollView
             ref={scrollRef}
             horizontal
@@ -703,28 +468,15 @@ export function ImageGalleryLightbox({
                   className="items-center justify-center overflow-hidden px-3"
                 >
                   {item.uri ? (
-                    <Pressable
-                      accessibilityRole="image"
+                    <ZoomableLightboxImage
+                      uri={item.uri}
                       accessibilityLabel={item.alt || item.label || pillCopy.galleryLabel}
-                      onPress={handleStageTap}
-                      style={{ width: width - 24, height: stageHeight, alignItems: "center", justifyContent: "center" }}
-                    >
-                      <Image
-                        resizeMode="contain"
-                        source={{ uri: item.uri }}
-                        style={{
-                          width: width - 24,
-                          height: stageHeight,
-                          transform: isActiveSlide
-                            ? [
-                                { translateX: zoom.offsetX },
-                                { translateY: zoom.offsetY },
-                                { scale: zoom.scale },
-                              ]
-                            : undefined,
-                        }}
-                      />
-                    </Pressable>
+                      width={stageWidth}
+                      height={stageHeight}
+                      zoom={isActiveSlide ? zoom : createInitialZoomState()}
+                      active={isActiveSlide}
+                      onZoomChange={applyZoom}
+                    />
                   ) : (
                     <AppText className="text-sm text-white/70">
                       {item.uri === null ? pillCopy.galleryUnavailable : pillCopy.galleryLoading}
@@ -778,6 +530,7 @@ export function ImageGalleryLightbox({
           )}
         </View>
       </View>
+      </GestureHandlerRootView>
     </Modal>
   );
 }

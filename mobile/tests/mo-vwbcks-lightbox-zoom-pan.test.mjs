@@ -42,17 +42,38 @@ test("mo-vwbcks: mobile pillI18n provides en-GB and th zoom control strings", ()
   }
 });
 
-test("mo-vwbcks: Android QuestionMedia wires pinch-to-zoom, double-tap, drag-to-pan, paging lock, and zoom controls", () => {
+test("mo-vwbcks: Android ZoomableLightboxImage uses native react-native-gesture-handler gestures", () => {
+  const src = readFileSync(join(infinityDir, "ZoomableLightboxImage.tsx"), "utf8");
+  assert.match(src, /from "react-native-gesture-handler"/);
+  assert.match(src, /from "\.\/lightbox-zoom\.mjs"/);
+  assert.match(src, /Gesture\.Pinch\(\)/);
+  assert.match(src, /Gesture\.Pan\(\)/);
+  assert.match(src, /Gesture\.Tap\(\)/);
+  assert.match(src, /\.numberOfTaps\(2\)/);
+  assert.match(src, /\.minPointers\(1\)/);
+  assert.match(src, /\.maxPointers\(1\)/);
+  assert.match(src, /\.enabled\(active && zoomed\)/);
+  assert.match(src, /\.runOnJS\(true\)/);
+  assert.match(src, /Gesture\.Simultaneous\(/);
+  assert.match(src, /<GestureDetector gesture=\{gesture\}>/);
+  assert.match(src, /collapsable=\{false\}/);
+  assert.match(src, /zoomAtPoint\(/);
+  assert.match(src, /clampPanOffset\(/);
+  assert.match(src, /toggleZoomAtPoint\(/);
+  assert.match(src, /LIGHTBOX_DOUBLE_TAP_MS/);
+  assert.doesNotMatch(src, /PanResponder/);
+});
+
+test("mo-vwbcks: Android QuestionMedia wraps Modal in GestureHandlerRootView and uses ZoomableLightboxImage", () => {
   const src = readFileSync(join(infinityDir, "QuestionMedia.tsx"), "utf8");
   assert.match(src, /from "\.\/lightbox-zoom\.mjs"/);
-  assert.match(src, /useLightboxPan\(/);
-  assert.match(src, /const t0 = touches\[0\];/);
-  assert.match(src, /const t1 = touches\[1\];/);
-  assert.match(src, /getTouchDistance/);
-  assert.match(src, /getTouchMidpoint/);
-  assert.match(src, /isDoubleTap/);
-  assert.match(src, /toggleZoomAtPoint/);
-  assert.match(src, /clampPanOffset/);
+  assert.match(src, /import \{ GestureHandlerRootView \} from "react-native-gesture-handler";/);
+  assert.match(src, /import \{ ZoomableLightboxImage \} from "\.\/ZoomableLightboxImage";/);
+  assert.match(src, /<GestureHandlerRootView style=\{\{ flex: 1 \}\}>/);
+  assert.match(src, /<ZoomableLightboxImage/);
+  assert.doesNotMatch(src, /PanResponder/);
+  assert.doesNotMatch(src, /useLightboxPan/);
+  assert.doesNotMatch(src, /handleStageTap/);
   assert.match(src, /scrollEnabled=\{!zoomed\}/);
   assert.match(src, /pillCopy\.galleryZoomOut/);
   assert.match(src, /pillCopy\.galleryZoomReset/);
@@ -63,6 +84,21 @@ test("mo-vwbcks: Android QuestionMedia wires pinch-to-zoom, double-tap, drag-to-
   // Resets zoom when stepping images or closing.
   assert.match(src, /const handleClose = useCallback\(\(\) => \{\s*resetZoom\(\);\s*onClose\(\);/);
   assert.match(src, /if \(page !== safeIndex\) resetZoom\(\);/);
+});
+
+test("mo-vwbcks: Android upstream FilePreviewModal patch replaces ImageViewing with GestureHandlerRootView and ZoomableLightboxImage", () => {
+  const patch = readFileSync(join(repoRoot, "mobile/patches/19-android-lightbox-zoom.patch"), "utf8");
+  assert.match(patch, /diff --git a\/apps\/mobile\/src\/components\/ui\/FilePreviewModal\.android\.tsx/);
+  assert.match(patch, /\+import \{ GestureHandlerRootView \} from "react-native-gesture-handler";/);
+  assert.match(patch, /\+import \{ ZoomableLightboxImage \} from "\.\.\/\.\.\/features\/infinity\/ZoomableLightboxImage";/);
+  assert.match(patch, /\+      <GestureHandlerRootView style=\{\{ flex: 1 \}\}>/);
+  assert.match(patch, /\+                      <ZoomableLightboxImage/);
+  assert.match(patch, /\+              scrollEnabled=\{!zoomed\}/);
+  assert.match(patch, /Zoom out/);
+  assert.match(patch, /Reset zoom to fit/);
+  assert.match(patch, /Zoom in/);
+  assert.match(patch, /formatZoomPercent\(zoom\.scale\)/);
+  assert.match(patch, /-import ImageViewing from "react-native-image-viewing";/);
 });
 
 test("mo-vwbcks: Desktop/Web pill and right-panel lightboxes wire zoom controls, wheel, double-click, drag pan, and keyboard shortcuts", () => {

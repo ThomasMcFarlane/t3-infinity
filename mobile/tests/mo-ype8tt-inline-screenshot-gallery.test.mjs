@@ -40,7 +40,12 @@ test("mo-ype8tt: Android QuestionMedia renders horizontal thumbnail strip, safe-
   assert.match(src, /StatusBar\.currentHeight/);
   assert.match(src, /pagingEnabled/);
   assert.match(src, /onRequestClose=\{(?:onClose|handleClose)\}/);
-  assert.match(src, /resizeMode="contain"/);
+  const zoomSrc = readFileSync(
+    join(repoRoot, "mobile/overlay/apps/mobile/src/features/infinity/ZoomableLightboxImage.tsx"),
+    "utf8",
+  );
+  assert.match(src, /<ZoomableLightboxImage/);
+  assert.match(zoomSrc, /resizeMode="contain"/);
   assert.match(src, /galleryCount/);
   assert.match(src, /galleryCounter/);
   assert.match(src, /galleryPrev/);
