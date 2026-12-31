@@ -75,10 +75,15 @@ test("mo-0xg3dv: desktop native bottom pill root passes pointer events through w
 test("mo-0xg3dv: desktop pill JS does not intercept wheel or pointer events on wrapper containers", () => {
   for (const relPath of ["src/native-bottom-pill.mjs", "src/composer-widget-slot.mjs", "src/voice-dock.mjs"]) {
     const src = read(relPath);
-    assert.doesNotMatch(
-      src,
-      /addEventListener\(\s*["'](?:wheel|pointerdown|mousedown|touchstart)["']/,
-      `${relPath} should not attach wheel/pointer blocking listeners`,
+    const matches = [...src.matchAll(/([A-Za-z0-9_$.]+)\.addEventListener\(\s*["'](wheel|pointerdown|mousedown|touchstart)["']/g)];
+    const disallowed = matches.filter((match) => {
+      // Allow only the explicit non-passive wheel zoom listener on the open lightbox viewport (mo-vwbcks).
+      return !(relPath === "src/native-bottom-pill.mjs" && match[1] === "vpEl" && match[2] === "wheel");
+    });
+    assert.deepEqual(
+      disallowed.map((m) => m[0]),
+      [],
+      `${relPath} should not attach wheel/pointer blocking listeners on wrapper containers`,
     );
   }
 });
