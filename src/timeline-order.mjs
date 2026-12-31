@@ -14,6 +14,8 @@
  * the exact same array reference is returned untouched.
  */
 
+import { deduplicateProviderErrorEntries } from "./provider-error-dedup.mjs";
+
 function parseTimestampMs(value) {
   if (typeof value === "number") {
     return Number.isFinite(value) ? value : null;
@@ -425,5 +427,5 @@ export function normalizeTimelineEntries(entries) {
     }
   }
 
-  return collapseJevDroppedEntries(result ?? entries);
+  return deduplicateProviderErrorEntries(collapseJevDroppedEntries(result ?? entries));
 }

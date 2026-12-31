@@ -1,0 +1,132 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { deduplicateProviderErrorEntries } from "../../src/provider-error-dedup.mjs";
+
+const repo = fileURLToPath(new URL("../../", import.meta.url));
+const read = (path) => readFileSync(join(repo, path), "utf8");
+
+const SAMPLE_REASON =
+  "ECONNREFUSED Cannot connect to API: connect ECONNREFUSED 127.0.0.1:40429 (Turn execution failed).";
+const SAMPLE_NOTICE =
+  `[Turn failed: ${SAMPLE_REASON} This reply was not completed — resolve the cause above, then resend.]`;
+
+test("mo-pxqtmd: Android activity-group dedup promotes reason and drops duplicate notice", () => {
+  const entries = [
+    {
+      type: "message",
+      id: "m-fail",
+      runId: "r1",
+      message: { id: "m-fail", role: "assistant", text: SAMPLE_NOTICE, runId: "r1" },
+    },
+    {
+      type: "activity-group",
+      id: "ag-fail",
+      runId: "r1",
+      activities: [
+        {
+          id: "act-err",
+          runId: "r1",
+          summary: "Provider error",
+          projectedItem: {
+            item: {
+              id: "err-1",
+              type: "error",
+              status: "failed",
+              runId: "r1",
+              failure: {
+                class: "provider_error",
+                message: "Provider turn failed.",
+                code: null,
+              },
+            },
+          },
+          workEntry: {
+            id: "err-1",
+            label: "Provider error",
+            detail: "Provider turn failed.",
+          },
+        },
+      ],
+    },
+  ];
+
+  const out = deduplicateProviderErrorEntries(entries);
+  assert.equal(out.length, 1);
+  assert.equal(out[0].type, "activity-group");
+  assert.equal(out[0].activities[0].projectedItem.item.failure.message, SAMPLE_REASON);
+  assert.equal(out[0].activities[0].workEntry.detail, SAMPLE_REASON);
+});
+
+test("mo-pxqtmd: Android activity-group deduplicates matching non-generic notice", () => {
+  const entries = [
+    {
+      type: "message",
+      id: "m-dup",
+      runId: "r1",
+      message: { id: "m-dup", role: "assistant", text: SAMPLE_NOTICE, runId: "r1" },
+    },
+    {
+      type: "activity-group",
+      id: "ag-dup",
+      runId: "r1",
+      activities: [
+        {
+          id: "act-err",
+          runId: "r1",
+          summary: "Provider error",
+          projectedItem: {
+            item: {
+              id: "err-1",
+              type: "error",
+              status: "failed",
+              runId: "r1",
+              failure: {
+                class: "transport_error",
+                message: "ECONNREFUSED Cannot connect to API: connect ECONNREFUSED 127.0.0.1:40429",
+                code: "ECONNREFUSED",
+              },
+            },
+          },
+          workEntry: {
+            id: "err-1",
+            label: "Provider error",
+            detail: "ECONNREFUSED Cannot connect to API: connect ECONNREFUSED 127.0.0.1:40429",
+          },
+        },
+      ],
+    },
+  ];
+
+  const out = deduplicateProviderErrorEntries(entries);
+  assert.equal(out.length, 1);
+  assert.equal(out[0].id, "ag-dup");
+});
+
+test("mo-pxqtmd: Android shared module, patch files, and selector wiring are registered", () => {
+  const shared = JSON.parse(read("mobile/shared.json"));
+  assert.ok(
+    shared.shared.some(
+      (entry) =>
+        entry.from === "src/provider-error-dedup.mjs" &&
+        entry.to === "apps/mobile/src/features/infinity/provider-error-dedup.mjs",
+    ),
+  );
+
+  const selectApk = read("mobile/scripts/select-apk.sh");
+  assert.match(selectApk, /src\/provider-error-dedup\.mjs/);
+
+  const buildAssets = read("src/build-assets.py");
+  assert.match(buildAssets, /"provider-error-dedup"/);
+
+  const patch17 = read("mobile/patches/17-provider-error-reason.patch");
+  assert.match(patch17, /resolveProviderErrorDetail/);
+
+  const patch18 = read("mobile/patches/18-provider-error-dedup.patch");
+  assert.match(patch18, /deduplicateProviderErrorEntries/);
+  assert.match(patch18, /row\.workEntry\.detail\?\.trim\(\)\s*\|\|\s*failureItem\.failure\.message/);
+  assert.match(patch18, /min-w-0 shrink/);
+});

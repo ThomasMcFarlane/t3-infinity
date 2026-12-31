@@ -109,4 +109,11 @@ assert.deepEqual(
 );
 assert.deepEqual(api.collectAuthorizedMediaEntries(media, origin, { promptIndex: 1 }), []);
 
+assert.match(source("src/features/threads/ThreadFeed.tsx"), /deduplicateProviderErrorEntries\(/);
+assert.match(source("src/features/threads/thread-work-log.tsx"), /row\.workEntry\.detail\?\.trim\(\)\s*\|\|\s*failureItem\.failure\.message/);
+assert.match(
+  readFileSync(join(out, "packages/client-runtime/src/work-log/presentation.ts"), "utf8"),
+  /function resolveProviderErrorDetail\(/,
+);
+
 console.log("Verified Android and iOS identity, native screens and shared Momento payloads");
