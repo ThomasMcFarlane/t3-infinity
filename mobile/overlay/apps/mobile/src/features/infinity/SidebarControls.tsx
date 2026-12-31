@@ -431,6 +431,7 @@ function Options({ menu, sidebar, permissions }: Props & { menu: Menu }) {
     isSplitWorkspaceActive,
     isSplitWorkspaceActive,
   );
+  const { prefs, open, byKey, groups, owners, ordered, view, strings, hiddenCount } = sidebar;
   const splitCopy = getSplitCopy(sidebar.locale);
   const close = () => open(null);
   const thread = menu.kind === "thread" || menu.kind === "create" ? menu.thread : undefined;

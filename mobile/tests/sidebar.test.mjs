@@ -692,6 +692,10 @@ test("SidebarDragHandle snapshots dragged thread on grant, cancels on unmount, u
   assert.match(source, /h-10 w-9/);
   assert.match(source, /splitCopy\.dragHandleLabel\(thread\.title\)/);
   assert.match(source, /splitCopy\.edges\[edge\]/);
+  assert.match(
+    source,
+    /const \{ prefs, open, byKey, groups, owners, ordered, view, strings, hiddenCount \} = sidebar;/,
+  );
 });
 
 test("19-mobile-sidebar-split-menu.patch places Split pane at top level with square.split.2x1 and Thai locale support (S2/S5)", () => {
@@ -704,5 +708,8 @@ test("19-mobile-sidebar-split-menu.patch places Split pane at top level with squ
   assert.match(patch, /getSplitCopy\(sidebarLocale\)/);
   assert.match(patch, /readSidebarLocale/);
   assert.match(patch, /subscribeSidebarLocale/);
+  assert.match(patch, /export const ThreadListRow[\s\S]*const splitWorkspaceActive = useSyncExternalStore/);
+  assert.match(patch, /export const ThreadListRow[\s\S]*const sidebarLocale = useSyncExternalStore/);
+  assert.doesNotMatch(patch, /ThreadListPendingRow/);
   assert.match(patch, /\.\.\.splitMenuItems,/);
 });

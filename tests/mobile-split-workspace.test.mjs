@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   canFitTree,
@@ -334,4 +335,15 @@ test("getSplitCopy provides en-GB and Thai translations for split actions (S5)",
   assert.equal(th.edges.top, "เปิดด้านบน");
   assert.equal(th.edges.bottom, "เปิดด้านล่าง");
   assert.equal(th.dragHandleLabel("Alpha"), "ลาก Alpha เพื่อแบ่งหน้าต่าง");
+
+  const workspaceSource = readFileSync(
+    new URL(
+      "../mobile/overlay/apps/mobile/src/features/infinity/MobileSplitWorkspace.tsx",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  assert.match(workspaceSource, /getSplitCopy\(sidebarLocale\)/);
+  assert.match(workspaceSource, /\{splitCopy\.edges\[edge\]\}/);
+  assert.doesNotMatch(workspaceSource, /SPLIT_EDGE_ACTIONS/);
 });

@@ -1,4 +1,12 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ComponentRef, type ReactNode } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ComponentRef,
+  type ReactNode,
+} from "react";
 import {
   PanResponder,
   Pressable,
@@ -8,11 +16,11 @@ import {
   View,
 } from "react-native";
 import {
+  getSplitCopy,
   isDragThresholdMet,
   isPointInBounds,
   nextDragState,
   registerSplitWorkspace,
-  SPLIT_EDGE_ACTIONS,
 } from "./mobileSplitBridge";
 import { PaneBackActionContext, PaneBottomGapContext, PaneVisibleContext } from "./paneVisits";
 import {
@@ -31,9 +39,11 @@ import {
   threads,
   type Divider,
   type Drop,
+  type Edge,
   type Thread,
   type Tree,
 } from "./splitTree";
+import { readSidebarLocale, subscribeSidebarLocale } from "./useSidebarList";
 
 type Colors = { text: string; primary: string; background: string; card: string; border: string };
 type Choice = Thread & { title: string };
@@ -189,6 +199,12 @@ export function MobileSplitWorkspace({
   onMultiChange,
 }: Props) {
   const { height: windowHeight } = useWindowDimensions();
+  const sidebarLocale = useSyncExternalStore(
+    subscribeSidebarLocale,
+    readSidebarLocale,
+    readSidebarLocale,
+  );
+  const splitCopy = getSplitCopy(sidebarLocale);
   const [state, setState] = useState<{ tree: Tree; current: Thread }>({
     tree: active,
     current: active,
@@ -259,7 +275,7 @@ export function MobileSplitWorkspace({
   }, [multi, onMultiChange]);
 
   const bridgeRef = useRef({
-    onOpen: (source: Thread, edge: keyof typeof SPLIT_EDGE_ACTIONS) => {
+    onOpen: (source: Thread, edge: Edge) => {
       commit(place(tree, source, active, edge), source);
     },
     onDrag: (event: { phase: "move" | "drop" | "cancel"; thread: Thread; x: number; y: number }) => {
@@ -409,7 +425,7 @@ export function MobileSplitWorkspace({
                 <Text
                   style={[styles.preview, { backgroundColor: colors.card, color: colors.text }]}
                 >
-                  {SPLIT_EDGE_ACTIONS[edge]}
+                  {splitCopy.edges[edge]}
                 </Text>
               </View>
             )}

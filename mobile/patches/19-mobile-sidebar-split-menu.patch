@@ -25,10 +25,10 @@ diff --git a/apps/mobile/src/features/threads/thread-list-items.tsx b/apps/mobil
    type ComponentProps,
    type ReactNode,
  } from "react";
-@@ -1266,6 +1277,16 @@ export const ThreadListPendingRow = memo(function ThreadListPendingRow(props: {
-   const dormant = useSwipeRowDormant(props.activationKey);
-   const theme = useUniwindTheme();
-   const sidebarPane = props.pane === "sidebar";
+@@ -1563,6 +1574,16 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
+   const metrics = useThreadRowMetrics();
+   const gt = useGT();
+   const m = useMessages();
 +  const splitWorkspaceActive = useSyncExternalStore(
 +    subscribeSplitWorkspace,
 +    isSplitWorkspaceActive,
@@ -39,9 +39,9 @@ diff --git a/apps/mobile/src/features/threads/thread-list-items.tsx b/apps/mobil
 +    readSidebarLocale,
 +    readSidebarLocale,
 +  );
-   const selected = props.selected ?? false;
-   const rowAppearance = getThreadListRowAppearance(theme, sidebarPane, selected);
-   const gt = useGT();
+   const {
+     thread,
+     variant,
 @@ -1976,7 +1997,25 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
        ...action,
        title: m(action.title),
