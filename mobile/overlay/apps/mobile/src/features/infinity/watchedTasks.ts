@@ -276,8 +276,7 @@ export function getWatchedTaskProgressRing(
     percent = 100;
   } else if (
     children
-    && !Array.isArray(children)
-    && typeof children === "object"
+    && "childCount" in children
     && typeof children.childCount === "number"
     && children.childCount > 0
   ) {
