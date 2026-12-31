@@ -343,6 +343,92 @@ export function computeSilentRetryDelayMs(attempt, {
   const clampedRandom = Number.isFinite(r) ? Math.max(0, Math.min(1, r)) : 0;
   return Math.round(base + clampedRandom * maxJitter);
 }
+const ATTENTION_SEEN_STORAGE_KEY = "t3.infinity.attention.seen";
+const ATTENTION_SEEN_MAX_ENTRIES = 500;
+
+function getAttentionSeenStorage() {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) return window.localStorage;
+  } catch {
+    // Ignore restricted localStorage access.
+  }
+  try {
+    if (typeof globalThis !== "undefined" && globalThis.localStorage) return globalThis.localStorage;
+  } catch {
+    // Ignore restricted localStorage access.
+  }
+  return null;
+}
+
+function pruneAttentionSeenMap(map) {
+  if (!map || typeof map !== "object" || Array.isArray(map)) return {};
+  const entries = Object.entries(map);
+  if (entries.length <= ATTENTION_SEEN_MAX_ENTRIES) return map;
+  const kept = {};
+  for (const [key, value] of entries.slice(entries.length - ATTENTION_SEEN_MAX_ENTRIES)) {
+    kept[key] = value;
+  }
+  return kept;
+}
+
+function readAttentionSeenMap() {
+  const storage = getAttentionSeenStorage();
+  if (!storage || typeof storage.getItem !== "function") return {};
+  try {
+    const raw = storage.getItem(ATTENTION_SEEN_STORAGE_KEY);
+    if (!raw || typeof raw !== "string") return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const clean = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (typeof value === "string" || typeof value === "number") {
+        clean[key] = String(value);
+      }
+    }
+    return pruneAttentionSeenMap(clean);
+  } catch {
+    return {};
+  }
+}
+
+function writeAttentionSeenMap(map) {
+  const pruned = pruneAttentionSeenMap(map);
+  const storage = getAttentionSeenStorage();
+  if (!storage || typeof storage.setItem !== "function") return pruned;
+  try {
+    storage.setItem(ATTENTION_SEEN_STORAGE_KEY, JSON.stringify(pruned));
+  } catch {
+    // Ignore quota or restricted storage errors.
+  }
+  return pruned;
+}
+
+function resolveAttentionRevision(kind, item) {
+  if (!item || typeof item !== "object") return "";
+  if (kind === "adr") {
+    return String(item.revision ?? item.updated_at ?? item.id ?? "");
+  }
+  if (kind === "host") {
+    return String(item.updatedAt ?? item.createdAt ?? item.requestId ?? "");
+  }
+  return String(item.updated_at ?? item.created_at ?? item.id ?? "");
+}
+
+function renderUnreadDotSlot(jsx, isUnread, tab, key = "seen-dot") {
+  return jsx("span", {
+    className: `ast-seen-dot-slot${isUnread ? " is-unread" : ""}`,
+    "aria-hidden": "true",
+    "data-t3-pill-seen-slot": tab,
+    ...(isUnread ? { "data-t3-pill-unread": "true" } : {}),
+    children: isUnread
+      ? jsx("span", {
+        className: `ast-seen-dot is-${tab}`,
+        "data-t3-pill-unread-dot": tab,
+      }, "dot")
+      : null,
+  }, key);
+}
+
 const LOCAL_DRAFT_FALLBACK_STORAGE_PREFIX = "t3.pill.draftFallback.v1:";
 
 function getDraftFallbackStorage() {
@@ -8601,6 +8687,22 @@ export function NativeBottomPill({
   const [taskSelection, setTaskSelection] = useState(null);
   const [expandedInputId, setExpandedInputId] = useState(null);
   const [expandedApprovalKey, setExpandedApprovalKey] = useState(null);
+  const [attentionSeen, setAttentionSeen] = useState(() => readAttentionSeenMap());
+  const markAttentionSeen = useCallback((rowId, revision) => {
+    if (!rowId) return;
+    const rev = String(revision ?? "");
+    const stored = readAttentionSeenMap();
+    delete stored[rowId];
+    stored[rowId] = rev;
+    writeAttentionSeenMap(stored);
+    setAttentionSeen((prev) => {
+      if (prev[rowId] === rev) return prev;
+      const next = { ...prev, ...stored };
+      delete next[rowId];
+      next[rowId] = rev;
+      return pruneAttentionSeenMap(next);
+    });
+  }, []);
   const [rawAdrs, setRawAdrs] = useState(() => (Array.isArray(initialAdrs) ? initialAdrs.map(normalizeAdrSummary).filter(Boolean) : EMPTY_LIST));
   const [adrsLoaded, setAdrsLoaded] = useState(() => Array.isArray(initialAdrs) || Boolean(disableLiveUpdates));
   const [expandedAdrId, setExpandedAdrId] = useState(null);
@@ -13734,6 +13836,11 @@ export function NativeBottomPill({
         return false;
       }
       pendingOpenTargetRef.current = null;
+      if (matchedHost) {
+        markAttentionSeen(`host:${matchedHost.requestId}`, resolveAttentionRevision("host", matchedHost));
+      } else if (matchedMomento) {
+        markAttentionSeen(`question:${matchedMomento.id}`, resolveAttentionRevision("question", matchedMomento));
+      }
       setExpandedInputId(null);
       setExpandedAdrId(null);
       lockedOpenTabRef.current = "approval";
@@ -13767,6 +13874,9 @@ export function NativeBottomPill({
       pendingOpenTargetRef.current = null;
       const resolvedInputId = matchedQuestion ? matchedQuestion.id : null;
       const targetTab = matchedQuestion && isReadyForTestQuestion(matchedQuestion) ? "ready_for_test" : "input";
+      if (matchedQuestion) {
+        markAttentionSeen(`question:${matchedQuestion.id}`, resolveAttentionRevision("question", matchedQuestion));
+      }
       setExpandedApprovalKey(null);
       setExpandedAdrId(null);
       lockedOpenTabRef.current = targetTab;
@@ -13775,7 +13885,7 @@ export function NativeBottomPill({
       setExpanded(true);
     }
     return true;
-  }, [isInboxPill, chatKey, enrichedHostApprovals, momentoApprovals, regularQuestions, questionsLoaded, disableLiveUpdates]);
+  }, [isInboxPill, chatKey, enrichedHostApprovals, momentoApprovals, regularQuestions, questionsLoaded, disableLiveUpdates, markAttentionSeen]);
 
   // Reconcile a deferred direct-open target once pill data finishes loading.
   useEffect(() => {
@@ -13799,6 +13909,11 @@ export function NativeBottomPill({
     if (matchedHost || matchedMomento) {
       pendingOpenTargetRef.current = null;
       const key = matchedHost ? `host:${matchedHost.requestId}` : `momento:${matchedMomento.id}`;
+      if (matchedHost) {
+        markAttentionSeen(`host:${matchedHost.requestId}`, resolveAttentionRevision("host", matchedHost));
+      } else if (matchedMomento) {
+        markAttentionSeen(`question:${matchedMomento.id}`, resolveAttentionRevision("question", matchedMomento));
+      }
       setExpandedInputId(null);
       setExpandedAdrId(null);
       lockedOpenTabRef.current = "approval";
@@ -13810,6 +13925,7 @@ export function NativeBottomPill({
     if (matchedQuestion) {
       pendingOpenTargetRef.current = null;
       const targetTab = isReadyForTestQuestion(matchedQuestion) ? "ready_for_test" : "input";
+      markAttentionSeen(`question:${matchedQuestion.id}`, resolveAttentionRevision("question", matchedQuestion));
       setExpandedApprovalKey(null);
       setExpandedAdrId(null);
       lockedOpenTabRef.current = targetTab;
@@ -13828,7 +13944,7 @@ export function NativeBottomPill({
       lockedOpenTabRef.current = null;
       setExpanded(false);
     }
-  }, [isInboxPill, chatKey, questionsLoaded, regularQuestions, momentoApprovals, enrichedHostApprovals, disableLiveUpdates]);
+  }, [isInboxPill, chatKey, questionsLoaded, regularQuestions, momentoApprovals, enrichedHostApprovals, disableLiveUpdates, markAttentionSeen]);
 
   useEffect(() => {
     return subscribeOpenPillItem((payload) => {
@@ -14057,6 +14173,7 @@ export function NativeBottomPill({
     setExpandedAdrId(cleanId);
     const cached = adrDetailById[cleanId];
     const summaryRow = (Array.isArray(rawAdrs) ? rawAdrs : EMPTY_LIST).find((row) => row?.id === cleanId);
+    markAttentionSeen(`adr:${cleanId}`, resolveAttentionRevision("adr", summaryRow ?? { id: cleanId }));
     const revisionMismatch = Boolean(cached && summaryRow && summaryRow.revision !== cached.revision);
     if (!cached || revisionMismatch) {
       void loadAdrDetail(cleanId);
@@ -14073,7 +14190,7 @@ export function NativeBottomPill({
         };
       });
     }
-  }, [adrDetailById, loadAdrDetail, rawAdrs]);
+  }, [adrDetailById, loadAdrDetail, rawAdrs, markAttentionSeen]);
 
   const handleAdrReviewChange = useCallback((_synthQuestion, synthPrompt, nextReviewValue) => {
     const adrId = typeof synthPrompt?.__adrId === "string" ? synthPrompt.__adrId : null;
@@ -15733,20 +15850,25 @@ export function NativeBottomPill({
               const qProject = question.project ?? projectKey ?? null;
               const qMomentoHref = buildCanonicalQuestionUrl(momentoOrigin, question.id);
               const askedTime = formatQuestionAskedTime(question.created_at, effectiveNowMs);
+              const qRowId = `question:${question.id}`;
+              const qRevision = resolveAttentionRevision("question", question);
+              const isUnread = attentionSeen[qRowId] !== qRevision;
               const openDetail = (event) => {
                 stopEvent(event);
+                markAttentionSeen(qRowId, qRevision);
                 lockedOpenTabRef.current = renderTab;
                 setActiveTab(renderTab);
                 setExpandedInputId(question.id);
               };
               return jsx("div", {
-                className: `ast-row${isRft ? " is-rft" : ""}`,
+                className: `ast-row${isRft ? " is-rft" : ""}${isUnread ? " is-unread" : " is-read"}`,
                 role: "button",
                 tabIndex: 0,
                 "data-qa-open": question.id,
                 "data-t3-pill-question-row": question.id,
                 "data-t3-pill-question-id": question.id,
                 ...(isRft ? { "data-t3-pill-rft": "true" } : {}),
+                ...(isUnread ? { "data-t3-pill-row-unread": "true" } : {}),
                 onClick: openDetail,
                 onKeyDown: (event) => {
                   if (event?.key === "Enter" || event?.key === " ") {
@@ -15754,6 +15876,7 @@ export function NativeBottomPill({
                   }
                 },
                 children: [
+                  renderUnreadDotSlot(jsx, isUnread, renderTab, "seen-dot"),
                   jsx("span", {
                     className: "ast-row-main",
                     children: [
@@ -16973,20 +17096,24 @@ export function NativeBottomPill({
           const projectTooltipScan = fullProjectLabel ? scanHiddenChars(fullProjectLabel) : null;
           const threadTitleScan = itemThreadTitle ? scanHiddenChars(itemThreadTitle) : null;
           const unavailable = item.canRespond === false;
+          const hostRevision = resolveAttentionRevision("host", item);
+          const isUnread = attentionSeen[entryKey] !== hostRevision;
           const openDetail = (event) => {
             stopEvent(event);
+            markAttentionSeen(entryKey, hostRevision);
             lockedOpenTabRef.current = "approval";
             setActiveTab("approval");
             setExpandedApprovalKey(entryKey);
           };
           return jsx("div", {
-            className: "ast-row",
+            className: `ast-row${isUnread ? " is-unread" : " is-read"}`,
             role: "button",
             tabIndex: 0,
             "data-ap-open": entryKey,
             "data-t3-pill-approval-row": entryKey,
             "data-t3-pill-approval-id": item.requestId,
             "data-t3-pill-approval-kind": "host",
+            ...(isUnread ? { "data-t3-pill-row-unread": "true" } : {}),
             onClick: openDetail,
             onKeyDown: (event) => {
               if (event?.key === "Enter" || event?.key === " ") {
@@ -16994,6 +17121,7 @@ export function NativeBottomPill({
               }
             },
             children: [
+              renderUnreadDotSlot(jsx, isUnread, "approval", "seen-dot"),
               jsx("span", {
                 className: "ast-row-main",
                 children: [
@@ -17035,20 +17163,25 @@ export function NativeBottomPill({
           const expiry = (q.approval || (expiryRaw !== null && expiryRaw !== undefined && expiryRaw !== ""))
             ? formatExpiryCountdown(expiryRaw, effectiveNowMs)
             : null;
+          const qSeenId = `question:${q.id}`;
+          const qRevision = resolveAttentionRevision("question", q);
+          const isUnread = attentionSeen[qSeenId] !== qRevision;
           const openDetail = (event) => {
             stopEvent(event);
+            markAttentionSeen(qSeenId, qRevision);
             lockedOpenTabRef.current = "approval";
             setActiveTab("approval");
             setExpandedApprovalKey(entryKey);
           };
           return jsx("div", {
-            className: "ast-row",
+            className: `ast-row${isUnread ? " is-unread" : " is-read"}`,
             role: "button",
             tabIndex: 0,
             "data-ap-open": entryKey,
             "data-t3-pill-approval-row": entryKey,
             "data-t3-pill-approval-id": q.id,
             "data-t3-pill-approval-kind": "momento",
+            ...(isUnread ? { "data-t3-pill-row-unread": "true" } : {}),
             onClick: openDetail,
             onKeyDown: (event) => {
               if (event?.key === "Enter" || event?.key === " ") {
@@ -17056,6 +17189,7 @@ export function NativeBottomPill({
               }
             },
             children: [
+              renderUnreadDotSlot(jsx, isUnread, "approval", "seen-dot"),
               jsx("span", {
                 className: "ast-row-main",
                 children: [
@@ -18543,12 +18677,17 @@ export function NativeBottomPill({
               const numLabel = adr.adr_number ? `ADR-${adr.adr_number}` : adr.id;
               const titleText = adr.title ? `${numLabel}: ${adr.title}` : numLabel;
               const hasConflicts = Array.isArray(adr.conflicts_with) && adr.conflicts_with.length > 0;
+              const adrSeenId = `adr:${adr.id}`;
+              const adrRevision = resolveAttentionRevision("adr", adr);
+              const isUnread = attentionSeen[adrSeenId] !== adrRevision;
               return jsx("button", {
                 type: "button",
-                className: "ast-row mo-adr-row",
+                className: `ast-row mo-adr-row${isUnread ? " is-unread" : " is-read"}`,
                 "data-t3-pill-adr-row": adr.id,
+                ...(isUnread ? { "data-t3-pill-row-unread": "true" } : {}),
                 onClick: (event) => handleOpenAdr(adr.id, event),
                 children: [
+                  renderUnreadDotSlot(jsx, isUnread, "adr", "seen-dot"),
                   jsx("span", {
                     className: "ast-row-main",
                     children: [
