@@ -34,6 +34,15 @@ import {
   parseApprovalCard,
   parseDurationString,
 } from "./approvalCard";
+import {
+  MAX_SECRET_INTAKE_FILE_BYTES,
+  estimateBase64ByteLength,
+  extractSecretIntakeControl,
+  getRecordedSecretReceiptId,
+  getSecretIntakeCopy,
+  isSecretIntakeExpired,
+  submitSecretToIntake,
+} from "./secret-intake.mjs";
 import { ReadyForTestIcon } from "./PillBar";
 import { getPromptPaginationState, stepNext, stepPrev } from "./pagination";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
@@ -117,6 +126,14 @@ export function Choice({
       </Text>
     </Pressable>
   );
+}
+
+// Ephemeral in-memory map holding ONLY non-secret receipt IDs keyed by question ID.
+// Raw secret values are never stored here, in AsyncStorage, or in drafts.
+const pendingSecretReceipts = new Map<string, string>();
+
+export function clearPendingSecretReceipt(questionId: string): void {
+  pendingSecretReceipts.delete(questionId);
 }
 
 interface SliderGestureState {
@@ -1043,6 +1060,39 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
   const grantScopeSpec = resolveGrantScopeControlSpec(
     controls?.find((c) => c?.type === "grant_scope_select"),
   );
+  const secretIntakeSpec = extractSecretIntakeControl(q);
+  const secretCopy = getSecretIntakeCopy(uiLocale);
+  const decidedSecretReceiptId = getRecordedSecretReceiptId(q);
+  const secretIntakeExpiry = secretIntakeSpec
+    ? formatExpiryCountdown(secretIntakeSpec.expires_at, now)
+    : null;
+  const isSecretIntakeExpiredNow = secretIntakeSpec
+    ? (isSecretIntakeExpired(secretIntakeSpec.expires_at, now) || Boolean(secretIntakeExpiry?.expired))
+    : false;
+  // Ephemeral secret_intake state — NEVER persisted to AsyncStorage, drafts, or Momento.
+  const [secretValue, setSecretValue] = useState("");
+  const [secretFileMeta, setSecretFileMeta] = useState<{ name: string; bytes: number } | null>(null);
+  const [secretRevealed, setSecretRevealed] = useState(false);
+  const [secretFileError, setSecretFileError] = useState<string | null>(null);
+  const [pendingSecretReceiptId, setPendingSecretReceiptId] = useState<string | null>(
+    () => pendingSecretReceipts.get(q.id) ?? null,
+  );
+  const secretReadTokenRef = useRef(0);
+  const activeSecretReceiptId = decidedSecretReceiptId ?? pendingSecretReceiptId;
+  const wipeSecretInput = useCallback(() => {
+    secretReadTokenRef.current += 1;
+    setSecretValue("");
+    setSecretFileMeta(null);
+    setSecretRevealed(false);
+    setSecretFileError(null);
+  }, []);
+  useEffect(() => {
+    setPendingSecretReceiptId(pendingSecretReceipts.get(q.id) ?? null);
+    wipeSecretInput();
+  }, [q.id, wipeSecretInput]);
+  useEffect(() => () => {
+    secretReadTokenRef.current += 1;
+  }, []);
   const [durationText, setDurationText] = useState(
     spec ? formatDurationShort(spec.requestedSecs) : "",
   );
@@ -1148,7 +1198,10 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
           requested: cpuSpec.requestedMilli,
           stops: cpuSpec.stops,
           hasOptions: cpuSpec.hasOptions,
-        })));
+        }))) ||
+    (secretIntakeSpec &&
+      !activeSecretReceiptId &&
+      (!secretIntakeSpec.validUrl || isSecretIntakeExpiredNow || Boolean(secretFileError) || !secretValue));
   const canSyncApproval = canSyncApprovalReasonDraftToServer(q);
   const approvalPromptId = canSyncApproval ? (resolveApprovalOptions(q)?.promptId ?? null) : null;
   const serverDraftEntry = approvalPromptId ? q.draft_answers?.[approvalPromptId] : null;
@@ -1255,6 +1308,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
           memory_bytes?: number;
           cpu_millis?: number;
           grant_scope?: ApprovalGrantScope;
+          secret_receipt_id?: string;
         } = {};
         if (action === "approved") {
           const adjustedNotices: string[] = [];
@@ -1326,6 +1380,61 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
           if (grantScopeSpec && selectedGrantScope) {
             grantedOverrides.grant_scope = selectedGrantScope;
           }
+          if (secretIntakeSpec) {
+            let receiptId = pendingSecretReceipts.get(q.id) ?? activeSecretReceiptId;
+            if (!receiptId) {
+              if (isSecretIntakeExpired(secretIntakeSpec.expires_at, Date.now())) {
+                setError(secretCopy.expired);
+                lock.current = false;
+                setBusy(false);
+                return;
+              }
+              if (!secretIntakeSpec.validUrl) {
+                setError(secretCopy.invalidUrl);
+                lock.current = false;
+                setBusy(false);
+                return;
+              }
+              if (!secretValue) {
+                setError(secretCopy.required);
+                lock.current = false;
+                setBusy(false);
+                return;
+              }
+              try {
+                receiptId = await submitSecretToIntake({
+                  submitUrl: secretIntakeSpec.submit_url,
+                  format: secretIntakeSpec.format,
+                  value: secretValue,
+                  filename: secretFileMeta?.name ?? "secret",
+                });
+              } catch (intakeErr) {
+                const code = (intakeErr as { code?: string; status?: number } | null)?.code;
+                if (code === "invalid_receipt") {
+                  wipeSecretInput();
+                  setError(secretCopy.invalidReceipt);
+                } else if (code === "submit_failed") {
+                  const status = (intakeErr as { status?: number }).status ?? 0;
+                  setError(secretCopy.submitFailed(status));
+                } else if (code === "file_too_large") {
+                  setError(secretCopy.fileTooLarge);
+                } else if (code === "invalid_url") {
+                  setError(secretCopy.invalidUrl);
+                } else {
+                  setError(secretCopy.networkError);
+                }
+                lock.current = false;
+                setBusy(false);
+                return;
+              }
+              wipeSecretInput();
+              pendingSecretReceipts.set(q.id, receiptId);
+              setPendingSecretReceiptId(receiptId);
+            }
+            grantedOverrides.secret_receipt_id = receiptId;
+          }
+        } else if (secretIntakeSpec) {
+          wipeSecretInput();
         }
         await client.answerQuestion(
           q.id,
@@ -1335,6 +1444,11 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
             ...(Object.keys(grantedOverrides).length > 0 ? { grantedOverrides } : {}),
           }),
         );
+        if (secretIntakeSpec) {
+          pendingSecretReceipts.delete(q.id);
+          setPendingSecretReceiptId(null);
+          wipeSecretInput();
+        }
       }
       uploads.delete(q.id);
       edited.delete(q.id);
@@ -1884,6 +1998,216 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
                   <Text className="font-mono text-[10.5px] text-foreground">{selectedGrantScope}</Text>
                   {` — ${grantScopeHelper.description}`}
                 </Text>
+              )}
+            </View>
+          )}
+          {secretIntakeSpec && (
+            <View
+              testID="secret-intake-control"
+              className="min-w-0 gap-2 overflow-hidden rounded-[9px] border border-input-border bg-subtle p-3"
+            >
+              <View className="min-w-0 flex-row flex-wrap items-center justify-between gap-2">
+                <Text className="min-w-0 shrink text-[12px] font-t3-semibold text-foreground">
+                  {secretIntakeSpec.label}
+                </Text>
+                {secretIntakeExpiry && (
+                  <Text
+                    className={`shrink text-[11px] ${
+                      isSecretIntakeExpiredNow ? "text-danger" : "text-foreground-muted"
+                    }`}
+                  >
+                    {secretIntakeExpiry.label}
+                  </Text>
+                )}
+              </View>
+              <View className="min-w-0 flex-row flex-wrap gap-x-3 gap-y-1">
+                <Text className="min-w-0 text-[11px] text-foreground-muted">
+                  {`${secretCopy.projectLabel}: ${secretIntakeSpec.project}`}
+                </Text>
+                <Text className="min-w-0 font-mono text-[11px] text-foreground">
+                  {secretIntakeSpec.secret_name}
+                </Text>
+                {secretIntakeSpec.destinationHost && (
+                  <Text className="min-w-0 text-[11px] text-foreground-muted">
+                    {`${secretCopy.destinationLabel}: `}
+                    <Text className="font-mono text-foreground">{secretIntakeSpec.destinationHost}</Text>
+                  </Text>
+                )}
+              </View>
+              {secretIntakeSpec.note && (
+                <Text className="min-w-0 text-[11px] leading-4 text-foreground-muted">
+                  {secretIntakeSpec.note}
+                </Text>
+              )}
+              {!secretIntakeSpec.validUrl && !activeSecretReceiptId && (
+                <Text
+                  accessibilityRole="alert"
+                  className="min-w-0 rounded-md border border-danger/40 bg-danger/10 px-2.5 py-1.5 text-[11px] text-danger"
+                >
+                  {secretCopy.invalidUrl}
+                </Text>
+              )}
+              {activeSecretReceiptId ? (
+                <View
+                  testID="secret-intake-receipt"
+                  className="min-w-0 flex-row flex-wrap items-center gap-2 rounded-md border border-input-border bg-card px-2.5 py-2"
+                >
+                  <View className="rounded-full border border-input-border px-2 py-0.5">
+                    <Text className="text-[10.5px] font-t3-semibold text-foreground">
+                      {secretCopy.badge}
+                    </Text>
+                  </View>
+                  <Text className="min-w-0 text-[11px] text-foreground-muted">
+                    {`${secretCopy.receiptLabel}: `}
+                    <Text className="font-mono text-foreground">{activeSecretReceiptId}</Text>
+                  </Text>
+                </View>
+              ) : (
+                <View className="min-w-0 gap-2">
+                  {secretIntakeSpec.format === "single_line" && (
+                    <View className="min-w-0 flex-row items-center gap-2">
+                      <Input
+                        testID="secret-intake-input"
+                        accessibilityLabel={secretCopy.valueLabel}
+                        placeholder={secretCopy.singleLinePlaceholder}
+                        secureTextEntry={!secretRevealed}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        autoComplete="off"
+                        value={secretValue}
+                        editable={!busy && !isSecretIntakeExpiredNow && secretIntakeSpec.validUrl}
+                        onChangeText={setSecretValue}
+                        className="min-w-0 flex-1 rounded-md border border-input-border bg-card px-2.5 py-2 text-[12px] text-foreground"
+                      />
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={secretRevealed ? secretCopy.hide : secretCopy.reveal}
+                        onPress={() => setSecretRevealed((prev) => !prev)}
+                        className="rounded-md border border-input-border bg-card px-2.5 py-2 active:opacity-80"
+                      >
+                        <Text className="text-[11px] font-t3-medium text-foreground">
+                          {secretRevealed ? secretCopy.hide : secretCopy.reveal}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  )}
+                  {secretIntakeSpec.format === "multiline" && (
+                    <View className="min-w-0 gap-1.5">
+                      <Input
+                        testID="secret-intake-multiline-input"
+                        accessibilityLabel={secretCopy.valueLabel}
+                        placeholder={secretCopy.multilinePlaceholder}
+                        multiline
+                        numberOfLines={4}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        autoComplete="off"
+                        value={secretRevealed ? secretValue : "•".repeat(Math.min(secretValue.length, 64))}
+                        editable={secretRevealed && !busy && !isSecretIntakeExpiredNow && secretIntakeSpec.validUrl}
+                        onChangeText={(nextText) => {
+                          if (secretRevealed) setSecretValue(nextText);
+                        }}
+                        className="min-h-[84px] min-w-0 rounded-md border border-input-border bg-card px-2.5 py-2 font-mono text-[12px] text-foreground"
+                      />
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={secretRevealed ? secretCopy.hide : secretCopy.reveal}
+                        onPress={() => setSecretRevealed((prev) => !prev)}
+                        className="self-start rounded-md border border-input-border bg-card px-2.5 py-1.5 active:opacity-80"
+                      >
+                        <Text className="text-[11px] font-t3-medium text-foreground">
+                          {secretRevealed ? secretCopy.hide : secretCopy.reveal}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  )}
+                  {secretIntakeSpec.format === "file" && (
+                    <View className="min-w-0 gap-1.5">
+                      <Pressable
+                        testID="secret-intake-file-picker"
+                        accessibilityRole="button"
+                        disabled={busy || isSecretIntakeExpiredNow || !secretIntakeSpec.validUrl}
+                        onPress={() => {
+                          const token = secretReadTokenRef.current + 1;
+                          secretReadTokenRef.current = token;
+                          void (async () => {
+                            try {
+                              const picked = await getDocumentAsync({
+                                copyToCacheDirectory: true,
+                                multiple: false,
+                              });
+                              if (picked.canceled || !picked.assets?.[0]) return;
+                              const asset = picked.assets[0];
+                              const size = typeof asset.size === "number" ? asset.size : null;
+                              if (size !== null && size > MAX_SECRET_INTAKE_FILE_BYTES) {
+                                setSecretFileError(secretCopy.fileTooLarge);
+                                setSecretValue("");
+                                setSecretFileMeta(null);
+                                return;
+                              }
+                              const fileObj = new File(asset.uri);
+                              const encoded = await fileObj.base64();
+                              try {
+                                await removeDocumentPickerCacheFiles([asset.uri]);
+                              } catch {
+                                // Best-effort cleanup of picker cache copy.
+                              }
+                              if (secretReadTokenRef.current !== token) return;
+                              const byteLen = estimateBase64ByteLength(encoded);
+                              if (byteLen === null) {
+                                setSecretFileError(secretCopy.fileReadError);
+                                return;
+                              }
+                              if (byteLen > MAX_SECRET_INTAKE_FILE_BYTES) {
+                                setSecretFileError(secretCopy.fileTooLarge);
+                                setSecretValue("");
+                                setSecretFileMeta(null);
+                                return;
+                              }
+                              setSecretFileError(null);
+                              setSecretValue(encoded);
+                              setSecretFileMeta({ name: asset.name || "secret", bytes: byteLen });
+                            } catch {
+                              if (secretReadTokenRef.current === token) {
+                                setSecretFileError(secretCopy.fileReadError);
+                              }
+                            }
+                          })();
+                        }}
+                        className="self-start rounded-md border border-input-border bg-card px-3 py-2 active:opacity-80"
+                      >
+                        <Text className="text-[11.5px] font-t3-medium text-foreground">
+                          {secretCopy.fileLabel}
+                        </Text>
+                      </Pressable>
+                      {secretFileMeta && (
+                        <View className="min-w-0 flex-row flex-wrap items-center gap-2">
+                          <Text className="min-w-0 shrink text-[11px] text-foreground">
+                            {`${secretCopy.fileSelected(secretFileMeta.name)} (${secretFileMeta.bytes} B)`}
+                          </Text>
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={wipeSecretInput}
+                            className="rounded-md border border-input-border bg-card px-2 py-1 active:opacity-80"
+                          >
+                            <Text className="text-[11px] text-foreground">{secretCopy.fileClear}</Text>
+                          </Pressable>
+                        </View>
+                      )}
+                      {secretFileError && (
+                        <Text
+                          accessibilityRole="alert"
+                          className="min-w-0 text-[11px] text-danger"
+                        >
+                          {secretFileError}
+                        </Text>
+                      )}
+                    </View>
+                  )}
+                  <Text className="min-w-0 text-[11px] leading-4 text-foreground-muted">
+                    {secretCopy.directNotice}
+                  </Text>
+                </View>
               )}
             </View>
           )}

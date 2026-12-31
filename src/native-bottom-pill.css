@@ -5379,3 +5379,162 @@
   justify-content: flex-end;
   padding-top: 4px;
 }
+
+.t3-native-bottom-pill .mo-secret-intake {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--ast-hair-strong);
+  border-radius: var(--ast-rad-ctl);
+  background: var(--ast-soft);
+}
+
+.t3-native-bottom-pill .mo-secret-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.t3-native-bottom-pill .mo-secret-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ast-text);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.t3-native-bottom-pill .mo-secret-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: 11px;
+  color: var(--ast-muted);
+  min-width: 0;
+}
+
+.t3-native-bottom-pill .mo-secret-meta-item {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.t3-native-bottom-pill .mo-secret-note,
+.t3-native-bottom-pill .mo-secret-notice {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--ast-muted);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.t3-native-bottom-pill .mo-secret-error {
+  margin: 0;
+  padding: 6px 8px;
+  border: 1px solid color-mix(in srgb, var(--ast-red) 45%, transparent);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--ast-red) 10%, var(--ast-soft));
+  color: color-mix(in srgb, var(--ast-red) 78%, var(--ast-text));
+  font-size: 11px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.t3-native-bottom-pill .mo-secret-input-wrap,
+.t3-native-bottom-pill .mo-secret-multiline-wrap,
+.t3-native-bottom-pill .mo-secret-file-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.t3-native-bottom-pill .mo-secret-field-row,
+.t3-native-bottom-pill .mo-secret-file-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.t3-native-bottom-pill .mo-secret-input,
+.t3-native-bottom-pill .mo-secret-textarea,
+.t3-native-bottom-pill .mo-secret-file-input {
+  flex: 1 1 auto;
+  width: 100%;
+  box-sizing: border-box;
+  min-width: 0;
+  border: 1px solid var(--ast-hair-strong);
+  border-radius: var(--ast-rad-ctl);
+  padding: 6px 8px;
+  background: var(--ast-bg);
+  color: var(--ast-text);
+  font: inherit;
+  font-size: 12px;
+}
+
+.t3-native-bottom-pill .mo-secret-textarea {
+  resize: vertical;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.t3-native-bottom-pill .mo-secret-toggle {
+  flex: 0 0 auto;
+  border: 1px solid var(--ast-hair-strong);
+  border-radius: var(--ast-rad-ctl);
+  padding: 5px 10px;
+  background: var(--ast-bg);
+  color: var(--ast-text);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.t3-native-bottom-pill .mo-secret-toggle:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.t3-native-bottom-pill .mo-secret-file-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--ast-text);
+  overflow-wrap: anywhere;
+}
+
+.t3-native-bottom-pill .mo-secret-receipt {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 6px 8px;
+  border: 1px solid var(--ast-hair-strong);
+  border-radius: 6px;
+  background: var(--ast-bg);
+  min-width: 0;
+}
+
+.t3-native-bottom-pill .mo-secret-receipt-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border: 1px solid var(--ast-hair-strong);
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ast-text);
+}
+
+.t3-native-bottom-pill .mo-secret-receipt-text {
+  font-size: 11px;
+  color: var(--ast-muted);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}

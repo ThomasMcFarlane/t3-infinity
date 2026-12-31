@@ -14,6 +14,10 @@ import {
   TOKEN_REFRESH_LEAD_MS,
   fetchTailscaleWidgetToken,
 } from "./momento-bridge.mjs";
+import {
+  normalizeSecretIntakeControl,
+  validateSecretReceiptId,
+} from "./secret-intake.mjs";
 
 export const DEFAULT_POLL_INTERVAL_MS = 15_000;
 export const DEFAULT_SSE_DEBOUNCE_MS = 150;
@@ -1278,6 +1282,7 @@ function validApprovalControl(control) {
   if (control?.type === "memory_slider") return resolveMemoryControlSpec(control) !== null;
   if (control?.type === "cpu_slider") return resolveCpuControlSpec(control) !== null;
   if (control?.type === "grant_scope_select") return resolveGrantScopeControlSpec(control) !== null;
+  if (control?.type === "secret_intake") return normalizeSecretIntakeControl(control) !== null;
   return false;
 }
 
@@ -4460,6 +4465,11 @@ export function buildApprovalAnswerBody(question, { decision = "approved", reaso
               ? grantedOverrides.grant_scope
               : null;
             granted.grant_scope = overrideScope ?? spec.defaultScope;
+          }
+        } else if (control.type === "secret_intake") {
+          const receiptId = validateSecretReceiptId(grantedOverrides?.secret_receipt_id);
+          if (receiptId) {
+            granted.secret_receipt_id = receiptId;
           }
         }
       }
