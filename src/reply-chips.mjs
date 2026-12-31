@@ -1829,10 +1829,10 @@ export function AssistantReplyBlocks({
     }
   }
 
-  const blocks = parseReplyBlocks(visibleText, { isStreaming });
+  const rawBlocks = parseReplyBlocks(visibleText, { isStreaming });
   const droppedItems = [];
   let droppedCalls = 0;
-  const processedBlocks = blocks.map((block) => {
+  const blocks = rawBlocks.map((block) => {
     const extracted = extractJevDroppedLines(block.markdown);
     if (extracted.items.length > 0) {
       droppedItems.push(...extracted.items);
@@ -1842,8 +1842,8 @@ export function AssistantReplyBlocks({
   });
   const hasDropped = droppedItems.length > 0;
 
-  if (!hasDropped && processedBlocks.length === 1 && processedBlocks[0].reply === null) {
-    return renderMarkdown(unwrapBacktickedLinks(processedBlocks[0].markdown), { blockIndex: 0 });
+  if (!hasDropped && blocks.length === 1 && blocks[0].reply === null) {
+    return renderMarkdown(unwrapBacktickedLinks(blocks[0].markdown), { blockIndex: 0 });
   }
 
   const factory = makeElementFactory(jsx);
@@ -1859,8 +1859,8 @@ export function AssistantReplyBlocks({
     );
   }
 
-  for (let index = 0; index < processedBlocks.length; index += 1) {
-    const block = processedBlocks[index];
+  for (let index = 0; index < blocks.length; index += 1) {
+    const block = blocks[index];
     const blockKey = `${messageId ?? "msg"}:reply-block:${index}`;
     const chip = block.reply
       ? renderReplyChip(
