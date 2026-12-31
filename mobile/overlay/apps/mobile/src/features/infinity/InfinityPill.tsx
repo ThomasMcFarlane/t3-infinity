@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import type { EnvironmentProject } from "@t3tools/client-runtime/state/models";
 import {
   Keyboard,
   Pressable,
@@ -163,7 +164,7 @@ function RowProjectAvatar({
   projectKey: string;
   directIconUrl: unknown;
   iconSources: ReadonlyArray<Record<string, string | null | undefined>>;
-  canonicalProjectGroupIndex: ReturnType<typeof buildCanonicalProjectIconGroupIndex>;
+  canonicalProjectGroupIndex: ReadonlyMap<string, ReadonlyArray<EnvironmentProject>>;
   resolveMobileIconUrl: (url: unknown) => string | null;
   dark: boolean;
 }) {
@@ -181,6 +182,10 @@ function RowProjectAvatar({
       dark={dark}
     />
   );
+}
+
+function isPendingTargetExpired(expiresAt: number): boolean {
+  return Date.now() >= expiresAt;
 }
 
 export function InfinityPill(props: Props) {
@@ -509,7 +514,7 @@ export function InfinityPill(props: Props) {
   };
   useEffect(() => {
     if (!focused || !pendingTarget) return;
-    if (Date.now() >= pendingTarget.expiresAt) {
+    if (isPendingTargetExpired(pendingTarget.expiresAt)) {
       clearPendingNotificationTarget();
       return;
     }
