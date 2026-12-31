@@ -13,6 +13,33 @@ import {
 const FENCE_OPEN_RE = /^\s*(?:(`{3,})[^`]*$|(~{3,}))/;
 const HTML_PRE_OPEN_RE = /^[ ]{0,3}<pre(?:\s|>|$)/i;
 const HTML_PRE_CLOSE_RE = /<\/pre\s*>/i;
+const JEV_DROPPED_PREFIX_RE = /^\[\s*jev\s+dropped\s+/i;
+const JEV_DROPPED_GROUPED_BODY_RE = /^(\d+)\s+calls?(?:\s*[:\u2014-]\s*([\s\S]*))?$/i;
+const INDENTED_CODE_LINE_RE = /^(?: {4}|\t)/;
+const JEV_DROPPED_COPY = Object.freeze({
+  "en-GB": Object.freeze({
+    summary: (totalCalls, lineCount) => {
+      const callLabel = totalCalls === 1 ? "1 dropped tool call" : `${totalCalls} dropped tool calls`;
+      return lineCount > 1 ? `${callLabel} (${lineCount} entries)` : callLabel;
+    },
+    ariaLabel: (totalCalls, lineCount) => {
+      const callLabel = totalCalls === 1 ? "1 dropped tool call" : `${totalCalls} dropped tool calls`;
+      return lineCount > 1
+        ? `Toggle ${callLabel} across ${lineCount} entries`
+        : `Toggle ${callLabel}`;
+    },
+  }),
+  th: Object.freeze({
+    summary: (totalCalls, lineCount) => {
+      const callLabel = `การเรียกเครื่องมือที่ถูกตัดออก ${totalCalls} รายการ`;
+      return lineCount > 1 ? `${callLabel} (${lineCount} บรรทัด)` : callLabel;
+    },
+    ariaLabel: (totalCalls, lineCount) =>
+      lineCount > 1
+        ? `สลับแสดงการเรียกเครื่องมือที่ถูกตัดออก ${totalCalls} รายการ (${lineCount} บรรทัด)`
+        : `สลับแสดงการเรียกเครื่องมือที่ถูกตัดออก ${totalCalls} รายการ`,
+  }),
+});
 const LIST_MARKER_RE = /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/;
 const LINK_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const LINK_WHITESPACE_RE = /\s/;
@@ -1549,11 +1576,252 @@ function renderReplyChip(factory, target, listRef, key) {
   );
 }
 
+export function resolveJevDroppedLocale(rawLocale) {
+  const value = typeof rawLocale === "string" && rawLocale.trim()
+    ? rawLocale.trim().toLowerCase()
+    : (typeof globalThis?.document?.documentElement?.lang === "string" && globalThis.document.documentElement.lang.trim()
+      ? globalThis.document.documentElement.lang.trim().toLowerCase()
+      : (typeof globalThis?.navigator?.language === "string"
+        ? globalThis.navigator.language.trim().toLowerCase()
+        : "en-gb"));
+  if (value === "th" || value.startsWith("th-")) return "th";
+  return "en-GB";
+}
+
 /**
- * Render assistant markdown split into optional reply-chip blocks.
+ * Parse a standalone `[jev dropped ...]` compaction marker line in linear time.
+ * Rejects Markdown indented code lines (4+ leading spaces or leading tab).
+ * Returns `{ kind, count, tool, detail, raw }` or `null`.
+ */
+export function parseJevDroppedLine(line) {
+  if (typeof line !== "string") return null;
+  if (INDENTED_CODE_LINE_RE.test(line)) return null;
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return null;
+  const prefixMatch = JEV_DROPPED_PREFIX_RE.exec(trimmed);
+  if (!prefixMatch) return null;
+
+  const body = trimmed.slice(prefixMatch[0].length, -1);
+
+  const groupedMatch = JEV_DROPPED_GROUPED_BODY_RE.exec(body);
+  if (groupedMatch) {
+    const count = Number.parseInt(groupedMatch[1], 10);
+    if (!Number.isFinite(count) || count < 0) return null;
+    const detail = (groupedMatch[2] ?? "").trim();
+    return {
+      kind: "grouped",
+      count,
+      tool: null,
+      detail,
+      raw: trimmed,
+    };
+  }
+
+  const colonIdx = body.indexOf(":");
+  if (colonIdx <= 0) return null;
+  const tool = body.slice(0, colonIdx).trim();
+  if (!tool || tool.includes("]") || tool.includes("\r") || tool.includes("\n")) {
+    return null;
+  }
+  const detail = body.slice(colonIdx + 1).trim();
+  return {
+    kind: "single",
+    count: 1,
+    tool,
+    detail,
+    raw: trimmed,
+  };
+}
+
+/**
+ * Extract standalone `[jev dropped ...]` compaction lines outside fenced code
+ * blocks, HTML `<pre>` blocks, and 4-space indented code lines. Collapses extra
+ * blank lines only adjacent to removed marker lines, leaving fenced code and
+ * `<pre>` contents verbatim.
+ */
+export function extractJevDroppedLines(text) {
+  if (typeof text !== "string" || text.length === 0) {
+    return { text: typeof text === "string" ? text : "", items: [], totalCalls: 0 };
+  }
+  if (!/jev\s+dropped/i.test(text)) {
+    return { text, items: [], totalCalls: 0 };
+  }
+
+  const lines = text.split(/\r?\n/);
+  const output = [];
+  const items = [];
+  let totalCalls = 0;
+  let activeFence = null;
+  let inHtmlPre = false;
+  let sawRemoval = false;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+
+    if (activeFence !== null) {
+      output.push({ line, protected: true, blank: false, nearRemoved: false });
+      sawRemoval = false;
+      if (isClosingFence(line, activeFence)) {
+        activeFence = null;
+      }
+      continue;
+    }
+
+    if (inHtmlPre) {
+      output.push({ line, protected: true, blank: false, nearRemoved: false });
+      sawRemoval = false;
+      if (HTML_PRE_CLOSE_RE.test(line)) {
+        inHtmlPre = false;
+      }
+      continue;
+    }
+
+    const fenceMatch = FENCE_OPEN_RE.exec(line);
+    if (fenceMatch) {
+      activeFence = fenceMatch[1] ?? fenceMatch[2];
+      output.push({ line, protected: true, blank: false, nearRemoved: false });
+      sawRemoval = false;
+      continue;
+    }
+
+    if (HTML_PRE_OPEN_RE.test(line)) {
+      if (!HTML_PRE_CLOSE_RE.test(line)) {
+        inHtmlPre = true;
+      }
+      output.push({ line, protected: true, blank: false, nearRemoved: false });
+      sawRemoval = false;
+      continue;
+    }
+
+    const parsed = parseJevDroppedLine(line);
+    if (parsed) {
+      items.push(parsed);
+      totalCalls += parsed.count;
+      sawRemoval = true;
+      for (let j = output.length - 1; j >= 0; j -= 1) {
+        if (!output[j].blank || output[j].protected) break;
+        output[j].nearRemoved = true;
+      }
+      continue;
+    }
+
+    const blank = line.trim() === "";
+    output.push({
+      line,
+      protected: false,
+      blank,
+      nearRemoved: blank && sawRemoval,
+    });
+    if (!blank) {
+      sawRemoval = false;
+    }
+  }
+
+  if (items.length === 0) {
+    return { text, items: [], totalCalls: 0 };
+  }
+
+  const collapsedLines = [];
+  let previousBlank = false;
+  for (let i = 0; i < output.length; i += 1) {
+    const entry = output[i];
+    if (entry.protected) {
+      collapsedLines.push(entry.line);
+      previousBlank = false;
+      continue;
+    }
+    if (entry.blank && previousBlank && entry.nearRemoved) continue;
+    collapsedLines.push(entry.line);
+    previousBlank = entry.blank;
+  }
+
+  return {
+    text: trimBlockMarkdown(collapsedLines),
+    items,
+    totalCalls,
+  };
+}
+
+function renderJevDroppedIcon(factory) {
+  return factory.jsx("svg", {
+    "aria-hidden": "true",
+    viewBox: "0 0 16 16",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: "1.6",
+    strokeLinecap: "round",
+    strokeLinejoin: "round",
+    className: "t3-jev-dropped-chevron",
+    children: factory.jsx("path", { d: "M6 4l4 4-4 4" }),
+  });
+}
+
+/**
+ * Render collapsed `[jev dropped ...]` compaction markers as a single muted,
+ * native `<details>` disclosure row.
+ */
+export function renderJevDroppedSummary(jsx, dropped, { key = "jev-dropped", locale = null } = {}) {
+  if (!dropped || !Array.isArray(dropped.items) || dropped.items.length === 0) {
+    return null;
+  }
+  const factory = makeElementFactory(jsx);
+  const resolvedLocale = resolveJevDroppedLocale(locale);
+  const copy = JEV_DROPPED_COPY[resolvedLocale] ?? JEV_DROPPED_COPY["en-GB"];
+  const totalCalls = Number.isFinite(dropped.totalCalls) ? dropped.totalCalls : dropped.items.length;
+  const lineCount = dropped.items.length;
+  const summaryLabel = copy.summary(totalCalls, lineCount);
+  const ariaLabel = copy.ariaLabel(totalCalls, lineCount);
+
+  return factory.jsxs(
+    "details",
+    {
+      className: "t3-jev-dropped",
+      "data-t3-jev-dropped": "true",
+      "data-t3-jev-dropped-count": String(totalCalls),
+      "data-t3-jev-dropped-entries": String(lineCount),
+      "data-t3-jev-dropped-locale": resolvedLocale,
+      children: [
+        factory.jsxs("summary", {
+          className: "t3-jev-dropped-summary",
+          "aria-label": ariaLabel,
+          title: summaryLabel,
+          children: [
+            renderJevDroppedIcon(factory),
+            factory.jsx("span", {
+              className: "t3-jev-dropped-label",
+              children: summaryLabel,
+            }),
+          ],
+        }),
+        factory.jsx("ul", {
+          className: "t3-jev-dropped-list",
+          "data-thread-find-text": "true",
+          children: dropped.items.map((item, idx) =>
+            factory.jsx(
+              "li",
+              {
+                className: "t3-jev-dropped-item",
+                "data-t3-jev-dropped-kind": item.kind,
+                title: item.raw,
+                children: item.raw,
+              },
+              `${key}:item:${idx}`,
+            ),
+          ),
+        }),
+      ],
+    },
+    key,
+  );
+}
+
+/**
+ * Render assistant markdown split into optional reply-chip blocks and
+ * collapsible `[jev dropped ...]` compaction summaries.
  *
- * When no reply markers are present (and no trailing marker was suppressed),
- * delegates directly to `renderMarkdown(text)` with zero extra wrapper nodes.
+ * When no reply markers or dropped compaction lines are present (and no
+ * trailing marker was suppressed), delegates directly to `renderMarkdown(text)`
+ * with zero extra wrapper nodes.
  */
 export function AssistantReplyBlocks({
   jsx,
@@ -1563,6 +1831,7 @@ export function AssistantReplyBlocks({
   timelineEntries = [],
   listRef = null,
   chatKey = null,
+  locale = null,
   pinnedStore = getPinnedWidgetStore(),
   attentionFeedRegistry = getAttentionFeedRegistry(),
   renderMarkdown,
@@ -1592,13 +1861,38 @@ export function AssistantReplyBlocks({
     }
   }
 
-  const blocks = parseReplyBlocks(visibleText, { isStreaming });
-  if (blocks.length === 1 && blocks[0].reply === null) {
+  const rawBlocks = parseReplyBlocks(visibleText, { isStreaming });
+  const droppedItems = [];
+  let droppedCalls = 0;
+  const blocks = rawBlocks.map((block) => {
+    const extracted = extractJevDroppedLines(block.markdown);
+    if (extracted.items.length > 0) {
+      droppedItems.push(...extracted.items);
+      droppedCalls += extracted.totalCalls;
+    }
+    return { reply: block.reply, markdown: extracted.text };
+  });
+  const hasDropped = droppedItems.length > 0;
+
+  if (!hasDropped && blocks.length === 1 && blocks[0].reply === null) {
     return renderMarkdown(unwrapBacktickedLinks(blocks[0].markdown), { blockIndex: 0 });
   }
 
   const factory = makeElementFactory(jsx);
-  const children = blocks.map((block, index) => {
+  const children = [];
+
+  if (hasDropped) {
+    children.push(
+      renderJevDroppedSummary(
+        jsx,
+        { items: droppedItems, totalCalls: droppedCalls },
+        { key: `${messageId ?? "msg"}:jev-dropped`, locale },
+      ),
+    );
+  }
+
+  for (let index = 0; index < blocks.length; index += 1) {
+    const block = blocks[index];
     const blockKey = `${messageId ?? "msg"}:reply-block:${index}`;
     const chip = block.reply
       ? renderReplyChip(
@@ -1613,28 +1907,39 @@ export function AssistantReplyBlocks({
         ? renderMarkdown(unwrapBacktickedLinks(block.markdown), { blockIndex: index })
         : null;
 
+    if (!chip && !body) continue;
+
     if (!chip) {
-      return factory.jsx(
+      children.push(
+        factory.jsx(
+          "div",
+          {
+            className: "t3-reply-block min-w-0 max-w-full",
+            "data-trial-reply-block": String(index),
+            children: body,
+          },
+          blockKey,
+        ),
+      );
+      continue;
+    }
+
+    children.push(
+      factory.jsxs(
         "div",
         {
           className: "t3-reply-block min-w-0 max-w-full",
           "data-trial-reply-block": String(index),
-          children: body,
+          children: [chip, body],
         },
         blockKey,
-      );
-    }
-
-    return factory.jsxs(
-      "div",
-      {
-        className: "t3-reply-block min-w-0 max-w-full",
-        "data-trial-reply-block": String(index),
-        children: [chip, body],
-      },
-      blockKey,
+      ),
     );
-  });
+  }
+
+  if (children.length === 1 && hasDropped) {
+    return children[0];
+  }
 
   return factory.jsxs("div", {
     className: "t3-reply-blocks flex min-w-0 max-w-full flex-col gap-2.5",

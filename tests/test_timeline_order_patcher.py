@@ -61,6 +61,7 @@ class TimelineOrderPatcherTests(unittest.TestCase):
         self.assertIn("normalizeTimelineEntries(l)):null}", patched)
         self.assertIn("entries:normalizeTimelineEntries(n)}", patched)
         self.assertIn("let r=normalizeTimelineEntries(WY(e));", patched)
+        self.assertIn("__t3JevFoldedKey", patched)
         self._assert_js_syntax(patched)
 
     def test_patches_0119_shape(self):
