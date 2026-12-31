@@ -4128,6 +4128,10 @@ function WarmEmbedOverlayItem({
   const itemVisible = !forceHidden && (cachedState ? cachedState.visible : reportedVisible);
 
   useLayoutEffectHook(() => {
+    if (forceHidden) {
+      setRect((prev) => (prev === null ? prev : null));
+      return undefined;
+    }
     const measureRect = () => {
       const layerEl = layerRef.current;
       if (
@@ -4286,6 +4290,9 @@ function WarmEmbedOverlayItem({
         const layerEl = layerRef.current;
         if (Array.isArray(records) && records.length > 0) {
           const hasRelevantMutation = records.some((record) => {
+            if (record?.type === "attributes" && (record.attributeName === "style" || record.attributeName === "class")) {
+              return false;
+            }
             const target = record?.target ?? null;
             if (!target) return true;
             if (layerEl?.contains?.(target)) return false;
@@ -4299,7 +4306,7 @@ function WarmEmbedOverlayItem({
               if (el.closest?.("[data-timeline-row-id]")) {
                 return false;
               }
-              if (el.closest?.('[data-t3-transcript-rail], [data-t3-card-host], [data-slot="scroll-area-thumb"], [data-t3-runtime-status], [data-t3-runtime-resources]')) {
+              if (el.closest?.('[data-t3-transcript-rail], [data-t3-card-host], [data-slot="scroll-area-thumb"], [data-t3-runtime-status], [data-t3-runtime-resources], [role="progressbar"], .t3-voice-visualizer, [data-t3-voice-visualizer]')) {
                 return false;
               }
               if (el.closest?.(".t3-composer-voice-dock, [data-t3-voice-status-docked]")) {
@@ -4319,7 +4326,7 @@ function WarmEmbedOverlayItem({
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ["style", "class", "hidden", "data-state", "data-voice-dock-active", "data-voice-joined", "data-voice-join-mode"],
+        attributeFilter: ["hidden", "data-state", "data-voice-dock-active", "data-voice-joined", "data-voice-join-mode"],
       });
     }
 
@@ -4350,6 +4357,7 @@ function WarmEmbedOverlayItem({
     layerRef,
     context.chatKey,
     context.voiceJoinMode,
+    forceHidden,
     itemVisible,
     cachedState?.expanded,
     cachedState?.height,
@@ -5090,11 +5098,18 @@ export function VoiceTranscriptPopover({
       const layerEl = layerRef?.current ?? null;
       if (layerEl) {
         const observedItems = new WeakSet();
+        const lastPosStyleByItem = new WeakMap();
+        const readPosStyleSig = (el) => {
+          const st = el?.style;
+          if (!st) return null;
+          return `${st.bottom ?? ""}|${st.top ?? ""}|${st.height ?? ""}|${st.width ?? ""}|${st.display ?? ""}|${st.visibility ?? ""}`;
+        };
         const observeOverlayItems = () => {
           if (typeof layerEl.querySelectorAll !== "function") return;
           for (const itemEl of layerEl.querySelectorAll(".t3-warm-embed-item")) {
             if (observedItems.has(itemEl)) continue;
             observedItems.add(itemEl);
+            lastPosStyleByItem.set(itemEl, readPosStyleSig(itemEl));
             mo.observe(itemEl, { attributes: true, attributeFilter: ["style", "data-visible"] });
             if (ro) ro.observe(itemEl);
           }
@@ -5109,8 +5124,15 @@ export function VoiceTranscriptPopover({
             }
             if (rec?.type === "attributes") {
               const target = rec.target;
-              if (rec.attributeName === "style" && target?.getAttribute?.("data-visible") === "false") {
-                continue;
+              if (rec.attributeName === "style") {
+                if (target?.getAttribute?.("data-visible") === "false") {
+                  continue;
+                }
+                const nextSig = readPosStyleSig(target);
+                if (nextSig !== null && lastPosStyleByItem.has(target) && lastPosStyleByItem.get(target) === nextSig) {
+                  continue;
+                }
+                if (target && nextSig !== null) lastPosStyleByItem.set(target, nextSig);
               }
               needsMeasure = true;
             } else {
@@ -5444,11 +5466,18 @@ function HostedInsetVoiceDock({
     const MO = win?.MutationObserver ?? globalThis.MutationObserver;
     if (typeof MO === "function" && layerEl) {
       const observedItems = new WeakSet();
+      const lastPosStyleByItem = new WeakMap();
+      const readPosStyleSig = (el) => {
+        const st = el?.style;
+        if (!st) return null;
+        return `${st.bottom ?? ""}|${st.top ?? ""}|${st.height ?? ""}|${st.width ?? ""}|${st.display ?? ""}|${st.visibility ?? ""}`;
+      };
       const observeOverlayItems = () => {
         if (typeof layerEl.querySelectorAll !== "function") return;
         for (const itemEl of layerEl.querySelectorAll(".t3-warm-embed-item")) {
           if (observedItems.has(itemEl)) continue;
           observedItems.add(itemEl);
+          lastPosStyleByItem.set(itemEl, readPosStyleSig(itemEl));
           mo.observe(itemEl, { attributes: true, attributeFilter: ["style", "data-visible"] });
           if (ro) ro.observe(itemEl);
         }
@@ -5464,6 +5493,11 @@ function HostedInsetVoiceDock({
           }
           if (rec?.type === "attributes" && rec.attributeName === "style") {
             if (rec.target?.getAttribute?.("data-visible") !== "true") continue;
+            const nextSig = readPosStyleSig(rec.target);
+            if (nextSig !== null && lastPosStyleByItem.has(rec.target) && lastPosStyleByItem.get(rec.target) === nextSig) {
+              continue;
+            }
+            if (rec.target && nextSig !== null) lastPosStyleByItem.set(rec.target, nextSig);
           }
           hasRelevant = true;
         }

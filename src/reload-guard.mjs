@@ -1049,6 +1049,7 @@ export function createReloadGuard({
     if (anchor?.sidebarEl) nextTargets.add(anchor.sidebarEl);
     if (anchor?.containerEl) nextTargets.add(anchor.containerEl);
     if (anchor?.footerEl) nextTargets.add(anchor.footerEl);
+    if (bannerEl) nextTargets.add(bannerEl);
     if (documentImpl?.body) nextTargets.add(documentImpl.body);
     for (const item of obstacles) {
       if (item?.el) nextTargets.add(item.el);
@@ -1232,6 +1233,9 @@ export function createReloadGuard({
         mutationObserver = new MutationObserverCtor((records) => {
           if (Array.isArray(records) && records.length > 0) {
             const hasRelevantMutation = records.some((record) => {
+              if (record?.type === "attributes" && (record.attributeName === "style" || record.attributeName === "class")) {
+                return false;
+              }
               const target = record?.target ?? null;
               if (!target) return true;
               if (bannerEl && (target === bannerEl || bannerEl.contains?.(target))) return false;
@@ -1239,6 +1243,7 @@ export function createReloadGuard({
               const el = target.nodeType === 1 ? target : target.parentElement ?? null;
               if (el?.closest?.("[data-timeline-row-id]")) return false;
               if (el?.closest?.(".t3-composer-voice-dock, [data-t3-voice-status-docked]")) return false;
+              if (el?.closest?.('[data-t3-transcript-rail], [data-t3-card-host], [data-slot="scroll-area-thumb"], [data-t3-runtime-status], [data-t3-runtime-resources], [role="progressbar"]')) return false;
               return true;
             });
             if (!hasRelevantMutation) return;
@@ -1247,7 +1252,7 @@ export function createReloadGuard({
         });
         mutationObserver.observe(rootTarget, {
           attributes: true,
-          attributeFilter: ["data-state", "data-collapsible", "class", "style", "hidden", "aria-hidden"],
+          attributeFilter: ["data-state", "data-collapsible", "hidden", "aria-hidden"],
           childList: true,
           subtree: true,
         });
