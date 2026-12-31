@@ -3622,14 +3622,13 @@ test("mo-pbelg5 R2 #2: WarmComposerEmbedLayer repositions pill when terminal dra
     assert.ok(observedResizeTargets.includes(chatBody), "Must observe chatBody ancestor");
     assert.ok(observedResizeTargets.includes(paneHost), "Must observe paneHost");
 
-    // MutationObserver must observe paneHost for childList/subtree/style/class/hidden/data-state.
+    // MutationObserver must observe paneHost for structural childList/subtree/hidden/data-state
+    // without style/class attributes (mo-1oa5z2: avoids 60fps hover/visualizer/loading-bar thrash).
     assert.equal(observedMutations.length, 1);
     assert.strictEqual(observedMutations[0].target, paneHost);
     assert.equal(observedMutations[0].opts.childList, true);
     assert.equal(observedMutations[0].opts.subtree, true);
     assert.deepEqual(observedMutations[0].opts.attributeFilter, [
-      "style",
-      "class",
       "hidden",
       "data-state",
       "data-voice-dock-active",

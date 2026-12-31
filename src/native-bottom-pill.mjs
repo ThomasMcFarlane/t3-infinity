@@ -13317,22 +13317,75 @@ export function NativeBottomPill({
     };
   }, [disableLiveUpdates, nextApprovalExpiryMs]);
 
-  const needsLiveTick = isVisible
+  // Update visible leaf clock DOM nodes in place every 1s without calling
+  // setNowMs() so NativeBottomPill never re-renders its entire 18.5k-line tree
+  // on a 1s interval (mo-1oa5z2). Approval expiry state transitions are driven
+  // strictly by the exact-boundary nextApprovalExpiryMs setTimeout above.
+  const hasVisibleLiveClock = isVisible
     && !disableLiveUpdates
-    && (activeCount > 0 || waitingCount > 0 || momentoApprovals.length > 0 || hasExpiringHostApprovals);
+    && (
+      activeCount > 0
+      || isCurrentThreadActive
+      || (effectiveExpanded && (
+        (effectiveTab === "waiting" && waitingCount > 0)
+        || ((effectiveTab === "input" || effectiveTab === "ready_for_test") && (regularQuestions.length > 0 || readyForTestQuestions.length > 0))
+        || (effectiveTab === "approval" && hasOpenApprovalDetail && (momentoApprovals.length > 0 || hasExpiringHostApprovals))
+      ))
+    );
   useEffect(() => {
-    if (!needsLiveTick || typeof window === "undefined" || typeof window.setInterval !== "function") {
+    if (!hasVisibleLiveClock || typeof window === "undefined" || typeof window.setInterval !== "function") {
       return undefined;
     }
-    setNowMs(Date.now());
+    const updateLeafClocks = () => {
+      const shell = shellRef.current;
+      if (!shell || typeof shell.querySelectorAll !== "function") return;
+      const nodes = shell.querySelectorAll("[data-t3-live-clock]");
+      if (!nodes || nodes.length === 0) return;
+      const now = Date.now();
+      for (const el of nodes) {
+        const kind = el.getAttribute?.("data-t3-live-clock");
+        if (kind === "duration") {
+          const baseMs = Number(el.getAttribute("data-t3-live-base-ms"));
+          const anchorMs = Number(el.getAttribute("data-t3-live-anchor-ms"));
+          if (Number.isFinite(baseMs) && Number.isFinite(anchorMs)) {
+            const nextText = formatElapsedDurationMs(baseMs + Math.max(0, now - anchorMs));
+            if (nextText !== null && el.textContent !== nextText) {
+              el.textContent = nextText;
+            }
+          }
+        } else if (kind === "asked") {
+          const createdAt = el.getAttribute("data-t3-live-at");
+          const nextAsked = createdAt ? formatQuestionAskedTime(createdAt, now) : null;
+          if (nextAsked) {
+            if (el.textContent !== nextAsked.label) el.textContent = nextAsked.label;
+            if (nextAsked.title && el.title !== nextAsked.title) el.title = nextAsked.title;
+          }
+        } else if (kind === "expiry") {
+          const rawExpiry = el.getAttribute("data-t3-live-expires");
+          const expiryInput = rawExpiry && /^-?\d+(?:\.\d+)?$/.test(rawExpiry) ? Number(rawExpiry) : rawExpiry;
+          const nextExpiry = expiryInput !== null && expiryInput !== undefined && expiryInput !== ""
+            ? formatExpiryCountdown(expiryInput, now)
+            : null;
+          if (nextExpiry) {
+            if (nextExpiry.label && el.textContent !== nextExpiry.label) {
+              el.textContent = nextExpiry.label;
+            }
+            if (el.classList) {
+              el.classList.toggle("is-expired", Boolean(nextExpiry.expired));
+              el.classList.toggle("is-urgent", Boolean(!nextExpiry.expired && nextExpiry.urgent));
+            }
+          }
+        }
+      }
+    };
     const timer = window.setInterval(() => {
       if (typeof document === "undefined" || !document.hidden) {
-        setNowMs(Date.now());
+        updateLeafClocks();
       }
     }, 1000);
     const onVisibilityChange = () => {
       if (typeof document !== "undefined" && !document.hidden) {
-        setNowMs(Date.now());
+        updateLeafClocks();
       }
     };
     if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
@@ -13344,7 +13397,7 @@ export function NativeBottomPill({
         document.removeEventListener("visibilitychange", onVisibilityChange);
       }
     };
-  }, [needsLiveTick]);
+  }, [hasVisibleLiveClock]);
 
   const taskRows = effectiveTab === "own" ? workingRows : effectiveTab === "waiting" ? waitingTasks : EMPTY_LIST;
   const selectedTask = taskSelection?.tab === effectiveTab
@@ -15348,6 +15401,8 @@ export function NativeBottomPill({
   const activeRingProvider = isCurrentThreadActive ? (resolvedOwnProvider ?? primaryTask?.provider ?? null) : (primaryTask?.provider ?? null);
   const activeRingModel = isCurrentThreadActive ? (resolvedOwnModel ?? primaryTask?.model ?? null) : (primaryTask?.model ?? null);
   const primaryDurationMs = ownTask ? computeTaskDurationMs(ownTask, effectiveNowMs) : null;
+  const primaryDurationTicking = primaryDurationMs !== null
+    && computeTaskDurationMs(ownTask, effectiveNowMs + 1000) !== primaryDurationMs;
   const primaryElapsed = primaryDurationMs !== null ? formatElapsedDurationMs(primaryDurationMs) : null;
   const ownLabel = resolveOwnActivityLabel(currentThreadActivity, ownTask);
   const primaryProjectKey = (scope === "inbox" || scope === "all")
@@ -15729,6 +15784,8 @@ export function NativeBottomPill({
                           className: "ast-question-asked-time",
                           dateTime: askedTime.iso,
                           title: askedTime.title,
+                          "data-t3-live-clock": "asked",
+                          "data-t3-live-at": String(question.created_at),
                           children: askedTime.label,
                         }, "asked")]
                         : []),
@@ -15897,6 +15954,8 @@ export function NativeBottomPill({
                           className: "ast-question-asked-time ast-question-asked-time-detail",
                           dateTime: askedTime.iso,
                           title: askedTime.title,
+                          "data-t3-live-clock": "asked",
+                          "data-t3-live-at": String(question.created_at),
                           children: askedTime.label,
                         }, "asked")]
                         : []),
@@ -17489,6 +17548,14 @@ export function NativeBottomPill({
                                 ? [jsx("span", {
                                   className: `mo-ap-expiry${expiry.expired ? " is-expired" : expiry.urgent ? " is-urgent" : ""}`,
                                   "data-ap-expiry": "1",
+                                  ...(!expiry.expired && expiryRaw !== null && expiryRaw !== undefined && expiryRaw !== ""
+                                    ? {
+                                      "data-t3-live-clock": "expiry",
+                                      "data-t3-live-expires": typeof expiryRaw === "number" && Number.isFinite(expiryRaw) && Math.abs(expiryRaw) <= 8_640_000_000_000_000
+                                        ? new Date(expiryRaw).toISOString()
+                                        : String(expiryRaw),
+                                    }
+                                    : {}),
                                   children: expiry.label,
                                 }, "expiry")]
                                 : []),
@@ -18880,6 +18947,8 @@ export function NativeBottomPill({
               const isLast = idx === workingRows.length - 1;
               const issueProj = issue.project_key ?? issue.project ?? (scope === "inbox" || scope === "all" ? null : projectKey) ?? null;
               const stepDurationMs = computeTaskDurationMs(issue, effectiveNowMs);
+              const stepDurationTicking = stepDurationMs !== null
+                && computeTaskDurationMs(issue, effectiveNowMs + 1000) !== stepDurationMs;
               const elapsed = stepDurationMs !== null ? formatElapsedDurationMs(stepDurationMs) : null;
               const issueHref = issueProj && !String(issue.id ?? "").startsWith("worker-")
                 ? buildCanonicalIssueUrl(momentoOrigin, issueProj, issue.id)
@@ -18927,7 +18996,18 @@ export function NativeBottomPill({
                             }, "meta"),
                           ],
                         }, "txt"),
-                        ...(elapsed ? [jsx("time", { children: elapsed }, "time")] : []),
+                        ...(elapsed
+                          ? [jsx("time", {
+                            ...(stepDurationTicking
+                              ? {
+                                "data-t3-live-clock": "duration",
+                                "data-t3-live-base-ms": String(stepDurationMs),
+                                "data-t3-live-anchor-ms": String(effectiveNowMs),
+                              }
+                              : {}),
+                            children: elapsed,
+                          }, "time")]
+                          : []),
                         ...(issueHref || issueThreadTarget
                           ? [renderRowIconLinks(jsx, {
                             momentoHref: issueHref,
@@ -18975,6 +19055,8 @@ export function NativeBottomPill({
               const issueThreadTarget = resolveIssueThreadTarget(issue, currentCtx);
               const issueThreadTitle = resolveIssueThreadLabel(issue, currentCtx.threadTitles ?? EMPTY_CONTEXT, null);
               const waitDurationMs = computeTaskDurationMs(issue, effectiveNowMs);
+              const waitDurationTicking = waitDurationMs !== null
+                && computeTaskDurationMs(issue, effectiveNowMs + 1000) !== waitDurationMs;
               const waitElapsed = waitDurationMs !== null ? formatElapsedDurationMs(waitDurationMs) : null;
               return jsx("div", {
                 className: "ast-row",
@@ -19005,7 +19087,18 @@ export function NativeBottomPill({
                     "aria-hidden": "true",
                     children: bars.map((on, idx) => jsx("i", { className: on ? "on" : undefined }, `b-${idx}`)),
                   }, "bars"),
-                  ...(waitElapsed ? [jsx("time", { children: waitElapsed }, "time")] : []),
+                  ...(waitElapsed
+                    ? [jsx("time", {
+                      ...(waitDurationTicking
+                        ? {
+                          "data-t3-live-clock": "duration",
+                          "data-t3-live-base-ms": String(waitDurationMs),
+                          "data-t3-live-anchor-ms": String(effectiveNowMs),
+                        }
+                        : {}),
+                      children: waitElapsed,
+                    }, "time")]
+                    : []),
                   ...(issueHref || issueThreadTarget
                     ? [renderRowIconLinks(jsx, {
                       momentoHref: issueHref,
@@ -19089,7 +19182,18 @@ export function NativeBottomPill({
               }, "ring"),
               renderRunIcon(jsx, "c-green", "run", ownActivitySource),
               jsx("span", { className: "lbl", title: ownLabel, children: ownLabel }, "lbl"),
-              ...(primaryElapsed ? [jsx("time", { children: primaryElapsed }, "time")] : []),
+              ...(primaryElapsed
+                ? [jsx("time", {
+                  ...(primaryDurationTicking
+                    ? {
+                      "data-t3-live-clock": "duration",
+                      "data-t3-live-base-ms": String(primaryDurationMs),
+                      "data-t3-live-anchor-ms": String(effectiveNowMs),
+                    }
+                    : {}),
+                  children: primaryElapsed,
+                }, "time")]
+                : []),
             ],
         }, "btn-own"),
       }, "tab-own"),
