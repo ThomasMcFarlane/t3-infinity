@@ -31,6 +31,7 @@ vi.mock("@react-navigation/native", () => ({
     replace: (name: string) => ({ type: "REPLACE", payload: { name } }),
   },
   useNavigation: () => host,
+  useIsFocused: () => host.focused,
   useRoute: () => ({ name: "Thread", params: { environmentId: "local", threadId: "B" } }),
   useFocusEffect: (effect: () => void | (() => void)) => {
     if (host.focused) effect();

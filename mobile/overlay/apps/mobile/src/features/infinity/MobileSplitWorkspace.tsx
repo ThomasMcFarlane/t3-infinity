@@ -7,7 +7,13 @@ import {
   useWindowDimensions,
   View,
 } from "react-native";
-import { registerSplitWorkspace, SPLIT_EDGE_ACTIONS } from "./mobileSplitBridge";
+import {
+  isDragThresholdMet,
+  isPointInBounds,
+  nextDragState,
+  registerSplitWorkspace,
+  SPLIT_EDGE_ACTIONS,
+} from "./mobileSplitBridge";
 import { PaneBackActionContext, PaneBottomGapContext, PaneVisibleContext } from "./paneVisits";
 import {
   canFitTree,
@@ -34,6 +40,7 @@ type Choice = Thread & { title: string };
 type Props = {
   active: Thread;
   expanded: boolean;
+  focused?: boolean;
   choices: readonly Choice[];
   colors: Colors;
   onSelect: (thread: Thread) => void;
@@ -154,7 +161,7 @@ function Handle({
     onPanResponderGrant: () => onStart?.(),
     onPanResponderMove: (_, g) => drag(thread, g.moveX, g.moveY, false),
     onPanResponderRelease: (_, g) => {
-      if (g.dx || g.dy) drag(thread, g.moveX, g.moveY, true);
+      if (isDragThresholdMet(g.dx, g.dy)) drag(thread, g.moveX, g.moveY, true);
       else cancel();
     },
     onPanResponderTerminate: cancel,
@@ -173,6 +180,7 @@ function Handle({
 export function MobileSplitWorkspace({
   active,
   expanded,
+  focused = true,
   colors,
   choices,
   renderThread,
@@ -197,7 +205,7 @@ export function MobileSplitWorkspace({
     setState({ tree, current: active });
     setDragging(null);
   }
-  if (!expanded && dragging) {
+  if ((!expanded || !focused) && dragging) {
     setDragging(null);
   }
 
@@ -230,18 +238,20 @@ export function MobileSplitWorkspace({
   };
   const drag: Drag = (source, x, y, release) => {
     let drop: Drop | null = null;
-    for (const { thread, box } of display.panes) {
-      if (same(source, thread)) continue;
-      const edge = edgeAt(box, x - origin.current.x, y - origin.current.y);
-      if (edge) {
-        drop = { target: thread, edge };
-        break;
+    if (isPointInBounds(x, y, origin.current.x, origin.current.y, size.width, size.height)) {
+      for (const { thread, box } of display.panes) {
+        if (same(source, thread)) continue;
+        const edge = edgeAt(box, x - origin.current.x, y - origin.current.y);
+        if (edge) {
+          drop = { target: thread, edge };
+          break;
+        }
       }
     }
     if (release) {
       cancel();
       if (drop) commit(place(tree, source, drop.target, drop.edge), source);
-    } else setDragging({ drop });
+    } else setDragging((prev) => nextDragState(prev, drop));
   };
 
   useEffect(() => {
@@ -282,13 +292,13 @@ export function MobileSplitWorkspace({
   });
 
   useEffect(() => {
-    if (!expanded) return;
+    if (!expanded || !focused) return;
     measureOrigin();
     return registerSplitWorkspace({
       onOpen: (source, edge) => bridgeRef.current.onOpen(source, edge),
       onDrag: (event) => bridgeRef.current.onDrag(event),
     });
-  }, [expanded]);
+  }, [expanded, focused]);
 
   return (
     <View

@@ -5,7 +5,7 @@ import type {
 } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
-import { useLayoutEffect, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
   Alert,
   KeyboardAvoidingView,
@@ -27,9 +27,10 @@ import { MOBILE_SIDEBAR_LOCALE_OPTIONS } from "./mobile-sidebar-parity.mjs";
 import {
   dispatchSidebarThreadDrag,
   getActiveSidebarDrag,
+  getSplitCopy,
+  isDragThresholdMet,
   isSplitWorkspaceActive,
   openThreadInSplit,
-  SPLIT_EDGE_ACTIONS,
   subscribeSidebarDrag,
   subscribeSplitWorkspace,
 } from "./mobileSplitBridge";
@@ -192,65 +193,84 @@ export function SectionHeader({ sidebar, section }: { sidebar: Sidebar; section:
   );
 }
 
-function SidebarDragHandle({ thread }: { thread: Thread }) {
+function SidebarDragHandle({ thread, locale }: { thread: Thread; locale: string }) {
+  const splitCopy = getSplitCopy(locale);
   const [pan] = useState(() => {
     let latestThread = thread;
-    const ref = {
-      environmentId: latestThread.environmentId,
-      threadId: latestThread.id,
+    let owningDrag = false;
+    let draggedThread: { thread: { environmentId: string; threadId: string }; title: string } = {
+      thread: { environmentId: thread.environmentId, threadId: thread.id },
+      title: thread.title,
     };
-    let currentRef = ref;
-    let currentTitle = latestThread.title;
+    const cancelIfOwning = () => {
+      if (!owningDrag) return;
+      owningDrag = false;
+      dispatchSidebarThreadDrag({
+        phase: "cancel",
+        thread: draggedThread.thread,
+        title: draggedThread.title,
+        x: 0,
+        y: 0,
+      });
+    };
     const responder = PanResponder.create({
       onStartShouldSetPanResponder: () => true,
       onPanResponderTerminationRequest: () => false,
       onShouldBlockNativeResponder: () => true,
+      onPanResponderGrant: () => {
+        draggedThread = {
+          thread: { environmentId: latestThread.environmentId, threadId: latestThread.id },
+          title: latestThread.title,
+        };
+        owningDrag = true;
+      },
       onPanResponderMove: (_, g) => {
+        if (!owningDrag) return;
         dispatchSidebarThreadDrag({
           phase: "move",
-          thread: currentRef,
-          title: currentTitle,
+          thread: draggedThread.thread,
+          title: draggedThread.title,
           x: g.moveX,
           y: g.moveY,
         });
       },
       onPanResponderRelease: (_, g) => {
+        if (!owningDrag) return;
+        owningDrag = false;
         dispatchSidebarThreadDrag({
-          phase: g.dx || g.dy ? "drop" : "cancel",
-          thread: currentRef,
-          title: currentTitle,
+          phase: isDragThresholdMet(g.dx, g.dy) ? "drop" : "cancel",
+          thread: draggedThread.thread,
+          title: draggedThread.title,
           x: g.moveX,
           y: g.moveY,
         });
       },
-      onPanResponderTerminate: () => {
-        dispatchSidebarThreadDrag({
-          phase: "cancel",
-          thread: currentRef,
-          title: currentTitle,
-          x: 0,
-          y: 0,
-        });
-      },
+      onPanResponderTerminate: cancelIfOwning,
     });
     return {
       responder,
+      cancelIfOwning,
       update(next: Thread) {
         latestThread = next;
-        currentRef = { environmentId: next.environmentId, threadId: next.id };
-        currentTitle = next.title;
       },
     };
   });
   useLayoutEffect(() => {
     pan.update(thread);
   });
+  useEffect(
+    () => () => {
+      pan.cancelIfOwning();
+    },
+    [pan],
+  );
   return (
     <View
       {...pan.responder.panHandlers}
       accessibilityRole="button"
-      accessibilityLabel={`Drag ${thread.title} to split pane`}
-      className="h-9 w-7 shrink-0 items-center justify-center"
+      accessibilityLabel={splitCopy.dragHandleLabel(thread.title)}
+      hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+      className="h-10 w-9 shrink-0 items-center justify-center"
     >
       <Text className="text-base text-foreground-muted">⠿</Text>
     </View>
@@ -313,7 +333,7 @@ export function ThreadTools({
           {pinned ? <Text accessibilityLabel={sidebar.strings.pinnedBadge}>↑</Text> : null}
         </View>
         <View className="flex-row items-center">
-          {splitActive ? <SidebarDragHandle thread={thread} /> : null}
+          {splitActive ? <SidebarDragHandle thread={thread} locale={sidebar.locale} /> : null}
           <Action
             label={sidebar.strings.organiseThread(thread.title)}
             icon="•••"
@@ -411,7 +431,7 @@ function Options({ menu, sidebar, permissions }: Props & { menu: Menu }) {
     isSplitWorkspaceActive,
     isSplitWorkspaceActive,
   );
-  const { prefs, open, byKey, groups, owners, ordered, view, strings, hiddenCount } = sidebar;
+  const splitCopy = getSplitCopy(sidebar.locale);
   const close = () => open(null);
   const thread = menu.kind === "thread" || menu.kind === "create" ? menu.thread : undefined;
   const threadKey = thread && keyOf(thread);
@@ -728,7 +748,7 @@ function Options({ menu, sidebar, permissions }: Props & { menu: Menu }) {
                     {edges.map((edge) => (
                       <Action
                         key={edge}
-                        label={SPLIT_EDGE_ACTIONS[edge]}
+                        label={splitCopy.edges[edge]}
                         press={() => {
                           openThreadInSplit(
                             { environmentId: thread.environmentId, threadId: thread.id },

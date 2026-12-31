@@ -678,3 +678,31 @@ test("organise excludes pinned Inbox from Settled section count (mo-3qf8br)", ()
   );
   assert.equal(onlyInboxResult.ordered.some((s) => s.key === "settled"), false);
 });
+
+test("SidebarDragHandle snapshots dragged thread on grant, cancels on unmount, uses 6dp threshold and enlarged touch target (B2/S1/S3/S5)", () => {
+  const source = readFileSync(
+    new URL("../overlay/apps/mobile/src/features/infinity/SidebarControls.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(source, /onPanResponderGrant: \(\) => \{\s*draggedThread = \{/);
+  assert.match(source, /owningDrag = true;/);
+  assert.match(source, /pan\.cancelIfOwning\(\);/);
+  assert.match(source, /isDragThresholdMet\(g\.dx, g\.dy\)/);
+  assert.match(source, /hitSlop=\{\{ top: 6, bottom: 6, left: 6, right: 6 \}\}/);
+  assert.match(source, /h-10 w-9/);
+  assert.match(source, /splitCopy\.dragHandleLabel\(thread\.title\)/);
+  assert.match(source, /splitCopy\.edges\[edge\]/);
+});
+
+test("19-mobile-sidebar-split-menu.patch places Split pane at top level with square.split.2x1 and Thai locale support (S2/S5)", () => {
+  const patch = readFileSync(
+    new URL("../patches/19-mobile-sidebar-split-menu.patch", import.meta.url),
+    "utf8",
+  );
+  assert.match(patch, /image: "square\.split\.2x1"/);
+  assert.doesNotMatch(patch, /rectangle\.split\.2x1/);
+  assert.match(patch, /getSplitCopy\(sidebarLocale\)/);
+  assert.match(patch, /readSidebarLocale/);
+  assert.match(patch, /subscribeSidebarLocale/);
+  assert.match(patch, /\.\.\.splitMenuItems,/);
+});

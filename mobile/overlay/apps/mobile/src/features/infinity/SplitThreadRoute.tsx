@@ -1,4 +1,4 @@
-import { useNavigation } from "@react-navigation/native";
+import { useIsFocused, useNavigation } from "@react-navigation/native";
 import { useState, type ComponentProps } from "react";
 import { View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -34,6 +34,7 @@ function LiveWorkspace({
 }) {
   const { layout } = useAdaptiveWorkspaceLayout();
   const navigation = useNavigation();
+  const focused = useIsFocused();
   const goBack = useAndroidWorkspaceBack();
   const { colors } = useMobileNavigationTheme();
   const insets = useSafeAreaInsets();
@@ -49,6 +50,7 @@ function LiveWorkspace({
     >
       <MobileSplitWorkspace
         expanded={layout.usesSplitView}
+        focused={focused}
         active={{ environmentId, threadId }}
         colors={colors}
         onBack={goBack}
