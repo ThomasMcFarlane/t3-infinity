@@ -46,6 +46,24 @@ class WatchedTasksPatcherTest(unittest.TestCase):
             2,
         )
 
+    def test_transform_wires_create_portal_when_present(self):
+        sample = (
+            "function zF(e){return null}"
+            'function PP(e){'
+            'const portal=(0,CE.createPortal)(null,document.body);'
+            'const a=(0,$.jsx)(`aside`,{...d,"data-workspace-focus-key":`details:${n.environmentId}:${n.threadId}`,'
+            'className:G(`absolute z-20`,g>0&&`transition-[top] duration-150 ease-out motion-reduce:transition-none`),'
+            'style:{right:m.right,top:m.y,width:m.width,maxHeight:O},"data-density":k,'
+            '"data-thread-details-panel":`inline`,children:K});'
+            'const b=(0,$.jsx)(`div`,{"data-density":k,"data-thread-details-panel":`popover`,children:K});'
+            'return [portal,a,b];}'
+        )
+        out = WATCHED_PATCHER["transform_watched_tasks"](RUNTIME_PATCHER["transform_chat_details"](sample))
+        self.assertIn(
+            "const TrialWatchedTasksSection=createWatchedTasksComponent(Z,$.jsx,$.jsxs,{createPortal:CE.createPortal});",
+            out,
+        )
+
     def test_transform_errors_on_missing_anchor(self):
         with self.assertRaises(ValueError):
             WATCHED_PATCHER["transform_watched_tasks"]("function other(){}")

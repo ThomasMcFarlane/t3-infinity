@@ -1,22 +1,35 @@
 import { useEffect, useState } from "react";
-import { Linking, Pressable, View } from "react-native";
+import { Linking, Modal, Pressable, View } from "react-native";
+import { Circle, Path, Svg } from "react-native-svg";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useControlTheme } from "../../components/ui/useControlTheme";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { WATCHED_ISSUES_DEFAULT_LIMIT } from "./momento-api-client.mjs";
 import { useWatchedTasks } from "./useWatchedTasks";
 import {
-  formatWatchedTaskBadge,
+  formatWatchedTaskEta,
+  formatWatchedTaskEtaDetail,
+  formatWatchedTaskPriority,
+  formatWatchedTaskShortTime,
+  formatWatchedTaskStatus,
+  getWatchedIssueLeaseSummary,
   getWatchedTaskBadgeTone,
+  getWatchedTaskPriorityTone,
+  getWatchedTaskProgressRing,
   getWatchedTasksCopy,
   partitionWatchedIssues,
   resolveWatchedTasksLocale,
   safeWatchedTaskUrl,
   type WatchedIssue,
   type WatchedTaskBadgeTone,
+  type WatchedTaskPriorityTone,
+  type WatchedTaskRingTone,
 } from "./watchedTasks";
 
-function badgeColors(tone: WatchedTaskBadgeTone, dark: boolean) {
+const RING_RADIUS = 9;
+const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
+
+function badgeColors(tone: WatchedTaskBadgeTone | "expired", dark: boolean) {
   switch (tone) {
     case "active":
       return {
@@ -35,6 +48,12 @@ function badgeColors(tone: WatchedTaskBadgeTone, dark: boolean) {
         fg: dark ? "#f87171" : "#b91c1c",
         bg: dark ? "rgba(239,68,68,0.14)" : "rgba(185,28,28,0.10)",
         border: dark ? "rgba(239,68,68,0.32)" : "rgba(185,28,28,0.28)",
+      };
+    case "expired":
+      return {
+        fg: dark ? "#fdba74" : "#c2410c",
+        bg: dark ? "rgba(249,115,22,0.18)" : "rgba(234,88,12,0.12)",
+        border: dark ? "rgba(251,146,60,0.42)" : "rgba(234,88,12,0.36)",
       };
     case "waiting":
       return {
@@ -57,6 +76,94 @@ function badgeColors(tone: WatchedTaskBadgeTone, dark: boolean) {
   }
 }
 
+function priorityColors(tone: WatchedTaskPriorityTone, dark: boolean) {
+  switch (tone) {
+    case "p0":
+      return {
+        fg: dark ? "#fca5a5" : "#b91c1c",
+        bg: dark ? "rgba(239,68,68,0.16)" : "rgba(185,28,28,0.10)",
+        border: dark ? "rgba(248,113,113,0.36)" : "rgba(185,28,28,0.30)",
+      };
+    case "p1":
+      return {
+        fg: dark ? "#fdba74" : "#c2410c",
+        bg: dark ? "rgba(249,115,22,0.14)" : "rgba(234,88,12,0.10)",
+        border: dark ? "rgba(251,146,60,0.34)" : "rgba(234,88,12,0.28)",
+      };
+    case "p2":
+      return {
+        fg: dark ? "#7dd3fc" : "#0369a1",
+        bg: dark ? "rgba(56,189,248,0.12)" : "rgba(2,132,199,0.10)",
+        border: dark ? "rgba(56,189,248,0.30)" : "rgba(2,132,199,0.26)",
+      };
+    default:
+      return badgeColors("neutral", dark);
+  }
+}
+
+function ProgressRing({
+  percent,
+  tone,
+  dark,
+}: {
+  readonly percent: number;
+  readonly tone: WatchedTaskRingTone;
+  readonly dark: boolean;
+}) {
+  const colors = badgeColors(tone, dark);
+  const trackColor = dark ? "rgba(255,255,255,0.16)" : "rgba(0,0,0,0.14)";
+  const dashOffset = RING_CIRCUMFERENCE * (1 - percent / 100);
+
+  return (
+    <View style={{ width: 20, height: 20, flexShrink: 0, marginTop: 1 }}>
+      <Svg width={20} height={20} viewBox="0 0 24 24">
+        <Circle cx={12} cy={12} r={RING_RADIUS} fill="none" stroke={trackColor} strokeWidth={2.2} />
+        {percent > 0 ? (
+          <Circle
+            cx={12}
+            cy={12}
+            r={RING_RADIUS}
+            fill="none"
+            stroke={colors.fg}
+            strokeWidth={2.2}
+            strokeLinecap="round"
+            strokeDasharray={`${RING_CIRCUMFERENCE.toFixed(2)} ${RING_CIRCUMFERENCE.toFixed(2)}`}
+            strokeDashoffset={dashOffset}
+            transform="rotate(-90 12 12)"
+          />
+        ) : null}
+        {tone === "expired" ? (
+          <Path d="M12 8v5M12 16.5v.01" stroke={colors.fg} strokeWidth={2.2} strokeLinecap="round" />
+        ) : tone === "blocked" ? (
+          <Path d="M9 9l6 6M15 9l-6 6" stroke={colors.fg} strokeWidth={2} strokeLinecap="round" />
+        ) : tone === "done" || tone === "ready" ? (
+          <Path
+            d="M8.5 12.2l2.4 2.4 4.8-5"
+            fill="none"
+            stroke={colors.fg}
+            strokeWidth={2}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        ) : tone === "active" ? (
+          <Circle cx={12} cy={12} r={3.2} fill={colors.fg} />
+        ) : tone === "waiting" ? (
+          <Path
+            d="M12 8.2V12l2.5 1.8"
+            fill="none"
+            stroke={colors.fg}
+            strokeWidth={1.9}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        ) : (
+          <Circle cx={12} cy={12} r={2.5} fill="none" stroke={colors.fg} strokeWidth={1.6} />
+        )}
+      </Svg>
+    </View>
+  );
+}
+
 export function WatchedTasksPanel({
   threadId,
   locale: explicitLocale,
@@ -71,9 +178,11 @@ export function WatchedTasksPanel({
   const cleanThreadId = typeof threadId === "string" ? threadId.trim() : "";
   const { items, loading, syncPaused, origin, truncated } = useWatchedTasks(cleanThreadId);
   const [completedExpanded, setCompletedExpanded] = useState(false);
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
 
   useEffect(() => {
     setCompletedExpanded(false);
+    setSelectedTaskId(null);
   }, [cleanThreadId]);
 
   if (!cleanThreadId) return null;
@@ -81,122 +190,277 @@ export function WatchedTasksPanel({
   const { active, completed } = partitionWatchedIssues(items);
   const cardBg = dark ? "rgba(24,24,27,0.92)" : "rgba(255,255,255,0.96)";
   const cardBorder = dark ? "rgba(255,255,255,0.10)" : "rgba(0,0,0,0.10)";
-  const rowBg = dark ? "rgba(255,255,255,0.04)" : "rgba(0,0,0,0.03)";
+  const rowBg = dark ? "rgba(255,255,255,0.035)" : "rgba(0,0,0,0.025)";
   const mutedFg = dark ? "#a1a1aa" : "#52525b";
   const primaryFg = dark ? "#f4f4f5" : "#18181b";
+  const sheetBg = dark ? "#18181b" : "#ffffff";
+
+  const renderBadge = (label: string, colors: { fg: string; bg: string; border: string }, mono = false) => (
+    <View
+      style={{
+        paddingHorizontal: 5,
+        paddingVertical: 1,
+        borderRadius: 999,
+        borderWidth: 1,
+        borderColor: colors.border,
+        backgroundColor: colors.bg,
+      }}
+    >
+      <Text
+        style={{
+          fontSize: 9.5,
+          fontWeight: "600",
+          color: colors.fg,
+          fontVariant: mono ? ["tabular-nums"] : undefined,
+        }}
+      >
+        {label}
+      </Text>
+    </View>
+  );
 
   const renderRow = (item: WatchedIssue, keyPrefix: string) => {
     const itemId = item.issue_id || item.id || "";
     const refText = item.ref || itemId;
     const titleText = item.title || refText;
-    const badgeText = formatWatchedTaskBadge(item.status, item.priority, locale);
-    const tone = getWatchedTaskBadgeTone(item.status);
-    const colors = badgeColors(tone, dark);
-    const safeUrl = safeWatchedTaskUrl(item.url, origin);
-    const openQuestions = Number(item.open_question_count) > 0 ? Math.floor(item.open_question_count) : 0;
+    const statusLabel = formatWatchedTaskStatus(item.status, locale);
+    const statusTone = getWatchedTaskBadgeTone(item.status);
+    const statusColors = badgeColors(statusTone, dark);
+    const priorityLabel = formatWatchedTaskPriority(item.priority);
+    const pColors = priorityColors(getWatchedTaskPriorityTone(item.priority), dark);
+    const expiredColors = badgeColors("expired", dark);
     const waitingColors = badgeColors("waiting", dark);
+    const ring = getWatchedTaskProgressRing(item);
+    const etaText = formatWatchedTaskEta(item.eta, locale);
+    const shortTime = formatWatchedTaskShortTime(item.updated_at, locale);
+    const openQuestions = Number(item.open_question_count) > 0 ? Math.floor(item.open_question_count) : 0;
 
-    const content = (
-      <View
+    return (
+      <Pressable
+        key={`${keyPrefix}:${itemId}`}
+        accessibilityRole="button"
+        accessibilityLabel={`${refText} ${titleText} ${statusLabel}${ring.leaseExpired ? ` ${copy.leaseExpired}` : ""}${priorityLabel ? ` ${priorityLabel}` : ""}`}
+        onPress={() => setSelectedTaskId(itemId)}
         style={{
+          flexDirection: "row",
+          alignItems: "flex-start",
+          gap: 8,
           minWidth: 0,
           flexShrink: 1,
-          gap: 3,
-          paddingHorizontal: 8,
+          paddingHorizontal: 7,
           paddingVertical: 6,
           borderRadius: 8,
-          backgroundColor: rowBg,
+          borderWidth: 1,
+          borderColor: ring.leaseExpired ? expiredColors.border : "transparent",
+          backgroundColor: ring.leaseExpired ? expiredColors.bg : rowBg,
           opacity: keyPrefix === "done" ? 0.8 : 1,
         }}
       >
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 6,
-            minWidth: 0,
-          }}
-        >
-          <Text
-            numberOfLines={1}
+        <ProgressRing percent={ring.percent} tone={ring.tone} dark={dark} />
+        <View style={{ flex: 1, minWidth: 0, flexShrink: 1, gap: 3 }}>
+          <View
             style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 6,
               minWidth: 0,
-              flexShrink: 1,
-              fontSize: 11,
-              fontWeight: "500",
-              color: mutedFg,
             }}
           >
-            {refText}
-          </Text>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
-            {openQuestions > 0 ? (
-              <View
-                style={{
-                  paddingHorizontal: 6,
-                  paddingVertical: 1,
-                  borderRadius: 999,
-                  borderWidth: 1,
-                  borderColor: waitingColors.border,
-                  backgroundColor: waitingColors.bg,
-                }}
-              >
-                <Text style={{ fontSize: 10, fontWeight: "600", color: waitingColors.fg }}>
-                  {copy.openQuestions(openQuestions)}
-                </Text>
-              </View>
-            ) : null}
-            <View
+            <Text
+              numberOfLines={1}
+              ellipsizeMode="tail"
               style={{
-                paddingHorizontal: 6,
-                paddingVertical: 1,
-                borderRadius: 999,
-                borderWidth: 1,
-                borderColor: colors.border,
-                backgroundColor: colors.bg,
+                flex: 1,
+                minWidth: 0,
+                flexShrink: 1,
+                fontSize: 12,
+                fontWeight: "500",
+                color: primaryFg,
               }}
             >
-              <Text style={{ fontSize: 10, fontWeight: "600", color: colors.fg }}>
-                {badgeText}
+              {titleText}
+            </Text>
+            {shortTime ? (
+              <Text style={{ fontSize: 10, color: mutedFg, flexShrink: 0, fontVariant: ["tabular-nums"] }}>
+                {shortTime}
               </Text>
-            </View>
+            ) : null}
+          </View>
+          <View
+            style={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              alignItems: "center",
+              gap: 4,
+              minWidth: 0,
+            }}
+          >
+            <Text
+              numberOfLines={1}
+              style={{
+                minWidth: 0,
+                flexShrink: 1,
+                fontSize: 10,
+                fontWeight: "500",
+                color: mutedFg,
+                fontVariant: ["tabular-nums"],
+              }}
+            >
+              {refText}
+            </Text>
+            {etaText ? (
+              <Text style={{ fontSize: 10, color: mutedFg, fontVariant: ["tabular-nums"] }}>
+                {etaText}
+              </Text>
+            ) : null}
+            {renderBadge(statusLabel, statusColors)}
+            {ring.leaseExpired ? renderBadge(copy.leaseExpired, expiredColors) : null}
+            {priorityLabel ? renderBadge(priorityLabel, pColors, true) : null}
+            {openQuestions > 0 ? renderBadge(copy.openQuestions(openQuestions), waitingColors) : null}
           </View>
         </View>
-        <Text
-          style={{
-            minWidth: 0,
-            flexShrink: 1,
-            fontSize: 12,
-            fontWeight: "500",
-            color: primaryFg,
-          }}
-        >
-          {titleText}
-        </Text>
-      </View>
+      </Pressable>
     );
+  };
 
-    if (safeUrl) {
-      return (
-        <Pressable
-          key={`${keyPrefix}:${itemId}`}
-          accessibilityRole="link"
-          accessibilityLabel={`${refText} ${titleText} ${badgeText}`}
-          onPress={() => {
-            void Linking.openURL(safeUrl);
-          }}
-          style={{ minWidth: 0, flexShrink: 1 }}
-        >
-          {content}
-        </Pressable>
-      );
-    }
+  const renderDetailModal = () => {
+    const selectedItem = selectedTaskId
+      ? items.find((entry) => (entry.issue_id || entry.id || "") === selectedTaskId) ?? null
+      : null;
+    if (!selectedItem) return null;
+    const itemId = selectedItem.issue_id || selectedItem.id || "";
+    const refText = selectedItem.ref || itemId;
+    const titleText = selectedItem.title || refText;
+    const statusLabel = formatWatchedTaskStatus(selectedItem.status, locale);
+    const statusColors = badgeColors(getWatchedTaskBadgeTone(selectedItem.status), dark);
+    const priorityLabel = formatWatchedTaskPriority(selectedItem.priority);
+    const pColors = priorityColors(getWatchedTaskPriorityTone(selectedItem.priority), dark);
+    const expiredColors = badgeColors("expired", dark);
+    const ring = getWatchedTaskProgressRing(selectedItem);
+    const leaseSummary = getWatchedIssueLeaseSummary(selectedItem, locale);
+    const etaDetail = formatWatchedTaskEtaDetail(selectedItem.eta, locale);
+    const openQuestions = Number(selectedItem.open_question_count) > 0 ? Math.floor(selectedItem.open_question_count) : 0;
+    const safeUrl = safeWatchedTaskUrl(selectedItem.url, origin);
 
     return (
-      <View key={`${keyPrefix}:${itemId}`} style={{ minWidth: 0, flexShrink: 1 }}>
-        {content}
-      </View>
+      <Modal
+        transparent
+        visible
+        animationType="fade"
+        onRequestClose={() => setSelectedTaskId(null)}
+      >
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={copy.close}
+          onPress={() => setSelectedTaskId(null)}
+          style={{
+            flex: 1,
+            justifyContent: "flex-end",
+            backgroundColor: "rgba(0,0,0,0.48)",
+            padding: 16,
+          }}
+        >
+          <Pressable
+            onPress={(e) => e.stopPropagation?.()}
+            style={{
+              gap: 10,
+              padding: 16,
+              borderRadius: 16,
+              borderWidth: 1,
+              borderColor: cardBorder,
+              backgroundColor: sheetBg,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <Text style={{ fontSize: 11, fontWeight: "600", color: mutedFg, fontVariant: ["tabular-nums"] }}>
+                {refText}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={copy.close}
+                onPress={() => setSelectedTaskId(null)}
+                style={{ paddingHorizontal: 8, paddingVertical: 4 }}
+              >
+                <Text style={{ fontSize: 16, color: mutedFg }}>×</Text>
+              </Pressable>
+            </View>
+            <Text style={{ fontSize: 14, fontWeight: "600", color: primaryFg, lineHeight: 20 }}>
+              {titleText}
+            </Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+              {renderBadge(statusLabel, statusColors)}
+              {leaseSummary.expired ? renderBadge(copy.leaseExpired, expiredColors) : null}
+              {priorityLabel ? renderBadge(priorityLabel, pColors, true) : null}
+            </View>
+            <View style={{ gap: 6 }}>
+              {ring.explicit ? (
+                <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 12 }}>
+                  <Text style={{ fontSize: 12, color: mutedFg }}>{copy.progressLabel}</Text>
+                  <Text style={{ fontSize: 12, fontWeight: "500", color: primaryFg, fontVariant: ["tabular-nums"] }}>
+                    {`${ring.percent}%`}
+                  </Text>
+                </View>
+              ) : null}
+              {etaDetail ? (
+                <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 12 }}>
+                  <Text style={{ fontSize: 12, color: mutedFg }}>{copy.etaLabel}</Text>
+                  <Text style={{ flex: 1, textAlign: "right", fontSize: 12, color: primaryFg }}>
+                    {etaDetail}
+                  </Text>
+                </View>
+              ) : null}
+              {leaseSummary.hasInfo ? (
+                <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 12 }}>
+                  <Text style={{ fontSize: 12, color: mutedFg }}>{copy.leaseLabel}</Text>
+                  <Text
+                    style={{
+                      flex: 1,
+                      textAlign: "right",
+                      fontSize: 12,
+                      fontWeight: leaseSummary.expired ? "600" : "400",
+                      color: leaseSummary.expired ? expiredColors.fg : primaryFg,
+                    }}
+                  >
+                    {leaseSummary.detailText}
+                  </Text>
+                </View>
+              ) : null}
+              {openQuestions > 0 ? (
+                <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 12 }}>
+                  <Text style={{ fontSize: 12, color: mutedFg }}>{copy.questionsLabel}</Text>
+                  <Text style={{ fontSize: 12, color: primaryFg, fontVariant: ["tabular-nums"] }}>
+                    {String(openQuestions)}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+            {safeUrl ? (
+              <Pressable
+                accessibilityRole="link"
+                accessibilityLabel={copy.openInMomento}
+                onPress={() => {
+                  setSelectedTaskId(null);
+                  void Linking.openURL(safeUrl);
+                }}
+                style={{
+                  alignItems: "center",
+                  justifyContent: "center",
+                  paddingVertical: 10,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: cardBorder,
+                  backgroundColor: rowBg,
+                }}
+              >
+                <Text style={{ fontSize: 13, fontWeight: "600", color: primaryFg }}>
+                  {copy.openInMomento}
+                </Text>
+              </Pressable>
+            ) : null}
+          </Pressable>
+        </Pressable>
+      </Modal>
     );
   };
 
@@ -268,7 +532,7 @@ export function WatchedTasksPanel({
       ) : null}
 
       {active.length > 0 ? (
-        <View style={{ gap: 4, minWidth: 0 }}>
+        <View style={{ gap: 3, minWidth: 0 }}>
           {active.map((item) => renderRow(item, "active"))}
         </View>
       ) : null}
@@ -304,7 +568,7 @@ export function WatchedTasksPanel({
             </Text>
           </Pressable>
           {completedExpanded ? (
-            <View style={{ gap: 4, minWidth: 0 }}>
+            <View style={{ gap: 3, minWidth: 0 }}>
               {completed.map((item) => renderRow(item, "done"))}
             </View>
           ) : null}
@@ -316,6 +580,8 @@ export function WatchedTasksPanel({
           {copy.truncated(WATCHED_ISSUES_DEFAULT_LIMIT)}
         </Text>
       ) : null}
+
+      {renderDetailModal()}
     </View>
   );
 }

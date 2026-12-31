@@ -214,6 +214,14 @@ export function scopeItemsToThreadTree(
   activeTreeIssueIds: string[];
   treeThreadKeys: string[];
 };
+export interface WatchedIssueLease {
+  outcome?: string | null;
+  state?: string | null;
+  expires_at?: string | null;
+  holder?: string | null;
+  agent?: string | null;
+  t3_thread_link?: string | null;
+}
 export interface WatchedIssue {
   issue_id: string;
   id?: string;
@@ -229,6 +237,14 @@ export interface WatchedIssue {
   watched_at: string | null;
   note: string | null;
   open_question_count: number;
+  progress?: number | null;
+  eta?: string | null;
+  lease_expired?: boolean | null;
+  lease_expires_at?: string | null;
+  lease_state?: string | null;
+  last_lease_outcome?: "completed" | "released" | "expired" | "reclaimed" | string | null;
+  last_lease_ended_at?: string | null;
+  lease?: WatchedIssueLease | null;
   url: string | null;
 }
 export const WATCHED_ISSUES_DEFAULT_LIMIT: number;

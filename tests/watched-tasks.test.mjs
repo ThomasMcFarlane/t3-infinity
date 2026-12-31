@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import {
   MAX_WATCHED_ISSUES_CACHE_ENTRIES,
@@ -12,10 +13,18 @@ import {
 } from "../src/momento-api-client.mjs";
 import {
   createWatchedTasksComponent,
+  formatWatchedLeaseState,
   formatWatchedTaskBadge,
+  formatWatchedTaskEta,
+  formatWatchedTaskEtaDetail,
+  formatWatchedTaskPriority,
   formatWatchedTaskStatus,
+  getWatchedIssueLeaseSummary,
   getWatchedTaskBadgeTone,
+  getWatchedTaskPriorityTone,
+  getWatchedTaskProgressRing,
   getWatchedTasksCopy,
+  isWatchedIssueLeaseExpired,
   resolveWatchedTasksLocale,
 } from "../src/watched-tasks.mjs";
 
@@ -395,7 +404,10 @@ describe("Desktop WatchedTasksSection helpers and rendering (mo-aenf56)", () => 
     toggle.props.onClick();
     const expandedTree = h.render(Comp, { threadId: "inbox-thread-1", locale: "en-GB" });
     const completedBadges = findNodes(expandedTree, (n) => n.props?.["data-t3-wt-status-badge"]).map(textOf);
-    assert.equal(completedBadges.includes("Superseded · P2"), true);
+    const completedPriorities = findNodes(expandedTree, (n) => n.props?.["data-t3-wt-priority-badge"]).map(textOf);
+    assert.equal(completedBadges.includes("Superseded"), true);
+    assert.equal(completedPriorities.includes("P2"), true);
+    assert.equal(completedBadges.some((label) => label.includes("·")), false);
 
     assert.equal(typeof liveOpts?.onEvent, "function");
     assert.equal(liveOpts.onEvent({ type: "transitioned" }), true);
@@ -679,5 +691,432 @@ describe("Desktop WatchedTasksSection helpers and rendering (mo-aenf56)", () => 
     const recoveredTree = h.render(Comp, { threadId: "t-recover", locale: "en-GB" });
     assert.equal(findNodes(recoveredTree, (n) => n.props?.["data-t3-wt-sync-paused"]).length, 0);
     h.reset();
+  });
+});
+
+describe("Watched tasks redesign and lease expiry (mo-7gxpyg, mo-ln1rgf)", () => {
+  it("normalises progress, eta, and exact Momento lease expiry fields in API client", async () => {
+    const client = createMomentoApiClient({
+      origin: ORIGIN,
+      tokenExchangeImpl: async () => ({ token: "tok", expiresIn: 600 }),
+      fetchImpl: async () => makeJsonResponse({
+        items: [
+          {
+            issue_id: "mo-ln1rgf",
+            ref: "mo-ln1rgf",
+            title: "Expired lease task",
+            status: "todo",
+            priority: "P1",
+            progress: 42.6,
+            eta: "2026-12-31T08:00:00Z",
+            lease_expired: true,
+            lease_expires_at: "2026-12-30T20:00:00Z",
+            last_lease_outcome: "expired",
+            last_lease_ended_at: "2026-12-30T20:05:00Z",
+            url: `${ORIGIN}/issues/mo-ln1rgf`,
+          },
+          {
+            issue_id: "mo-clamp",
+            title: "Clamped progress",
+            status: "in_progress",
+            progress: 140,
+            lease_expired: false,
+            last_lease_outcome: "completed",
+            lease: { outcome: "active", state: "held", expires_at: "2027-01-01T00:00:00Z" },
+          },
+        ],
+      }),
+    });
+
+    const items = await client.fetchWatchedIssues({ threadKey: "t-lease" });
+    assert.equal(items[0].progress, 43);
+    assert.equal(items[0].eta, "2026-12-31T08:00:00Z");
+    assert.equal(items[0].lease_expired, true);
+    assert.equal(items[0].lease_expires_at, "2026-12-30T20:00:00Z");
+    assert.equal(items[0].last_lease_outcome, "expired");
+    assert.equal(items[0].last_lease_ended_at, "2026-12-30T20:05:00Z");
+
+    assert.equal(items[1].progress, 100);
+    assert.equal(items[1].lease_expired, false);
+    assert.equal(items[1].last_lease_outcome, "completed");
+    assert.equal(items[1].lease?.state, "held");
+    assert.equal(items[1].lease?.expires_at, "2027-01-01T00:00:00Z");
+  });
+
+  it("detects lease expiry, computes progress rings, formats ETA, and supports en-GB/th copy", () => {
+    const nowMs = Date.parse("2026-12-31T00:00:00Z");
+
+    assert.equal(isWatchedIssueLeaseExpired({ status: "todo", lease_expired: true }, nowMs), true);
+    assert.equal(isWatchedIssueLeaseExpired({ status: "todo", last_lease_outcome: "expired" }, nowMs), true);
+    assert.equal(isWatchedIssueLeaseExpired({ status: "in_progress", lease_state: "expired" }, nowMs), true);
+    assert.equal(isWatchedIssueLeaseExpired({ status: "in_progress", lease: { outcome: "expired" } }, nowMs), true);
+    assert.equal(isWatchedIssueLeaseExpired({ status: "in_progress", lease_expires_at: "2026-12-30T23:00:00Z" }, nowMs), true);
+    assert.equal(isWatchedIssueLeaseExpired({ status: "in_progress", lease_expires_at: "2026-12-31T02:00:00Z" }, nowMs), false);
+    assert.equal(isWatchedIssueLeaseExpired({ status: "done", lease_expired: true }, nowMs), false);
+    // Reclaimed tasks with explicit lease_expired: false must override historical last_lease_outcome: "expired".
+    assert.equal(isWatchedIssueLeaseExpired({ status: "in_progress", lease_expired: false, last_lease_outcome: "expired" }, nowMs), false);
+    assert.equal(isWatchedIssueLeaseExpired({ status: "todo", lease_expired: false, last_lease_outcome: "expired" }, nowMs), false);
+
+    assert.deepEqual(getWatchedTaskProgressRing({ status: "todo", progress: 65 }, nowMs), {
+      percent: 65,
+      explicit: true,
+      tone: "neutral",
+      leaseExpired: false,
+    });
+    assert.deepEqual(getWatchedTaskProgressRing({ status: "todo", lease_expired: true }, nowMs), {
+      percent: 0,
+      explicit: false,
+      tone: "expired",
+      leaseExpired: true,
+    });
+    assert.deepEqual(getWatchedTaskProgressRing({ status: "in_progress" }, nowMs), {
+      percent: 0,
+      explicit: false,
+      tone: "active",
+      leaseExpired: false,
+    });
+    assert.deepEqual(getWatchedTaskProgressRing({ status: "ready_for_test" }, nowMs), {
+      percent: 0,
+      explicit: false,
+      tone: "ready",
+      leaseExpired: false,
+    });
+    assert.equal(getWatchedTaskProgressRing({ status: "done" }, nowMs).percent, 100);
+    assert.equal(getWatchedTaskProgressRing({ status: "done" }, nowMs).explicit, false);
+
+    assert.equal(formatWatchedTaskPriority("p0"), "P0");
+    assert.equal(getWatchedTaskPriorityTone("P0"), "p0");
+    assert.equal(getWatchedTaskPriorityTone("P1"), "p1");
+    assert.equal(formatWatchedTaskEta("2026-12-31T00:05:00Z", "en-GB", nowMs), "in 5m");
+    assert.equal(formatWatchedTaskEta("2026-12-31T00:05:00Z", "th", nowMs), "อีก 5 นาที");
+    assert.equal(formatWatchedTaskEta("2026-12-31T02:00:00Z", "en-GB", nowMs), "in 2h");
+    assert.equal(formatWatchedTaskEta("2026-12-31T02:00:00Z", "th", nowMs), "อีก 2 ชม.");
+    assert.match(formatWatchedTaskEtaDetail("2026-12-31T02:00:00Z", "en-GB", nowMs), /ICT/);
+
+    const leaseSummary = getWatchedIssueLeaseSummary(
+      {
+        status: "todo",
+        lease_expired: true,
+        last_lease_outcome: "expired",
+        last_lease_ended_at: "2026-12-30T21:00:00Z",
+      },
+      "en-GB",
+      nowMs,
+    );
+    assert.equal(leaseSummary.expired, true);
+    assert.equal(leaseSummary.stateLabel, "Lease expired");
+    assert.match(leaseSummary.detailText, /Expired .*ICT/);
+
+    const thCopy = getWatchedTasksCopy("th");
+    assert.equal(thCopy.leaseExpired, "สิทธิ์การจองหมดอายุ");
+    assert.equal(thCopy.openInMomento, "เปิดใน Momento");
+
+    // R2-B1: completed/released outcomes without an active lease must NOT show "Active".
+    const completedSummary = getWatchedIssueLeaseSummary(
+      { status: "ready_for_test", last_lease_outcome: "completed", lease_expired: false },
+      "en-GB",
+      nowMs,
+    );
+    assert.equal(completedSummary.expired, false);
+    assert.equal(completedSummary.hasInfo, false);
+    assert.equal(completedSummary.stateLabel, "No active lease");
+    assert.equal(completedSummary.detailText, "No active lease");
+
+    const releasedSummary = getWatchedIssueLeaseSummary(
+      { status: "todo", last_lease_outcome: "released", lease_expired: false },
+      "en-GB",
+      nowMs,
+    );
+    assert.equal(releasedSummary.expired, false);
+    assert.equal(releasedSummary.hasInfo, false);
+    assert.equal(releasedSummary.stateLabel, "No active lease");
+    assert.equal(releasedSummary.detailText, "No active lease");
+
+    // Terminal statuses without an active lease must also omit the active claim lease line.
+    const doneSummary = getWatchedIssueLeaseSummary(
+      { status: "done", last_lease_outcome: "completed" },
+      "en-GB",
+      nowMs,
+    );
+    assert.equal(doneSummary.hasInfo, false);
+    const cancelledSummary = getWatchedIssueLeaseSummary(
+      { status: "cancelled", last_lease_outcome: "released" },
+      "en-GB",
+      nowMs,
+    );
+    assert.equal(cancelledSummary.hasInfo, false);
+
+    // Reclaimed tasks with lease_expired: false and a future lease_expires_at show Active with countdown.
+    const reclaimedFromExpired = getWatchedIssueLeaseSummary(
+      {
+        status: "in_progress",
+        lease_expired: false,
+        last_lease_outcome: "expired",
+        lease_expires_at: "2026-12-31T02:00:00Z",
+      },
+      "en-GB",
+      nowMs,
+    );
+    assert.equal(reclaimedFromExpired.expired, false);
+    assert.equal(reclaimedFromExpired.hasInfo, true);
+    assert.equal(reclaimedFromExpired.stateLabel, "Active");
+    assert.match(reclaimedFromExpired.detailText, /^Active · Expires in 2h \(.*ICT/);
+
+    const reclaimedTh = getWatchedIssueLeaseSummary(
+      {
+        status: "in_progress",
+        lease_expired: false,
+        last_lease_outcome: "reclaimed",
+        lease_expires_at: "2026-12-31T02:00:00Z",
+      },
+      "th",
+      nowMs,
+    );
+    assert.equal(reclaimedTh.expired, false);
+    assert.equal(reclaimedTh.hasInfo, true);
+    assert.equal(reclaimedTh.stateLabel, "ใช้งานอยู่");
+    assert.match(reclaimedTh.detailText, /อีก 2 ชม\./);
+
+    // Known lease_state values must localise cleanly into Thai without leaking English strings.
+    assert.equal(formatWatchedLeaseState("active", "th"), "ใช้งานอยู่");
+    assert.equal(formatWatchedLeaseState("expired", "th"), "สิทธิ์การจองหมดอายุ");
+    assert.equal(formatWatchedLeaseState("released", "th"), "ปล่อยสิทธิ์แล้ว");
+    assert.equal(formatWatchedLeaseState("completed", "th"), "เสร็จสิ้นแล้ว");
+    assert.equal(formatWatchedLeaseState("reclaimed", "th"), "ดึงสิทธิ์คืนแล้ว");
+    const explicitActiveTh = getWatchedIssueLeaseSummary({ status: "in_progress", lease_state: "active" }, "th", nowMs);
+    assert.equal(explicitActiveTh.hasInfo, true);
+    assert.equal(explicitActiveTh.stateLabel, "ใช้งานอยู่");
+    const releasedStateTh = getWatchedIssueLeaseSummary({ status: "todo", lease_state: "released" }, "th", nowMs);
+    assert.equal(releasedStateTh.hasInfo, false);
+    assert.equal(releasedStateTh.stateLabel, "ปล่อยสิทธิ์แล้ว");
+  });
+
+  it("renders separate status/priority pills, lease expired badge, progress ring, and opens detail popover on click", async () => {
+    const sample = [
+      {
+        issue_id: "mo-ln1rgf",
+        ref: "mo-ln1rgf",
+        title: "A very long watched task title that must ellipsise in the row and unwrap inside the popover",
+        status: "todo",
+        priority: "P1",
+        progress: 25,
+        eta: "2026-12-31T08:00:00Z",
+        lease_expired: true,
+        last_lease_outcome: "expired",
+        last_lease_ended_at: "2026-12-30T20:05:00Z",
+        open_question_count: 2,
+        url: `${ORIGIN}/issues/mo-ln1rgf`,
+      },
+    ];
+
+    const mockClient = {
+      origin: ORIGIN,
+      getCachedWatchedIssues: () => sample,
+      fetchWatchedIssues: async () => sample,
+      startLiveUpdates: () => () => {},
+    };
+
+    const h = makeMiniReact();
+    const Comp = createWatchedTasksComponent(h.React, h.jsx, h.jsxs, {
+      client: mockClient,
+      locale: "en-GB",
+    });
+
+    const tree = h.render(Comp, { threadId: "t-redesign", locale: "en-GB" });
+    await Promise.resolve();
+
+    const statusBadge = findNodes(tree, (n) => n.props?.["data-t3-wt-status-badge"])[0];
+    const priorityBadge = findNodes(tree, (n) => n.props?.["data-t3-wt-priority-badge"])[0];
+    const expiredBadge = findNodes(tree, (n) => n.props?.["data-t3-wt-lease-expired"])[0];
+    const ring = findNodes(tree, (n) => n.props?.["data-t3-wt-ring"])[0];
+
+    assert.equal(textOf(statusBadge), "To Do");
+    assert.equal(textOf(priorityBadge), "P1");
+    assert.equal(textOf(expiredBadge), "Lease expired");
+    assert.equal(ring.props["data-t3-wt-ring"], "expired");
+    assert.equal(ring.props["data-t3-wt-progress"], "25");
+
+    const row = findNodes(tree, (n) => n.props?.["data-t3-wt-item"] === "mo-ln1rgf")[0];
+    row.props.onClick({ preventDefault() {} });
+
+    const openedTree = h.render(Comp, { threadId: "t-redesign", locale: "en-GB" });
+    const popover = findNodes(openedTree, (n) => n.props?.["data-t3-wt-popover"] === "mo-ln1rgf")[0];
+    assert.ok(popover, "clicking a row should open the detail popover");
+    assert.match(textOf(popover), /25%/);
+    assert.match(textOf(popover), /Lease expired/);
+    assert.match(textOf(popover), /Expired /);
+    assert.match(textOf(popover), /Open in Momento/);
+    h.reset();
+  });
+
+  it("hides progress percentage when progress is omitted from API", async () => {
+    const sample = [
+      {
+        issue_id: "mo-no-pct",
+        ref: "mo-no-pct",
+        title: "No explicit progress",
+        status: "in_progress",
+        priority: "P2",
+        url: null,
+      },
+    ];
+    const mockClient = {
+      origin: ORIGIN,
+      getCachedWatchedIssues: () => sample,
+      fetchWatchedIssues: async () => sample,
+      startLiveUpdates: () => () => {},
+    };
+    const h = makeMiniReact();
+    const Comp = createWatchedTasksComponent(h.React, h.jsx, h.jsxs, {
+      client: mockClient,
+      locale: "en-GB",
+    });
+    const tree = h.render(Comp, { threadId: "t-no-pct", locale: "en-GB" });
+    await Promise.resolve();
+    const ring = findNodes(tree, (n) => n.props?.["data-t3-wt-ring"])[0];
+    assert.equal(ring.props["data-t3-wt-progress"], undefined);
+    const row = findNodes(tree, (n) => n.props?.["data-t3-wt-item"] === "mo-no-pct")[0];
+    row.props.onClick({ preventDefault() {} });
+    const openedTree = h.render(Comp, { threadId: "t-no-pct", locale: "en-GB" });
+    const popover = findNodes(openedTree, (n) => n.props?.["data-t3-wt-popover"] === "mo-no-pct")[0];
+    assert.ok(popover);
+    assert.doesNotMatch(textOf(popover), /%/);
+    const dtLabels = findNodes(popover, (n) => n.props?.className === "t3-wt-popover-dt").map(textOf);
+    assert.equal(dtLabels.includes("Progress"), false);
+    h.reset();
+  });
+
+  it("keeps popover pinned on hover+click bubble to document, lets Ctrl+click pass through, closes unpinned on blur, and portals to document.body", async () => {
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    const listeners = new Map();
+    const fakeBody = { tagName: "BODY" };
+    const fakeRowTarget = { id: "row-target" };
+    const fakeOutsideTarget = { id: "outside-target" };
+    const fakePopoverTarget = { id: "popover-target" };
+    const fakeRowWrap = { contains: (t) => t === fakeRowTarget };
+    const fakePopoverEl = { contains: (t) => t === fakePopoverTarget };
+    const portalCalls = [];
+
+    globalThis.window = { innerWidth: 1280, innerHeight: 800 };
+    globalThis.document = {
+      body: fakeBody,
+      documentElement: { lang: "en-GB" },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn);
+      },
+      dispatch(type, evt) {
+        for (const fn of [...(listeners.get(type) ?? [])]) fn(evt);
+      },
+    };
+
+    try {
+      const sample = [
+        {
+          issue_id: "mo-pin",
+          ref: "mo-pin",
+          title: "Pin regression test",
+          status: "in_progress",
+          priority: "P1",
+          url: `${ORIGIN}/issues/mo-pin`,
+        },
+      ];
+      const mockClient = {
+        origin: ORIGIN,
+        getCachedWatchedIssues: () => sample,
+        fetchWatchedIssues: async () => sample,
+        startLiveUpdates: () => () => {},
+      };
+      const createPortal = (el, target) => {
+        portalCalls.push({ el, target });
+        return { type: "PORTAL", props: { children: el, target } };
+      };
+      const h = makeMiniReact();
+      const Comp = createWatchedTasksComponent(h.React, h.jsx, h.jsxs, {
+        client: mockClient,
+        locale: "en-GB",
+        createPortal,
+      });
+
+      const tree0 = h.render(Comp, { threadId: "t-dom", locale: "en-GB" });
+      const rowWrap0 = findNodes(tree0, (n) => n.props?.className === "t3-wt-row-wrap")[0];
+      rowWrap0.props.ref(fakeRowWrap);
+
+      // 1. Hover row -> attaches document click listener & renders unpinned tooltip in portal.
+      rowWrap0.props.onMouseEnter({ currentTarget: { getBoundingClientRect: () => ({ top: 100, left: 900, right: 1180, bottom: 140 }) } });
+      const treeHover = h.render(Comp, { threadId: "t-dom", locale: "en-GB" });
+      const hoverPopover = findNodes(treeHover, (n) => n.props?.["data-t3-wt-popover"] === "mo-pin")[0];
+      assert.ok(hoverPopover);
+      assert.equal(hoverPopover.props.role, "tooltip");
+      assert.equal(portalCalls.at(-1)?.target, fakeBody);
+      hoverPopover.props.ref && (hoverPopover.props.ref.current = fakePopoverEl);
+
+      // 2. Modified click (Ctrl+click) must NOT call preventDefault() or toggle pin.
+      const rowHover = findNodes(treeHover, (n) => n.props?.["data-t3-wt-item"] === "mo-pin")[0];
+      let ctrlPrevented = false;
+      rowHover.props.onClick({
+        ctrlKey: true,
+        button: 0,
+        target: fakeRowTarget,
+        preventDefault() { ctrlPrevented = true; },
+      });
+      assert.equal(ctrlPrevented, false);
+
+      // 3. Normal click pins popover AND bubbles to document -> must STAY pinned.
+      let normalPrevented = false;
+      rowHover.props.onClick({
+        button: 0,
+        target: fakeRowTarget,
+        currentTarget: { getBoundingClientRect: () => ({ top: 100, left: 900, right: 1180, bottom: 140 }) },
+        preventDefault() { normalPrevented = true; },
+      });
+      globalThis.document.dispatch("click", { target: fakeRowTarget });
+      assert.equal(normalPrevented, true);
+
+      const treePinned = h.render(Comp, { threadId: "t-dom", locale: "en-GB" });
+      const pinnedPopover = findNodes(treePinned, (n) => n.props?.["data-t3-wt-popover"] === "mo-pin")[0];
+      assert.ok(pinnedPopover, "popover must remain pinned after click bubbles to document");
+      assert.equal(pinnedPopover.props.role, "dialog");
+      pinnedPopover.props.ref && (pinnedPopover.props.ref.current = fakePopoverEl);
+
+      // 4. Clicking inside popover keeps it pinned.
+      globalThis.document.dispatch("click", { target: fakePopoverTarget });
+      const treeAfterPopoverClick = h.render(Comp, { threadId: "t-dom", locale: "en-GB" });
+      assert.ok(findNodes(treeAfterPopoverClick, (n) => n.props?.["data-t3-wt-popover"] === "mo-pin")[0]);
+
+      // 5. Clicking outside closes the pinned popover.
+      globalThis.document.dispatch("click", { target: fakeOutsideTarget });
+      const treeClosed = h.render(Comp, { threadId: "t-dom", locale: "en-GB" });
+      assert.equal(findNodes(treeClosed, (n) => n.props?.["data-t3-wt-popover"] === "mo-pin").length, 0);
+
+      // 6. Focus opens tooltip; blur to outside closes unpinned tooltip.
+      const rowClosed = findNodes(treeClosed, (n) => n.props?.["data-t3-wt-item"] === "mo-pin")[0];
+      rowClosed.props.onFocus({ currentTarget: { getBoundingClientRect: () => ({ top: 100, left: 900, right: 1180, bottom: 140 }) } });
+      const treeFocused = h.render(Comp, { threadId: "t-dom", locale: "en-GB" });
+      assert.ok(findNodes(treeFocused, (n) => n.props?.["data-t3-wt-popover"] === "mo-pin")[0]);
+      const rowFocused = findNodes(treeFocused, (n) => n.props?.["data-t3-wt-item"] === "mo-pin")[0];
+      rowFocused.props.onBlur({ relatedTarget: fakeOutsideTarget });
+      const treeBlurred = h.render(Comp, { threadId: "t-dom", locale: "en-GB" });
+      assert.equal(findNodes(treeBlurred, (n) => n.props?.["data-t3-wt-popover"] === "mo-pin").length, 0);
+
+      h.reset();
+    } finally {
+      globalThis.document = prevDoc;
+      globalThis.window = prevWin;
+    }
+  });
+
+  it("enforces overflow protection, max-height, and bans thick one-sided left borders in CSS", () => {
+    const css = readFileSync(new URL("../src/watched-tasks.css", import.meta.url), "utf8");
+    assert.doesNotMatch(css, /border-left\s*:\s*[34]px\s+solid/i);
+    assert.match(css, /\.t3-wt-row-title[\s\S]*text-overflow:\s*ellipsis/);
+    assert.match(css, /\.t3-wt-row-title[\s\S]*white-space:\s*nowrap/);
+    assert.match(css, /\.t3-wt-row[\s\S]*min-width:\s*0/);
+    assert.match(css, /\.t3-wt-popover[\s\S]*max-height:\s*calc\(100vh - 24px\)/);
+    assert.match(css, /\.t3-wt-popover[\s\S]*overflow-y:\s*auto/);
   });
 });
