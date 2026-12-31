@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { normalizeTimelineEntries } from "../src/timeline-order.mjs";
+import { collapseJevDroppedEntries, normalizeTimelineEntries } from "../src/timeline-order.mjs";
+import { AssistantReplyBlocks } from "../src/reply-chips.mjs";
 
 function makeMsg({
   id,
@@ -303,4 +304,149 @@ test("equal-timestamp projected messages from distinct runs do not collapse acro
   const normalized = normalizeTimelineEntries(entries);
   assert.equal(normalized, entries);
   assert.deepEqual(ids(normalized), ["u1", "a1", "u2", "a2", "u3", "a3"]);
+});
+
+test("folds 42 interspersed marker-only [jev dropped] assistant messages into one entry per turn segment (mo-qthgpc)", () => {
+  const base = Date.parse("2026-12-31T08:00:00.000Z");
+  const entries = [
+    makeMsg({ id: "u0", role: "user", createdAt: base, runId: "r1", text: "Continue" }),
+    makeWork({ id: "compact-1", createdAt: base + 1000, runId: "r1", label: "Context compacted (200k -> 40k)" }),
+  ];
+
+  const expectedProseIds = [];
+  let expectedCalls = 0;
+  let markerCount = 0;
+  let proseCount = 0;
+
+  // 42 marker-only assistant messages interspersed with 14 prose assistant messages.
+  for (let i = 0; i < 14; i += 1) {
+    for (let j = 0; j < 3; j += 1) {
+      markerCount += 1;
+      const calls = (markerCount % 3) + 1;
+      expectedCalls += calls;
+      const text =
+        calls === 1
+          ? `[jev dropped Bash: command-${markerCount}]`
+          : `[jev dropped ${calls} calls: Bash ×${calls}]`;
+      entries.push(
+        makeMsg({
+          id: `jev-${markerCount}`,
+          role: "assistant",
+          createdAt: base + 2000 + markerCount * 100 + proseCount * 10,
+          runId: "r1",
+          text,
+        }),
+      );
+    }
+    proseCount += 1;
+    const proseId = `prose-${proseCount}`;
+    expectedProseIds.push(proseId);
+    entries.push(
+      makeMsg({
+        id: proseId,
+        role: "assistant",
+        createdAt: base + 2000 + markerCount * 100 + proseCount * 10,
+        runId: "r1",
+        text: `Assistant progress update ${proseCount}.`,
+      }),
+    );
+  }
+
+  // Second turn segment bounded by a user message.
+  entries.push(
+    makeMsg({ id: "u1", role: "user", createdAt: base + 20000, runId: "r2", text: "Next" }),
+    makeMsg({ id: "jev2-1", role: "assistant", createdAt: base + 21000, runId: "r2", text: "[jev dropped Read: a.js]" }),
+    makeMsg({ id: "prose2-1", role: "assistant", createdAt: base + 22000, runId: "r2", text: "Second turn prose." }),
+    makeMsg({ id: "jev2-2", role: "assistant", createdAt: base + 23000, runId: "r2", text: "[jev dropped 2 calls: Edit ×2]" }),
+  );
+
+  const normalized = normalizeTimelineEntries(entries);
+  assert.notEqual(normalized, entries);
+
+  // Zero empty row gaps and exact expected row count:
+  // u0, compact-1, jev-1 (consolidated 42), 14 prose rows, u1, jev2-1 (consolidated 2), prose2-1
+  assert.equal(normalized.length, 2 + 1 + 14 + 1 + 1 + 1);
+  assert.deepEqual(ids(normalized), [
+    "u0",
+    "compact-1",
+    "jev-1",
+    ...expectedProseIds,
+    "u1",
+    "jev2-1",
+    "prose2-1",
+  ]);
+  for (const row of normalized) {
+    assert.ok(row && row.id, "must not contain empty/null row gaps");
+  }
+
+  // Consolidated entry renders as ONE collapsed muted <details> with combined counts.
+  const makeJsx = () => ({
+    jsx: (type, props, key) => ({ type, props: props ?? {}, key }),
+    jsxs: (type, props, key) => ({ type, props: props ?? {}, key }),
+  });
+  let mdCalls = 0;
+  const rendered = AssistantReplyBlocks({
+    jsx: makeJsx(),
+    text: normalized[2].message.text,
+    messageId: normalized[2].id,
+    locale: "en-GB",
+    renderMarkdown: () => {
+      mdCalls += 1;
+      return { type: "ChatMarkdown", props: {} };
+    },
+  });
+  assert.equal(mdCalls, 0);
+  assert.equal(rendered.type, "details");
+  assert.equal(rendered.props.open, undefined);
+  assert.equal(rendered.props["data-t3-jev-dropped-count"], String(expectedCalls));
+  assert.equal(rendered.props["data-t3-jev-dropped-entries"], "42");
+  assert.equal(rendered.props.children[1].props.children.length, 42);
+
+  // Second segment consolidated independently with 3 calls across 2 entries.
+  const seg2 = normalized[normalized.length - 2];
+  assert.equal(seg2.id, "jev2-1");
+  assert.equal(seg2.__t3JevFoldedKey, "[jev dropped Read: a.js]\n[jev dropped 2 calls: Edit ×2]");
+
+  // Idempotence / memoization: normalizing an already-folded array returns exact same reference.
+  assert.equal(normalizeTimelineEntries(normalized), normalized);
+
+  // Incremental append: pushing a 43rd marker-only message to the first segment (before u1)
+  // or to the active second segment folds cleanly into 1 entry without duplication.
+  const appended = [
+    ...normalized,
+    makeMsg({ id: "jev2-3", role: "assistant", createdAt: base + 24000, runId: "r2", text: "[jev dropped 4 calls: Grep ×4]" }),
+  ];
+  const refolded = normalizeTimelineEntries(appended);
+  assert.equal(refolded.length, normalized.length);
+  const seg2Updated = refolded[refolded.length - 2];
+  assert.equal(seg2Updated.id, "jev2-1");
+  assert.equal(
+    seg2Updated.__t3JevFoldedKey,
+    "[jev dropped Read: a.js]\n[jev dropped 2 calls: Edit ×2]\n[jev dropped 4 calls: Grep ×4]",
+  );
+  const seg2Rendered = AssistantReplyBlocks({
+    jsx: makeJsx(),
+    text: seg2Updated.message.text,
+    messageId: seg2Updated.id,
+    locale: "en-GB",
+    renderMarkdown: () => ({ type: "ChatMarkdown", props: {} }),
+  });
+  assert.equal(seg2Rendered.props["data-t3-jev-dropped-count"], "7");
+  assert.equal(seg2Rendered.props["data-t3-jev-dropped-entries"], "3");
+});
+
+test("collapseJevDroppedEntries ignores indented code and messages with attachments (mo-qthgpc)", () => {
+  const entries = [
+    makeMsg({ id: "a1", role: "assistant", createdAt: 1000, text: "[jev dropped Read: a]" }),
+    makeMsg({ id: "a2", role: "assistant", createdAt: 2000, text: "    [jev dropped Read: indented]" }),
+    makeMsg({
+      id: "a3",
+      role: "assistant",
+      createdAt: 3000,
+      text: "[jev dropped Read: with-attachment]",
+      extra: { message: { id: "a3", role: "assistant", text: "[jev dropped Read: with-attachment]", attachments: [{ id: "att-1" }] } },
+    }),
+  ];
+  const collapsed = collapseJevDroppedEntries(entries);
+  assert.equal(collapsed, entries);
 });

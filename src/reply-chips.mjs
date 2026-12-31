@@ -13,8 +13,9 @@ import {
 const FENCE_OPEN_RE = /^\s*(?:(`{3,})[^`]*$|(~{3,}))/;
 const HTML_PRE_OPEN_RE = /^[ ]{0,3}<pre(?:\s|>|$)/i;
 const HTML_PRE_CLOSE_RE = /<\/pre\s*>/i;
-const JEV_DROPPED_GROUPED_RE = /^\[\s*jev\s+dropped\s+(\d+)\s+calls?(?:\s*[:\u2014-]\s*(.*))?\]$/i;
-const JEV_DROPPED_SINGLE_RE = /^\[\s*jev\s+dropped\s+([^:\]\r\n]+?)\s*:\s*(.*)\]$/i;
+const JEV_DROPPED_PREFIX_RE = /^\[\s*jev\s+dropped\s+/i;
+const JEV_DROPPED_GROUPED_BODY_RE = /^(\d+)\s+calls?(?:\s*[:\u2014-]\s*([\s\S]*))?$/i;
+const INDENTED_CODE_LINE_RE = /^(?: {4}|\t)/;
 const JEV_DROPPED_COPY = Object.freeze({
   "en-GB": Object.freeze({
     summary: (totalCalls, lineCount) => {
@@ -30,7 +31,7 @@ const JEV_DROPPED_COPY = Object.freeze({
   }),
   th: Object.freeze({
     summary: (totalCalls, lineCount) => {
-      const callLabel = `ซ่อนการเรียกเครื่องมือที่ถูกตัดออก ${totalCalls} รายการ`;
+      const callLabel = `การเรียกเครื่องมือที่ถูกตัดออก ${totalCalls} รายการ`;
       return lineCount > 1 ? `${callLabel} (${lineCount} บรรทัด)` : callLabel;
     },
     ariaLabel: (totalCalls, lineCount) =>
@@ -1585,18 +1586,21 @@ export function resolveJevDroppedLocale(rawLocale) {
 }
 
 /**
- * Parse a standalone `[jev dropped ...]` compaction marker line.
+ * Parse a standalone `[jev dropped ...]` compaction marker line in linear time.
+ * Rejects Markdown indented code lines (4+ leading spaces or leading tab).
  * Returns `{ kind, count, tool, detail, raw }` or `null`.
  */
 export function parseJevDroppedLine(line) {
   if (typeof line !== "string") return null;
+  if (INDENTED_CODE_LINE_RE.test(line)) return null;
   const trimmed = line.trim();
   if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return null;
-  if (trimmed.indexOf("jev") < 0 && trimmed.indexOf("JEV") < 0 && !/jev/i.test(trimmed)) {
-    return null;
-  }
+  const prefixMatch = JEV_DROPPED_PREFIX_RE.exec(trimmed);
+  if (!prefixMatch) return null;
 
-  const groupedMatch = JEV_DROPPED_GROUPED_RE.exec(trimmed);
+  const body = trimmed.slice(prefixMatch[0].length, -1);
+
+  const groupedMatch = JEV_DROPPED_GROUPED_BODY_RE.exec(body);
   if (groupedMatch) {
     const count = Number.parseInt(groupedMatch[1], 10);
     if (!Number.isFinite(count) || count < 0) return null;
@@ -1610,26 +1614,27 @@ export function parseJevDroppedLine(line) {
     };
   }
 
-  const singleMatch = JEV_DROPPED_SINGLE_RE.exec(trimmed);
-  if (singleMatch) {
-    const tool = singleMatch[1].trim();
-    const detail = singleMatch[2].trim();
-    if (!tool) return null;
-    return {
-      kind: "single",
-      count: 1,
-      tool,
-      detail,
-      raw: trimmed,
-    };
+  const colonIdx = body.indexOf(":");
+  if (colonIdx <= 0) return null;
+  const tool = body.slice(0, colonIdx).trim();
+  if (!tool || tool.includes("]") || tool.includes("\r") || tool.includes("\n")) {
+    return null;
   }
-
-  return null;
+  const detail = body.slice(colonIdx + 1).trim();
+  return {
+    kind: "single",
+    count: 1,
+    tool,
+    detail,
+    raw: trimmed,
+  };
 }
 
 /**
  * Extract standalone `[jev dropped ...]` compaction lines outside fenced code
- * blocks and HTML `<pre>` blocks, collapsing extra blank lines left behind.
+ * blocks, HTML `<pre>` blocks, and 4-space indented code lines. Collapses extra
+ * blank lines only adjacent to removed marker lines, leaving fenced code and
+ * `<pre>` contents verbatim.
  */
 export function extractJevDroppedLines(text) {
   if (typeof text !== "string" || text.length === 0) {
@@ -1640,17 +1645,19 @@ export function extractJevDroppedLines(text) {
   }
 
   const lines = text.split(/\r?\n/);
-  const outputLines = [];
+  const output = [];
   const items = [];
   let totalCalls = 0;
   let activeFence = null;
   let inHtmlPre = false;
+  let sawRemoval = false;
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
 
     if (activeFence !== null) {
-      outputLines.push(line);
+      output.push({ line, protected: true, blank: false, nearRemoved: false });
+      sawRemoval = false;
       if (isClosingFence(line, activeFence)) {
         activeFence = null;
       }
@@ -1658,7 +1665,8 @@ export function extractJevDroppedLines(text) {
     }
 
     if (inHtmlPre) {
-      outputLines.push(line);
+      output.push({ line, protected: true, blank: false, nearRemoved: false });
+      sawRemoval = false;
       if (HTML_PRE_CLOSE_RE.test(line)) {
         inHtmlPre = false;
       }
@@ -1668,7 +1676,8 @@ export function extractJevDroppedLines(text) {
     const fenceMatch = FENCE_OPEN_RE.exec(line);
     if (fenceMatch) {
       activeFence = fenceMatch[1] ?? fenceMatch[2];
-      outputLines.push(line);
+      output.push({ line, protected: true, blank: false, nearRemoved: false });
+      sawRemoval = false;
       continue;
     }
 
@@ -1676,7 +1685,8 @@ export function extractJevDroppedLines(text) {
       if (!HTML_PRE_CLOSE_RE.test(line)) {
         inHtmlPre = true;
       }
-      outputLines.push(line);
+      output.push({ line, protected: true, blank: false, nearRemoved: false });
+      sawRemoval = false;
       continue;
     }
 
@@ -1684,10 +1694,24 @@ export function extractJevDroppedLines(text) {
     if (parsed) {
       items.push(parsed);
       totalCalls += parsed.count;
+      sawRemoval = true;
+      for (let j = output.length - 1; j >= 0; j -= 1) {
+        if (!output[j].blank || output[j].protected) break;
+        output[j].nearRemoved = true;
+      }
       continue;
     }
 
-    outputLines.push(line);
+    const blank = line.trim() === "";
+    output.push({
+      line,
+      protected: false,
+      blank,
+      nearRemoved: blank && sawRemoval,
+    });
+    if (!blank) {
+      sawRemoval = false;
+    }
   }
 
   if (items.length === 0) {
@@ -1696,11 +1720,16 @@ export function extractJevDroppedLines(text) {
 
   const collapsedLines = [];
   let previousBlank = false;
-  for (let i = 0; i < outputLines.length; i += 1) {
-    const isBlank = outputLines[i].trim() === "";
-    if (isBlank && previousBlank) continue;
-    collapsedLines.push(outputLines[i]);
-    previousBlank = isBlank;
+  for (let i = 0; i < output.length; i += 1) {
+    const entry = output[i];
+    if (entry.protected) {
+      collapsedLines.push(entry.line);
+      previousBlank = false;
+      continue;
+    }
+    if (entry.blank && previousBlank && entry.nearRemoved) continue;
+    collapsedLines.push(entry.line);
+    previousBlank = entry.blank;
   }
 
   return {

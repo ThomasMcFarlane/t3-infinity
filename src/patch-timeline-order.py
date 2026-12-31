@@ -88,7 +88,7 @@ def transform_timeline_order(code: str) -> str:
         f"if({prev}===null||!{eq}({inp}.attachmentUrlById,{prev}.input.attachmentUrlById))"
         f"return{{input:{inp},entries:{full}}};"
         f"let {prev_msgs}=new Map({prev}.entries.flatMap({p1}=>{p1}.kind==={q}message{q}?[[{p1}.id,{p1}]]:[]));"
-        f"return{{input:{inp},entries:normalizeTimelineEntries({full}.map({p2}=>{{if({p2}.kind!=={q}message{q}||{p2}.projectedItem===void 0)return {p2};let {p3}={prev_msgs}.get({p2}.id);return {p3}?.projectedItem==={p2}.projectedItem?{p3}.attempt==={p2}.attempt?{p3}:{{...{p2},message:{p3}.message}}:{p2}}}))}}}}"
+        f"return{{input:{inp},entries:normalizeTimelineEntries({full}.map({p2}=>{{if({p2}.kind!=={q}message{q}||{p2}.projectedItem===void 0)return {p2};let {p3}={prev_msgs}.get({p2}.id);return {p3}?.projectedItem==={p2}.projectedItem&&{p3}?.__t3JevFoldedKey==={p2}.__t3JevFoldedKey?{p3}.attempt==={p2}.attempt?{p3}:{{...{p2},message:{p3}.message}}:{p2}}}))}}}}"
     )
     return code[: wm.start()] + wrap_replacement + code[wm.end() :]
 

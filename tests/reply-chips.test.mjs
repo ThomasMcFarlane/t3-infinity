@@ -1787,10 +1787,75 @@ test("parseJevDroppedLine matches grouped and single forms and rejects non-marke
     "[jev dropped something without colon]",
     "[[reply:id=u-1]]",
     "[TODO: check later]",
+    "    [jev dropped 3 calls: Bash ×3]",
+    "\t[jev dropped Bash: foo]",
   ];
   for (const sample of nonMatches) {
     assert.equal(parseJevDroppedLine(sample), null, `Must not match: ${sample}`);
   }
+});
+
+test("parseJevDroppedLine rejects long whitespace-only inputs in linear time (mo-qthgpc)", () => {
+  const pathological = `[jev dropped${" ".repeat(2000)}x]`;
+  const start = performance.now();
+  const result = parseJevDroppedLine(pathological);
+  const elapsedMs = performance.now() - start;
+  assert.equal(result, null);
+  assert.ok(elapsedMs < 20, `expected < 20ms, got ${elapsedMs.toFixed(2)}ms`);
+});
+
+test("extractJevDroppedLines preserves blank lines inside fenced code and <pre> blocks (mo-qthgpc)", () => {
+  const input = [
+    "[jev dropped 3 calls: Bash ×3]",
+    "",
+    "Before code.",
+    "",
+    "```python",
+    "a = 1",
+    "",
+    "",
+    "b = 2",
+    "```",
+    "",
+    "<pre>",
+    "a = 1",
+    "",
+    "",
+    "b = 2",
+    "</pre>",
+    "",
+    "    [jev dropped 5 calls: IndentedCode ×5]",
+    "",
+    "After code.",
+  ].join("\n");
+
+  const extracted = extractJevDroppedLines(input);
+  assert.equal(extracted.items.length, 1);
+  assert.equal(extracted.totalCalls, 3);
+  assert.equal(
+    extracted.text,
+    [
+      "Before code.",
+      "",
+      "```python",
+      "a = 1",
+      "",
+      "",
+      "b = 2",
+      "```",
+      "",
+      "<pre>",
+      "a = 1",
+      "",
+      "",
+      "b = 2",
+      "</pre>",
+      "",
+      "    [jev dropped 5 calls: IndentedCode ×5]",
+      "",
+      "After code.",
+    ].join("\n"),
+  );
 });
 
 test("extractJevDroppedLines preserves fenced code blocks, <pre>, and collapses blank gaps (mo-qthgpc)", () => {
@@ -1945,7 +2010,17 @@ test("jev dropped disclosure supports en-GB and th locales and prevents horizont
   assert.equal(thNode.props["data-t3-jev-dropped-locale"], "th");
   assert.equal(
     thNode.props.children[0].props.children[1].props.children,
-    "ซ่อนการเรียกเครื่องมือที่ถูกตัดออก 5 รายการ (2 บรรทัด)",
+    "การเรียกเครื่องมือที่ถูกตัดออก 5 รายการ (2 บรรทัด)",
+  );
+
+  const thSingle = renderJevDroppedSummary(
+    makeJsx(),
+    extractJevDroppedLines("[jev dropped Read: foo]"),
+    { locale: "th" },
+  );
+  assert.equal(
+    thSingle.props.children[0].props.children[1].props.children,
+    "การเรียกเครื่องมือที่ถูกตัดออก 1 รายการ",
   );
 
   const css = readFileSync(new URL("../src/reply-chips.css", import.meta.url), "utf8");
