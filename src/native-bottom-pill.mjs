@@ -108,6 +108,15 @@ import {
   getHostApprovalsStore,
 } from "./host-approvals.mjs";
 import {
+  MAX_SECRET_INTAKE_FILE_BYTES,
+  bytesToBase64,
+  extractSecretIntakeControl,
+  getRecordedSecretReceiptId,
+  getSecretIntakeCopy,
+  isSecretIntakeExpired,
+  submitSecretToIntake,
+} from "./secret-intake.mjs";
+import {
   getVoiceDockStore,
 } from "./voice-dock.mjs";
 import {
@@ -5221,6 +5230,18 @@ function getGrantScopeControl(approval) {
   return null;
 }
 
+// Ephemeral in-memory map holding ONLY non-secret receipt IDs keyed by question ID.
+// Raw secret values are never stored here, in drafts, or in browser storage.
+const pendingSecretReceipts = new Map();
+
+export function clearPendingSecretReceipt(questionId) {
+  pendingSecretReceipts.delete(questionId);
+}
+
+export function getPendingSecretReceipt(questionId) {
+  return pendingSecretReceipts.get(questionId) ?? null;
+}
+
 function parseNumericField(value) {
   if (typeof value === "number" && Number.isFinite(value)) return value;
   if (typeof value === "string") {
@@ -8944,6 +8965,64 @@ export function NativeBottomPill({
   const suppressNextApproveRef = useRef(new Set());
   const approvePointerDownRef = useRef(new Set());
   const [grantScopeById, setGrantScopeById] = useState(() => ({}));
+  // Ephemeral secret_intake state — NEVER persisted to drafts, localStorage, or Momento.
+  const [secretValuesById, setSecretValuesById] = useState(() => ({}));
+  const [secretFileMetaById, setSecretFileMetaById] = useState(() => ({}));
+  const [secretRevealedById, setSecretRevealedById] = useState(() => ({}));
+  const [secretFileErrorById, setSecretFileErrorById] = useState(() => ({}));
+  const [secretReceiptsById, setSecretReceiptsById] = useState(() => ({}));
+  const secretValuesByIdRef = useRef({});
+  const secretFileMetaByIdRef = useRef({});
+  const secretFileReadTokenRef = useRef(0);
+  secretValuesByIdRef.current = secretValuesById;
+  secretFileMetaByIdRef.current = secretFileMetaById;
+  const wipeSecretInputForQuestion = useCallback((qid) => {
+    secretFileReadTokenRef.current += 1;
+    setSecretValuesById((prev) => {
+      if (!(qid in prev)) return prev;
+      const next = { ...prev };
+      delete next[qid];
+      return next;
+    });
+    setSecretFileMetaById((prev) => {
+      if (!(qid in prev)) return prev;
+      const next = { ...prev };
+      delete next[qid];
+      return next;
+    });
+    setSecretRevealedById((prev) => {
+      if (!(qid in prev)) return prev;
+      const next = { ...prev };
+      delete next[qid];
+      return next;
+    });
+    setSecretFileErrorById((prev) => {
+      if (!(qid in prev)) return prev;
+      const next = { ...prev };
+      delete next[qid];
+      return next;
+    });
+    if (secretValuesByIdRef.current && qid in secretValuesByIdRef.current) {
+      delete secretValuesByIdRef.current[qid];
+    }
+    if (secretFileMetaByIdRef.current && qid in secretFileMetaByIdRef.current) {
+      delete secretFileMetaByIdRef.current[qid];
+    }
+  }, []);
+  useEffect(() => () => {
+    secretFileReadTokenRef.current += 1;
+    secretValuesByIdRef.current = {};
+    secretFileMetaByIdRef.current = {};
+  }, []);
+  useEffect(() => {
+    const activeIds = new Set(rawQuestions.map((item) => item?.id).filter(Boolean));
+    for (const qid of Object.keys(secretValuesByIdRef.current ?? {})) {
+      if (!activeIds.has(qid)) wipeSecretInputForQuestion(qid);
+    }
+    for (const qid of Object.keys(secretFileMetaByIdRef.current ?? {})) {
+      if (!activeIds.has(qid)) wipeSecretInputForQuestion(qid);
+    }
+  }, [rawQuestions, wipeSecretInputForQuestion]);
   const [uiLocale, setUiLocale] = useState(() => readPersistedUiLocale());
   const pillCopy = getPillCopy(uiLocale);
   const [submittingById, setSubmittingById] = useState(() => ({}));
@@ -15198,6 +15277,11 @@ export function NativeBottomPill({
         ? storedGrantScope
         : grantScopeSpec.defaultScope)
       : null;
+    const secretIntakeSpec = extractSecretIntakeControl(question);
+    const secretCopy = getSecretIntakeCopy(uiLocale);
+    const cachedSecretReceipt = pendingSecretReceipts.get(question.id) ?? secretReceiptsById[question.id] ?? null;
+    const currentSecretValue = secretValuesByIdRef.current?.[question.id] ?? secretValuesById[question.id] ?? "";
+    const currentSecretFileMeta = secretFileMetaByIdRef.current?.[question.id] ?? secretFileMetaById[question.id] ?? null;
     const activeDurationError = durationSpec
       ? (question.id in durationErrorById
         ? durationErrorById[question.id]
@@ -15224,6 +15308,23 @@ export function NativeBottomPill({
       : null;
     if (decision === "approved" && cpuSpec && activeCpuError) {
       return;
+    }
+    if (decision === "approved" && secretIntakeSpec && !cachedSecretReceipt) {
+      if (isSecretIntakeExpired(secretIntakeSpec.expires_at, Date.now())) {
+        setApprovalError({ key: `momento:${question.id}`, message: secretCopy.expired });
+        return;
+      }
+      if (!secretIntakeSpec.validUrl) {
+        setApprovalError({ key: `momento:${question.id}`, message: secretCopy.invalidUrl });
+        return;
+      }
+      if (!currentSecretValue) {
+        setApprovalError({ key: `momento:${question.id}`, message: secretCopy.required });
+        return;
+      }
+    }
+    if (decision !== "approved" && secretIntakeSpec) {
+      wipeSecretInputForQuestion(question.id);
     }
     if (decision === "approved" && suppressNextApproveRef.current.has(question.id)) {
       suppressNextApproveRef.current.delete(question.id);
@@ -15265,6 +15366,38 @@ export function NativeBottomPill({
             : selectedCpuMillis;
         }
         if (selectedGrantScope != null) grantedOverrides.grant_scope = selectedGrantScope;
+        if (secretIntakeSpec) {
+          let receiptId = cachedSecretReceipt;
+          if (!receiptId) {
+            try {
+              receiptId = await submitSecretToIntake({
+                submitUrl: secretIntakeSpec.submit_url,
+                format: secretIntakeSpec.format,
+                value: currentSecretValue,
+                filename: currentSecretFileMeta?.name ?? "secret",
+              });
+            } catch (intakeErr) {
+              if (intakeErr?.code === "invalid_receipt") {
+                wipeSecretInputForQuestion(question.id);
+                throw new Error(secretCopy.invalidReceipt);
+              }
+              if (intakeErr?.code === "submit_failed") {
+                throw new Error(secretCopy.submitFailed(intakeErr.status ?? 0));
+              }
+              if (intakeErr?.code === "file_too_large") {
+                throw new Error(secretCopy.fileTooLarge);
+              }
+              if (intakeErr?.code === "invalid_url") {
+                throw new Error(secretCopy.invalidUrl);
+              }
+              throw new Error(secretCopy.networkError);
+            }
+            wipeSecretInputForQuestion(question.id);
+            pendingSecretReceipts.set(question.id, receiptId);
+            setSecretReceiptsById((prev) => ({ ...prev, [question.id]: receiptId }));
+          }
+          grantedOverrides.secret_receipt_id = receiptId;
+        }
       }
       const body = buildApprovalAnswerBody(question, {
         decision,
@@ -15354,6 +15487,16 @@ export function NativeBottomPill({
         delete next[question.id];
         return next;
       });
+      if (secretIntakeSpec) {
+        pendingSecretReceipts.delete(question.id);
+        setSecretReceiptsById((prev) => {
+          if (!(question.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[question.id];
+          return next;
+        });
+        wipeSecretInputForQuestion(question.id);
+      }
       suppressNextApproveRef.current.delete(question.id);
       approvePointerDownRef.current.delete(question.id);
     } catch (err) {
@@ -15369,7 +15512,7 @@ export function NativeBottomPill({
         return next;
       });
     }
-  }, [client, chatKey, threadId, widgetId, approvalReasonsById, durationSecsById, durationErrorById, memoryBytesById, memoryErrorById, cpuMillisById, cpuErrorById, grantScopeById, recordSettledQuestion, syncQuestionRemovalToAttention, cancelApprovalReasonDraftTimer, clearApprovalReasonDraft]);
+  }, [client, chatKey, threadId, widgetId, approvalReasonsById, durationSecsById, durationErrorById, memoryBytesById, memoryErrorById, cpuMillisById, cpuErrorById, grantScopeById, secretValuesById, secretFileMetaById, secretReceiptsById, uiLocale, wipeSecretInputForQuestion, recordSettledQuestion, syncQuestionRemovalToAttention, cancelApprovalReasonDraftTimer, clearApprovalReasonDraft]);
 
   useEffect(() => {
     setUiLocale(readPersistedUiLocale());
@@ -17750,6 +17893,27 @@ export function NativeBottomPill({
                 const grantScopeHelper = grantScopeSpec && selectedGrantScope
                   ? getGrantScopeHelper(selectedGrantScope, uiLocale, { hasDuration: Boolean(durationSpec) })
                   : null;
+                const secretIntakeSpec = extractSecretIntakeControl(q);
+                const secretCopy = getSecretIntakeCopy(uiLocale);
+                const secretIntakeExpiry = secretIntakeSpec
+                  ? formatExpiryCountdown(secretIntakeSpec.expires_at, effectiveNowMs)
+                  : null;
+                const decidedSecretReceiptId = getRecordedSecretReceiptId(q);
+                const pendingSecretReceiptId = secretIntakeSpec
+                  ? (pendingSecretReceipts.get(q.id) ?? secretReceiptsById[q.id] ?? null)
+                  : null;
+                const activeSecretReceiptId = decidedSecretReceiptId ?? pendingSecretReceiptId;
+                const secretInputValue = secretValuesById[q.id] ?? "";
+                const secretFileMeta = secretFileMetaById[q.id] ?? null;
+                const secretRevealed = Boolean(secretRevealedById[q.id]);
+                const secretFileError = secretFileErrorById[q.id] ?? null;
+                const secretApproveBlocked = Boolean(
+                  secretIntakeSpec && !activeSecretReceiptId && (
+                    !secretIntakeSpec.validUrl
+                    || secretIntakeExpiry?.expired
+                    || Boolean(secretFileError)
+                  ),
+                );
                 const keylineAccent = grantScopeSpec
                   ? "acc-violet"
                   : (memorySpec || cpuSpec)
@@ -18652,6 +18816,243 @@ export function NativeBottomPill({
                             ],
                           }, "grant-scope-control")]
                           : []),
+                        ...(secretIntakeSpec
+                          ? [jsx("div", {
+                            className: "mo-secret-intake",
+                            "data-ap-control": "secret_intake",
+                            "data-secret-format": secretIntakeSpec.format,
+                            "data-t3-secret-intake": q.id,
+                            onClick: (event) => { event?.stopPropagation?.(); },
+                            onKeyDown: (event) => { event?.stopPropagation?.(); },
+                            children: [
+                              jsx("div", {
+                                className: "mo-secret-head",
+                                children: [
+                                  jsx("label", {
+                                    className: "mo-secret-label",
+                                    htmlFor: `mo-ap-secret-${q.id}-${secretIntakeSpec.id}`,
+                                    children: secretIntakeSpec.label,
+                                  }, "lbl"),
+                                  secretIntakeExpiry
+                                    ? jsx("span", {
+                                      className: `mo-ap-expiry${secretIntakeExpiry.expired ? " is-expired" : secretIntakeExpiry.urgent ? " is-urgent" : ""}`,
+                                      "data-ap-secret-expiry": "1",
+                                      children: secretIntakeExpiry.label,
+                                    }, "exp")
+                                    : null,
+                                ],
+                              }, "head"),
+                              jsx("div", {
+                                className: "mo-secret-meta",
+                                children: [
+                                  jsx("span", {
+                                    className: "mo-secret-meta-item",
+                                    children: `${secretCopy.projectLabel}: ${secretIntakeSpec.project}`,
+                                  }, "proj"),
+                                  jsx("span", {
+                                    className: "mo-secret-meta-item",
+                                    children: jsx("code", { children: secretIntakeSpec.secret_name }, "name-code"),
+                                  }, "sname"),
+                                  secretIntakeSpec.destinationHost
+                                    ? jsx("span", {
+                                      className: "mo-secret-meta-item",
+                                      "data-ap-secret-destination": secretIntakeSpec.destinationHost,
+                                      children: [
+                                        `${secretCopy.destinationLabel}: `,
+                                        jsx("code", { children: secretIntakeSpec.destinationHost }, "host-code"),
+                                      ],
+                                    }, "dest")
+                                    : null,
+                                ],
+                              }, "meta"),
+                              secretIntakeSpec.note
+                                ? jsx("p", { className: "mo-secret-note", children: secretIntakeSpec.note }, "note")
+                                : null,
+                              !secretIntakeSpec.validUrl && !activeSecretReceiptId
+                                ? jsx("p", {
+                                  className: "mo-secret-error",
+                                  role: "alert",
+                                  "data-ap-secret-url-error": "1",
+                                  children: secretCopy.invalidUrl,
+                                }, "url-err")
+                                : null,
+                              activeSecretReceiptId
+                                ? jsx("div", {
+                                  className: "mo-secret-receipt",
+                                  "data-ap-secret-receipt": activeSecretReceiptId,
+                                  children: [
+                                    jsx("span", {
+                                      className: "mo-secret-receipt-badge",
+                                      children: secretCopy.badge,
+                                    }, "badge"),
+                                    jsx("span", {
+                                      className: "mo-secret-receipt-text",
+                                      children: [
+                                        `${secretCopy.receiptLabel}: `,
+                                        jsx("code", { children: activeSecretReceiptId }, "code"),
+                                      ],
+                                    }, "txt"),
+                                  ],
+                                }, "receipt")
+                                : jsx("div", {
+                                  className: "mo-secret-input-wrap",
+                                  children: [
+                                    secretIntakeSpec.format === "single_line"
+                                      ? jsx("div", {
+                                        className: "mo-secret-field-row",
+                                        children: [
+                                          jsx("input", {
+                                            id: `mo-ap-secret-${q.id}-${secretIntakeSpec.id}`,
+                                            type: secretRevealed ? "text" : "password",
+                                            className: "mo-secret-input",
+                                            "aria-label": secretCopy.valueLabel,
+                                            placeholder: secretCopy.singleLinePlaceholder,
+                                            autoComplete: "off",
+                                            spellCheck: false,
+                                            value: secretInputValue,
+                                            disabled: busy || Boolean(secretIntakeExpiry?.expired) || !secretIntakeSpec.validUrl,
+                                            onChange: (event) => {
+                                              const nextVal = event?.currentTarget?.value ?? event?.target?.value ?? "";
+                                              setSecretValuesById((prev) => ({ ...prev, [q.id]: nextVal }));
+                                            },
+                                          }, "input"),
+                                          jsx("button", {
+                                            type: "button",
+                                            className: "mo-secret-toggle",
+                                            "aria-label": secretRevealed ? secretCopy.hide : secretCopy.reveal,
+                                            "aria-pressed": secretRevealed ? "true" : "false",
+                                            "data-ap-secret-toggle": "1",
+                                            disabled: busy,
+                                            onClick: () => {
+                                              setSecretRevealedById((prev) => ({ ...prev, [q.id]: !prev[q.id] }));
+                                            },
+                                            children: secretRevealed ? secretCopy.hide : secretCopy.reveal,
+                                          }, "toggle"),
+                                        ],
+                                      }, "single")
+                                      : null,
+                                    secretIntakeSpec.format === "multiline"
+                                      ? jsx("div", {
+                                        className: "mo-secret-multiline-wrap",
+                                        children: [
+                                          jsx("textarea", {
+                                            id: `mo-ap-secret-${q.id}-${secretIntakeSpec.id}`,
+                                            className: "mo-secret-textarea",
+                                            "aria-label": secretCopy.valueLabel,
+                                            placeholder: secretCopy.multilinePlaceholder,
+                                            autoComplete: "off",
+                                            spellCheck: false,
+                                            rows: 4,
+                                            "data-secret-masked": secretRevealed ? "false" : "true",
+                                            style: secretRevealed ? undefined : { WebkitTextSecurity: "disc" },
+                                            value: secretInputValue,
+                                            disabled: busy || Boolean(secretIntakeExpiry?.expired) || !secretIntakeSpec.validUrl,
+                                            onChange: (event) => {
+                                              const nextVal = event?.currentTarget?.value ?? event?.target?.value ?? "";
+                                              setSecretValuesById((prev) => ({ ...prev, [q.id]: nextVal }));
+                                            },
+                                          }, "textarea"),
+                                          jsx("button", {
+                                            type: "button",
+                                            className: "mo-secret-toggle",
+                                            "aria-label": secretRevealed ? secretCopy.hide : secretCopy.reveal,
+                                            "aria-pressed": secretRevealed ? "true" : "false",
+                                            "data-ap-secret-toggle": "1",
+                                            disabled: busy,
+                                            onClick: () => {
+                                              setSecretRevealedById((prev) => ({ ...prev, [q.id]: !prev[q.id] }));
+                                            },
+                                            children: secretRevealed ? secretCopy.hide : secretCopy.reveal,
+                                          }, "toggle"),
+                                        ],
+                                      }, "multi")
+                                      : null,
+                                    secretIntakeSpec.format === "file"
+                                      ? jsx("div", {
+                                        className: "mo-secret-file-wrap",
+                                        children: [
+                                          jsx("input", {
+                                            id: `mo-ap-secret-${q.id}-${secretIntakeSpec.id}`,
+                                            type: "file",
+                                            className: "mo-secret-file-input",
+                                            "aria-label": secretCopy.fileLabel,
+                                            disabled: busy || Boolean(secretIntakeExpiry?.expired) || !secretIntakeSpec.validUrl,
+                                            onChange: (event) => {
+                                              const file = event?.currentTarget?.files?.[0] ?? event?.target?.files?.[0] ?? null;
+                                              const token = secretFileReadTokenRef.current + 1;
+                                              secretFileReadTokenRef.current = token;
+                                              if (!file) {
+                                                wipeSecretInputForQuestion(q.id);
+                                                return;
+                                              }
+                                              if (file.size > MAX_SECRET_INTAKE_FILE_BYTES) {
+                                                setSecretFileErrorById((prev) => ({ ...prev, [q.id]: secretCopy.fileTooLarge }));
+                                                setSecretValuesById((prev) => {
+                                                  const next = { ...prev };
+                                                  delete next[q.id];
+                                                  return next;
+                                                });
+                                                setSecretFileMetaById((prev) => {
+                                                  const next = { ...prev };
+                                                  delete next[q.id];
+                                                  return next;
+                                                });
+                                                return;
+                                              }
+                                              setSecretFileErrorById((prev) => {
+                                                if (!(q.id in prev)) return prev;
+                                                const next = { ...prev };
+                                                delete next[q.id];
+                                                return next;
+                                              });
+                                              void file.arrayBuffer().then((buf) => {
+                                                if (secretFileReadTokenRef.current !== token) return;
+                                                const bytes = new Uint8Array(buf);
+                                                const encoded = bytesToBase64(bytes);
+                                                setSecretValuesById((prev) => ({ ...prev, [q.id]: encoded }));
+                                                setSecretFileMetaById((prev) => ({
+                                                  ...prev,
+                                                  [q.id]: { name: file.name || "secret", bytes: bytes.byteLength },
+                                                }));
+                                              }).catch(() => {
+                                                if (secretFileReadTokenRef.current !== token) return;
+                                                setSecretFileErrorById((prev) => ({ ...prev, [q.id]: secretCopy.fileReadError }));
+                                              });
+                                            },
+                                          }, "file"),
+                                          secretFileMeta
+                                            ? jsx("div", {
+                                              className: "mo-secret-file-meta",
+                                              children: [
+                                                jsx("span", {
+                                                  className: "mo-secret-file-name",
+                                                  children: `${secretCopy.fileSelected(secretFileMeta.name)} (${secretFileMeta.bytes} B)`,
+                                                }, "fname"),
+                                                jsx("button", {
+                                                  type: "button",
+                                                  className: "mo-secret-toggle",
+                                                  disabled: busy,
+                                                  onClick: () => wipeSecretInputForQuestion(q.id),
+                                                  children: secretCopy.fileClear,
+                                                }, "clear"),
+                                              ],
+                                            }, "fmeta")
+                                            : null,
+                                          secretFileError
+                                            ? jsx("p", { className: "mo-secret-error", role: "alert", children: secretFileError }, "ferr")
+                                            : null,
+                                        ],
+                                      }, "file-wrap")
+                                      : null,
+                                    jsx("p", {
+                                      className: "mo-secret-notice",
+                                      children: secretCopy.directNotice,
+                                    }, "notice"),
+                                  ],
+                                }, "input-wrap"),
+                            ],
+                          }, "secret-intake-control")]
+                          : []),
                       ],
                     }, "body"),
                     jsx("div", {
@@ -18671,7 +19072,7 @@ export function NativeBottomPill({
                             type: "button",
                             className: "ast-btn is-primary",
                             "data-t3-momento-decision": "approved",
-                            disabled: busy || Boolean(expiry?.expired) || Boolean(durationError) || Boolean(memoryError) || Boolean(cpuError),
+                            disabled: busy || Boolean(expiry?.expired) || Boolean(durationError) || Boolean(memoryError) || Boolean(cpuError) || secretApproveBlocked,
                             onPointerDown: () => {
                               suppressNextApproveRef.current.delete(q.id);
                               approvePointerDownRef.current.add(q.id);

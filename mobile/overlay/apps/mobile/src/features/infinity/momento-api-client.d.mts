@@ -527,6 +527,7 @@ export function buildApprovalAnswerBody(
       memory_bytes?: number;
       cpu_millis?: number;
       grant_scope?: ApprovalGrantScope;
+      secret_receipt_id?: string;
     };
   },
 ): unknown;
