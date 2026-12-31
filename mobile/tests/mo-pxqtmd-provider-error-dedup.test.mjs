@@ -130,3 +130,137 @@ test("mo-pxqtmd: Android shared module, patch files, and selector wiring are reg
   assert.match(patch18, /row\.workEntry\.detail\?\.trim\(\)\s*\|\|\s*failureItem\.failure\.message/);
   assert.match(patch18, /min-w-0 shrink/);
 });
+
+test("mo-pxqtmd S3: updates activity.detail and wraps getCopyText to return promoted reason", () => {
+  const entries = [
+    {
+      type: "message",
+      id: "m-s3",
+      runId: "r-s3",
+      message: { id: "m-s3", role: "assistant", text: SAMPLE_NOTICE, runId: "r-s3" },
+    },
+    {
+      type: "activity-group",
+      id: "ag-s3",
+      runId: "r-s3",
+      activities: [
+        {
+          id: "act-s3",
+          runId: "r-s3",
+          summary: "Provider error",
+          detail: "Provider turn failed.",
+          getCopyText() {
+            return "Provider error: Provider turn failed.";
+          },
+          projectedItem: {
+            item: {
+              id: "err-s3",
+              type: "error",
+              status: "failed",
+              runId: "r-s3",
+              failure: {
+                class: "provider_error",
+                message: "Provider turn failed.",
+                code: "ECONNREFUSED",
+              },
+            },
+          },
+          workEntry: {
+            id: "err-s3",
+            label: "Provider error",
+            detail: "Provider turn failed.",
+            getCopyText() {
+              return "Provider turn failed.";
+            },
+          },
+        },
+      ],
+    },
+  ];
+
+  const out = deduplicateProviderErrorEntries(entries);
+  assert.equal(out.length, 1);
+  const act = out[0].activities[0];
+  assert.equal(act.detail, SAMPLE_REASON);
+  assert.equal(act.projectedItem.item.failure.message, SAMPLE_REASON);
+  assert.equal(act.workEntry.detail, SAMPLE_REASON);
+  assert.equal(act.getCopyText(), `Provider error: ${SAMPLE_REASON}`);
+  assert.equal(act.workEntry.getCopyText(), SAMPLE_REASON);
+});
+
+test("mo-pxqtmd S4: multi-error activity group promotes the error adjacent to the notice", () => {
+  const entries = [
+    {
+      type: "activity-group",
+      id: "ag-s4",
+      runId: "r-s4",
+      activities: [
+        {
+          id: "act-s4-first",
+          runId: "r-s4",
+          summary: "Provider error",
+          projectedItem: {
+            item: {
+              id: "err-s4-first",
+              type: "error",
+              status: "failed",
+              runId: "r-s4",
+              failure: {
+                class: "provider_error",
+                message: "First unrelated error.",
+                code: null,
+              },
+            },
+          },
+          workEntry: {
+            id: "err-s4-first",
+            label: "Provider error",
+            detail: "First unrelated error.",
+          },
+        },
+        {
+          id: "act-s4-last",
+          runId: "r-s4",
+          summary: "Provider error",
+          projectedItem: {
+            item: {
+              id: "err-s4-last",
+              type: "error",
+              status: "failed",
+              runId: "r-s4",
+              failure: {
+                class: "provider_error",
+                message: "Provider turn failed.",
+                code: null,
+              },
+            },
+          },
+          workEntry: {
+            id: "err-s4-last",
+            label: "Provider error",
+            detail: "Provider turn failed.",
+          },
+        },
+      ],
+    },
+    {
+      type: "message",
+      id: "m-s4",
+      runId: "r-s4",
+      message: { id: "m-s4", role: "assistant", text: SAMPLE_NOTICE, runId: "r-s4" },
+    },
+  ];
+
+  const out = deduplicateProviderErrorEntries(entries);
+  assert.equal(out.length, 1);
+  assert.equal(
+    out[0].activities[0].projectedItem.item.failure.message,
+    "First unrelated error.",
+  );
+  assert.equal(
+    out[0].activities[1].projectedItem.item.failure.message,
+    SAMPLE_REASON,
+  );
+  assert.equal(out[0].activities[1].workEntry.detail, SAMPLE_REASON);
+  assert.equal(out[0].activities[1].detail, SAMPLE_REASON);
+});

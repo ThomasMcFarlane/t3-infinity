@@ -301,3 +301,217 @@ test("returns exact same array reference when nothing changes", () => {
   ];
   assert.equal(deduplicateProviderErrorEntries(clean), clean);
 });
+
+test("B1: promotes reason onto projectedItem.item and toolData on upstream-shaped Desktop/Web work entry", () => {
+  const original = {
+    id: "w-upstream",
+    kind: "work",
+    createdAt: "2026-12-31T10:00:00.000Z",
+    projectedItem: {
+      item: {
+        id: "w-upstream-item",
+        type: "error",
+        status: "failed",
+        runId: "r-b1",
+        detail: "Provider turn failed.",
+        failure: {
+          class: "transport_error",
+          message: "Provider turn failed.",
+          code: "ECONNREFUSED",
+        },
+      },
+    },
+    toolData: {
+      detail: "Provider turn failed.",
+      failure: {
+        message: "Provider turn failed.",
+        code: "ECONNREFUSED",
+      },
+    },
+    entry: {
+      id: "w-upstream-entry",
+      runId: "r-b1",
+      itemType: "error",
+      tone: "error",
+      label: "Provider error",
+      detail: "Provider turn failed.",
+      structuredPayload: {
+        id: "w-upstream-payload",
+        type: "error",
+        status: "failed",
+        runId: "r-b1",
+        failure: {
+          class: "transport_error",
+          message: "Provider turn failed.",
+          code: "ECONNREFUSED",
+        },
+      },
+    },
+  };
+  const notice = {
+    id: "m-b1",
+    kind: "message",
+    createdAt: "2026-12-31T10:00:01.000Z",
+    message: { id: "m-b1", role: "assistant", text: SAMPLE_NOTICE, runId: "r-b1" },
+  };
+
+  const out = deduplicateProviderErrorEntries([original, notice]);
+  assert.equal(out.length, 1);
+  assert.equal(out[0].projectedItem.item.failure.message, SAMPLE_REASON);
+  assert.equal(out[0].projectedItem.item.detail, SAMPLE_REASON);
+  assert.equal(out[0].toolData.detail, SAMPLE_REASON);
+  assert.equal(out[0].toolData.failure.message, SAMPLE_REASON);
+  assert.equal(out[0].entry.detail, SAMPLE_REASON);
+  assert.equal(out[0].entry.structuredPayload.failure.message, SAMPLE_REASON);
+  // Original fixture remains untouched (immutable update).
+  assert.equal(original.projectedItem.item.failure.message, "Provider turn failed.");
+  assert.equal(original.toolData.failure.message, "Provider turn failed.");
+  assert.equal(original.entry.detail, "Provider turn failed.");
+});
+
+test("B2: generic failure message with error code still receives promoted reason from notice", () => {
+  const entries = [
+    {
+      id: "e-b2",
+      kind: "event",
+      createdAt: "2026-12-31T10:00:00.000Z",
+      projectedItem: {
+        item: {
+          id: "e-b2-item",
+          type: "error",
+          status: "failed",
+          runId: "r-b2",
+          failure: {
+            class: "transport_error",
+            message: "Provider turn failed.",
+            code: "ECONNREFUSED",
+          },
+        },
+      },
+    },
+    {
+      id: "m-b2",
+      kind: "message",
+      createdAt: "2026-12-31T10:00:01.000Z",
+      message: { id: "m-b2", role: "assistant", text: SAMPLE_NOTICE, runId: "r-b2" },
+    },
+  ];
+
+  const out = deduplicateProviderErrorEntries(entries);
+  assert.equal(out.length, 1);
+  assert.equal(out[0].projectedItem.item.failure.message, SAMPLE_REASON);
+  assert.equal(out[0].projectedItem.item.failure.code, "ECONNREFUSED");
+});
+
+test("B3: handles 40,000 spaces and 40,000 dots without quadratic backtracking (< 50ms)", () => {
+  const manySpaces = `[Turn failed: error${" ".repeat(40000)}This reply was not completed.]`;
+  const manyDots = `Request failed${".".repeat(40000)}`;
+
+  const start = performance.now();
+  const parsed = parseTurnFailedNotice(manySpaces);
+  assert.equal(parsed?.reason, "error");
+
+  const entries = [
+    {
+      id: "e-b3",
+      kind: "event",
+      projectedItem: {
+        item: {
+          id: "e-b3-item",
+          type: "error",
+          status: "failed",
+          runId: "r-b3",
+          failure: { class: "provider_error", message: manyDots, code: null },
+        },
+      },
+    },
+    {
+      id: "m-b3",
+      kind: "message",
+      message: { id: "m-b3", role: "assistant", text: `[Turn failed: ${manyDots}]`, runId: "r-b3" },
+    },
+  ];
+  const out = deduplicateProviderErrorEntries(entries);
+  const elapsedMs = performance.now() - start;
+
+  assert.equal(out.length, 1);
+  assert.ok(elapsedMs < 50, `expected < 50ms, got ${elapsedMs.toFixed(2)}ms`);
+});
+
+test("S1: promotes strictly more specific notice text over shorter matching card message", () => {
+  const specificReason = "Request failed: 529 overloaded, request id abc";
+  const entries = [
+    {
+      id: "e-s1",
+      kind: "event",
+      projectedItem: {
+        item: {
+          id: "e-s1-item",
+          type: "error",
+          status: "failed",
+          runId: "r-s1",
+          failure: { class: "provider_error", message: "Request failed", code: null },
+        },
+      },
+    },
+    {
+      id: "m-s1",
+      kind: "message",
+      message: {
+        id: "m-s1",
+        role: "assistant",
+        text: `[Turn failed: ${specificReason}. This reply was not completed.]`,
+        runId: "r-s1",
+      },
+    },
+  ];
+
+  const out = deduplicateProviderErrorEntries(entries);
+  assert.equal(out.length, 1);
+  assert.equal(out[0].projectedItem.item.failure.message, specificReason + ".");
+});
+
+test("S2: re-applies cached promoted reason when upstream rebuilds error entry after notice removal", () => {
+  const firstPass = deduplicateProviderErrorEntries([
+    {
+      id: "e-s2",
+      kind: "event",
+      projectedItem: {
+        item: {
+          id: "e-s2-cached-item",
+          type: "error",
+          status: "failed",
+          runId: "r-s2",
+          failure: { class: "provider_error", message: "Provider turn failed.", code: null },
+        },
+      },
+    },
+    {
+      id: "m-s2",
+      kind: "message",
+      message: { id: "m-s2", role: "assistant", text: SAMPLE_NOTICE, runId: "r-s2" },
+    },
+  ]);
+  assert.equal(firstPass.length, 1);
+  assert.equal(firstPass[0].projectedItem.item.failure.message, SAMPLE_REASON);
+
+  // Incremental rebuild without the notice message.
+  const rebuilt = [
+    {
+      id: "e-s2",
+      kind: "event",
+      projectedItem: {
+        item: {
+          id: "e-s2-cached-item",
+          type: "error",
+          status: "failed",
+          runId: "r-s2",
+          failure: { class: "provider_error", message: "Provider turn failed.", code: null },
+        },
+      },
+    },
+  ];
+  const secondPass = deduplicateProviderErrorEntries(rebuilt);
+  assert.equal(secondPass.length, 1);
+  assert.equal(secondPass[0].projectedItem.item.failure.message, SAMPLE_REASON);
+});
