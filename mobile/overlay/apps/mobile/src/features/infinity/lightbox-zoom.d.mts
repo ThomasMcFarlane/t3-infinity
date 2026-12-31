@@ -93,3 +93,13 @@ export declare function isDoubleTap(
   maxDistance?: number,
 ): boolean;
 export declare function buildZoomTransformStyle(state: LightboxZoomState): string;
+export declare function resolveGalleryPagerSwipe(options: {
+  activeIndex: number;
+  count: number;
+  width: number;
+  translationX: number;
+  velocityX: number;
+  success: boolean;
+  thresholdRatio?: number;
+  flickVelocity?: number;
+}): number;

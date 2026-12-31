@@ -1,0 +1,382 @@
+diff --git a/apps/mobile/src/components/ui/FilePreviewModal.android.tsx b/apps/mobile/src/components/ui/FilePreviewModal.android.tsx
+index 9b6c2ba..f0b140b 100644
+--- a/apps/mobile/src/components/ui/FilePreviewModal.android.tsx
++++ b/apps/mobile/src/components/ui/FilePreviewModal.android.tsx
+@@ -2,11 +2,28 @@ import { T, useGT } from "gt-react-native";
+ 
+ import { Button } from "./Button";
+ import * as Dialog from "./Dialog";
+-import { createContext, useContext, useEffect, useEffectEvent } from "react";
+-import { Modal, View } from "react-native";
+-import ImageViewing from "react-native-image-viewing";
++import { createContext, useCallback, useContext, useEffect, useEffectEvent, useRef, useState, type ComponentType } from "react";
++import { Modal, Platform, Pressable, StatusBar, View, useWindowDimensions } from "react-native";
++import { GestureHandlerRootView } from "react-native-gesture-handler";
+ import { useSafeAreaInsets } from "react-native-safe-area-context";
+ 
++import {
++  LightboxGalleryPager,
++  ZoomableLightboxImage,
++  isSvgImageUri,
++} from "../../features/infinity/ZoomableLightboxImage";
++import {
++  LIGHTBOX_ZOOM_MAX,
++  LIGHTBOX_ZOOM_MIN,
++  clampPanOffset,
++  createInitialZoomState,
++  formatZoomPercent,
++  isZoomed,
++  stepZoomScale,
++  zoomAtPoint,
++  type LightboxZoomState,
++} from "../../features/infinity/lightbox-zoom.mjs";
++
+ import { openAttachmentInViewer } from "../../lib/attachmentDownload";
+ import { nativeSvgPreviewUri } from "../../lib/svgDataUrl";
+ import { useRefreshAssetUrl } from "../../state/assets";
+@@ -205,26 +222,241 @@ function ImagePreviewPageHeader(header: { readonly imageIndex: number }) {
+   );
+ }
+ 
+-// Images still resolving show the viewer's loading page, and remount by key once their URL arrives.
+-function imageViewingProps(source: FilePreviewImages) {
+-  return {
+-    images: source.images.map(({ uri }) => (uri ? { uri: nativeSvgPreviewUri(uri) } : {})),
+-    keyExtractor: (_: unknown, index: number) => source.images[index]?.uri ?? `pending:${index}`,
+-    // Stays fixed: react-native-image-viewing remounts the Modal and replays its fade when it changes.
+-    imageIndex: source.selectedIndex,
+-  };
++function AndroidImageGalleryModal(props: {
++  readonly source: FilePreviewImages;
++  readonly onRequestClose: () => void;
++  readonly HeaderComponent?: ComponentType<{ readonly imageIndex: number }>;
++}) {
++  const gt = useGT();
++  const insets = useSafeAreaInsets();
++  const topInset = Math.max(
++    insets.top,
++    Platform.OS === "android" ? (StatusBar.currentHeight ?? 0) : 0,
++  );
++  const bottomInset = insets.bottom;
++  const { width, height } = useWindowDimensions();
++  const images = props.source.images;
++  const hasMultiple = images.length > 1;
++  const [activeIndex, setActiveIndex] = useState(() =>
++    Math.max(0, Math.min(images.length - 1, props.source.selectedIndex)),
++  );
++  const safeIndex = Math.max(0, Math.min(images.length - 1, activeIndex));
++  const [zoom, setZoom] = useState<LightboxZoomState>(() => createInitialZoomState());
++  const zoomRef = useRef<LightboxZoomState>(zoom);
++
++  useEffect(() => {
++    zoomRef.current = zoom;
++  }, [zoom]);
++
++  const stageHeight = Math.max(200, height - topInset - bottomInset - 120);
++  const stageWidth = Math.max(100, width - 16);
++  const zoomed = isZoomed(zoom.scale);
++
++  useEffect(() => {
++    setZoom((cur) => {
++      if (!isZoomed(cur.scale)) return cur;
++      const clamped = clampPanOffset(cur.offsetX, cur.offsetY, cur.scale, stageWidth, stageHeight);
++      if (clamped.offsetX === cur.offsetX && clamped.offsetY === cur.offsetY) return cur;
++      return { scale: cur.scale, offsetX: clamped.offsetX, offsetY: clamped.offsetY };
++    });
++  }, [stageWidth, stageHeight]);
++
++  const applyZoom = useCallback((next: LightboxZoomState) => {
++    zoomRef.current = next;
++    setZoom(next);
++  }, []);
++
++  const resetZoom = useCallback(() => {
++    applyZoom(createInitialZoomState());
++  }, [applyZoom]);
++
++  const handleClose = useCallback(() => {
++    resetZoom();
++    props.onRequestClose();
++  }, [resetZoom, props.onRequestClose]);
++
++  const handleZoomStep = useCallback(
++    (direction: number) => {
++      const cur = zoomRef.current;
++      const nextScale = stepZoomScale(cur.scale, direction);
++      applyZoom(
++        zoomAtPoint(cur, nextScale, {
++          viewportWidth: stageWidth,
++          viewportHeight: stageHeight,
++        }),
++      );
++    },
++    [applyZoom, stageWidth, stageHeight],
++  );
++
++  const selectIndex = useCallback(
++    (page: number) => {
++      if (page < 0 || page >= images.length) return;
++      if (page !== safeIndex) resetZoom();
++      setActiveIndex(page);
++    },
++    [images.length, safeIndex, resetZoom],
++  );
++
++  const Header = props.HeaderComponent;
++
++  return (
++    <Modal
++      visible
++      transparent
++      animationType="fade"
++      statusBarTranslucent
++      navigationBarTranslucent
++      onRequestClose={handleClose}
++    >
++      <GestureHandlerRootView style={{ flex: 1 }}>
++        <View
++          className="flex-1 bg-black"
++          style={{
++            paddingBottom: bottomInset,
++            paddingLeft: insets.left,
++            paddingRight: insets.right,
++          }}
++        >
++          {Header ? (
++            <Header imageIndex={safeIndex} />
++          ) : (
++            <View
++              className="flex-row items-center justify-end bg-black/70 px-4 py-3"
++              style={{ paddingTop: topInset + 8 }}
++            >
++              <Pressable
++                accessibilityRole="button"
++                accessibilityLabel={gt`Close image`}
++                onPress={handleClose}
++                className="rounded-full border border-white/30 bg-white/10 px-3 py-1.5 active:opacity-75"
++              >
++                <Text className="text-xs font-t3-bold text-white">
++                  <T>Close</T>
++                </Text>
++              </Pressable>
++            </View>
++          )}
++          <View className="min-w-0 flex-1 items-center justify-center overflow-hidden">
++            {hasMultiple ? (
++              <LightboxGalleryPager
++                count={images.length}
++                activeIndex={safeIndex}
++                width={width}
++                height={stageHeight}
++                enabled={hasMultiple && !zoomed}
++                onIndexChange={selectIndex}
++                keyExtractor={(idx) => images[idx]?.uri ?? `pending:${idx}`}
++                renderSlide={(idx, isActiveSlide) => {
++                  const item = images[idx];
++                  if (!item) return null;
++                  const uri = item.uri ? nativeSvgPreviewUri(item.uri) : null;
++                  return (
++                    <View
++                      style={{ width, height: stageHeight }}
++                      className="items-center justify-center overflow-hidden px-2"
++                    >
++                      {uri ? (
++                        <ZoomableLightboxImage
++                          uri={uri}
++                          accessibilityLabel={item.name ?? gt`Image`}
++                          width={stageWidth}
++                          height={stageHeight}
++                          zoom={isActiveSlide ? zoom : createInitialZoomState()}
++                          active={isActiveSlide}
++                          isSvg={isSvgImageUri(uri)}
++                          errorLabel={gt`Image unavailable`}
++                          onZoomChange={applyZoom}
++                        />
++                      ) : (
++                        <Text className="text-sm text-white/70">
++                          <T>Loading image…</T>
++                        </Text>
++                      )}
++                    </View>
++                  );
++                }}
++              />
++            ) : (
++              (() => {
++                const single = images[0];
++                const uri = single?.uri ? nativeSvgPreviewUri(single.uri) : null;
++                return (
++                  <View
++                    style={{ width, height: stageHeight }}
++                    className="items-center justify-center overflow-hidden px-2"
++                  >
++                    {uri ? (
++                      <ZoomableLightboxImage
++                        uri={uri}
++                        accessibilityLabel={single?.name ?? gt`Image`}
++                        width={stageWidth}
++                        height={stageHeight}
++                        zoom={zoom}
++                        active
++                        isSvg={isSvgImageUri(uri)}
++                        errorLabel={gt`Image unavailable`}
++                        onZoomChange={applyZoom}
++                      />
++                    ) : (
++                      <Text className="text-sm text-white/70">
++                        <T>Loading image…</T>
++                      </Text>
++                    )}
++                  </View>
++                );
++              })()
++            )}
++          </View>
++          <View className="flex-row items-center justify-center gap-2 border-t border-white/15 bg-black/80 px-4 py-2.5">
++            {images.length > 1 ? (
++              <Text className="mr-2 font-mono text-xs text-white/80">
++                {`${safeIndex + 1} / ${images.length}`}
++              </Text>
++            ) : null}
++            <Pressable
++              accessibilityRole="button"
++              accessibilityLabel={gt`Zoom out`}
++              disabled={zoom.scale <= LIGHTBOX_ZOOM_MIN}
++              onPress={() => handleZoomStep(-1)}
++              className="rounded-full border border-white/25 bg-white/10 px-3 py-1 active:opacity-75"
++              style={{ opacity: zoom.scale <= LIGHTBOX_ZOOM_MIN ? 0.45 : 1 }}
++            >
++              <Text className="font-mono text-xs font-t3-bold text-white">−</Text>
++            </Pressable>
++            <Pressable
++              accessibilityRole="button"
++              accessibilityLabel={gt`Reset zoom to fit`}
++              onPress={resetZoom}
++              className="rounded-full border border-white/25 bg-white/10 px-3 py-1 active:opacity-75"
++            >
++              <Text className="font-mono text-xs font-t3-medium text-white">
++                {zoomed ? formatZoomPercent(zoom.scale) : gt`Fit`}
++              </Text>
++            </Pressable>
++            <Pressable
++              accessibilityRole="button"
++              accessibilityLabel={gt`Zoom in`}
++              disabled={zoom.scale >= LIGHTBOX_ZOOM_MAX}
++              onPress={() => handleZoomStep(1)}
++              className="rounded-full border border-white/25 bg-white/10 px-3 py-1 active:opacity-75"
++              style={{ opacity: zoom.scale >= LIGHTBOX_ZOOM_MAX ? 0.45 : 1 }}
++            >
++              <Text className="font-mono text-xs font-t3-bold text-white">+</Text>
++            </Pressable>
++          </View>
++        </View>
++      </GestureHandlerRootView>
++    </Modal>
++  );
+ }
+ 
+ function ImagePreview(props: ImagePreviewProps) {
+   return (
+     <ImagePreviewContext value={props}>
+-      <ImageViewing
+-        {...imageViewingProps(props.source)}
+-        visible
+-        presentationStyle="fullScreen"
++      <AndroidImageGalleryModal
++        source={props.source}
+         onRequestClose={props.onRequestClose}
+-        swipeToCloseEnabled={false}
+-        doubleTapToZoomEnabled
+         HeaderComponent={ImagePreviewHeader}
+       />
+     </ImagePreviewContext>
+@@ -246,15 +478,7 @@ function AndroidFilePreview(props: FilePreviewViewerProps) {
+         onAttachFile={props.onAttachFile}
+       />
+     );
+-  return (
+-    <ImageViewing
+-      {...imageViewingProps(gallery)}
+-      visible
+-      onRequestClose={props.onRequestClose}
+-      swipeToCloseEnabled={false}
+-      doubleTapToZoomEnabled
+-    />
+-  );
++  return <AndroidImageGalleryModal source={gallery} onRequestClose={props.onRequestClose} />;
+ }
+ 
+ /** Shows images, PDFs and documents full screen. */
+diff --git a/apps/mobile/src/components/ui/FilePreviewSession.test.tsx b/apps/mobile/src/components/ui/FilePreviewSession.test.tsx
+index 5a2da78..c2de8f4 100644
+--- a/apps/mobile/src/components/ui/FilePreviewSession.test.tsx
++++ b/apps/mobile/src/components/ui/FilePreviewSession.test.tsx
+@@ -90,35 +90,43 @@ vi.mock("expo", () => ({ requireNativeModule: vi.fn() }));
+ vi.mock("expo-clipboard", () => ({ setStringAsync: vi.fn() }));
+ vi.mock("expo-haptics", () => ({ notificationAsync: vi.fn() }));
+ vi.mock("react-native", () => ({
+-  Modal: ({ children }: { children: ReactNode }) => children,
++  Modal: ({ children }: { children: ReactNode }) => {
++    useState(() => harness.mounts++);
++    return children;
++  },
+   Platform: { OS: "android", Version: 35 },
++  Pressable: ({ children }: { children: ReactNode }) => children,
++  StatusBar: { currentHeight: 0 },
+   View: ({ children }: { children: ReactNode }) => children,
++  useWindowDimensions: () => ({ width: 390, height: 844 }),
+ }));
+-vi.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0 }) }));
+-vi.mock("react-native-image-viewing", () => ({
+-  default: function ImageViewing(props: {
+-    images: readonly { uri?: string }[];
+-    imageIndex: number;
+-    HeaderComponent?: ComponentType<{ imageIndex: number }>;
+-  }) {
+-    useState(() => harness.mounts++);
+-    harness.previews.push({
+-      kind: "image",
+-      images: props.images,
+-      selectedIndex: props.imageIndex,
+-    });
+-    const [index, setIndex] = useState(props.imageIndex);
+-    const Header = props.HeaderComponent;
+-    if (!Header) return null;
+-    return (
+-      <>
+-        <Header imageIndex={index} />
+-        {props.images.map(({ uri }, imageIndex) => (
+-          <button key={uri} data-page={imageIndex} onClick={() => setIndex(imageIndex)} />
+-        ))}
+-      </>
+-    );
++vi.mock("react-native-gesture-handler", () => ({
++  GestureHandlerRootView: ({ children }: { children: ReactNode }) => children,
++}));
++vi.mock("react-native-safe-area-context", () => ({
++  useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }),
++}));
++vi.mock("../../features/infinity/ZoomableLightboxImage", () => ({
++  LightboxGalleryPager: (props: {
++    count: number;
++    activeIndex: number;
++    renderSlide: (index: number, isActive: boolean) => ReactNode;
++  }) => {
++    const images: { uri?: string }[] = [];
++    const slides: ReactNode[] = [];
++    for (let idx = 0; idx < props.count; idx += 1) {
++      const slideNode = props.renderSlide(idx, idx === props.activeIndex);
++      const slide = slideNode as { props?: { children?: { props?: { uri?: string } } } } | null;
++      if (slide?.props?.children?.props && "uri" in slide.props.children.props) {
++        images.push({ uri: slide.props.children.props.uri });
++      }
++      slides.push(slideNode);
++    }
++    harness.previews.push({ kind: "image", images, selectedIndex: props.activeIndex });
++    return slides;
+   },
++  ZoomableLightboxImage: () => null,
++  isSvgImageUri: () => false,
+ }));
+ 
+ import { FilePreviewModal as AndroidFilePreviewModal } from "./FilePreviewModal.android";
