@@ -1474,6 +1474,14 @@
   text-underline-offset: 2px;
 }
 
+.t3-native-bottom-pill .question-markdown .qm-table-wrap {
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  border: 1px solid var(--qm-border);
+  border-radius: 8px;
+}
+
 .t3-native-bottom-pill .question-markdown table {
   width: 100%;
   border-collapse: collapse;
@@ -1482,9 +1490,43 @@
 
 .t3-native-bottom-pill .question-markdown th,
 .t3-native-bottom-pill .question-markdown td {
-  padding: 0.25rem 0.45rem;
-  border: 1px solid var(--qm-border);
+  padding: 0.3rem 0.55rem;
+  border-bottom: 1px solid var(--qm-border);
+  border-right: 1px solid var(--qm-border);
   text-align: left;
+  vertical-align: top;
+}
+
+.t3-native-bottom-pill .question-markdown th:last-child,
+.t3-native-bottom-pill .question-markdown td:last-child {
+  border-right: 0;
+}
+
+.t3-native-bottom-pill .question-markdown tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.t3-native-bottom-pill .question-markdown th {
+  background: var(--qm-surface);
+  font-weight: 600;
+}
+
+.t3-native-bottom-pill .question-markdown li.qm-task-item {
+  list-style: none;
+  margin-left: -1.1em;
+  display: flex;
+  align-items: flex-start;
+  gap: 0.4em;
+}
+
+.t3-native-bottom-pill .question-markdown .qm-task-checkbox {
+  margin-top: 0.2em;
+  flex: 0 0 auto;
+}
+
+.t3-native-bottom-pill .question-markdown .qm-task-text.is-checked {
+  text-decoration: line-through;
+  color: var(--qm-muted);
 }
 
 .t3-native-bottom-pill .ast-qcontext {

@@ -2622,16 +2622,71 @@ function renderInlineMarkdown(jsx, source, options = {}) {
   return nodes.length === 1 ? nodes[0] : nodes;
 }
 
-function isTableSeparatorLine(line) {
+function splitRawTableCells(line) {
   const trimmed = line.trim();
-  if (!trimmed.includes("|")) return false;
-  const cells = trimmed.replace(/^\|/, "").replace(/\|$/, "").split("|");
-  return cells.length >= 2 && cells.every((cell) => /^\s*:?-+:?\s*$/.test(cell));
+  const hasLeadingPipe = trimmed.startsWith("|");
+  let start = hasLeadingPipe ? 1 : 0;
+  let end = trimmed.length;
+  if (end > start && trimmed[end - 1] === "|") {
+    let backslashes = 0;
+    for (let k = end - 2; k >= start && trimmed[k] === "\\"; k -= 1) {
+      backslashes += 1;
+    }
+    if (backslashes % 2 === 0) end -= 1;
+  }
+  const cells = [];
+  let current = "";
+  let inCode = false;
+  let i = start;
+  while (i < end) {
+    const ch = trimmed[i];
+    if (ch === "\\" && i + 1 < end && (trimmed[i + 1] === "|" || trimmed[i + 1] === "\\")) {
+      current += trimmed[i + 1];
+      i += 2;
+      continue;
+    }
+    if (ch === "`") {
+      inCode = !inCode;
+      current += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "|" && !inCode) {
+      cells.push(current.trim());
+      current = "";
+      i += 1;
+      continue;
+    }
+    current += ch;
+    i += 1;
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function parseTableAlignments(line) {
+  if (!line) return null;
+  const trimmed = line.trim();
+  if (!trimmed.includes("|")) return null;
+  const cells = splitRawTableCells(trimmed);
+  if (cells.length === 0) return null;
+  if (cells.length === 1 && !trimmed.startsWith("|") && !trimmed.endsWith("|")) return null;
+  const alignments = [];
+  for (const cell of cells) {
+    if (!/^:?-{1,}:?$/.test(cell)) return null;
+    const left = cell.startsWith(":");
+    const right = cell.endsWith(":");
+    alignments.push(left && right ? "center" : right ? "right" : "left");
+  }
+  return alignments;
+}
+
+function isTableSeparatorLine(line) {
+  return parseTableAlignments(line) !== null;
 }
 
 function splitTableRow(line) {
-  return line.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "")
-    .split(/(?<!\\)\|/).map((cell) => cell.replace(/\\\|/g, "|").replace(/<br\s*\/?>/gi, "\n").trim());
+  return splitRawTableCells(line).map((cell) => cell.replace(/<br\s*\/?>/gi, "\n").trim());
 }
 
 function measureListIndent(line) {
@@ -2756,14 +2811,36 @@ export function renderQuestionMarkdown(jsx, text, {
     const node = jsx(listType, {
       ...(first.type === "ol" && Number.isSafeInteger(first.start) ? { start: first.start } : {}),
       children: items.map((item, li) => {
-        const inlineContent = renderInlineMarkdown(jsx, item.text, {
+        const taskMatch = listType === "ul" ? item.text.match(/^\[([ xX])\]\s+(.*)$/s) : null;
+        const itemText = taskMatch ? taskMatch[2] : item.text;
+        const isChecked = taskMatch ? taskMatch[1].toLowerCase() === "x" : undefined;
+        const inlineContent = renderInlineMarkdown(jsx, itemText, {
           ...inlineOpts,
           keyPrefix: `${listKeyPrefix}-${li}`,
         });
-        const liChildren = item.children.length > 0
-          ? [inlineContent, ...item.children]
+        const liContent = taskMatch
+          ? [
+            jsx("input", {
+              type: "checkbox",
+              className: "qm-task-checkbox",
+              checked: isChecked,
+              readOnly: true,
+              disabled: true,
+              "aria-label": isChecked ? "Completed task" : "Incomplete task",
+            }, `cb-${li}`),
+            jsx("span", {
+              className: `qm-task-text${isChecked ? " is-checked" : ""}`,
+              children: inlineContent,
+            }, `tx-${li}`),
+          ]
           : inlineContent;
-        return jsx("li", { children: liChildren }, `li-${li}`);
+        const liChildren = item.children.length > 0
+          ? (Array.isArray(liContent) ? [...liContent, ...item.children] : [liContent, ...item.children])
+          : liContent;
+        return jsx("li", {
+          ...(taskMatch ? { className: "qm-task-item" } : {}),
+          children: liChildren,
+        }, `li-${li}`);
       }),
     }, listKeyPrefix);
 
@@ -2896,41 +2973,57 @@ export function renderQuestionMarkdown(jsx, text, {
     }
 
     // GFM Table
-    if (line.includes("|") && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1])) {
-      const headers = splitTableRow(line);
-      i += 2;
-      const bodyRows = [];
-      while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
-        bodyRows.push(splitTableRow(lines[i]));
-        i += 1;
+    if (line.includes("|") && i + 1 < lines.length) {
+      const alignments = parseTableAlignments(lines[i + 1]);
+      if (alignments) {
+        const headers = splitTableRow(line);
+        if (headers.length === alignments.length) {
+          i += 2;
+          const bodyRows = [];
+          while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+            bodyRows.push(splitTableRow(lines[i]));
+            i += 1;
+          }
+          const alignStyle = (ci) => {
+            const align = alignments[ci] ?? "left";
+            return align === "left" ? undefined : { textAlign: align };
+          };
+          blocks.push(
+            jsx("div", {
+              className: "qm-table-wrap",
+              children: jsx("table", {
+                children: [
+                  jsx("thead", {
+                    children: jsx("tr", {
+                      children: headers.map((cell, ci) => {
+                        const style = alignStyle(ci);
+                        return jsx("th", {
+                          ...(style ? { style } : {}),
+                          children: renderInlineMarkdown(jsx, cell, { ...inlineOpts, keyPrefix: `${key}-th${bIdx}-${ci}` }),
+                        }, `th-${ci}`);
+                      }),
+                    }, "tr"),
+                  }, "thead"),
+                  jsx("tbody", {
+                    children: bodyRows.map((row, ri) =>
+                      jsx("tr", {
+                        children: headers.map((_, ci) => {
+                          const style = alignStyle(ci);
+                          return jsx("td", {
+                            ...(style ? { style } : {}),
+                            children: renderInlineMarkdown(jsx, row[ci] ?? "", { ...inlineOpts, keyPrefix: `${key}-td${bIdx}-${ri}-${ci}` }),
+                          }, `td-${ci}`);
+                        }),
+                      }, `tr-${ri}`),
+                    ),
+                  }, "tbody"),
+                ],
+              }, "tbl"),
+            }, `${key}-tbl-${bIdx++}`),
+          );
+          continue;
+        }
       }
-      blocks.push(
-        jsx("table", {
-          children: [
-            jsx("thead", {
-              children: jsx("tr", {
-                children: headers.map((cell, ci) =>
-                  jsx("th", {
-                    children: renderInlineMarkdown(jsx, cell, { ...inlineOpts, keyPrefix: `${key}-th${bIdx}-${ci}` }),
-                  }, `th-${ci}`),
-                ),
-              }, "tr"),
-            }, "thead"),
-            jsx("tbody", {
-              children: bodyRows.map((row, ri) =>
-                jsx("tr", {
-                  children: headers.map((_, ci) =>
-                    jsx("td", {
-                      children: renderInlineMarkdown(jsx, row[ci] ?? "", { ...inlineOpts, keyPrefix: `${key}-td${bIdx}-${ri}-${ci}` }),
-                    }, `td-${ci}`),
-                  ),
-                }, `tr-${ri}`),
-              ),
-            }, "tbody"),
-          ],
-        }, `${key}-tbl-${bIdx++}`),
-      );
-      continue;
     }
 
     // Unordered / Ordered list (supports nested sub-lists by indentation)

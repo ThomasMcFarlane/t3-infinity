@@ -24140,3 +24140,50 @@ test("mo-vd5dy6: Desktop popup title bars show bucket type icon and list rows sh
     assert.ok(findOne(apRow, (n) => typeof n.props?.className === "string" && n.props.className.includes("ast-project-icon")), `${mode.label}: approval row must render project icon`);
   }
 });
+
+test("mo-1cygtj desktop: renderQuestionMarkdown wraps GFM tables with alignments, supports escaped pipes/code pipes, and renders task lists", () => {
+  const collectAll = (node, pred, out = []) => {
+    if (!node || typeof node !== "object") return out;
+    if (Array.isArray(node)) {
+      for (const child of node) collectAll(child, pred, out);
+      return out;
+    }
+    if (pred(node)) out.push(node);
+    if (node.props?.children !== undefined) collectAll(node.props.children, pred, out);
+    return out;
+  };
+  const md = [
+    "| Name | State | Score |",
+    "| :--- | :---: | ---: |",
+    "| `a\\|b` | **ok** | ~~1~~ 9 |",
+    "| esc \\| pipe | [docs](https://example.com) | 10 |",
+    "",
+    "- [x] Done task",
+    "- [ ] Open task",
+  ].join("\n");
+  const tree = renderQuestionMarkdown(jsx, md, {}, "mo-1cygtj");
+  const wrap = findOne(tree, (n) => n.props?.className === "qm-table-wrap");
+  assert.ok(wrap, "table must be wrapped in .qm-table-wrap for horizontal scroll");
+  const ths = collectAll(wrap, (n) => n.type === "th");
+  assert.equal(ths.length, 3);
+  assert.equal(ths[0].props?.style, undefined);
+  assert.deepEqual(ths[1].props?.style, { textAlign: "center" });
+  assert.deepEqual(ths[2].props?.style, { textAlign: "right" });
+  const tds = collectAll(wrap, (n) => n.type === "td");
+  assert.equal(tds.length, 6);
+  const codeNode = findOne(tds[0], (n) => n.type === "code");
+  assert.equal(codeNode?.props?.children, "a|b");
+  assert.equal(tds[3].props?.children, "esc | pipe");
+
+  const taskItems = collectAll(tree, (n) => n.type === "li" && n.props?.className === "qm-task-item");
+  assert.equal(taskItems.length, 2);
+  const checkboxes = collectAll(tree, (n) => n.type === "input" && n.props?.type === "checkbox");
+  assert.equal(checkboxes[0].props?.checked, true);
+  assert.equal(checkboxes[1].props?.checked, false);
+
+  const css = fs.readFileSync(new URL("../src/native-bottom-pill.css", import.meta.url), "utf8");
+  assert.match(css, /\.t3-native-bottom-pill \.question-markdown \.qm-table-wrap[\s\S]*?overflow-x:\s*auto/);
+  assert.match(css, /\.t3-native-bottom-pill \.question-markdown \.qm-table-wrap[\s\S]*?min-width:\s*0/);
+  assert.match(css, /\.t3-native-bottom-pill \.question-markdown blockquote\s*\{[^}]*border:\s*1px solid/);
+  assert.doesNotMatch(css, /\.t3-native-bottom-pill \.question-markdown blockquote\s*\{[^}]*border-left:\s*[234]px/);
+});
