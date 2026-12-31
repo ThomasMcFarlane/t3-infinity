@@ -264,3 +264,125 @@ test("mo-pxqtmd S4: multi-error activity group promotes the error adjacent to th
   assert.equal(out[0].activities[1].workEntry.detail, SAMPLE_REASON);
   assert.equal(out[0].activities[1].detail, SAMPLE_REASON);
 });
+
+test("mo-pxqtmd Android B2: generic detail with trailing error code is promoted (notice before and after)", () => {
+  const makeEntries = (noticePosition) => {
+    const notice = {
+      type: "message",
+      id: `m-b2-${noticePosition}`,
+      runId: "r-b2",
+      message: { id: `m-b2-${noticePosition}`, role: "assistant", text: SAMPLE_NOTICE, runId: "r-b2" },
+    };
+    const card = {
+      type: "activity-group",
+      id: `ag-b2-${noticePosition}`,
+      runId: "r-b2",
+      activities: [
+        {
+          id: `act-b2-${noticePosition}`,
+          runId: "r-b2",
+          summary: "Provider error",
+          detail: "Provider turn failed. (ECONNREFUSED)",
+          getCopyText() {
+            return "Provider error: Provider turn failed. (ECONNREFUSED)";
+          },
+          projectedItem: {
+            item: {
+              id: `err-b2-${noticePosition}`,
+              type: "error",
+              status: "failed",
+              runId: "r-b2",
+              failure: {
+                class: "transport_error",
+                message: "Provider turn failed.",
+                code: "ECONNREFUSED",
+              },
+            },
+          },
+          workEntry: {
+            id: `err-b2-${noticePosition}`,
+            label: "Provider error",
+            detail: "Provider turn failed. (ECONNREFUSED)",
+            getCopyText() {
+              return "Provider turn failed. (ECONNREFUSED)";
+            },
+          },
+        },
+      ],
+    };
+    return noticePosition === "before" ? [notice, card] : [card, notice];
+  };
+
+  for (const position of ["before", "after"]) {
+    const out = deduplicateProviderErrorEntries(makeEntries(position));
+    assert.equal(out.length, 1, `expected 1 entry for notice ${position}`);
+    assert.equal(out[0].type, "activity-group");
+    const act = out[0].activities[0];
+    assert.equal(act.detail, SAMPLE_REASON);
+    assert.equal(act.projectedItem.item.failure.message, SAMPLE_REASON);
+    assert.equal(act.projectedItem.item.failure.code, "ECONNREFUSED");
+    assert.equal(act.workEntry.detail, SAMPLE_REASON);
+    assert.equal(act.getCopyText(), `Provider error: ${SAMPLE_REASON}`);
+    assert.equal(act.workEntry.getCopyText(), SAMPLE_REASON);
+  }
+});
+
+test("mo-pxqtmd N1: wrapGetCopyText does not expand $& or $$ replacement patterns", () => {
+  const dollarReason = "Upstream failed with token $& and cost $$100";
+  const entries = [
+    {
+      type: "message",
+      id: "m-n1",
+      runId: "r-n1",
+      message: {
+        id: "m-n1",
+        role: "assistant",
+        text: `[Turn failed: ${dollarReason}. This reply was not completed.]`,
+        runId: "r-n1",
+      },
+    },
+    {
+      type: "activity-group",
+      id: "ag-n1",
+      runId: "r-n1",
+      activities: [
+        {
+          id: "act-n1",
+          runId: "r-n1",
+          summary: "Provider error",
+          detail: "Provider turn failed.",
+          getCopyText() {
+            return "Provider error: Provider turn failed.";
+          },
+          projectedItem: {
+            item: {
+              id: "err-n1",
+              type: "error",
+              status: "failed",
+              runId: "r-n1",
+              failure: {
+                class: "provider_error",
+                message: "Provider turn failed.",
+                code: null,
+              },
+            },
+          },
+          workEntry: {
+            id: "err-n1",
+            label: "Provider error",
+            detail: "Provider turn failed.",
+            getCopyText() {
+              return "Provider turn failed.";
+            },
+          },
+        },
+      ],
+    },
+  ];
+
+  const out = deduplicateProviderErrorEntries(entries);
+  assert.equal(out.length, 1);
+  const act = out[0].activities[0];
+  assert.equal(act.getCopyText(), `Provider error: ${dollarReason}.`);
+  assert.equal(act.workEntry.getCopyText(), `${dollarReason}.`);
+});

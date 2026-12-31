@@ -20,6 +20,8 @@ test("isGenericProviderErrorMessage recognises generic fallbacks only", () => {
   assert.equal(isGenericProviderErrorMessage("  provider turn failed  "), true);
   assert.equal(isGenericProviderErrorMessage("Turn execution failed."), true);
   assert.equal(isGenericProviderErrorMessage("Unknown error."), true);
+  assert.equal(isGenericProviderErrorMessage("Provider turn failed. (ECONNREFUSED)"), true);
+  assert.equal(isGenericProviderErrorMessage("Provider turn failed. (HTTP_502)"), true);
   assert.equal(isGenericProviderErrorMessage(SAMPLE_REASON), false);
   assert.equal(isGenericProviderErrorMessage("HTTP 502 Bad Gateway"), false);
 });
@@ -514,4 +516,41 @@ test("S2: re-applies cached promoted reason when upstream rebuilds error entry a
   const secondPass = deduplicateProviderErrorEntries(rebuilt);
   assert.equal(secondPass.length, 1);
   assert.equal(secondPass[0].projectedItem.item.failure.message, SAMPLE_REASON);
+});
+
+test("N2: work entry falls back to projectedItem.item.runId when isolating run boundaries", () => {
+  const entries = [
+    {
+      id: "w-run-a",
+      kind: "work",
+      projectedItem: {
+        item: {
+          id: "w-run-a-item",
+          type: "error",
+          status: "failed",
+          runId: "run-a",
+          failure: {
+            class: "provider_error",
+            message: "Provider turn failed.",
+            code: null,
+          },
+        },
+      },
+      entry: {
+        id: "w-run-a-entry",
+        itemType: "error",
+        tone: "error",
+        label: "Provider error",
+        detail: "Provider turn failed.",
+      },
+    },
+    {
+      id: "m-run-b",
+      kind: "message",
+      message: { id: "m-run-b", role: "assistant", text: SAMPLE_NOTICE, runId: "run-b" },
+    },
+  ];
+
+  const out = deduplicateProviderErrorEntries(entries);
+  assert.equal(out, entries);
 });

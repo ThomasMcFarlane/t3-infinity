@@ -22,6 +22,7 @@ const GENERIC_PROVIDER_ERROR_MESSAGES = new Set([
 const TURN_FAILED_PREFIX_RE = /^\[\s*turn failed\s*:/i;
 const TURN_FAILED_BOILERPLATE_RE = /this reply was not completed\b[\s\S]*$/i;
 const TRAILING_TURN_EXECUTION_RE = / ?\(turn execution failed\) ?\.?$/i;
+const TRAILING_ERROR_CODE_RE = /\s+\(([a-z0-9_.:/-]+)\)$/i;
 
 const MAX_PROMOTED_REASON_CACHE = 500;
 const promotedReasonCache = new Map();
@@ -75,7 +76,9 @@ function asNonEmptyString(value) {
 export function isGenericProviderErrorMessage(message) {
   if (typeof message !== "string") return true;
   const normalized = message.trim().replace(/\s+/g, " ").toLowerCase();
-  return GENERIC_PROVIDER_ERROR_MESSAGES.has(normalized);
+  if (GENERIC_PROVIDER_ERROR_MESSAGES.has(normalized)) return true;
+  const withoutCode = normalized.replace(TRAILING_ERROR_CODE_RE, "");
+  return withoutCode !== normalized && GENERIC_PROVIDER_ERROR_MESSAGES.has(withoutCode);
 }
 
 /**
@@ -132,20 +135,33 @@ function resolveProviderErrorReasonInfo(item, workEntry = null) {
     workEntry?.detail,
   ];
 
+  const code = asNonEmptyString(failure?.code);
+  const isGenericWithCode = (text) => {
+    if (isGenericProviderErrorMessage(text)) return true;
+    if (!code) return false;
+    const suffix = ` (${code})`;
+    if (text.length <= suffix.length) return false;
+    if (!text.toLowerCase().endsWith(suffix.toLowerCase())) return false;
+    return isGenericProviderErrorMessage(text.slice(0, -suffix.length));
+  };
+
   let firstNonEmpty = "";
   for (let i = 0; i < candidates.length; i += 1) {
     const text = asNonEmptyString(candidates[i]);
     if (!text) continue;
     if (!firstNonEmpty) firstNonEmpty = text;
-    if (!isGenericProviderErrorMessage(text)) {
+    if (!isGenericWithCode(text)) {
       return { reason: text, isGeneric: false };
     }
   }
 
-  const code = asNonEmptyString(failure?.code);
   if (code && !isGenericProviderErrorMessage(code)) {
+    const suffix = `(${code})`;
+    const alreadyHasCode =
+      firstNonEmpty.length >= suffix.length &&
+      firstNonEmpty.toLowerCase().endsWith(suffix.toLowerCase());
     return {
-      reason: firstNonEmpty ? `${firstNonEmpty} (${code})` : code,
+      reason: firstNonEmpty ? (alreadyHasCode ? firstNonEmpty : `${firstNonEmpty} (${code})`) : code,
       isGeneric: true,
     };
   }
@@ -201,7 +217,12 @@ function getEntryRunId(entry) {
   } else if (entry.kind === "event") {
     runId = entry.projectedItem?.item?.runId ?? entry.runId ?? null;
   } else if (entry.kind === "work") {
-    runId = entry.entry?.runId ?? entry.entry?.structuredPayload?.runId ?? entry.runId ?? null;
+    runId =
+      entry.entry?.runId ??
+      entry.entry?.structuredPayload?.runId ??
+      entry.projectedItem?.item?.runId ??
+      entry.runId ??
+      null;
   } else {
     runId = entry.runId ?? null;
   }
@@ -350,7 +371,7 @@ function wrapGetCopyText(target, origFn, previousMessage, cleanReason) {
     const original = origFn.apply(target, args);
     if (typeof original === "string" && original.length > 0) {
       if (previousMessage && original.includes(previousMessage)) {
-        return original.replace(previousMessage, cleanReason);
+        return original.replace(previousMessage, () => cleanReason);
       }
       if (isGenericProviderErrorMessage(original)) {
         return cleanReason;
@@ -407,7 +428,7 @@ function applyReasonToErrorEntry(entry, info, newReason) {
         message: cleanReason,
       },
     };
-    const previousMessage = currentFailureMessage || currentActivityDetail || currentWorkDetail;
+    const previousMessage = currentActivityDetail || currentFailureMessage || currentWorkDetail;
     const nextActivity = {
       ...activity,
       detail: cleanReason,
