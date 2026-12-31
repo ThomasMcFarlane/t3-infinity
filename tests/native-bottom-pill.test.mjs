@@ -24003,3 +24003,140 @@ test("mo-61es77 R2 B3: native-bottom-pill CSS overrides inner list max-height on
     /\.t3-native-bottom-pill\s+\.ast-shell\[data-short-pane="true"\]\s+\.ast-panel\.is-popup-list\s*\{[\s\S]*?padding-top:\s*min\(10px/,
   );
 });
+
+test("mo-vd5dy6: Desktop popup title bars show bucket type icon and list rows show project icon only", (t) => {
+  const rftQ = {
+    id: "moq-vd5-rft",
+    status: "open",
+    kind: "sign_off",
+    project: "DynacomSolutions/alpha",
+    thread_id: "thr-alpha",
+    title: "Verify Ready for Test row icons",
+    prompts: [{ id: "p1", prompt: "Check screenshot", options: [{ id: "ok", label: "Approve" }] }],
+  };
+  const qItem = {
+    id: "moq-vd5-q",
+    status: "open",
+    kind: "question",
+    project: "DynacomSolutions/beta",
+    thread_id: "thr-beta",
+    title: "Choose deployment window",
+    prompts: [{ id: "p1", prompt: "Pick slot", options: [{ id: "a", label: "Now" }] }],
+  };
+  const apItem = {
+    id: "moq-vd5-ap",
+    status: "open",
+    kind: "approval",
+    project: "DynacomSolutions/gamma",
+    thread_id: "thr-gamma",
+    title: "Approve database read",
+    approval: { title: "Approve database read", action: "db_read" },
+  };
+  const projectIcons = {
+    "DynacomSolutions/alpha": "https://example.test/icons/alpha.png",
+    "DynacomSolutions/beta": "https://example.test/icons/beta.png",
+    "DynacomSolutions/gamma": "https://example.test/icons/gamma.png",
+  };
+  const fakeClient = {
+    async listQuestions() { return { questions: [rftQ, qItem, apItem] }; },
+    async listIssues() { return { issues: [] }; },
+    async getProjectIcons() { return projectIcons; },
+  };
+
+  for (const mode of [
+    { label: "inbox", scope: "inbox", projectKey: undefined, headerSelector: (n) => n.props?.["data-t3-pill-inbox-filter-head"] === "true" },
+    { label: "project", scope: "project", projectKey: "DynacomSolutions/alpha", headerSelector: (n) => Boolean(n.props?.["data-t3-pill-tab-head"]) },
+  ]) {
+    const questions = mode.projectKey
+      ? [
+        { ...rftQ, project: mode.projectKey },
+        { ...qItem, project: mode.projectKey },
+        { ...apItem, project: mode.projectKey },
+      ]
+      : [rftQ, qItem, apItem];
+    const modeClient = {
+      async listQuestions() { return { questions }; },
+      async listIssues() { return { issues: [] }; },
+      async getProjectIcons() { return projectIcons; },
+    };
+    const host = makeStatefulReact();
+    t.after(() => host.cleanup());
+    const render = () => {
+      host.reset();
+      const tree = NativeBottomPill({
+        React: host.React,
+        jsx,
+        apiClient: modeClient,
+        momentoOrigin: "https://example.test",
+        allowedIconOrigins: ["https://example.test"],
+        disableLiveUpdates: true,
+        context: {
+          environmentId: "hq0",
+          threadId: "thr-alpha",
+          chatKey: "hq0:thr-alpha",
+          scope: mode.scope,
+          projectKey: mode.projectKey,
+          projectIcons,
+        },
+        initialQuestions: questions,
+        initialExpanded: false,
+      });
+      host.flush();
+      return tree;
+    };
+
+    const openTab = (tabName) => {
+      const collapsed = render();
+      const tabBtn = findOne(collapsed, (n) => n.props?.["data-t3-pill-tab"] === tabName);
+      assert.ok(tabBtn, `${mode.label}: expected ${tabName} tab button`);
+      tabBtn.props.onClick?.({ stopPropagation() {}, preventDefault() {} });
+      return render();
+    };
+
+    const hasQuestionSvg = (node) => Boolean(findOne(
+      node,
+      (n) => n.type === "svg" && n.props?.className === "c-blue",
+    ));
+    const hasApprovalSvg = (node) => Boolean(findOne(
+      node,
+      (n) => n.type === "svg" && n.props?.className === "c-amber",
+    ));
+    const hasRftSvg = (node) => Boolean(findOne(
+      node,
+      (n) => n.props?.["data-t3-rft-icon"] === "true",
+    ));
+
+    // Ready for Test tab
+    const rftTree = openTab("ready_for_test");
+    const rftHeader = findOne(rftTree, mode.headerSelector);
+    assert.ok(rftHeader, `${mode.label}: ready_for_test popup must render header bar`);
+    assert.equal(hasRftSvg(rftHeader), true, `${mode.label}: ready_for_test header must show RFT icon`);
+    const rftRow = findOne(rftTree, (n) => n.props?.["data-t3-pill-question-row"] === rftQ.id);
+    assert.ok(rftRow, `${mode.label}: ready_for_test list row must render`);
+    assert.equal(hasRftSvg(rftRow), false, `${mode.label}: ready_for_test list row must NOT render RFT type icon`);
+    assert.equal(hasQuestionSvg(rftRow), false, `${mode.label}: ready_for_test list row must NOT render question type icon`);
+    assert.equal(findOne(rftRow, (n) => n.props?.className === "ast-row-ico mo-rft-row-ico"), null, `${mode.label}: no mo-rft-row-ico wrapper on row`);
+    assert.ok(findOne(rftRow, (n) => typeof n.props?.className === "string" && n.props.className.includes("ast-project-icon")), `${mode.label}: ready_for_test row must render project icon`);
+
+    // Questions tab
+    const qTree = openTab("input");
+    const qHeader = findOne(qTree, mode.headerSelector);
+    assert.ok(qHeader, `${mode.label}: input popup must render header bar`);
+    assert.equal(hasQuestionSvg(qHeader), true, `${mode.label}: input header must show question icon`);
+    const qRow = findOne(qTree, (n) => n.props?.["data-t3-pill-question-row"] === qItem.id);
+    assert.ok(qRow, `${mode.label}: input list row must render`);
+    assert.equal(hasQuestionSvg(qRow), false, `${mode.label}: input list row must NOT render question type icon`);
+    assert.equal(hasRftSvg(qRow), false, `${mode.label}: input list row must NOT render RFT type icon`);
+    assert.ok(findOne(qRow, (n) => typeof n.props?.className === "string" && n.props.className.includes("ast-project-icon")), `${mode.label}: input row must render project icon`);
+
+    // Approvals tab
+    const apTree = openTab("approval");
+    const apHeader = findOne(apTree, mode.headerSelector);
+    assert.ok(apHeader, `${mode.label}: approval popup must render header bar`);
+    assert.equal(hasApprovalSvg(apHeader), true, `${mode.label}: approval header must show shield approval icon`);
+    const apRow = findOne(apTree, (n) => n.props?.["data-t3-pill-approval-id"] === apItem.id);
+    assert.ok(apRow, `${mode.label}: approval list row must render`);
+    assert.equal(hasApprovalSvg(apRow), false, `${mode.label}: approval list row must NOT render approval shield icon`);
+    assert.ok(findOne(apRow, (n) => typeof n.props?.className === "string" && n.props.className.includes("ast-project-icon")), `${mode.label}: approval row must render project icon`);
+  }
+});

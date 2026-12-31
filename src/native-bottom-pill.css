@@ -512,6 +512,12 @@
   white-space: nowrap;
 }
 
+.t3-native-bottom-pill .t3-np-tab-head .ast-head-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .t3-native-bottom-pill .ast-head .n {
   margin-left: auto;
   font-variant-numeric: tabular-nums;
@@ -4799,13 +4805,6 @@
 .t3-native-bottom-pill .mo-rft-icon {
   color: var(--ast-sec);
   flex: none;
-}
-.t3-native-bottom-pill .mo-rft-row-ico {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  flex: 0 0 16px;
 }
 .t3-native-bottom-pill .mo-rft-header-badge {
   display: inline-flex;

@@ -7,20 +7,21 @@ import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { WATCHED_ISSUES_DEFAULT_LIMIT } from "./momento-api-client.mjs";
 import { useWatchedTasks } from "./useWatchedTasks";
 import {
+  buildWatchedIssuesTree,
   formatWatchedTaskEta,
   formatWatchedTaskEtaDetail,
+  formatWatchedTaskIconTooltip,
   formatWatchedTaskPriority,
-  formatWatchedTaskShortTime,
   formatWatchedTaskStatus,
   getWatchedIssueLeaseSummary,
   getWatchedTaskBadgeTone,
   getWatchedTaskPriorityTone,
   getWatchedTaskProgressRing,
   getWatchedTasksCopy,
-  partitionWatchedIssues,
   resolveWatchedTasksLocale,
   safeWatchedTaskUrl,
   type WatchedIssue,
+  type WatchedIssueTreeNode,
   type WatchedTaskBadgeTone,
   type WatchedTaskPriorityTone,
   type WatchedTaskRingTone,
@@ -105,17 +106,23 @@ function ProgressRing({
   percent,
   tone,
   dark,
+  accessibilityLabel,
 }: {
   readonly percent: number;
   readonly tone: WatchedTaskRingTone;
   readonly dark: boolean;
+  readonly accessibilityLabel?: string;
 }) {
   const colors = badgeColors(tone, dark);
   const trackColor = dark ? "rgba(255,255,255,0.16)" : "rgba(0,0,0,0.14)";
   const dashOffset = RING_CIRCUMFERENCE * (1 - percent / 100);
 
   return (
-    <View style={{ width: 20, height: 20, flexShrink: 0, marginTop: 1 }}>
+    <View
+      accessibilityRole={accessibilityLabel ? "image" : undefined}
+      accessibilityLabel={accessibilityLabel}
+      style={{ width: 20, height: 20, flexShrink: 0, marginTop: 1 }}
+    >
       <Svg width={20} height={20} viewBox="0 0 24 24">
         <Circle cx={12} cy={12} r={RING_RADIUS} fill="none" stroke={trackColor} strokeWidth={2.2} />
         {percent > 0 ? (
@@ -178,22 +185,39 @@ export function WatchedTasksPanel({
   const cleanThreadId = typeof threadId === "string" ? threadId.trim() : "";
   const { items, loading, syncPaused, origin, truncated } = useWatchedTasks(cleanThreadId);
   const [completedExpanded, setCompletedExpanded] = useState(false);
+  const [expandedParentIds, setExpandedParentIds] = useState<ReadonlySet<string>>(() => new Set());
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
     setCompletedExpanded(false);
+    setExpandedParentIds(new Set());
     setSelectedTaskId(null);
   }, [cleanThreadId]);
 
+  useEffect(() => {
+    setNowMs(Date.now());
+  }, [items]);
+
   if (!cleanThreadId) return null;
 
-  const { active, completed } = partitionWatchedIssues(items);
-  const cardBg = dark ? "rgba(24,24,27,0.92)" : "rgba(255,255,255,0.96)";
+  const { active, completed } = buildWatchedIssuesTree(items);
   const cardBorder = dark ? "rgba(255,255,255,0.10)" : "rgba(0,0,0,0.10)";
-  const rowBg = dark ? "rgba(255,255,255,0.035)" : "rgba(0,0,0,0.025)";
+  const dividerColor = dark ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.08)";
+  const hoverBg = dark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.04)";
   const mutedFg = dark ? "#a1a1aa" : "#52525b";
   const primaryFg = dark ? "#f4f4f5" : "#18181b";
   const sheetBg = dark ? "#18181b" : "#ffffff";
+
+  const toggleParentExpanded = (parentId: string) => {
+    if (!parentId) return;
+    setExpandedParentIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(parentId)) next.delete(parentId);
+      else next.add(parentId);
+      return next;
+    });
+  };
 
   const renderBadge = (label: string, colors: { fg: string; bg: string; border: string }, mono = false) => (
     <View
@@ -219,115 +243,191 @@ export function WatchedTasksPanel({
     </View>
   );
 
-  const renderRow = (item: WatchedIssue, keyPrefix: string) => {
+  const renderRow = (node: WatchedIssueTreeNode<WatchedIssue>, keyPrefix: string, depth = 0, showDivider = false) => {
+    const item = node.item;
+    const hasChildren = node.children.length > 0;
     const itemId = item.issue_id || item.id || "";
     const refText = item.ref || itemId;
     const titleText = item.title || refText;
-    const statusLabel = formatWatchedTaskStatus(item.status, locale);
-    const statusTone = getWatchedTaskBadgeTone(item.status);
-    const statusColors = badgeColors(statusTone, dark);
     const priorityLabel = formatWatchedTaskPriority(item.priority);
     const pColors = priorityColors(getWatchedTaskPriorityTone(item.priority), dark);
     const expiredColors = badgeColors("expired", dark);
     const waitingColors = badgeColors("waiting", dark);
-    const ring = getWatchedTaskProgressRing(item);
-    const etaText = formatWatchedTaskEta(item.eta, locale);
-    const shortTime = formatWatchedTaskShortTime(item.updated_at, locale);
+    const ring = getWatchedTaskProgressRing(item, nowMs, hasChildren ? node : null);
+    const iconTooltip = formatWatchedTaskIconTooltip(item, ring, locale);
+    const etaText = formatWatchedTaskEta(item.eta, locale, nowMs);
     const openQuestions = Number(item.open_question_count) > 0 ? Math.floor(item.open_question_count) : 0;
+    const isExpanded = hasChildren && expandedParentIds.has(itemId);
+    const hasMetaLeft = Boolean(etaText || ring.leaseExpired || openQuestions > 0);
+    const hasRow2 = Boolean(hasMetaLeft || refText);
+    const indentPx = depth > 0 ? Math.min(depth, 4) * 18 + 6 : 6;
 
     return (
-      <Pressable
+      <View
         key={`${keyPrefix}:${itemId}`}
-        accessibilityRole="button"
-        accessibilityLabel={`${refText} ${titleText} ${statusLabel}${ring.leaseExpired ? ` ${copy.leaseExpired}` : ""}${priorityLabel ? ` ${priorityLabel}` : ""}`}
-        onPress={() => setSelectedTaskId(itemId)}
         style={{
-          flexDirection: "row",
-          alignItems: "flex-start",
-          gap: 8,
           minWidth: 0,
-          flexShrink: 1,
-          paddingHorizontal: 7,
-          paddingVertical: 6,
-          borderRadius: 8,
-          borderWidth: 1,
-          borderColor: ring.leaseExpired ? expiredColors.border : "transparent",
-          backgroundColor: ring.leaseExpired ? expiredColors.bg : rowBg,
-          opacity: keyPrefix === "done" ? 0.8 : 1,
+          borderTopWidth: showDivider ? 1 : 0,
+          borderTopColor: dividerColor,
         }}
       >
-        <ProgressRing percent={ring.percent} tone={ring.tone} dark={dark} />
-        <View style={{ flex: 1, minWidth: 0, flexShrink: 1, gap: 3 }}>
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 6,
-              minWidth: 0,
-            }}
-          >
-            <Text
-              numberOfLines={1}
-              ellipsizeMode="tail"
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`${refText} ${titleText} ${iconTooltip}${priorityLabel ? ` ${priorityLabel}` : ""}`}
+          onPress={() => setSelectedTaskId(itemId)}
+          style={({ pressed }) => ({
+            flexDirection: "row",
+            alignItems: "flex-start",
+            gap: 8,
+            minWidth: 0,
+            flexShrink: 1,
+            paddingLeft: indentPx,
+            paddingRight: 6,
+            paddingVertical: 7,
+            backgroundColor: pressed ? hoverBg : "transparent",
+            opacity: keyPrefix === "done" ? 0.8 : 1,
+          })}
+        >
+          <ProgressRing percent={ring.percent} tone={ring.tone} dark={dark} accessibilityLabel={iconTooltip} />
+          <View style={{ flex: 1, minWidth: 0, flexShrink: 1, gap: 3 }}>
+            <View
               style={{
-                flex: 1,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 6,
                 minWidth: 0,
-                flexShrink: 1,
-                fontSize: 12,
-                fontWeight: "500",
-                color: primaryFg,
               }}
             >
-              {titleText}
-            </Text>
-            {shortTime ? (
-              <Text style={{ fontSize: 10, color: mutedFg, flexShrink: 0, fontVariant: ["tabular-nums"] }}>
-                {shortTime}
+              <Text
+                numberOfLines={1}
+                ellipsizeMode="tail"
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  flexShrink: 1,
+                  fontSize: 12,
+                  fontWeight: "500",
+                  color: primaryFg,
+                }}
+              >
+                {titleText}
               </Text>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                {priorityLabel ? renderBadge(priorityLabel, pColors, true) : null}
+                {hasChildren ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityState={{ expanded: isExpanded }}
+                    accessibilityLabel={isExpanded ? copy.collapseSubtasks(titleText) : copy.expandSubtasks(titleText)}
+                    onPress={(evt) => {
+                      evt.stopPropagation?.();
+                      toggleParentExpanded(itemId);
+                    }}
+                    hitSlop={6}
+                    style={({ pressed }) => ({
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 2,
+                      paddingHorizontal: 4,
+                      paddingVertical: 1,
+                      borderRadius: 4,
+                      backgroundColor: pressed ? hoverBg : "transparent",
+                    })}
+                  >
+                    <Text style={{ fontSize: 10, color: mutedFg, fontVariant: ["tabular-nums"] }}>
+                      {copy.subtaskCount(node.doneChildCount, node.childCount)}
+                    </Text>
+                    <Text style={{ fontSize: 12, color: mutedFg, lineHeight: 13 }}>
+                      {isExpanded ? "⌄" : "›"}
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            </View>
+            {hasRow2 ? (
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  minWidth: 0,
+                }}
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+                  {etaText ? (
+                    <Text
+                      numberOfLines={1}
+                      style={{ fontSize: 10, color: mutedFg, fontVariant: ["tabular-nums"], flexShrink: 1 }}
+                    >
+                      {etaText}
+                    </Text>
+                  ) : null}
+                  {ring.leaseExpired ? (
+                    <Text style={{ fontSize: 10, fontWeight: "500", color: expiredColors.fg, flexShrink: 0 }}>
+                      {copy.leaseExpired}
+                    </Text>
+                  ) : null}
+                  {openQuestions > 0 ? (
+                    <Text style={{ fontSize: 10, color: waitingColors.fg, fontVariant: ["tabular-nums"], flexShrink: 0 }}>
+                      {copy.openQuestions(openQuestions)}
+                    </Text>
+                  ) : null}
+                </View>
+                {refText ? (
+                  <Text
+                    numberOfLines={1}
+                    ellipsizeMode="tail"
+                    style={{
+                      minWidth: 0,
+                      flexShrink: 1,
+                      textAlign: "right",
+                      fontSize: 10,
+                      fontWeight: "500",
+                      color: mutedFg,
+                      fontVariant: ["tabular-nums"],
+                    }}
+                  >
+                    {refText}
+                  </Text>
+                ) : null}
+              </View>
             ) : null}
           </View>
-          <View
-            style={{
-              flexDirection: "row",
-              flexWrap: "wrap",
-              alignItems: "center",
-              gap: 4,
-              minWidth: 0,
-            }}
-          >
-            <Text
-              numberOfLines={1}
-              style={{
-                minWidth: 0,
-                flexShrink: 1,
-                fontSize: 10,
-                fontWeight: "500",
-                color: mutedFg,
-                fontVariant: ["tabular-nums"],
-              }}
-            >
-              {refText}
-            </Text>
-            {etaText ? (
-              <Text style={{ fontSize: 10, color: mutedFg, fontVariant: ["tabular-nums"] }}>
-                {etaText}
-              </Text>
-            ) : null}
-            {renderBadge(statusLabel, statusColors)}
-            {ring.leaseExpired ? renderBadge(copy.leaseExpired, expiredColors) : null}
-            {priorityLabel ? renderBadge(priorityLabel, pColors, true) : null}
-            {openQuestions > 0 ? renderBadge(copy.openQuestions(openQuestions), waitingColors) : null}
+        </Pressable>
+        {hasChildren && isExpanded ? (
+          <View style={{ minWidth: 0 }}>
+            {node.children.map((childNode) => renderRow(childNode, keyPrefix, depth + 1, true))}
           </View>
-        </View>
-      </Pressable>
+        ) : null}
+      </View>
     );
   };
 
+  const findTreeNode = (
+    nodes: ReadonlyArray<WatchedIssueTreeNode<WatchedIssue>>,
+    targetId: string,
+  ): WatchedIssueTreeNode<WatchedIssue> | null => {
+    for (const entry of nodes) {
+      if ((entry.item.issue_id || entry.item.id || "") === targetId) return entry;
+      if (entry.children.length > 0) {
+        const nested = findTreeNode(entry.children, targetId);
+        if (nested) return nested;
+      }
+    }
+    return null;
+  };
+
   const renderDetailModal = () => {
-    const selectedItem = selectedTaskId
-      ? items.find((entry) => (entry.issue_id || entry.id || "") === selectedTaskId) ?? null
+    const selectedNode = selectedTaskId
+      ? findTreeNode(active, selectedTaskId) ?? findTreeNode(completed, selectedTaskId)
       : null;
+    const selectedItem = selectedNode
+      ? selectedNode.item
+      : (selectedTaskId
+        ? items.find((entry) => (entry.issue_id || entry.id || "") === selectedTaskId) ?? null
+        : null);
     if (!selectedItem) return null;
     const itemId = selectedItem.issue_id || selectedItem.id || "";
     const refText = selectedItem.ref || itemId;
@@ -337,9 +437,13 @@ export function WatchedTasksPanel({
     const priorityLabel = formatWatchedTaskPriority(selectedItem.priority);
     const pColors = priorityColors(getWatchedTaskPriorityTone(selectedItem.priority), dark);
     const expiredColors = badgeColors("expired", dark);
-    const ring = getWatchedTaskProgressRing(selectedItem);
-    const leaseSummary = getWatchedIssueLeaseSummary(selectedItem, locale);
-    const etaDetail = formatWatchedTaskEtaDetail(selectedItem.eta, locale);
+    const ring = getWatchedTaskProgressRing(
+      selectedItem,
+      nowMs,
+      selectedNode && selectedNode.childCount > 0 ? selectedNode : null,
+    );
+    const leaseSummary = getWatchedIssueLeaseSummary(selectedItem, locale, nowMs);
+    const etaDetail = formatWatchedTaskEtaDetail(selectedItem.eta, locale, nowMs);
     const openQuestions = Number(selectedItem.open_question_count) > 0 ? Math.floor(selectedItem.open_question_count) : 0;
     const safeUrl = safeWatchedTaskUrl(selectedItem.url, origin);
 
@@ -394,7 +498,7 @@ export function WatchedTasksPanel({
               {priorityLabel ? renderBadge(priorityLabel, pColors, true) : null}
             </View>
             <View style={{ gap: 6 }}>
-              {ring.explicit ? (
+              {ring.explicit || ring.fromChildren ? (
                 <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 12 }}>
                   <Text style={{ fontSize: 12, color: mutedFg }}>{copy.progressLabel}</Text>
                   <Text style={{ fontSize: 12, fontWeight: "500", color: primaryFg, fontVariant: ["tabular-nums"] }}>
@@ -450,7 +554,7 @@ export function WatchedTasksPanel({
                   borderRadius: 10,
                   borderWidth: 1,
                   borderColor: cardBorder,
-                  backgroundColor: rowBg,
+                  backgroundColor: hoverBg,
                 }}
               >
                 <Text style={{ fontSize: 13, fontWeight: "600", color: primaryFg }}>
@@ -472,12 +576,11 @@ export function WatchedTasksPanel({
       style={{
         minWidth: 0,
         flexShrink: 1,
-        gap: 6,
-        padding: 8,
-        borderRadius: 12,
-        borderWidth: 1,
-        borderColor: cardBorder,
-        backgroundColor: cardBg,
+        gap: 4,
+        paddingVertical: 8,
+        borderTopWidth: 1,
+        borderTopColor: dividerColor,
+        backgroundColor: "transparent",
       }}
     >
       <View
@@ -532,19 +635,19 @@ export function WatchedTasksPanel({
       ) : null}
 
       {active.length > 0 ? (
-        <View style={{ gap: 3, minWidth: 0 }}>
-          {active.map((item) => renderRow(item, "active"))}
+        <View style={{ minWidth: 0 }}>
+          {active.map((node, index) => renderRow(node, "active", 0, index > 0))}
         </View>
       ) : null}
 
       {completed.length > 0 ? (
         <View
           style={{
-            gap: 4,
+            gap: 2,
             minWidth: 0,
             paddingTop: 4,
             borderTopWidth: 1,
-            borderTopColor: dark ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.08)",
+            borderTopColor: dividerColor,
           }}
         >
           <Pressable
@@ -568,8 +671,8 @@ export function WatchedTasksPanel({
             </Text>
           </Pressable>
           {completedExpanded ? (
-            <View style={{ gap: 3, minWidth: 0 }}>
-              {completed.map((item) => renderRow(item, "done"))}
+            <View style={{ minWidth: 0 }}>
+              {completed.map((node, index) => renderRow(node, "done", 0, index > 0))}
             </View>
           ) : null}
         </View>

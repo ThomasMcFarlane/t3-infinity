@@ -21,14 +21,17 @@ test("mo-5423ni Android: PillBar renders Beaker icon for ready_for_test and Scro
   assert.match(src, /const segments = \["waiting", "ready_for_test", "input", "approval", "adr"\] as const;/);
 });
 
-test("mo-5423ni Android: InfinityPill shows AdrIcon in header only and project icon only on ADR list rows", () => {
+test("mo-5423ni Android: InfinityPill shows AdrIcon via SymbolIcon in header only and RowProjectAvatar on ADR list rows", () => {
   const src = fs.readFileSync(path.join(infinityDir, "InfinityPill.tsx"), "utf8");
-  assert.match(src, /current\.tab === "adr" \? \(\s*<AdrIcon size=\{13\} \/>/);
+  const barSrc = fs.readFileSync(path.join(infinityDir, "PillBar.tsx"), "utf8");
+  assert.match(barSrc, /if \(tab === "adr"\) \{\s*return <AdrIcon size=\{13\} \/>;/);
+  assert.match(src, /current\.tab === "approval" \|\| current\.tab === "adr" \?\s*\(\s*<SymbolIcon tab=\{current\.tab\} \/>/);
   const adrRowStart = src.indexOf('row.tab === "adr"');
   assert.ok(adrRowStart > 0, "InfinityPill must render adr list rows");
-  // Check that the ADR row rendering block uses Image for project icon and does NOT render AdrIcon.
+  // Check that the ADR row rendering block uses RowProjectAvatar for project icon and does NOT render AdrIcon.
   const adrSection = src.slice(Math.max(0, adrRowStart - 400), adrRowStart + 800);
   assert.doesNotMatch(adrSection, /<AdrIcon/);
+  assert.match(src, /<RowProjectAvatar/);
   assert.match(src, /<AdrDetail/);
 });
 
@@ -57,9 +60,9 @@ test("mo-5423ni Android: AdrDetail uses standardized monochrome buttons, conflic
   assert.match(src, /copy\.adrInvalidDecision/);
 });
 
-test("mo-5423ni Android R1: InfinityPill uses resolveMobileIconUrl, emptyAdrsFiltered, and fetches linked ADRs outside list", () => {
+test("mo-5423ni Android R1: InfinityPill uses resolveMobileIconUrl via RowProjectAvatar, emptyAdrsFiltered, and fetches linked ADRs outside list", () => {
   const pillSrc = fs.readFileSync(path.join(infinityDir, "InfinityPill.tsx"), "utf8");
-  assert.match(pillSrc, /const adrProjIconUrl = resolveMobileIconUrl\(rawAdrProjIconUrl\);/);
+  assert.match(pillSrc, /resolveMobileIconUrl=\{resolveMobileIconUrl\}/);
   assert.match(pillSrc, /filterStrings\.emptyAdrsFiltered/);
   assert.match(pillSrc, /setLinkedAdrId\(cleanId\)/);
 

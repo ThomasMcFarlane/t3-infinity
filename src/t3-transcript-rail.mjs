@@ -18,10 +18,22 @@ import { subscribeTimelineMarkerEvents } from "./t3-composer-bridge.mjs";
 import { getWidgetAttentionStore } from "./widget-attention.mjs";
 
 import { readEventEnvelope } from "./structured-envelopes.mjs";
+import { formatStopHookLabel, isStopHookEvent, normalizeStopHookEvent } from "./stop-hook-event.mjs";
 import { inferLegacyMarker } from "./legacy/rail-source.mjs";
 import { projectKeyForProject, repoSlugsForProject, extractRowText, formatRowTimestamp } from "./rail-source.mjs";
 
 const INBOX_TITLE_RE = /^inbox(?:\b|\s|$)/i;
+
+function railPreviewText(envelope, row) {
+  if (isStopHookEvent(envelope)) {
+    const stopHook = normalizeStopHookEvent(envelope);
+    return stopHook.reason || formatStopHookLabel(stopHook.gateId);
+  }
+  if (typeof envelope?.summary === "string" && envelope.summary.trim()) {
+    return envelope.summary;
+  }
+  return extractRowText(row);
+}
 const USER_MOVE_EVENTS = Object.freeze(["wheel", "touchmove", "pointerdown", "keydown"]);
 const EMPTY_RAIL_LIST = Object.freeze([]);
 const THREAD_LOOKUP_CACHE = new WeakMap();
@@ -422,17 +434,30 @@ export function collectNeedsAttentionIds(attentionEntries, threadLookup, project
 }
 
 function markerFromEnvelope(row, envelope, projectLookup) {
-  const { source, summary } = envelope;
-  const project = projectLookup.find(source);
+  const { source } = envelope;
+  if (
+    !source
+    || typeof source !== "object"
+    || typeof source.environmentId !== "string"
+    || !source.environmentId.trim()
+    || typeof source.projectId !== "string"
+    || !source.projectId.trim()
+  ) {
+    return null;
+  }
+  const environmentId = source.environmentId.trim();
+  const projectId = source.projectId.trim();
+  const project = projectLookup.find({ ...source, environmentId, projectId });
   const projectKey = projectKeyForProject(project);
+  const summary = railPreviewText(envelope, row);
   return normaliseTimelineMarker({
-    sourceId: `${source.environmentId}:${source.projectId}`,
-    environmentId: source.environmentId,
-    label: project?.title || projectKey || source.projectId,
+    sourceId: `${environmentId}:${projectId}`,
+    environmentId,
+    label: project?.title || projectKey || projectId,
     state: "seen",
     summary,
     timestamp: formatRowTimestamp(row.createdAt),
-    projectId: source.projectId,
+    projectId,
     projectKey,
   });
 }
@@ -529,7 +554,7 @@ export function mapT3RowsToRailEntries({
           id: row.id || `row-${rowIndex}`,
           rowIndex,
           role,
-          text: envelope?.summary ?? extractRowText(row),
+          text: railPreviewText(envelope, row),
           source: null,
         });
       }
@@ -538,11 +563,11 @@ export function mapT3RowsToRailEntries({
         id: row.id || `row-${rowIndex}`,
         rowIndex,
         role: "assistant",
-        text: envelope?.summary ?? extractRowText(row),
+        text: railPreviewText(envelope, row),
         source: null,
       });
     } else if (row.kind === "html-render" && !includeIcons) {
-      const title = envelope?.summary ?? extractRowText(row);
+      const title = railPreviewText(envelope, row);
       if (title) {
         entries.push({
           id: row.id || `row-${rowIndex}`,

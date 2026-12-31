@@ -57,6 +57,10 @@ assert.doesNotMatch(source("src/features/threads/ThreadAgentsSheet.tsx"), /model
 assert.doesNotMatch(source("src/features/threads/ThreadAgentsSheet.tsx"), /usePreparedConnection\(/);
 assert.match(source("src/features/threads/ThreadAgentsSheet.tsx"), /<WatchedTasksPanel\b/);
 assert.match(source("src/features/threads/ThreadAgentsSheet.tsx"), /Agents & Tasks/);
+const threadFeed = source("src/features/threads/ThreadFeed.tsx");
+assert.match(threadFeed, /import\s+\{\s*StopHookRow\s*\}\s+from\s+"\.\.\/infinity\/StopHookRow"/);
+assert.match(threadFeed, /resolveStopHookEvent\(message,\s*renderedText\)/);
+assert.match(threadFeed, /<StopHookRow[\s\S]{0,120}locale=\{resolvePillLocale\(props\.locale\)\}/);
 const threadDetail = source("src/features/threads/ThreadDetailScreen.tsx");
 assert.doesNotMatch(threadDetail, /const agentsSegment = hasSubagents \?/);
 assert.match(threadDetail, /props\.draftMode \|\| !props\.selectedThreadDetailRef[\s\S]{0,40}\? null/);
