@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
@@ -6,12 +7,16 @@ import {
   EXCERPT_HIGHLIGHT_NAME,
   REPLY_CHIP_CLASS,
   collectTimelineWidgetDirectives,
+  extractJevDroppedLines,
   extractWidgetDirectives,
   findQuoteRangeInElement,
+  parseJevDroppedLine,
   parseLeadingReplyMarker,
   parseReplyBlocks,
   parseReplyMarkerLine,
   pulseReplyHighlight,
+  renderJevDroppedSummary,
+  resolveJevDroppedLocale,
   resolveReplyTarget,
   scrollToAndHighlightReply,
   unwrapBacktickedLinks,
@@ -1725,4 +1730,231 @@ test("AssistantReplyBlocks unwraps backticked links before renderMarkdown in sin
   assert.deepEqual(renderedBlocks, [
     `Fixed in [PR #110](${prUrl}).\n\`\`\`\n\`[keep](${prUrl})\`\n\`\`\``,
   ]);
+});
+
+test("parseJevDroppedLine matches grouped and single forms and rejects non-markers (mo-qthgpc)", () => {
+  assert.deepEqual(parseJevDroppedLine("[jev dropped 3 calls: Bash ×3]"), {
+    kind: "grouped",
+    count: 3,
+    tool: null,
+    detail: "Bash ×3",
+    raw: "[jev dropped 3 calls: Bash ×3]",
+  });
+
+  assert.deepEqual(
+    parseJevDroppedLine("  [jev dropped 4 calls: Bash ×2, mcp__momento__get_issue ×2]  "),
+    {
+      kind: "grouped",
+      count: 4,
+      tool: null,
+      detail: "Bash ×2, mcp__momento__get_issue ×2",
+      raw: "[jev dropped 4 calls: Bash ×2, mcp__momento__get_issue ×2]",
+    },
+  );
+
+  assert.deepEqual(parseJevDroppedLine("[jev dropped 1 call: Read x1]"), {
+    kind: "grouped",
+    count: 1,
+    tool: null,
+    detail: "Read x1",
+    raw: "[jev dropped 1 call: Read x1]",
+  });
+
+  assert.deepEqual(parseJevDroppedLine("[JEV dropped 2 calls]"), {
+    kind: "grouped",
+    count: 2,
+    tool: null,
+    detail: "",
+    raw: "[JEV dropped 2 calls]",
+  });
+
+  const longPath =
+    "cat >> /home/Storage/Projects/repositories/.data/_scratch/opus-takeover-20261231/notes[0].md";
+  assert.deepEqual(parseJevDroppedLine(`[jev dropped Bash: ${longPath}]`), {
+    kind: "single",
+    count: 1,
+    tool: "Bash",
+    detail: longPath,
+    raw: `[jev dropped Bash: ${longPath}]`,
+  });
+
+  // Non-matching normal bracketed text and markdown links must be untouched.
+  const nonMatches = [
+    "[info]",
+    "[text](https://example.com)",
+    "`[jev dropped 3 calls: Bash ×3]`",
+    "Inline mention of [jev dropped 3 calls: Bash ×3] inside prose.",
+    "[jev dropped something without colon]",
+    "[[reply:id=u-1]]",
+    "[TODO: check later]",
+  ];
+  for (const sample of nonMatches) {
+    assert.equal(parseJevDroppedLine(sample), null, `Must not match: ${sample}`);
+  }
+});
+
+test("extractJevDroppedLines preserves fenced code blocks, <pre>, and collapses blank gaps (mo-qthgpc)", () => {
+  const input = [
+    "[jev dropped 3 calls: Bash ×3]",
+    "",
+    "The two session commits are now on the PR branch with no conflicts.",
+    "",
+    "[jev dropped 4 calls: Bash ×2, mcp__momento__get_issue ×2]",
+    "",
+    "[jev dropped Bash: cat >> /home/Storage/Projects/repositories/.data/_scratch/opus-takeover-20261231...]",
+    "",
+    "```text",
+    "[jev dropped 99 calls: FakeInsideFence ×99]",
+    "```",
+    "",
+    "<pre>",
+    "[jev dropped 88 calls: FakeInsidePre ×88]",
+    "</pre>",
+    "",
+    "See [docs](https://example.com) and [info] for details.",
+  ].join("\n");
+
+  const extracted = extractJevDroppedLines(input);
+  assert.equal(extracted.items.length, 3);
+  assert.equal(extracted.totalCalls, 8);
+  assert.equal(
+    extracted.text,
+    [
+      "The two session commits are now on the PR branch with no conflicts.",
+      "",
+      "```text",
+      "[jev dropped 99 calls: FakeInsideFence ×99]",
+      "```",
+      "",
+      "<pre>",
+      "[jev dropped 88 calls: FakeInsidePre ×88]",
+      "</pre>",
+      "",
+      "See [docs](https://example.com) and [info] for details.",
+    ].join("\n"),
+  );
+});
+
+test("AssistantReplyBlocks collapses scattered [jev dropped] lines into one disclosure (mo-qthgpc)", () => {
+  const makeJsx = () => ({
+    jsx: (type, props, key) => ({ type, props: props ?? {}, key }),
+    jsxs: (type, props, key) => ({ type, props: props ?? {}, key }),
+  });
+
+  // 1. Single dropped line with no prose: renders disclosure directly, skips renderMarkdown("").
+  let singleMdCalls = 0;
+  const singleOnly = AssistantReplyBlocks({
+    jsx: makeJsx(),
+    text: "[jev dropped Bash: cat >> /home/Storage/Projects/repositories/.data/_scratch/opus-takeover-20261231...]",
+    messageId: "m-single",
+    locale: "en-GB",
+    renderMarkdown: () => {
+      singleMdCalls += 1;
+      return { type: "ChatMarkdown", props: {} };
+    },
+  });
+  assert.equal(singleMdCalls, 0);
+  assert.equal(singleOnly.type, "details");
+  assert.equal(singleOnly.props["data-t3-jev-dropped"], "true");
+  assert.equal(singleOnly.props["data-t3-jev-dropped-count"], "1");
+  assert.equal(singleOnly.props["data-t3-jev-dropped-entries"], "1");
+  assert.equal(singleOnly.props.open, undefined, "must be collapsed by default");
+  const singleSummary = singleOnly.props.children[0];
+  assert.equal(singleSummary.type, "summary");
+  assert.equal(singleSummary.props.children[1].props.children, "1 dropped tool call");
+
+  // 2. Multiple grouped + single lines interleaved with prose.
+  const renderedMarkdown = [];
+  const multi = AssistantReplyBlocks({
+    jsx: makeJsx(),
+    text: [
+      "[jev dropped 3 calls: Bash ×3]",
+      "",
+      "Progress note one.",
+      "",
+      "[jev dropped 4 calls: Bash ×2, mcp__momento__get_issue ×2]",
+      "",
+      "Progress note two.",
+      "",
+      "[jev dropped 3 calls: mcp__t3-code__t3_thread_read ×1, mcp__t3-code__t3_thread_list ×1, mcp__t3-code__t3_project_list ×1]",
+    ].join("\n"),
+    messageId: "m-multi",
+    locale: "en-GB",
+    renderMarkdown: (md) => {
+      renderedMarkdown.push(md);
+      return { type: "ChatMarkdown", props: { text: md } };
+    },
+  });
+  assert.equal(multi.type, "div");
+  assert.equal(multi.props.children.length, 2, "one collapsed summary + one markdown block");
+  const details = multi.props.children[0];
+  assert.equal(details.type, "details");
+  assert.equal(details.props["data-t3-jev-dropped-count"], "10");
+  assert.equal(details.props["data-t3-jev-dropped-entries"], "3");
+  assert.equal(details.props.children[0].props.children[1].props.children, "10 dropped tool calls (3 entries)");
+  assert.equal(details.props.children[1].props.children.length, 3);
+  assert.deepEqual(renderedMarkdown, ["Progress note one.\n\nProgress note two."]);
+
+  // 3. Message with NO [jev dropped] lines and NO reply markers keeps zero wrapper nodes.
+  const plain = AssistantReplyBlocks({
+    jsx: makeJsx(),
+    text: "Normal reply with [info] and [link](https://example.com).",
+    messageId: "m-plain",
+    renderMarkdown: (md) => ({ type: "ChatMarkdown", props: { text: md } }),
+  });
+  assert.equal(plain.type, "ChatMarkdown");
+  assert.equal(plain.props.text, "Normal reply with [info] and [link](https://example.com).");
+
+  // 4. Reply markers + scattered [jev dropped] lines across blocks collapse into ONE disclosure.
+  const withReplies = AssistantReplyBlocks({
+    jsx: makeJsx(),
+    text: [
+      "[[reply:id=u-1]]",
+      "[jev dropped 2 calls: Bash ×2]",
+      "First answer.",
+      "[[reply:id=u-2]]",
+      "[jev dropped 3 calls: Read ×3]",
+      "Second answer.",
+    ].join("\n"),
+    messageId: "m-replies",
+    locale: "en-GB",
+    timelineEntries: makeTimeline(),
+    renderMarkdown: (md) => ({ type: "ChatMarkdown", props: { text: md } }),
+  });
+  const replyDetails = withReplies.props.children.filter((c) => c?.type === "details");
+  assert.equal(replyDetails.length, 1);
+  assert.equal(replyDetails[0].props["data-t3-jev-dropped-count"], "5");
+  assert.equal(replyDetails[0].props["data-t3-jev-dropped-entries"], "2");
+});
+
+test("jev dropped disclosure supports en-GB and th locales and prevents horizontal overflow (mo-qthgpc)", () => {
+  assert.equal(resolveJevDroppedLocale("en-GB"), "en-GB");
+  assert.equal(resolveJevDroppedLocale("en-US"), "en-GB");
+  assert.equal(resolveJevDroppedLocale("th"), "th");
+  assert.equal(resolveJevDroppedLocale("th-TH"), "th");
+
+  const makeJsx = () => ({
+    jsx: (type, props, key) => ({ type, props: props ?? {}, key }),
+    jsxs: (type, props, key) => ({ type, props: props ?? {}, key }),
+  });
+  const dropped = extractJevDroppedLines(
+    "[jev dropped 3 calls: Bash ×3]\n[jev dropped 2 calls: Read ×2]",
+  );
+
+  const thNode = renderJevDroppedSummary(makeJsx(), dropped, { locale: "th-TH" });
+  assert.equal(thNode.props["data-t3-jev-dropped-locale"], "th");
+  assert.equal(
+    thNode.props.children[0].props.children[1].props.children,
+    "ซ่อนการเรียกเครื่องมือที่ถูกตัดออก 5 รายการ (2 บรรทัด)",
+  );
+
+  const css = readFileSync(new URL("../src/reply-chips.css", import.meta.url), "utf8");
+  const start = css.indexOf(".t3-jev-dropped {");
+  assert.ok(start >= 0, "reply-chips.css must define .t3-jev-dropped styles");
+  const jevCss = css.slice(start);
+  assert.ok(jevCss.includes("min-width: 0"), "must include min-width: 0");
+  assert.ok(jevCss.includes("overflow-x: hidden"), "must clip horizontal overflow");
+  assert.ok(jevCss.includes("text-overflow: ellipsis"), "must ellipsis long summary labels");
+  assert.ok(jevCss.includes("overflow-wrap: anywhere"), "must wrap long paths inside expanded items");
+  assert.equal(/border-left:\s*[34]px\s+solid/i.test(jevCss), false, "must not use thick left accent borders");
 });
