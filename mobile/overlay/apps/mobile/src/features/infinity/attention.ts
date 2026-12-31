@@ -1,4 +1,4 @@
-export type Tab = "own" | "waiting" | "ready_for_test" | "input" | "approval";
+export type Tab = "own" | "waiting" | "ready_for_test" | "input" | "approval" | "adr";
 export type Row = {
   id: string;
   tab: Tab;
@@ -22,7 +22,7 @@ export function filterRows<T extends Row>(rows: T[], filters: Filters, seen: See
 
 export type Drawer = { tab: Tab; selected?: string; all?: boolean } | null;
 
-const DEFAULT_TAB_PRIORITY: readonly Tab[] = ["approval", "ready_for_test", "input", "own", "waiting"];
+const DEFAULT_TAB_PRIORITY: readonly Tab[] = ["approval", "ready_for_test", "input", "adr", "own", "waiting"];
 
 export function selectDefaultTab(counts: Record<Tab, number>, currentTab?: Tab | null): Tab | null {
   if (currentTab && counts[currentTab] > 0) return currentTab;

@@ -1,0 +1,492 @@
+import { useEffect, useState } from "react";
+import { Pressable, ScrollView, TextInput, View } from "react-native";
+import { AppText as Text } from "../../components/ui/AppText";
+import { useControlTheme } from "../../components/ui/useControlTheme";
+import { useFormattingLocale } from "../../i18n/formattingLocale";
+import {
+  GENERAL_COMMENT_QUOTE,
+  normalizeAdrDetail,
+  validateAdrDecisionPayload,
+  type AdrDecision,
+  type AdrDetail as AdrDetailModel,
+  type AdrInlineComment,
+  type AdrSummary,
+} from "./momento-api-client.mjs";
+import { getPillCopy } from "./pillI18n";
+import { QuestionText } from "./QuestionText";
+import { client } from "./useMomento";
+
+function formatAdrStatus(status: string | undefined, copy: ReturnType<typeof getPillCopy>): string {
+  switch (String(status ?? "").toLowerCase()) {
+    case "proposed": return copy.adrStatusProposed;
+    case "approved": return copy.adrStatusApproved;
+    case "changes_requested": return copy.adrStatusChangesRequested;
+    case "rejected": return copy.adrStatusRejected;
+    case "deprecated": return copy.adrStatusDeprecated;
+    case "superseded": return copy.adrStatusSuperseded;
+    default: return String(status ?? "");
+  }
+}
+
+function formatImplStatus(status: string | undefined, copy: ReturnType<typeof getPillCopy>): string {
+  switch (String(status ?? "").toLowerCase()) {
+    case "not_started": return copy.adrImplNotStarted;
+    case "in_progress": return copy.adrImplInProgress;
+    case "partial": return copy.adrImplPartial;
+    case "implemented": return copy.adrImplImplemented;
+    case "verified": return copy.adrImplVerified;
+    case "not_applicable": return copy.adrImplNotApplicable;
+    default: return String(status ?? "");
+  }
+}
+
+function isConflictError(err: unknown): boolean {
+  return Boolean(err && typeof err === "object" && (err as { status?: unknown }).status === 409);
+}
+
+let inlineCommentSeq = 0;
+function makeInlineCommentId(): string {
+  inlineCommentSeq += 1;
+  return `c-${Date.now().toString(36)}-${inlineCommentSeq}`;
+}
+
+export type AdrDetailProps = {
+  adr: AdrSummary | AdrDetailModel;
+  onSelectAdr?: (adrId: string) => void;
+  onDone?: () => void;
+};
+
+export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailProps) {
+  const { colors, colorScheme } = useControlTheme();
+  const dark = colorScheme === "dark";
+  const locale = useFormattingLocale();
+  const copy = getPillCopy(locale);
+
+  const [detail, setDetail] = useState<AdrDetailModel | null>(() =>
+    "body_markdown" in initialAdr && typeof initialAdr.body_markdown === "string"
+      ? (normalizeAdrDetail(initialAdr) as AdrDetailModel)
+      : null,
+  );
+  const [loading, setLoading] = useState<boolean>(!detail);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [editedMarkdown, setEditedMarkdown] = useState<string>(detail?.body_markdown ?? "");
+  const [inlineComments, setInlineComments] = useState<AdrInlineComment[]>(detail?.inline_comments ?? []);
+  const [quoteDraft, setQuoteDraft] = useState("");
+  const [inlineCommentDraft, setInlineCommentDraft] = useState("");
+  const [comment, setComment] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
+
+  const fetchDetail = async (adrId: string, signal?: AbortSignal, options?: { notifyRevisionReset?: boolean; previousRevision?: number }) => {
+    setLoading(true);
+    setLoadError(null);
+    const result = await client.getAdr(adrId, signal).then(
+      (res) => ({ ok: true as const, res }),
+      (err) => ({ ok: false as const, err }),
+    );
+    if (signal?.aborted) return;
+    if (result.ok) {
+      const norm = normalizeAdrDetail(result.res);
+      if (norm) {
+        setDetail(norm);
+        setEditedMarkdown(norm.body_markdown);
+        setInlineComments(norm.inline_comments ?? []);
+        if (options?.notifyRevisionReset && options.previousRevision !== undefined && norm.revision !== options.previousRevision) {
+          setEditing(false);
+          setActionNotice(copy.adrUpdatedRemotely);
+        }
+      }
+    } else {
+      setLoadError(result.err instanceof Error ? result.err.message : copy.adrLoadError);
+    }
+    setLoading(false);
+  };
+
+  useEffect(() => {
+    if ("body_markdown" in initialAdr && typeof initialAdr.body_markdown === "string") {
+      const norm = normalizeAdrDetail(initialAdr);
+      if (norm) {
+        setDetail(norm);
+        setEditedMarkdown(norm.body_markdown);
+        setInlineComments(norm.inline_comments ?? []);
+        setLoading(false);
+        return;
+      }
+    }
+    const ac = new AbortController();
+    void fetchDetail(initialAdr.id, ac.signal);
+    return () => ac.abort();
+  }, [initialAdr.id]);
+
+  const active = detail ?? initialAdr;
+  const bodyMarkdown = detail?.body_markdown ?? "";
+  const detailLoaded = Boolean(detail) && !loading && !loadError;
+  const isProposed = String(active.status ?? "").toLowerCase() === "proposed";
+  const isModified = Boolean(detail && editedMarkdown !== bodyMarkdown);
+  const actionsDisabled = submitting || !detailLoaded;
+  const conflicts = Array.isArray(active.conflicts_with) ? active.conflicts_with : [];
+  const supersedesList = Array.isArray(active.supersedes) ? active.supersedes : [];
+
+  const handleAddInlineComment = () => {
+    const c = inlineCommentDraft.trim();
+    if (!c) return;
+    const q = quoteDraft.trim();
+    const id = makeInlineCommentId();
+    setInlineComments((prev) => [
+      ...prev,
+      { id, quote: q || GENERAL_COMMENT_QUOTE, comment: c },
+    ]);
+    setQuoteDraft("");
+    setInlineCommentDraft("");
+    setActionError(null);
+  };
+
+  const handleRemoveInlineComment = (id: string) => {
+    setInlineComments((prev) => prev.filter((item) => item.id !== id));
+  };
+
+  const handleSaveEdit = async () => {
+    if (!detail || submitting) return;
+    const prevRevision = detail.revision;
+    setSubmitting(true);
+    setActionError(null);
+    setActionNotice(null);
+    const result = await client.patchAdr(detail.id, {
+      body_markdown: editedMarkdown,
+      expected_revision: prevRevision,
+    }).then(
+      (res) => ({ ok: true as const, res }),
+      (err) => ({ ok: false as const, err }),
+    );
+    if (result.ok) {
+      const norm = normalizeAdrDetail(result.res) ?? { ...detail, body_markdown: editedMarkdown, revision: prevRevision + 1 };
+      setDetail(norm);
+      setEditedMarkdown(norm.body_markdown);
+      setEditing(false);
+      setActionNotice(copy.adrEditSaved);
+    } else {
+      setActionError(result.err instanceof Error ? result.err.message : copy.adrEditSaveError);
+      if (isConflictError(result.err)) {
+        void fetchDetail(detail.id, undefined, { notifyRevisionReset: true, previousRevision: prevRevision });
+      }
+    }
+    setSubmitting(false);
+  };
+
+  const handleDecision = async (decision: AdrDecision) => {
+    if (!detail || loading || loadError || submitting) return;
+    const prevRevision = detail.revision;
+    const sanitizedInlineComments = inlineComments.map((item) => ({
+      ...item,
+      quote: (typeof item.quote === "string" && item.quote.trim()) ? item.quote.trim() : GENERAL_COMMENT_QUOTE,
+    }));
+    const payload = {
+      decision,
+      comment: comment.trim() || undefined,
+      inline_comments: sanitizedInlineComments,
+      expected_revision: prevRevision,
+      ...(isModified ? { edited_markdown: editedMarkdown } : {}),
+    };
+    const validation = validateAdrDecisionPayload(payload);
+    if (!validation.valid) {
+      setActionError(validation.code === "ADR_COMMENT_REQUIRED" ? copy.adrCommentRequired : (validation.error ?? copy.adrInvalidDecision));
+      return;
+    }
+    setSubmitting(true);
+    setActionError(null);
+    setActionNotice(null);
+    const result = await client.decideAdr(detail.id, payload).then(
+      () => ({ ok: true as const }),
+      (err) => ({ ok: false as const, err }),
+    );
+    if (result.ok) {
+      setActionNotice(copy.adrDecisionSuccess);
+      onDone?.();
+    } else {
+      setActionError(result.err instanceof Error ? result.err.message : copy.adrDecisionError);
+      if (isConflictError(result.err)) {
+        void fetchDetail(detail.id, undefined, { notifyRevisionReset: true, previousRevision: prevRevision });
+      }
+    }
+    setSubmitting(false);
+  };
+
+  const mutedBorder = dark ? "rgba(255,255,255,0.18)" : "rgba(0,0,0,0.16)";
+  const chipBg = dark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.04)";
+  const warnBorder = dark ? "rgba(251,191,36,0.45)" : "rgba(217,119,6,0.4)";
+  const warnBg = dark ? "rgba(251,191,36,0.1)" : "rgba(217,119,6,0.08)";
+  const warnText = dark ? "#fcd34d" : "#92400e";
+  const primaryBg = colors["--color-foreground"] ?? (dark ? "#fafafa" : "#18181b");
+  const primaryFg = colors["--color-card"] ?? (dark ? "#18181b" : "#fafafa");
+
+  return (
+    <ScrollView
+      className="min-w-0 flex-1"
+      contentContainerStyle={{ padding: 12, gap: 10 }}
+      keyboardShouldPersistTaps="handled"
+      nestedScrollEnabled
+    >
+      <View className="min-w-0 gap-1.5">
+        <Text className="text-sm font-t3-bold text-foreground">
+          {active.adr_number ? `ADR-${active.adr_number}: ` : ""}
+          {active.title || active.id}
+        </Text>
+        <View className="flex-row flex-wrap gap-1.5">
+          {active.project ? (
+            <View style={{ backgroundColor: chipBg, borderColor: mutedBorder, borderWidth: 1, borderRadius: 999, paddingHorizontal: 8, paddingVertical: 2 }}>
+              <Text className="text-[11px] text-foreground-muted">{active.project}</Text>
+            </View>
+          ) : null}
+          <View style={{ backgroundColor: chipBg, borderColor: mutedBorder, borderWidth: 1, borderRadius: 999, paddingHorizontal: 8, paddingVertical: 2 }}>
+            <Text className="text-[11px] text-foreground-muted">{formatAdrStatus(active.status, copy)}</Text>
+          </View>
+          <View style={{ backgroundColor: chipBg, borderColor: mutedBorder, borderWidth: 1, borderRadius: 999, paddingHorizontal: 8, paddingVertical: 2 }}>
+            <Text className="text-[11px] text-foreground-muted">{copy.adrRevision(active.revision)}</Text>
+          </View>
+          {active.implementation_status ? (
+            <View style={{ backgroundColor: chipBg, borderColor: mutedBorder, borderWidth: 1, borderRadius: 999, paddingHorizontal: 8, paddingVertical: 2 }}>
+              <Text className="text-[11px] text-foreground-muted">
+                {`${copy.adrImplementation}: ${formatImplStatus(active.implementation_status, copy)}`}
+                {active.implementation_progress !== null && active.implementation_progress !== undefined
+                  ? ` (${active.implementation_progress}%)`
+                  : ""}
+              </Text>
+            </View>
+          ) : null}
+        </View>
+        {active.source?.path ? (
+          <Text className="text-xs text-foreground-muted">{`${copy.adrSourcePath}: ${active.source.path}`}</Text>
+        ) : null}
+        {active.implementation_notes ? (
+          <Text className="text-xs text-foreground-muted">{active.implementation_notes}</Text>
+        ) : null}
+        {supersedesList.length > 0 ? (
+          <View className="flex-row flex-wrap items-center gap-1">
+            <Text className="text-xs text-foreground-muted">{`${copy.adrSupersedes}:`}</Text>
+            {supersedesList.map((sid) => (
+              <Pressable key={sid} onPress={() => onSelectAdr?.(sid)}>
+                <Text className="text-xs text-foreground underline">{sid}</Text>
+              </Pressable>
+            ))}
+          </View>
+        ) : null}
+        {active.superseded_by ? (
+          <View className="flex-row flex-wrap items-center gap-1">
+            <Text className="text-xs text-foreground-muted">{`${copy.adrSupersededBy}:`}</Text>
+            <Pressable onPress={() => onSelectAdr?.(active.superseded_by!)}>
+              <Text className="text-xs text-foreground underline">{active.superseded_by}</Text>
+            </Pressable>
+          </View>
+        ) : null}
+        {conflicts.length > 0 ? (
+          <View
+            style={{
+              borderWidth: 1,
+              borderColor: warnBorder,
+              backgroundColor: warnBg,
+              borderRadius: 8,
+              padding: 8,
+              gap: 4,
+            }}
+          >
+            <Text style={{ color: warnText, fontSize: 12, fontWeight: "600" }}>{copy.adrConflictsTitle}</Text>
+            {conflicts.map((c, idx) => {
+              const label = typeof c === "string"
+                ? c
+                : [String((c as { adr_id?: unknown }).adr_id ?? (c as { id?: unknown }).id ?? ""), String((c as { reason?: unknown }).reason ?? (c as { message?: unknown }).message ?? "")].filter(Boolean).join(": ");
+              return (
+                <Text key={idx} style={{ color: warnText, fontSize: 12 }}>
+                  {`• ${label}`}
+                </Text>
+              );
+            })}
+          </View>
+        ) : null}
+      </View>
+
+      {loading ? (
+        <Text className="py-4 text-center text-xs text-foreground-muted">{copy.adrLoading}</Text>
+      ) : loadError && !detail ? (
+        <View className="items-center gap-2 py-4">
+          <Text className="text-xs text-foreground-muted">{loadError}</Text>
+          <Pressable
+            onPress={() => void fetchDetail(active.id)}
+            style={{ borderWidth: 1, borderColor: mutedBorder, borderRadius: 8, paddingHorizontal: 12, paddingVertical: 6 }}
+          >
+            <Text className="text-xs text-foreground">{copy.adrRetry}</Text>
+          </Pressable>
+        </View>
+      ) : (
+        <View className="min-w-0 gap-2">
+          <View className="flex-row items-center justify-between">
+            <Text className="text-xs font-t3-bold text-foreground-muted">{copy.mdrDefaultTitle}</Text>
+            {isProposed ? (
+              <Pressable
+                onPress={() => setEditing((v) => !v)}
+                style={{ borderWidth: 1, borderColor: mutedBorder, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 4 }}
+              >
+                <Text className="text-xs text-foreground">{editing ? copy.mdrDone : copy.mdrEdit}</Text>
+              </Pressable>
+            ) : null}
+          </View>
+          {editing && isProposed ? (
+            <TextInput
+              value={editedMarkdown}
+              onChangeText={setEditedMarkdown}
+              multiline
+              accessibilityLabel={copy.mdrEditorLabel(active.title || active.id)}
+              style={{
+                minHeight: 160,
+                borderWidth: 1,
+                borderColor: mutedBorder,
+                borderRadius: 8,
+                padding: 8,
+                color: dark ? "#f4f4f5" : "#18181b",
+                backgroundColor: chipBg,
+                textAlignVertical: "top",
+                fontSize: 12,
+              }}
+            />
+          ) : (
+            <View style={{ borderWidth: 1, borderColor: mutedBorder, borderRadius: 8, padding: 8 }}>
+              <QuestionText>{editedMarkdown || active.summary || copy.mdrEmptyPreview}</QuestionText>
+            </View>
+          )}
+
+          <View className="gap-1.5">
+            {inlineComments.map((ic) => (
+              <View key={ic.id} style={{ borderWidth: 1, borderColor: mutedBorder, borderRadius: 8, padding: 8, gap: 2 }}>
+                {ic.quote ? <Text className="text-[11px] italic text-foreground-muted">{`"${ic.quote}"`}</Text> : null}
+                <View className="flex-row items-center justify-between gap-2">
+                  <Text className="min-w-0 flex-1 text-xs text-foreground">{ic.comment}</Text>
+                  {isProposed ? (
+                    <Pressable onPress={() => handleRemoveInlineComment(ic.id)}>
+                      <Text className="text-[11px] text-foreground-muted">{copy.mdrRemoveComment}</Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              </View>
+            ))}
+            {isProposed ? (
+              <View className="gap-1">
+                <TextInput
+                  value={quoteDraft}
+                  onChangeText={setQuoteDraft}
+                  placeholder={copy.mdrQuotedTextPlaceholder}
+                  placeholderTextColor={dark ? "#71717a" : "#a1a1aa"}
+                  style={{
+                    borderWidth: 1,
+                    borderColor: mutedBorder,
+                    borderRadius: 8,
+                    paddingHorizontal: 8,
+                    paddingVertical: 6,
+                    fontSize: 12,
+                    color: dark ? "#f4f4f5" : "#18181b",
+                  }}
+                />
+                <View className="flex-row items-center gap-2">
+                  <TextInput
+                    value={inlineCommentDraft}
+                    onChangeText={setInlineCommentDraft}
+                    placeholder={copy.mdrCommentPlaceholder}
+                    placeholderTextColor={dark ? "#71717a" : "#a1a1aa"}
+                    style={{
+                      flex: 1,
+                      borderWidth: 1,
+                      borderColor: mutedBorder,
+                      borderRadius: 8,
+                      paddingHorizontal: 8,
+                      paddingVertical: 6,
+                      fontSize: 12,
+                      color: dark ? "#f4f4f5" : "#18181b",
+                    }}
+                  />
+                  <Pressable
+                    onPress={handleAddInlineComment}
+                    style={{ borderWidth: 1, borderColor: mutedBorder, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6 }}
+                  >
+                    <Text className="text-xs text-foreground">{copy.mdrAddComment}</Text>
+                  </Pressable>
+                </View>
+              </View>
+            ) : null}
+          </View>
+        </View>
+      )}
+
+      {isProposed ? (
+        <>
+          <View className="gap-1">
+            <Text className="text-xs font-t3-bold text-foreground-muted">{copy.adrCommentLabel}</Text>
+            <TextInput
+              value={comment}
+              onChangeText={(val) => {
+                setComment(val);
+                setActionError(null);
+              }}
+              editable={!actionsDisabled}
+              multiline
+              placeholder={copy.adrCommentPlaceholder}
+              placeholderTextColor={dark ? "#71717a" : "#a1a1aa"}
+              style={{
+                minHeight: 56,
+                borderWidth: 1,
+                borderColor: mutedBorder,
+                borderRadius: 8,
+                padding: 8,
+                fontSize: 12,
+                color: dark ? "#f4f4f5" : "#18181b",
+                textAlignVertical: "top",
+              }}
+            />
+          </View>
+
+          {actionError ? <Text className="text-xs text-red-500">{actionError}</Text> : null}
+          {actionNotice ? <Text className="text-xs text-foreground-muted">{actionNotice}</Text> : null}
+
+          <View className="flex-row flex-wrap items-center justify-end gap-2 pb-2">
+            {isModified ? (
+              <Pressable
+                disabled={actionsDisabled}
+                onPress={() => void handleSaveEdit()}
+                style={{ borderWidth: 1, borderColor: mutedBorder, borderRadius: 8, paddingHorizontal: 12, paddingVertical: 7, opacity: actionsDisabled ? 0.45 : 1 }}
+              >
+                <Text className="text-xs text-foreground">{submitting ? copy.adrSaving : copy.adrSaveEdit}</Text>
+              </Pressable>
+            ) : null}
+            <Pressable
+              disabled={actionsDisabled}
+              onPress={() => void handleDecision("reject")}
+              style={{ borderRadius: 8, paddingHorizontal: 10, paddingVertical: 7, opacity: actionsDisabled ? 0.45 : 1 }}
+            >
+              <Text className="text-xs text-foreground-muted">{copy.adrReject}</Text>
+            </Pressable>
+            <Pressable
+              disabled={actionsDisabled}
+              onPress={() => void handleDecision("request_changes")}
+              style={{ borderWidth: 1, borderColor: mutedBorder, borderRadius: 8, paddingHorizontal: 12, paddingVertical: 7, opacity: actionsDisabled ? 0.45 : 1 }}
+            >
+              <Text className="text-xs text-foreground">{copy.adrRequestChanges}</Text>
+            </Pressable>
+            <Pressable
+              disabled={actionsDisabled}
+              onPress={() => void handleDecision("approve")}
+              style={{ backgroundColor: primaryBg, borderRadius: 8, paddingHorizontal: 14, paddingVertical: 7, opacity: actionsDisabled ? 0.45 : 1 }}
+            >
+              <Text style={{ color: primaryFg, fontSize: 12, fontWeight: "600" }}>
+                {submitting ? copy.adrSubmitting : copy.adrApprove}
+              </Text>
+            </Pressable>
+          </View>
+        </>
+      ) : (
+        <>
+          {actionError ? <Text className="text-xs text-red-500">{actionError}</Text> : null}
+          {actionNotice ? <Text className="text-xs text-foreground-muted">{actionNotice}</Text> : null}
+        </>
+      )}
+    </ScrollView>
+  );
+}

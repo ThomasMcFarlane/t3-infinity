@@ -3495,6 +3495,7 @@ async function mapWithConcurrency(items, limit, fn) {
 export const MAX_ANSWERS_BYTES_DEFAULT = 32768;
 export const MAX_ANSWERS_BYTES_MARKDOWN_REVIEW = 196608;
 export const MAX_MARKDOWN_REVIEW_CONTENT_BYTES = 65536;
+export const MAX_ADR_CONTENT_BYTES = 131072;
 export const FETCH_KEEPALIVE_MAX_BYTES = 65536;
 export const MAX_MARKDOWN_REVIEW_COMMENTS = 100;
 export const MAX_MARKDOWN_REVIEW_QUOTE_CHARS = 2000;
@@ -4568,6 +4569,241 @@ export function isWatchedIssueCompleted(item) {
   if (!item || typeof item !== "object") return false;
   const status = String(item.status ?? "").trim().toLowerCase();
   return WATCHED_ISSUE_COMPLETED_STATUSES.has(status);
+}
+
+// ============================================================================
+// ADR 0048 REST + SSE helpers (mo-5423ni / mo-0o66q4)
+// ============================================================================
+
+export const ADR_STATUSES = Object.freeze([
+  "proposed",
+  "approved",
+  "changes_requested",
+  "rejected",
+  "deprecated",
+  "superseded",
+]);
+
+export const ADR_IMPLEMENTATION_STATUSES = Object.freeze([
+  "not_started",
+  "in_progress",
+  "partial",
+  "implemented",
+  "verified",
+  "not_applicable",
+]);
+
+export const ADR_DECISIONS = Object.freeze([
+  "approve",
+  "request_changes",
+  "reject",
+  "deprecate",
+  "supersede",
+]);
+
+const ADR_STATUS_SET = new Set(ADR_STATUSES);
+const ADR_IMPLEMENTATION_STATUS_SET = new Set(ADR_IMPLEMENTATION_STATUSES);
+const ADR_DECISION_SET = new Set(ADR_DECISIONS);
+
+export function createEmptyAdrCounts() {
+  return {
+    proposed: 0,
+    approved: 0,
+    changes_requested: 0,
+    rejected: 0,
+    deprecated: 0,
+    superseded: 0,
+  };
+}
+
+/**
+ * Return true if an SSE event frame relates to ADRs (`adr.*`).
+ */
+export function isAdrRefreshEvent(evt, eventName = null) {
+  const kind = String(evt?.kind || evt?.type || eventName || "").trim().toLowerCase();
+  return kind.startsWith("adr.");
+}
+
+export function buildAdrIdempotencyKey(prefix = "adr") {
+  const cleanPrefix = typeof prefix === "string" && prefix.trim() ? prefix.trim() : "adr";
+  const randomUuid = globalThis.crypto?.randomUUID?.();
+  if (typeof randomUuid === "string" && randomUuid) {
+    return `${cleanPrefix}-${randomUuid}`;
+  }
+  return `${cleanPrefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function normalizeAdrInlineComment(raw, idx = 0) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const quote = typeof raw.quote === "string" ? raw.quote : "";
+  const comment = typeof raw.comment === "string" ? raw.comment : "";
+  if (!quote && !comment) return null;
+  const id = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : `c-${idx + 1}`;
+  const out = { id, quote, comment };
+  if (typeof raw.prefix === "string") out.prefix = raw.prefix;
+  if (typeof raw.suffix === "string") out.suffix = raw.suffix;
+  if (Number.isInteger(raw.start_offset) && raw.start_offset >= 0) out.start_offset = raw.start_offset;
+  if (Number.isInteger(raw.end_offset) && raw.end_offset >= 0) out.end_offset = raw.end_offset;
+  if (typeof raw.author === "string" && raw.author.trim()) out.author = raw.author.trim();
+  if (typeof raw.created_at === "string" && raw.created_at.trim()) out.created_at = raw.created_at.trim();
+  return out;
+}
+
+export function normalizeAdrSummary(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const id = typeof raw.id === "string" ? raw.id.trim() : "";
+  if (!id) return null;
+  const rawStatus = typeof raw.status === "string" ? raw.status.trim().toLowerCase() : "proposed";
+  const status = ADR_STATUS_SET.has(rawStatus) ? rawStatus : rawStatus || "proposed";
+  const rawImpl = typeof raw.implementation_status === "string"
+    ? raw.implementation_status.trim().toLowerCase()
+    : null;
+  const implementationStatus = rawImpl && ADR_IMPLEMENTATION_STATUS_SET.has(rawImpl)
+    ? rawImpl
+    : (rawImpl || "not_started");
+  const rawProgress = raw.implementation_progress;
+  const implementationProgress = typeof rawProgress === "number" && Number.isFinite(rawProgress)
+    ? Math.max(0, Math.min(100, Math.round(rawProgress)))
+    : null;
+  const issueIds = Array.isArray(raw.issue_ids)
+    ? raw.issue_ids.map((v) => String(v ?? "").trim()).filter(Boolean)
+    : [];
+  const issueId = typeof raw.issue_id === "string" && raw.issue_id.trim()
+    ? raw.issue_id.trim()
+    : (issueIds[0] ?? null);
+  const supersedes = Array.isArray(raw.supersedes)
+    ? raw.supersedes.map((v) => String(v ?? "").trim()).filter(Boolean)
+    : (typeof raw.supersedes === "string" && raw.supersedes.trim() ? [raw.supersedes.trim()] : []);
+  const conflictsWith = Array.isArray(raw.conflicts_with)
+    ? raw.conflicts_with.filter((c) => c && (typeof c === "string" || typeof c === "object"))
+    : [];
+  const source = raw.source && typeof raw.source === "object" && !Array.isArray(raw.source)
+    ? {
+      ...raw.source,
+      path: typeof raw.source.path === "string" && raw.source.path.trim() ? raw.source.path.trim() : null,
+    }
+    : null;
+  const revision = Number.isInteger(raw.revision) && raw.revision >= 0 ? raw.revision : 1;
+  const inlineCommentsCount = typeof raw.inline_comments_count === "number" && Number.isFinite(raw.inline_comments_count) && raw.inline_comments_count >= 0
+    ? Math.floor(raw.inline_comments_count)
+    : (Array.isArray(raw.inline_comments) ? raw.inline_comments.length : 0);
+
+  return {
+    id,
+    project: typeof raw.project === "string" && raw.project.trim() ? raw.project.trim() : "",
+    issue_id: issueId,
+    issue_ids: issueIds,
+    adr_number: raw.adr_number !== undefined && raw.adr_number !== null ? String(raw.adr_number).trim() : null,
+    title: typeof raw.title === "string" ? raw.title : "",
+    status,
+    revision,
+    summary: typeof raw.summary === "string" ? raw.summary : "",
+    source,
+    implementation_status: implementationStatus,
+    implementation_progress: implementationProgress,
+    implementation_notes: typeof raw.implementation_notes === "string" ? raw.implementation_notes : "",
+    supersedes,
+    superseded_by: typeof raw.superseded_by === "string" && raw.superseded_by.trim() ? raw.superseded_by.trim() : null,
+    conflicts_with: conflictsWith,
+    inline_comments_count: inlineCommentsCount,
+    created_at: typeof raw.created_at === "string" ? raw.created_at : null,
+    updated_at: typeof raw.updated_at === "string" ? raw.updated_at : null,
+  };
+}
+
+export function normalizeAdrDetail(raw) {
+  const source = raw && typeof raw === "object" && raw.adr && typeof raw.adr === "object"
+    ? raw.adr
+    : raw;
+  const summary = normalizeAdrSummary(source);
+  if (!summary) return null;
+  const inlineComments = Array.isArray(source.inline_comments)
+    ? source.inline_comments.map((c, idx) => normalizeAdrInlineComment(c, idx)).filter(Boolean)
+    : [];
+  return {
+    ...summary,
+    body_markdown: typeof source.body_markdown === "string" ? source.body_markdown : "",
+    body_sha256: typeof source.body_sha256 === "string" ? source.body_sha256 : null,
+    size_bytes: typeof source.size_bytes === "number" && Number.isFinite(source.size_bytes) && source.size_bytes >= 0
+      ? Math.floor(source.size_bytes)
+      : utf8ByteLength(typeof source.body_markdown === "string" ? source.body_markdown : ""),
+    inline_comments: inlineComments,
+    inline_comments_count: inlineComments.length,
+  };
+}
+
+export function validateAdrDecisionPayload(payload) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return { valid: false, error: "ADR decision payload is required." };
+  }
+  const decision = typeof payload.decision === "string" ? payload.decision.trim().toLowerCase() : "";
+  if (!ADR_DECISION_SET.has(decision)) {
+    return { valid: false, error: `Invalid ADR decision: ${decision || "(empty)"}.` };
+  }
+  const comment = typeof payload.comment === "string" ? payload.comment.trim() : "";
+  const inlineComments = Array.isArray(payload.inline_comments)
+    ? payload.inline_comments.filter((c) => c && typeof c === "object" && typeof c.comment === "string" && c.comment.trim())
+    : [];
+  if (decision === "request_changes" && !comment && inlineComments.length === 0) {
+    return {
+      valid: false,
+      code: "ADR_COMMENT_REQUIRED",
+      error: "Add a review comment or at least one inline comment before requesting changes.",
+    };
+  }
+  if (typeof payload.edited_markdown === "string") {
+    const bytes = utf8ByteLength(payload.edited_markdown);
+    if (bytes > MAX_ADR_CONTENT_BYTES) {
+      return {
+        valid: false,
+        code: "MARKDOWN_REVIEW_CONTENT_TOO_LARGE",
+        error: `Edited markdown exceeds the ${MAX_ADR_CONTENT_BYTES.toLocaleString("en-US")}-byte limit (${bytes.toLocaleString("en-US")} bytes).`,
+      };
+    }
+  }
+  return { valid: true };
+}
+
+export function filterAdrsByScope(adrs, {
+  scope = "inbox",
+  projectKey = null,
+  projectAliases = null,
+  inboxProjectFilter = null,
+} = {}) {
+  if (!Array.isArray(adrs) || adrs.length === 0) return [];
+  const allowedLower = new Set();
+  const addAllowed = (raw) => {
+    if (typeof raw !== "string") return;
+    const clean = raw.trim().toLowerCase();
+    if (!clean) return;
+    allowedLower.add(clean);
+    const seg = projectSegment(clean).toLowerCase();
+    if (seg) allowedLower.add(seg);
+  };
+  if (scope === "inbox") {
+    if (Array.isArray(inboxProjectFilter) || inboxProjectFilter instanceof Set) {
+      for (const p of inboxProjectFilter) addAllowed(p);
+      if (allowedLower.size === 0) return [];
+    } else if (typeof inboxProjectFilter === "string" && inboxProjectFilter.trim()) {
+      addAllowed(inboxProjectFilter);
+    } else {
+      return adrs;
+    }
+  } else {
+    addAllowed(projectKey);
+    if (Array.isArray(projectAliases) || projectAliases instanceof Set) {
+      for (const p of projectAliases) addAllowed(p);
+    }
+    if (allowedLower.size === 0) return [];
+  }
+  return adrs.filter((adr) => {
+    if (!adr || typeof adr !== "object") return false;
+    const p = typeof adr.project === "string" ? adr.project.trim().toLowerCase() : "";
+    if (!p) return false;
+    if (allowedLower.has(p)) return true;
+    const seg = projectSegment(p).toLowerCase();
+    return Boolean(seg && allowedLower.has(seg));
+  });
 }
 
 /**
@@ -5694,6 +5930,151 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     }
   }
 
+  async function listAdrs({
+    project = null,
+    status = null,
+    issueId = null,
+    q = null,
+    cursor = null,
+    limit = null,
+    implementationStatus = null,
+    hasConflicts = null,
+  } = {}, signal, onEarlyError = null) {
+    const params = new URLSearchParams();
+    if (typeof project === "string" && project.trim()) params.set("project", project.trim());
+    if (typeof status === "string" && status.trim()) params.set("status", status.trim());
+    if (typeof issueId === "string" && issueId.trim()) params.set("issue_id", issueId.trim());
+    if (typeof q === "string" && q.trim()) params.set("q", q.trim());
+    if (typeof cursor === "string" && cursor.trim()) params.set("cursor", cursor.trim());
+    if (typeof limit === "number" && Number.isFinite(limit) && limit > 0) params.set("limit", String(Math.floor(limit)));
+    if (typeof implementationStatus === "string" && implementationStatus.trim()) {
+      params.set("implementation_status", implementationStatus.trim());
+    }
+    if (hasConflicts === true) params.set("has_conflicts", "true");
+    const qs = params.toString();
+    const path = `/api/v1/adrs${qs ? `?${qs}` : ""}`;
+    return sharedRead(path, signal, async (transport, notifyEarlyError) => {
+      const response = await authedFetch(path, {
+        method: "GET",
+        signal: transport,
+        onEarlyError: notifyEarlyError,
+      });
+      if (response.status === 404 || response.status === 501) {
+        try { await response.body?.cancel?.(); } catch { /* ignore */ }
+        return {
+          adrs: [],
+          next_cursor: null,
+          counts_by_status: createEmptyAdrCounts(),
+          unsupported: true,
+        };
+      }
+      const data = await readJsonResponse(response, 200);
+      const rawAdrs = Array.isArray(data?.adrs) ? data.adrs : (Array.isArray(data) ? data : []);
+      const adrs = rawAdrs.map(normalizeAdrSummary).filter(Boolean);
+      const rawCounts = data?.counts_by_status && typeof data.counts_by_status === "object"
+        ? data.counts_by_status
+        : null;
+      const countsByStatus = createEmptyAdrCounts();
+      if (rawCounts) {
+        for (const key of ADR_STATUSES) {
+          const val = rawCounts[key];
+          countsByStatus[key] = typeof val === "number" && Number.isFinite(val) && val >= 0
+            ? Math.floor(val)
+            : 0;
+        }
+      } else {
+        for (const adr of adrs) {
+          if (adr.status in countsByStatus) countsByStatus[adr.status] += 1;
+        }
+      }
+      return {
+        adrs,
+        next_cursor: typeof data?.next_cursor === "string" && data.next_cursor.trim() ? data.next_cursor.trim() : null,
+        counts_by_status: countsByStatus,
+        unsupported: false,
+      };
+    }, onEarlyError);
+  }
+
+  async function getAdr(id, signal) {
+    const cleanId = typeof id === "string" ? id.trim() : "";
+    if (!cleanId) {
+      throw new Error("ADR ID is required.");
+    }
+    const data = await readJsonResponse(
+      await authedFetch(`/api/v1/adrs/${encodeURIComponent(cleanId)}`, { method: "GET", signal }),
+      200,
+    );
+    const normalized = normalizeAdrDetail(data);
+    if (!normalized) {
+      throw new Error("Invalid Momento ADR detail.");
+    }
+    return normalized;
+  }
+
+  async function decideAdr(id, body, { idempotencyKey = null, signal } = {}) {
+    const cleanId = typeof id === "string" ? id.trim() : "";
+    if (!cleanId) {
+      throw new Error("ADR ID is required.");
+    }
+    const validation = validateAdrDecisionPayload(body);
+    if (!validation.valid) {
+      const err = new Error(validation.error);
+      if (validation.code) err.code = validation.code;
+      throw err;
+    }
+    const key = typeof idempotencyKey === "string" && idempotencyKey.trim()
+      ? idempotencyKey.trim()
+      : buildAdrIdempotencyKey("adr-decision");
+    const payload = { decision: String(body.decision).trim().toLowerCase() };
+    if (typeof body.comment === "string" && body.comment.trim()) payload.comment = body.comment.trim();
+    if (typeof body.edited_markdown === "string") payload.edited_markdown = body.edited_markdown;
+    if (Array.isArray(body.inline_comments)) payload.inline_comments = body.inline_comments;
+    if (Number.isInteger(body.expected_revision) && body.expected_revision >= 0) {
+      payload.expected_revision = body.expected_revision;
+    }
+    if (typeof body.superseded_by === "string" && body.superseded_by.trim()) {
+      payload.superseded_by = body.superseded_by.trim();
+    }
+    return authedJson(`/api/v1/adrs/${encodeURIComponent(cleanId)}/decision`, {
+      method: "POST",
+      body: payload,
+      extraHeaders: { "Idempotency-Key": key },
+      signal,
+    });
+  }
+
+  async function patchAdr(id, body, { idempotencyKey = null, signal } = {}) {
+    const cleanId = typeof id === "string" ? id.trim() : "";
+    if (!cleanId) {
+      throw new Error("ADR ID is required.");
+    }
+    if (!body || typeof body !== "object" || typeof body.body_markdown !== "string") {
+      throw new Error("body_markdown string is required.");
+    }
+    const bytes = utf8ByteLength(body.body_markdown);
+    if (bytes > MAX_ADR_CONTENT_BYTES) {
+      const err = new Error(
+        `Edited markdown exceeds the ${MAX_ADR_CONTENT_BYTES.toLocaleString("en-US")}-byte limit (${bytes.toLocaleString("en-US")} bytes).`,
+      );
+      err.code = "MARKDOWN_REVIEW_CONTENT_TOO_LARGE";
+      throw err;
+    }
+    const key = typeof idempotencyKey === "string" && idempotencyKey.trim()
+      ? idempotencyKey.trim()
+      : buildAdrIdempotencyKey("adr-patch");
+    const payload = { body_markdown: body.body_markdown };
+    if (Number.isInteger(body.expected_revision) && body.expected_revision >= 0) {
+      payload.expected_revision = body.expected_revision;
+    }
+    return authedJson(`/api/v1/adrs/${encodeURIComponent(cleanId)}`, {
+      method: "PATCH",
+      body: payload,
+      extraHeaders: { "Idempotency-Key": key },
+      signal,
+    });
+  }
+
   async function getOrchestratorStatus(project, query = undefined, signal = undefined, onEarlyError = null) {
     if (!isOwnerRepo(project) || (projectDirectory && !projectDirectory.keys.has(project.trim().toLowerCase()))) {
       return null;
@@ -6418,6 +6799,10 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     saveQuestionDraft,
     uploadQuestionAttachment,
     deleteQuestionAttachment,
+    listAdrs,
+    getAdr,
+    decideAdr,
+    patchAdr,
     listIssues,
     listActiveAndWaitingIssues,
     fetchWatchedIssues,

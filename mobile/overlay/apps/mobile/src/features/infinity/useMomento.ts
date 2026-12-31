@@ -8,6 +8,7 @@ import {
   RUNNING_TASK_STATUSES,
   createMomentoApiClient,
   extractThreadIdFromLink,
+  filterAdrsByScope,
   filterQuestionsByScope,
   hasConflictingQuestionEnvs,
   isApprovalQuestion,
@@ -17,6 +18,7 @@ import {
   resolveProjectKey,
   scopeItemsToThreadTree,
   selectFeedTasks,
+  type AdrSummary,
   type Context,
   type Feed,
 } from "./momento-api-client.mjs";
@@ -474,5 +476,44 @@ export function useMomento({
     }
     return map;
   }, [rawProjectIcons, resolvedIconDataUris]);
-  return { ...snapshot, questions, feed, focused, refresh: inbox.retry, resolve: inbox.resolve, projectIcons };
+  const [rawAdrs, setRawAdrs] = useState<AdrSummary[]>([]);
+  const fetchAdrs = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const res = await client.listAdrs(
+        derivedScope === "inbox"
+          ? { status: "proposed", limit: 100 }
+          : (resolvedProjectKey ? { project: resolvedProjectKey, status: "proposed", limit: 100 } : { status: "proposed", limit: 100 }),
+        signal,
+      );
+      if (signal?.aborted) return;
+      setRawAdrs(Array.isArray(res?.adrs) ? res.adrs : []);
+    } catch {
+      // Graceful fallback: missing/failing /api/v1/adrs must never pause Momento sync.
+    }
+  }, [derivedScope, resolvedProjectKey]);
+  useEffect(() => {
+    if (!focused) return;
+    const ac = new AbortController();
+    void fetchAdrs(ac.signal);
+    const unsubscribeAdr = inbox.subscribeAdrRefresh(() => void fetchAdrs(ac.signal));
+    const timer = setInterval(() => void fetchAdrs(ac.signal), 30_000);
+    return () => {
+      ac.abort();
+      unsubscribeAdr();
+      clearInterval(timer);
+    };
+  }, [focused, fetchAdrs]);
+  const adrs = useMemo(
+    () =>
+      filterAdrsByScope(
+        rawAdrs.filter((a) => String(a.status ?? "").toLowerCase() === "proposed"),
+        {
+          scope: derivedScope,
+          projectKey,
+          projectAliases,
+        },
+      ),
+    [rawAdrs, derivedScope, projectKey, projectAliases],
+  );
+  return { ...snapshot, questions, adrs, refreshAdrs: fetchAdrs, feed, focused, refresh: inbox.retry, resolve: inbox.resolve, projectIcons };
 }
