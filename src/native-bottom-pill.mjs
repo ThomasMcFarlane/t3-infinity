@@ -2708,16 +2708,102 @@ function renderInlineMarkdown(jsx, source, options = {}) {
   return nodes.length === 1 ? nodes[0] : nodes;
 }
 
-function isTableSeparatorLine(line) {
+const MAX_TABLE_COLUMNS = 64;
+const MAX_TABLE_CELLS = 4000;
+
+function splitRawTableCells(line) {
   const trimmed = line.trim();
-  if (!trimmed.includes("|")) return false;
-  const cells = trimmed.replace(/^\|/, "").replace(/\|$/, "").split("|");
-  return cells.length >= 2 && cells.every((cell) => /^\s*:?-+:?\s*$/.test(cell));
+  const hasLeadingPipe = trimmed.startsWith("|");
+  let start = hasLeadingPipe ? 1 : 0;
+  let end = trimmed.length;
+  if (end > start && trimmed[end - 1] === "|") {
+    let backslashes = 0;
+    for (let k = end - 2; k >= start && trimmed[k] === "\\"; k -= 1) {
+      backslashes += 1;
+    }
+    if (backslashes % 2 === 0) end -= 1;
+  }
+  const lastBacktickRunStart = new Map();
+  for (let p = start; p < end; ) {
+    if (trimmed[p] === "`") {
+      let runEnd = p;
+      while (runEnd < end && trimmed[runEnd] === "`") runEnd += 1;
+      lastBacktickRunStart.set(runEnd - p, p);
+      p = runEnd;
+    } else {
+      p += 1;
+    }
+  }
+  const cells = [];
+  let current = "";
+  let inCodeTickLen = 0;
+  let i = start;
+  while (i < end) {
+    const ch = trimmed[i];
+    if (ch === "\\" && i + 1 < end) {
+      if (trimmed[i + 1] === "\\") {
+        current += "\\\\";
+        i += 2;
+        continue;
+      }
+      if (trimmed[i + 1] === "|") {
+        current += "|";
+        i += 2;
+        continue;
+      }
+    }
+    if (ch === "`") {
+      let runEnd = i;
+      while (runEnd < end && trimmed[runEnd] === "`") runEnd += 1;
+      const tickLen = runEnd - i;
+      if (inCodeTickLen === 0) {
+        const lastStart = lastBacktickRunStart.get(tickLen) ?? -1;
+        if (lastStart > i) {
+          inCodeTickLen = tickLen;
+        }
+      } else if (inCodeTickLen === tickLen) {
+        inCodeTickLen = 0;
+      }
+      current += trimmed.slice(i, runEnd);
+      i = runEnd;
+      continue;
+    }
+    if (ch === "|" && inCodeTickLen === 0) {
+      cells.push(current.trim());
+      current = "";
+      i += 1;
+      continue;
+    }
+    current += ch;
+    i += 1;
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function parseTableAlignments(line) {
+  if (!line) return null;
+  const trimmed = line.trim();
+  if (!trimmed.includes("|")) return null;
+  const cells = splitRawTableCells(trimmed);
+  if (cells.length === 0 || cells.length > MAX_TABLE_COLUMNS) return null;
+  if (cells.length === 1 && !trimmed.startsWith("|") && !trimmed.endsWith("|")) return null;
+  const alignments = [];
+  for (const cell of cells) {
+    if (!/^:?-{1,}:?$/.test(cell)) return null;
+    const left = cell.startsWith(":");
+    const right = cell.endsWith(":");
+    alignments.push(left && right ? "center" : right ? "right" : "left");
+  }
+  return alignments;
+}
+
+function isTableSeparatorLine(line) {
+  return parseTableAlignments(line) !== null;
 }
 
 function splitTableRow(line) {
-  return line.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "")
-    .split(/(?<!\\)\|/).map((cell) => cell.replace(/\\\|/g, "|").replace(/<br\s*\/?>/gi, "\n").trim());
+  return splitRawTableCells(line).map((cell) => cell.replace(/<br\s*\/?>/gi, "\n").trim());
 }
 
 function measureListIndent(line) {
@@ -2778,6 +2864,7 @@ export function renderQuestionMarkdown(jsx, text, {
   const lines = !raw.includes("\n") && !raw.includes("```") && /\\n(?:\d+[.)]|[-*])\s/.test(raw)
     ? raw.split("\\n") : raw.split("\n");
   const blocks = [];
+  let remainingTableCells = MAX_TABLE_CELLS;
   let i = 0;
   let bIdx = 0;
 
@@ -2842,14 +2929,36 @@ export function renderQuestionMarkdown(jsx, text, {
     const node = jsx(listType, {
       ...(first.type === "ol" && Number.isSafeInteger(first.start) ? { start: first.start } : {}),
       children: items.map((item, li) => {
-        const inlineContent = renderInlineMarkdown(jsx, item.text, {
+        const taskMatch = listType === "ul" ? item.text.match(/^\[([ xX])\]\s+(.*)$/s) : null;
+        const itemText = taskMatch ? taskMatch[2] : item.text;
+        const isChecked = taskMatch ? taskMatch[1].toLowerCase() === "x" : undefined;
+        const inlineContent = renderInlineMarkdown(jsx, itemText, {
           ...inlineOpts,
           keyPrefix: `${listKeyPrefix}-${li}`,
         });
-        const liChildren = item.children.length > 0
-          ? [inlineContent, ...item.children]
+        const liContent = taskMatch
+          ? [
+            jsx("input", {
+              type: "checkbox",
+              className: "qm-task-checkbox",
+              checked: isChecked,
+              readOnly: true,
+              disabled: true,
+              "aria-label": isChecked ? "Completed task" : "Incomplete task",
+            }, `cb-${li}`),
+            jsx("span", {
+              className: `qm-task-text${isChecked ? " is-checked" : ""}`,
+              children: inlineContent,
+            }, `tx-${li}`),
+          ]
           : inlineContent;
-        return jsx("li", { children: liChildren }, `li-${li}`);
+        const liChildren = item.children.length > 0
+          ? (Array.isArray(liContent) ? [...liContent, ...item.children] : [liContent, ...item.children])
+          : liContent;
+        return jsx("li", {
+          ...(taskMatch ? { className: "qm-task-item" } : {}),
+          children: liChildren,
+        }, `li-${li}`);
       }),
     }, listKeyPrefix);
 
@@ -2982,41 +3091,80 @@ export function renderQuestionMarkdown(jsx, text, {
     }
 
     // GFM Table
-    if (line.includes("|") && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1])) {
-      const headers = splitTableRow(line);
-      i += 2;
-      const bodyRows = [];
-      while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
-        bodyRows.push(splitTableRow(lines[i]));
-        i += 1;
+    if (line.includes("|") && i + 1 < lines.length) {
+      const alignments = parseTableAlignments(lines[i + 1]);
+      if (alignments && alignments.length <= MAX_TABLE_COLUMNS) {
+        const colCount = alignments.length;
+        const headers = splitTableRow(line);
+        if (headers.length === colCount) {
+          let endIdx = i + 2;
+          const rawBodyLines = [];
+          let exceededBounds = colCount > remainingTableCells;
+          if (!exceededBounds) {
+            while (endIdx < lines.length && lines[endIdx].trim() && lines[endIdx].includes("|")) {
+              if ((rawBodyLines.length + 2) * colCount > remainingTableCells) {
+                exceededBounds = true;
+                break;
+              }
+              rawBodyLines.push(lines[endIdx]);
+              endIdx += 1;
+            }
+          }
+          if (!exceededBounds) {
+            remainingTableCells -= (rawBodyLines.length + 1) * colCount;
+            i = endIdx;
+            const bodyRows = rawBodyLines.map((rowLine) => splitTableRow(rowLine));
+            const alignStyle = (ci) => {
+              const align = alignments[ci] ?? "left";
+              return align === "left" ? undefined : { textAlign: align };
+            };
+            blocks.push(
+              jsx("div", {
+                className: "qm-table-wrap",
+                children: jsx("table", {
+                  children: [
+                    jsx("thead", {
+                      children: jsx("tr", {
+                        children: headers.map((cell, ci) => {
+                          const style = alignStyle(ci);
+                          return jsx("th", {
+                            ...(style ? { style } : {}),
+                            children: renderInlineMarkdown(jsx, cell, { ...inlineOpts, keyPrefix: `${key}-th${bIdx}-${ci}` }),
+                          }, `th-${ci}`);
+                        }),
+                      }, "tr"),
+                    }, "thead"),
+                    jsx("tbody", {
+                      children: bodyRows.map((row, ri) =>
+                        jsx("tr", {
+                          children: headers.map((_, ci) => {
+                            const style = alignStyle(ci);
+                            return jsx("td", {
+                              ...(style ? { style } : {}),
+                              children: renderInlineMarkdown(jsx, row[ci] ?? "", { ...inlineOpts, keyPrefix: `${key}-td${bIdx}-${ri}-${ci}` }),
+                            }, `td-${ci}`);
+                          }),
+                        }, `tr-${ri}`),
+                      ),
+                    }, "tbody"),
+                  ],
+                }, "tbl"),
+              }, `${key}-tbl-${bIdx++}`),
+            );
+            continue;
+          }
+          while (endIdx < lines.length && lines[endIdx].trim() && lines[endIdx].includes("|")) {
+            endIdx += 1;
+          }
+          blocks.push(
+            jsx("p", {
+              children: renderInlineMarkdown(jsx, lines.slice(i, endIdx).join("\n"), { ...inlineOpts, keyPrefix: `${key}-p${bIdx}` }),
+            }, `${key}-p-${bIdx++}`),
+          );
+          i = endIdx;
+          continue;
+        }
       }
-      blocks.push(
-        jsx("table", {
-          children: [
-            jsx("thead", {
-              children: jsx("tr", {
-                children: headers.map((cell, ci) =>
-                  jsx("th", {
-                    children: renderInlineMarkdown(jsx, cell, { ...inlineOpts, keyPrefix: `${key}-th${bIdx}-${ci}` }),
-                  }, `th-${ci}`),
-                ),
-              }, "tr"),
-            }, "thead"),
-            jsx("tbody", {
-              children: bodyRows.map((row, ri) =>
-                jsx("tr", {
-                  children: headers.map((_, ci) =>
-                    jsx("td", {
-                      children: renderInlineMarkdown(jsx, row[ci] ?? "", { ...inlineOpts, keyPrefix: `${key}-td${bIdx}-${ri}-${ci}` }),
-                    }, `td-${ci}`),
-                  ),
-                }, `tr-${ri}`),
-              ),
-            }, "tbody"),
-          ],
-        }, `${key}-tbl-${bIdx++}`),
-      );
-      continue;
     }
 
     // Unordered / Ordered list (supports nested sub-lists by indentation)
