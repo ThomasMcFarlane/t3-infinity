@@ -1726,3 +1726,72 @@ test("AssistantReplyBlocks unwraps backticked links before renderMarkdown in sin
     `Fixed in [PR #110](${prUrl}).\n\`\`\`\n\`[keep](${prUrl})\`\n\`\`\``,
   ]);
 });
+
+test("mo-qti048: sent-message reply marker after tool block renders chip and resolves only prior user messages", () => {
+  const sentText = [
+    '[[reply:"what is our ETA now?"]]',
+    "",
+    "- **HQ0 saving again:** about 16:00 ICT (09:00 UK)",
+    "- **HQ1 saving again:** about 16:30 ICT (09:30 UK)",
+    "- **Both fully copied to D1 and compared:** about 20:00 to 21:00 ICT (13:00 to 14:00 UK)",
+  ].join("\n");
+
+  const entries = [
+    { kind: "message", message: { id: "u-eta", role: "user", text: "So, with the updated plan, what is our ETA now?" } },
+    { kind: "message", message: { id: "a-pre", role: "assistant", text: "CI on the old commit has finished." } },
+    { kind: "work", id: "w-1" },
+    { kind: "sent-message", id: "sm-eta", text: sentText },
+    { kind: "message", message: { id: "u-later", role: "user", text: "Later: what is our ETA now?" } },
+  ];
+
+  // Resolves strictly against prior user messages (u-eta, not u-later).
+  const blocks = parseReplyBlocks(sentText);
+  assert.equal(blocks.length, 1);
+  assert.deepEqual(blocks[0].reply, { id: null, quote: "what is our ETA now?" });
+  assert.equal(blocks[0].markdown.startsWith("- **HQ0 saving again:**"), true);
+  assert.equal(blocks[0].markdown.includes("[[reply:"), false);
+
+  const resolved = resolveReplyTarget(blocks[0].reply, entries, "sm-eta");
+  assert.deepEqual(resolved, {
+    messageId: "u-eta",
+    rowIndex: 0,
+    previewText: "what is our ETA now?",
+    quote: "what is our ETA now?",
+    resolved: true,
+  });
+
+  // Unresolved when no prior user message contains the quote.
+  const unresolved = resolveReplyTarget(blocks[0].reply, entries.slice(1), "sm-eta");
+  assert.equal(unresolved.resolved, false);
+  assert.equal(unresolved.messageId, null);
+  assert.equal(unresolved.previewText, "what is our ETA now?");
+
+  // AssistantReplyBlocks renders a resolved chip for the streaming and finalized states.
+  const makeJsx = (type, props, key) => ({ type, props: props ?? {}, key });
+  for (const isStreaming of [true, false]) {
+    const renderedMd = [];
+    const tree = AssistantReplyBlocks({
+      jsx: { jsx: makeJsx, jsxs: makeJsx },
+      text: sentText,
+      messageId: "sm-eta",
+      isStreaming,
+      timelineEntries: entries,
+      renderMarkdown: (md) => {
+        renderedMd.push(md);
+        return { type: "ChatMarkdown", props: { text: md } };
+      },
+    });
+    assert.equal(tree.props["data-trial-reply-blocks"], "true");
+    const block = tree.props.children[0];
+    const [chip, body] = block.props.children;
+    assert.equal(chip.type, "button");
+    assert.equal(chip.props["data-trial-reply-chip"], "true");
+    assert.equal(chip.props["data-trial-reply-resolved"], "true");
+    assert.equal(chip.props["data-trial-reply-target-id"], "u-eta");
+    assert.equal(chip.props.disabled, false);
+    assert.equal(body.type, "ChatMarkdown");
+    assert.equal(renderedMd.length, 1);
+    assert.equal(renderedMd[0].includes("[[reply:"), false);
+    assert.equal(renderedMd[0].includes("HQ0 saving again"), true);
+  }
+});
