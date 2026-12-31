@@ -236,13 +236,16 @@ export interface WatchedIssue {
   kind: string;
   status: string;
   priority: string | null;
+  parent_id?: string | null;
   parent_ref: string | null;
+  parent_title?: string | null;
   updated_at: string | null;
   finished_at: string | null;
   watched_at: string | null;
   note: string | null;
   open_question_count: number;
   progress?: number | null;
+  progress_pct?: number | null;
   eta?: string | null;
   lease_expired?: boolean | null;
   lease_expires_at?: string | null;

@@ -12,11 +12,13 @@ import {
   sanitizeWatchedIssueUrl,
 } from "../src/momento-api-client.mjs";
 import {
+  buildWatchedIssuesTree,
   createWatchedTasksComponent,
   formatWatchedLeaseState,
   formatWatchedTaskBadge,
   formatWatchedTaskEta,
   formatWatchedTaskEtaDetail,
+  formatWatchedTaskIconTooltip,
   formatWatchedTaskPriority,
   formatWatchedTaskStatus,
   getWatchedIssueLeaseSummary,
@@ -403,11 +405,12 @@ describe("Desktop WatchedTasksSection helpers and rendering (mo-aenf56)", () => 
 
     toggle.props.onClick();
     const expandedTree = h.render(Comp, { threadId: "inbox-thread-1", locale: "en-GB" });
-    const completedBadges = findNodes(expandedTree, (n) => n.props?.["data-t3-wt-status-badge"]).map(textOf);
+    // Option B: NO status text pills on rows; status + progress conveyed via left icon tooltip.
+    assert.equal(findNodes(expandedTree, (n) => n.props?.["data-t3-wt-status-badge"]).length, 0);
+    const completedRings = findNodes(expandedTree, (n) => n.props?.["data-t3-wt-ring"]);
+    assert.equal(completedRings.some((r) => String(r.props?.title || "").includes("Superseded")), true);
     const completedPriorities = findNodes(expandedTree, (n) => n.props?.["data-t3-wt-priority-badge"]).map(textOf);
-    assert.equal(completedBadges.includes("Superseded"), true);
     assert.equal(completedPriorities.includes("P2"), true);
-    assert.equal(completedBadges.some((label) => label.includes("·")), false);
 
     assert.equal(typeof liveOpts?.onEvent, "function");
     assert.equal(liveOpts.onEvent({ type: "transitioned" }), true);
@@ -891,7 +894,7 @@ describe("Watched tasks redesign and lease expiry (mo-7gxpyg, mo-ln1rgf)", () =>
     assert.equal(releasedStateTh.stateLabel, "ปล่อยสิทธิ์แล้ว");
   });
 
-  it("renders separate status/priority pills, lease expired badge, progress ring, and opens detail popover on click", async () => {
+  it("renders Option B flat row layout (no status text pill, priority top-right, ETA left + ref right), progress ring tooltip, and opens detail popover on click", async () => {
     const sample = [
       {
         issue_id: "mo-ln1rgf",
@@ -925,16 +928,22 @@ describe("Watched tasks redesign and lease expiry (mo-7gxpyg, mo-ln1rgf)", () =>
     const tree = h.render(Comp, { threadId: "t-redesign", locale: "en-GB" });
     await Promise.resolve();
 
-    const statusBadge = findNodes(tree, (n) => n.props?.["data-t3-wt-status-badge"])[0];
+    // No status text pill on row.
+    assert.equal(findNodes(tree, (n) => n.props?.["data-t3-wt-status-badge"]).length, 0);
     const priorityBadge = findNodes(tree, (n) => n.props?.["data-t3-wt-priority-badge"])[0];
-    const expiredBadge = findNodes(tree, (n) => n.props?.["data-t3-wt-lease-expired"])[0];
+    const expiredIndicator = findNodes(tree, (n) => n.props?.["data-t3-wt-lease-expired"])[0];
+    const refNode = findNodes(tree, (n) => n.props?.["data-t3-wt-ref"])[0];
+    const etaNode = findNodes(tree, (n) => n.props?.["data-t3-wt-eta"])[0];
     const ring = findNodes(tree, (n) => n.props?.["data-t3-wt-ring"])[0];
 
-    assert.equal(textOf(statusBadge), "To Do");
     assert.equal(textOf(priorityBadge), "P1");
-    assert.equal(textOf(expiredBadge), "Lease expired");
+    assert.equal(textOf(expiredIndicator), "Lease expired");
+    assert.equal(textOf(refNode), "mo-ln1rgf");
+    assert.ok(etaNode, "ETA should appear on row 2 left");
     assert.equal(ring.props["data-t3-wt-ring"], "expired");
     assert.equal(ring.props["data-t3-wt-progress"], "25");
+    assert.match(ring.props.title, /^To Do · 25% · Lease expired$/);
+    assert.equal(ring.props["aria-label"], ring.props.title);
 
     const row = findNodes(tree, (n) => n.props?.["data-t3-wt-item"] === "mo-ln1rgf")[0];
     row.props.onClick({ preventDefault() {} });
@@ -942,6 +951,7 @@ describe("Watched tasks redesign and lease expiry (mo-7gxpyg, mo-ln1rgf)", () =>
     const openedTree = h.render(Comp, { threadId: "t-redesign", locale: "en-GB" });
     const popover = findNodes(openedTree, (n) => n.props?.["data-t3-wt-popover"] === "mo-ln1rgf")[0];
     assert.ok(popover, "clicking a row should open the detail popover");
+    assert.match(textOf(popover), /To Do/);
     assert.match(textOf(popover), /25%/);
     assert.match(textOf(popover), /Lease expired/);
     assert.match(textOf(popover), /Expired /);
@@ -1110,13 +1120,150 @@ describe("Watched tasks redesign and lease expiry (mo-7gxpyg, mo-ln1rgf)", () =>
     }
   });
 
-  it("enforces overflow protection, max-height, and bans thick one-sided left borders in CSS", () => {
+  it("enforces overflow protection, max-height, flat transparent rows, and bans thick one-sided left borders in CSS", () => {
     const css = readFileSync(new URL("../src/watched-tasks.css", import.meta.url), "utf8");
     assert.doesNotMatch(css, /border-left\s*:\s*[34]px\s+solid/i);
+    assert.match(css, /\.t3-wt-row[\s\S]*background:\s*transparent/);
+    assert.match(css, /\.t3-wt-row-wrap \+ \.t3-wt-row-wrap[\s\S]*border-top:\s*1px solid/);
     assert.match(css, /\.t3-wt-row-title[\s\S]*text-overflow:\s*ellipsis/);
     assert.match(css, /\.t3-wt-row-title[\s\S]*white-space:\s*nowrap/);
     assert.match(css, /\.t3-wt-row[\s\S]*min-width:\s*0/);
+    assert.match(css, /\.t3-wt-row-ref[\s\S]*text-align:\s*right/);
     assert.match(css, /\.t3-wt-popover[\s\S]*max-height:\s*calc\(100vh - 24px\)/);
     assert.match(css, /\.t3-wt-popover[\s\S]*overflow-y:\s*auto/);
+  });
+});
+
+describe("Collapsible Epic -> Subtasks tree and Option B layout (mo-qawcbq)", () => {
+  it("normalises parent_id, parent_title, and progress_pct in API client", async () => {
+    const client = createMomentoApiClient({
+      origin: ORIGIN,
+      tokenExchangeImpl: async () => ({ token: "tok", expiresIn: 600 }),
+      fetchImpl: async () => makeJsonResponse({
+        items: [
+          {
+            issue_id: "mo-epic1",
+            ref: "0.290",
+            kind: "epic",
+            title: "Parent epic",
+            status: "in_progress",
+            progress_pct: 70,
+          },
+          {
+            issue_id: "mo-sub1",
+            ref: "0.293",
+            kind: "task",
+            title: "Child task",
+            parent_id: "mo-epic1",
+            parent_ref: "0.290",
+            parent_title: "Parent epic",
+            status: "todo",
+          },
+        ],
+      }),
+    });
+
+    const items = await client.fetchWatchedIssues({ threadKey: "t-tree-api" });
+    assert.equal(items[0].progress, 70);
+    assert.equal(items[0].parent_id, null);
+    assert.equal(items[1].parent_id, "mo-epic1");
+    assert.equal(items[1].parent_title, "Parent epic");
+    assert.equal(items[1].parent_ref, "0.290");
+  });
+
+  it("builds epic -> subtasks tree, keeps orphans top-level, prevents cycles, and computes rollup progress", () => {
+    const nowMs = Date.parse("2026-12-31T00:00:00Z");
+    const items = [
+      { issue_id: "epic-1", ref: "0.200", kind: "epic", title: "Active epic", status: "in_progress" },
+      { issue_id: "sub-1", ref: "0.201", parent_id: "epic-1", title: "Done sub 1", status: "done" },
+      { issue_id: "sub-2", ref: "0.202", parent_id: "epic-1", title: "Done sub 2", status: "closed" },
+      { issue_id: "sub-3", ref: "0.203", parent_id: "epic-1", title: "Active sub", status: "in_progress" },
+      { issue_id: "orphan-1", ref: "0.210", parent_id: "missing-epic", title: "Orphan task", status: "todo" },
+      { issue_id: "done-epic", ref: "0.100", kind: "epic", title: "Done epic", status: "done" },
+      { issue_id: "done-sub", ref: "0.101", parent_id: "done-epic", title: "Done child", status: "done" },
+      { issue_id: "cyc-a", ref: "0.300", parent_id: "cyc-b", title: "Cycle A", status: "in_progress" },
+      { issue_id: "cyc-b", ref: "0.301", parent_id: "cyc-a", title: "Cycle B", status: "in_progress" },
+    ];
+
+    const { active, completed } = buildWatchedIssuesTree(items);
+    assert.deepEqual(active.map((n) => n.id), ["epic-1", "orphan-1", "cyc-b"]);
+    assert.deepEqual(completed.map((n) => n.id), ["done-epic"]);
+    assert.equal(active[0].childCount, 3);
+    assert.equal(active[0].doneChildCount, 2);
+    assert.equal(active[0].activeChildCount, 1);
+
+    // Cycle is broken safely without losing nodes.
+    assert.equal(active[2].children.length, 1);
+    assert.equal(active[2].children[0].id, "cyc-a");
+
+    // Derived rollup ring when explicit progress is omitted.
+    const rollup = getWatchedTaskProgressRing(active[0].item, nowMs, active[0].children);
+    assert.deepEqual(rollup, {
+      percent: 67,
+      explicit: false,
+      tone: "active",
+      leaseExpired: false,
+      fromChildren: true,
+    });
+    assert.equal(formatWatchedTaskIconTooltip(active[0].item, rollup, "en-GB"), "In Progress · 67%");
+    assert.equal(formatWatchedTaskIconTooltip(active[0].item, rollup, "th"), "กำลังดำเนินการ · 67%");
+
+    // Explicit progress wins over child rollup.
+    const explicit = getWatchedTaskProgressRing({ status: "in_progress", progress: 40 }, nowMs, active[0].children);
+    assert.deepEqual(explicit, {
+      percent: 40,
+      explicit: true,
+      tone: "active",
+      leaseExpired: false,
+    });
+    assert.equal(formatWatchedTaskIconTooltip({ status: "in_progress", progress: 40 }, explicit, "en-GB"), "In Progress · 40%");
+  });
+
+  it("renders epics collapsed by default everywhere and toggles subtasks without pinning popover", async () => {
+    const sample = [
+      { issue_id: "epic-ui", ref: "0.290", kind: "epic", title: "UI Epic", status: "in_progress", priority: "P0" },
+      { issue_id: "sub-ui-1", ref: "0.291", parent_id: "epic-ui", title: "Subtask done", status: "done", priority: "P2" },
+      { issue_id: "sub-ui-2", ref: "0.293", parent_id: "epic-ui", title: "Subtask active", status: "in_progress", priority: "P1", eta: "2026-12-31T18:00:00Z" },
+      { issue_id: "orphan-ui", ref: "0.294", parent_id: "not-watched", title: "Orphan", status: "todo", priority: "P2" },
+    ];
+    const mockClient = {
+      origin: ORIGIN,
+      getCachedWatchedIssues: () => sample,
+      fetchWatchedIssues: async () => sample,
+      startLiveUpdates: () => () => {},
+    };
+
+    const h = makeMiniReact();
+    const Comp = createWatchedTasksComponent(h.React, h.jsx, h.jsxs, {
+      client: mockClient,
+      locale: "en-GB",
+    });
+
+    // Inbox thread -> collapsed by default.
+    const inboxTree = h.render(Comp, { threadId: "inbox", locale: "en-GB" });
+    await Promise.resolve();
+    assert.equal(findNodes(inboxTree, (n) => n.props?.["data-t3-wt-item"] === "epic-ui").length, 1);
+    assert.equal(findNodes(inboxTree, (n) => n.props?.["data-t3-wt-item"] === "orphan-ui").length, 1);
+    assert.equal(findNodes(inboxTree, (n) => n.props?.["data-t3-wt-item"] === "sub-ui-1").length, 0);
+    assert.equal(findNodes(inboxTree, (n) => n.props?.["data-t3-wt-item"] === "sub-ui-2").length, 0);
+
+    const toggle = findNodes(inboxTree, (n) => n.props?.["data-t3-wt-tree-toggle"] === "epic-ui")[0];
+    assert.ok(toggle);
+    assert.equal(toggle.props["aria-expanded"], "false");
+    assert.equal(textOf(toggle).includes("1/2"), true);
+
+    // Click chevron -> expands children, stops propagation, does not open popover.
+    let stopped = false;
+    toggle.props.onClick({ preventDefault() {}, stopPropagation() { stopped = true; } });
+    assert.equal(stopped, true);
+    const expandedTree = h.render(Comp, { threadId: "inbox", locale: "en-GB" });
+    assert.equal(findNodes(expandedTree, (n) => n.props?.["data-t3-wt-item"] === "sub-ui-1").length, 1);
+    assert.equal(findNodes(expandedTree, (n) => n.props?.["data-t3-wt-item"] === "sub-ui-2").length, 1);
+    assert.equal(findNodes(expandedTree, (n) => n.props?.["data-t3-wt-popover"]).length, 0);
+
+    // Switching thread resets expanded state back to collapsed by default.
+    const otherThreadTree = h.render(Comp, { threadId: "thread-other", locale: "en-GB" });
+    assert.equal(findNodes(otherThreadTree, (n) => n.props?.["data-t3-wt-item"] === "sub-ui-1").length, 0);
+    h.reset();
   });
 });

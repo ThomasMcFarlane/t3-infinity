@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import {
+  buildWatchedIssuesTree,
   formatWatchedLeaseState,
   formatWatchedTaskBadge,
   formatWatchedTaskEta,
+  formatWatchedTaskIconTooltip,
   formatWatchedTaskPriority,
   getWatchedIssueLeaseSummary,
   getWatchedTaskBadgeTone,
@@ -131,10 +133,52 @@ describe("Android Watched Tasks helpers and parity (mo-aenf56)", () => {
     assert.match(panel, /flexShrink:\s*1/);
     assert.match(panel, /numberOfLines=\{1\}/);
     assert.match(panel, /ellipsizeMode="tail"/);
+    assert.match(panel, /buildWatchedIssuesTree/);
+    assert.match(panel, /expandedParentIds/);
+    assert.match(panel, /setExpandedParentIds\(new Set\(\)\)/);
+    assert.match(panel, /formatWatchedTaskIconTooltip/);
+    assert.match(panel, /backgroundColor: pressed \? hoverBg : "transparent"/);
+    assert.match(panel, /borderTopWidth: showDivider \? 1 : 0/);
+    assert.match(panel, /copy\.subtaskCount/);
     assert.doesNotMatch(panel, /borderLeftWidth:\s*[34]/);
     assert.match(panel, /accessibilityState=\{\{\s*expanded:\s*completedExpanded\s*\}\}/);
     assert.match(panel, /copy\.completedToggle/);
     assert.match(panel, /copy\.truncated/);
+  });
+
+  it("builds epic -> subtasks tree, keeps orphans top-level, prevents cycles, and computes rollup tooltips (mo-qawcbq)", () => {
+    const nowMs = Date.parse("2026-12-31T00:00:00Z");
+    const items = [
+      { issue_id: "epic-1", ref: "0.200", kind: "epic", title: "Epic", status: "in_progress" },
+      { issue_id: "sub-1", ref: "0.201", parent_id: "epic-1", title: "Done child", status: "done" },
+      { issue_id: "sub-2", ref: "0.202", parent_id: "epic-1", title: "Active child", status: "in_progress" },
+      { issue_id: "orphan-1", ref: "0.210", parent_id: "missing-epic", title: "Orphan", status: "todo" },
+      { issue_id: "done-epic", ref: "0.100", kind: "epic", title: "Done epic", status: "done" },
+      { issue_id: "done-sub", ref: "0.101", parent_id: "done-epic", title: "Done sub", status: "done" },
+      { issue_id: "cyc-a", ref: "0.300", parent_id: "cyc-b", title: "Cycle A", status: "in_progress" },
+      { issue_id: "cyc-b", ref: "0.301", parent_id: "cyc-a", title: "Cycle B", status: "in_progress" },
+    ];
+
+    const { active, completed } = buildWatchedIssuesTree(items);
+    assert.deepEqual(active.map((n) => n.id), ["epic-1", "orphan-1", "cyc-b"]);
+    assert.deepEqual(completed.map((n) => n.id), ["done-epic"]);
+    assert.equal(active[0]?.childCount, 2);
+    assert.equal(active[0]?.doneChildCount, 1);
+    assert.equal(active[2]?.children.length, 1);
+    assert.equal(active[2]?.children[0]?.id, "cyc-a");
+
+    const rollup = getWatchedTaskProgressRing(active[0]?.item, nowMs, active[0]?.children);
+    assert.deepEqual(rollup, {
+      percent: 50,
+      explicit: false,
+      tone: "active",
+      leaseExpired: false,
+      fromChildren: true,
+    });
+    assert.equal(formatWatchedTaskIconTooltip(active[0]?.item, rollup, "en-GB"), "In Progress · 50%");
+    assert.equal(formatWatchedTaskIconTooltip(active[0]?.item, rollup, "th"), "กำลังดำเนินการ · 50%");
+    assert.equal(getWatchedTasksCopy("en-GB").expandSubtasks("Epic"), "Expand subtasks for Epic");
+    assert.equal(getWatchedTasksCopy("th").collapseSubtasks("Epic"), "ย่องานย่อยของ Epic");
   });
 
   it("supports progress ring, ETA, lease expiry detection, and en-GB/th copy parity (mo-7gxpyg, mo-ln1rgf)", () => {

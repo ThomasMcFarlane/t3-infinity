@@ -1,7 +1,7 @@
-/* Live Watched Tasks card directly below Thread Info (mo-aenf56, mo-7gxpyg, mo-ln1rgf).
- * Compact PRs-section / lineage row density with circular SVG progress ring,
- * separate Status & Priority pills, explicit Lease expired warning state,
- * and hover/click detail popover.
+/* Live Watched Tasks list directly below Thread Info (mo-aenf56, mo-7gxpyg, mo-ln1rgf, mo-qawcbq).
+ * Flat GitHub PRs row style (transparent rows, subtle hairline dividers, hover tint only),
+ * collapsible Epic -> Subtasks tree (collapsed by default), circular SVG status-progress ring
+ * with tooltip, top-right priority pill only, and ETA left / ref right second row.
  * Enforces strict overflow protection (min-width: 0, clip-x, ellipsis, wrap).
  * Zero one-sided thick left accent borders.
  */
@@ -9,12 +9,15 @@
 .t3-wt-card {
   display: flex;
   flex-direction: column;
-  gap: 0.375rem;
+  gap: 0.25rem;
   min-width: 0;
   max-width: 100%;
   overflow-x: clip;
   overflow-y: auto;
-  padding: 0.5rem;
+  padding: 0.5rem 0;
+  background: transparent;
+  border: 0;
+  border-top: 1px solid color-mix(in srgb, var(--foreground, currentColor) 10%, transparent);
   font-family: inherit;
   font-size: 0.75rem;
   line-height: 1.35;
@@ -65,7 +68,7 @@
 .t3-wt-list {
   display: flex;
   flex-direction: column;
-  gap: 0.1875rem;
+  gap: 0;
   min-width: 0;
   max-width: 100%;
 }
@@ -74,6 +77,11 @@
   position: relative;
   min-width: 0;
   max-width: 100%;
+}
+
+.t3-wt-row-wrap + .t3-wt-row-wrap,
+.t3-wt-children > .t3-wt-row-wrap {
+  border-top: 1px solid color-mix(in srgb, var(--foreground, currentColor) 8%, transparent);
 }
 
 .t3-wt-row {
@@ -86,36 +94,41 @@
   min-width: 0;
   max-width: 100%;
   overflow-x: clip;
-  padding: 0.3125rem 0.4375rem;
-  border: 1px solid transparent;
-  border-radius: 0.5rem;
-  background: color-mix(in srgb, var(--foreground, currentColor) 2.5%, transparent);
+  padding: 0.4375rem 0.375rem;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
   color: inherit;
   font: inherit;
   text-align: left;
   text-decoration: none;
   cursor: pointer;
-  transition: background-color 120ms ease, border-color 120ms ease;
+  transition: background-color 120ms ease;
 }
 
 .t3-wt-row:hover,
 .t3-wt-row--active {
-  background: color-mix(in srgb, var(--foreground, currentColor) 6.5%, transparent);
+  background: color-mix(in srgb, var(--foreground, currentColor) 4.5%, transparent);
 }
 
 .dark .t3-wt-row:hover,
 .dark .t3-wt-row--active {
-  background: color-mix(in srgb, var(--foreground, currentColor) 10%, transparent);
+  background: color-mix(in srgb, var(--foreground, currentColor) 7%, transparent);
 }
 
 .t3-wt-row--expired {
-  border-color: color-mix(in srgb, #d97706 36%, transparent);
-  background: color-mix(in srgb, #d97706 7%, transparent);
+  background: transparent;
 }
 
 .dark .t3-wt-row--expired {
-  border-color: color-mix(in srgb, #f59e0b 38%, transparent);
-  background: color-mix(in srgb, #f59e0b 9%, transparent);
+  background: transparent;
+}
+
+.t3-wt-children {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .t3-wt-row:focus-visible {
@@ -204,7 +217,7 @@
 
 .t3-wt-row-title-line {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 0.375rem;
   min-width: 0;
@@ -223,21 +236,83 @@
   line-height: 1.3;
 }
 
-.t3-wt-row-time {
+.t3-wt-row-top-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
   flex-shrink: 0;
+  min-width: 0;
+}
+
+.t3-wt-tree-toggle {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.125rem;
+  padding: 0 0.25rem;
+  border: 0;
+  border-radius: 0.25rem;
+  background: transparent;
+  color: var(--muted-foreground, color-mix(in srgb, currentColor 70%, transparent));
+  font: inherit;
   font-size: 0.625rem;
   font-variant-numeric: tabular-nums;
-  color: var(--muted-foreground, color-mix(in srgb, currentColor 60%, transparent));
-  white-space: nowrap;
+  line-height: 1.2;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.t3-wt-tree-toggle:hover {
+  background: color-mix(in srgb, var(--foreground, currentColor) 8%, transparent);
+  color: var(--foreground, inherit);
+}
+
+.t3-wt-tree-count {
+  font-size: 0.625rem;
+  font-variant-numeric: tabular-nums;
 }
 
 .t3-wt-row-meta {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 0.25rem;
+  justify-content: space-between;
+  gap: 0.5rem;
   min-width: 0;
   max-width: 100%;
+}
+
+.t3-wt-row-meta-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+
+.t3-wt-row-expired {
+  font-size: 0.625rem;
+  font-weight: 500;
+  color: #c2410c;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.dark .t3-wt-row-expired {
+  color: #fdba74;
+}
+
+.t3-wt-row-questions {
+  font-size: 0.625rem;
+  font-variant-numeric: tabular-nums;
+  color: #a16207;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.dark .t3-wt-row-questions {
+  color: #fbbf24;
 }
 
 .t3-wt-row-ref {
@@ -246,9 +321,11 @@
   font-weight: 500;
   min-width: 0;
   flex-shrink: 1;
+  text-align: right;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
   color: var(--muted-foreground, color-mix(in srgb, currentColor 70%, transparent));
 }
 
@@ -257,6 +334,8 @@
   font-variant-numeric: tabular-nums;
   color: var(--muted-foreground, color-mix(in srgb, currentColor 72%, transparent));
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .t3-wt-badge {

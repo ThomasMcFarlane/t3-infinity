@@ -83,6 +83,9 @@ const COPY = {
     overdue: (rel: string) => `Overdue ${rel}`,
     inRelative: (rel: string) => `in ${rel}`,
     now: "now",
+    expandSubtasks: (title: string) => `Expand subtasks for ${title}`,
+    collapseSubtasks: (title: string) => `Collapse subtasks for ${title}`,
+    subtaskCount: (done: number, total: number) => `${done}/${total}`,
   },
   th: {
     title: "งานที่ติดตาม",
@@ -108,6 +111,9 @@ const COPY = {
     overdue: (rel: string) => `เลยกำหนด ${rel}`,
     inRelative: (rel: string) => `อีก ${rel}`,
     now: "ตอนนี้",
+    expandSubtasks: (title: string) => `ขยายงานย่อยของ ${title}`,
+    collapseSubtasks: (title: string) => `ย่องานย่อยของ ${title}`,
+    subtaskCount: (done: number, total: number) => `${done}/${total}`,
   },
 } as const;
 
@@ -214,29 +220,166 @@ export function isWatchedIssueLeaseExpired(
   return false;
 }
 
-export function getWatchedTaskProgressRing(
-  item: Partial<WatchedIssue> | null | undefined,
-  nowMs: number = Date.now(),
-): {
+export interface WatchedIssueTreeNode<T extends { status?: string | null } = WatchedIssue> {
+  item: T;
+  id: string;
+  children: Array<WatchedIssueTreeNode<T>>;
+  childCount: number;
+  doneChildCount: number;
+  activeChildCount: number;
+}
+
+export interface WatchedTaskProgressRingResult {
   percent: number;
   explicit: boolean;
   tone: WatchedTaskRingTone;
   leaseExpired: boolean;
-} {
+  fromChildren?: boolean;
+}
+
+export function getWatchedTaskProgressRing(
+  item: Partial<WatchedIssue> | null | undefined,
+  nowMs: number = Date.now(),
+  children?: ReadonlyArray<{ status?: string | null } | { item: { status?: string | null } }> | null,
+): WatchedTaskProgressRingResult {
   const leaseExpired = isWatchedIssueLeaseExpired(item, nowMs);
-  const rawProgress = item?.progress;
+  const rawProgress = item?.progress ?? item?.progress_pct;
   const num = rawProgress === null || rawProgress === undefined ? NaN : Number(rawProgress);
   const explicit = Number.isFinite(num);
   let percent: number;
+  let fromChildren = false;
   if (explicit) {
     percent = Math.max(0, Math.min(100, Math.round(num)));
   } else if (isWatchedIssueCompleted(item)) {
     percent = 100;
+  } else if (Array.isArray(children) && children.length > 0) {
+    let doneCount = 0;
+    for (const child of children) {
+      const childItem = child && typeof child === "object" && "item" in child ? child.item : child;
+      if (isWatchedIssueCompleted(childItem)) doneCount += 1;
+    }
+    percent = Math.round((doneCount / children.length) * 100);
+    fromChildren = true;
   } else {
     percent = 0;
   }
   const tone: WatchedTaskRingTone = leaseExpired ? "expired" : getWatchedTaskBadgeTone(item?.status);
-  return { percent, explicit, tone, leaseExpired };
+  return fromChildren
+    ? { percent, explicit, tone, leaseExpired, fromChildren }
+    : { percent, explicit, tone, leaseExpired };
+}
+
+export function formatWatchedTaskIconTooltip(
+  item: { status?: string | null } | null | undefined,
+  ring: WatchedTaskProgressRingResult,
+  locale: WatchedTasksLocale = "en-GB",
+): string {
+  const copy = getWatchedTasksCopy(locale);
+  const statusLabel = formatWatchedTaskStatus(item?.status, locale);
+  const showPercent = Boolean(ring.explicit || ring.fromChildren || isWatchedIssueCompleted(item));
+  const parts = [showPercent ? `${statusLabel} · ${ring.percent}%` : statusLabel];
+  if (ring.leaseExpired) parts.push(copy.leaseExpired);
+  return parts.join(" · ");
+}
+
+function getTreeItemId(item: { issue_id?: string | null; id?: string | null }): string {
+  const raw = item.issue_id || item.id || "";
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+function getTreeParentId(item: { parent_id?: string | null }): string | null {
+  const raw = typeof item.parent_id === "string" ? item.parent_id.trim() : "";
+  return raw || null;
+}
+
+export function buildWatchedIssuesTree<
+  T extends { issue_id?: string | null; id?: string | null; parent_id?: string | null; status?: string | null },
+>(items: ReadonlyArray<T>): {
+  active: Array<WatchedIssueTreeNode<T>>;
+  completed: Array<WatchedIssueTreeNode<T>>;
+} {
+  const nodeById = new Map<string, WatchedIssueTreeNode<T>>();
+  const nodes: Array<WatchedIssueTreeNode<T>> = [];
+
+  if (Array.isArray(items)) {
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (!item || typeof item !== "object") continue;
+      const realId = getTreeItemId(item);
+      const id = realId || `__idx_${i}`;
+      const node: WatchedIssueTreeNode<T> = {
+        item,
+        id,
+        children: [],
+        childCount: 0,
+        doneChildCount: 0,
+        activeChildCount: 0,
+      };
+      nodes.push(node);
+      if (realId) {
+        nodeById.set(realId, node);
+      }
+    }
+  }
+
+  const parentOf = new Map<string, string>();
+  const createsCycle = (childId: string, candidateParentId: string): boolean => {
+    const seen = new Set<string>([childId]);
+    let cur: string | null = candidateParentId;
+    while (cur) {
+      if (seen.has(cur)) return true;
+      seen.add(cur);
+      cur = parentOf.get(cur) ?? null;
+    }
+    return false;
+  };
+
+  const roots: Array<WatchedIssueTreeNode<T>> = [];
+  for (const node of nodes) {
+    const parentId = getTreeParentId(node.item);
+    const parentNode = parentId && parentId !== node.id ? nodeById.get(parentId) : undefined;
+    if (parentId && parentNode && !createsCycle(node.id, parentId)) {
+      parentNode.children.push(node);
+      parentOf.set(node.id, parentId);
+    } else {
+      roots.push(node);
+    }
+  }
+
+  const hasActiveDescendant = (node: WatchedIssueTreeNode<T>): boolean => {
+    for (const child of node.children) {
+      if (!isWatchedIssueCompleted(child.item) || hasActiveDescendant(child)) return true;
+    }
+    return false;
+  };
+
+  const computeStats = (node: WatchedIssueTreeNode<T>): void => {
+    let done = 0;
+    let activeCount = 0;
+    for (const child of node.children) {
+      computeStats(child);
+      if (isWatchedIssueCompleted(child.item) && !hasActiveDescendant(child)) {
+        done += 1;
+      } else {
+        activeCount += 1;
+      }
+    }
+    node.childCount = node.children.length;
+    node.doneChildCount = done;
+    node.activeChildCount = activeCount;
+  };
+
+  const active: Array<WatchedIssueTreeNode<T>> = [];
+  const completed: Array<WatchedIssueTreeNode<T>> = [];
+  for (const root of roots) {
+    computeStats(root);
+    if (isWatchedIssueCompleted(root.item) && !hasActiveDescendant(root)) {
+      completed.push(root);
+    } else {
+      active.push(root);
+    }
+  }
+  return { active, completed };
 }
 
 function formatShortDuration(absMs: number, locale: WatchedTasksLocale = "en-GB"): string {
