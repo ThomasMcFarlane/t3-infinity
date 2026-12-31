@@ -9,7 +9,6 @@ import {
   isWatchedIssueCompleted,
   isWatchedIssueIgnoredEvent,
   isWatchedIssueRefreshEvent,
-  partitionWatchedIssues,
   sanitizeWatchedIssueUrl,
   validateMomentoOrigin,
 } from "./momento-api-client.mjs";
@@ -96,6 +95,9 @@ const COPY = Object.freeze({
     overdue: (rel) => `Overdue ${rel}`,
     inRelative: (rel) => `in ${rel}`,
     now: "now",
+    expandSubtasks: (title) => `Expand subtasks for ${title}`,
+    collapseSubtasks: (title) => `Collapse subtasks for ${title}`,
+    subtaskCount: (done, total) => `${done}/${total}`,
   }),
   th: Object.freeze({
     title: "งานที่ติดตาม",
@@ -121,6 +123,9 @@ const COPY = Object.freeze({
     overdue: (rel) => `เลยกำหนด ${rel}`,
     inRelative: (rel) => `อีก ${rel}`,
     now: "ตอนนี้",
+    expandSubtasks: (title) => `ขยายงานย่อยของ ${title}`,
+    collapseSubtasks: (title) => `ย่องานย่อยของ ${title}`,
+    subtaskCount: (done, total) => `${done}/${total}`,
   }),
 });
 
@@ -232,23 +237,160 @@ export function isWatchedIssueLeaseExpired(item, nowMs = Date.now()) {
   return false;
 }
 
-export function getWatchedTaskProgressRing(item, nowMs = Date.now()) {
+function hasActiveDescendantNode(node) {
+  const kids = node && typeof node === "object" && Array.isArray(node.children) ? node.children : null;
+  if (!kids || kids.length === 0) return false;
+  for (const child of kids) {
+    const childItem = child && typeof child === "object" && "item" in child ? child.item : child;
+    if (!isWatchedIssueCompleted(childItem) || hasActiveDescendantNode(child)) return true;
+  }
+  return false;
+}
+
+export function getWatchedTaskProgressRing(item, nowMs = Date.now(), children = null) {
   const leaseExpired = isWatchedIssueLeaseExpired(item, nowMs);
-  const rawProgress = item?.progress;
+  const rawProgress = item?.progress ?? item?.progress_pct;
   const num = rawProgress === null || rawProgress === undefined || rawProgress === ""
     ? NaN
     : Number(rawProgress);
   const explicit = Number.isFinite(num);
   let percent;
+  let fromChildren = false;
   if (explicit) {
     percent = Math.max(0, Math.min(100, Math.round(num)));
   } else if (isWatchedIssueCompleted(item)) {
     percent = 100;
+  } else if (
+    children
+    && !Array.isArray(children)
+    && typeof children === "object"
+    && typeof children.childCount === "number"
+    && children.childCount > 0
+  ) {
+    const doneCount = typeof children.doneChildCount === "number" ? children.doneChildCount : 0;
+    percent = Math.round((doneCount / children.childCount) * 100);
+    fromChildren = true;
+  } else if (Array.isArray(children) && children.length > 0) {
+    let doneCount = 0;
+    for (const child of children) {
+      const childItem = child && typeof child === "object" && "item" in child ? child.item : child;
+      if (isWatchedIssueCompleted(childItem) && !hasActiveDescendantNode(child)) doneCount += 1;
+    }
+    percent = Math.round((doneCount / children.length) * 100);
+    fromChildren = true;
   } else {
     percent = 0;
   }
   const tone = leaseExpired ? "expired" : getWatchedTaskBadgeTone(item?.status);
-  return { percent, explicit, tone, leaseExpired };
+  return fromChildren
+    ? { percent, explicit, tone, leaseExpired, fromChildren }
+    : { percent, explicit, tone, leaseExpired };
+}
+
+export function formatWatchedTaskIconTooltip(item, ring, locale = "en-GB") {
+  const copy = getWatchedTasksCopy(locale);
+  const statusLabel = formatWatchedTaskStatus(item?.status, locale);
+  const showPercent = Boolean(ring?.explicit || ring?.fromChildren || isWatchedIssueCompleted(item));
+  const parts = [showPercent ? `${statusLabel} · ${ring.percent}%` : statusLabel];
+  if (ring?.leaseExpired) parts.push(copy.leaseExpired);
+  return parts.join(" · ");
+}
+
+function getTreeItemId(item) {
+  const raw = item?.issue_id || item?.id || "";
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+function getTreeParentId(item) {
+  const raw = typeof item?.parent_id === "string" ? item.parent_id.trim() : "";
+  return raw || null;
+}
+
+export function buildWatchedIssuesTree(items) {
+  const validItems = [];
+  if (Array.isArray(items)) {
+    for (const item of items) {
+      if (!item || typeof item !== "object") continue;
+      validItems.push(item);
+    }
+  }
+  const nodeById = new Map();
+  const nodes = [];
+  for (let i = 0; i < validItems.length; i += 1) {
+    const item = validItems[i];
+    const id = getTreeItemId(item) || `__idx_${i}`;
+    const node = {
+      item,
+      id,
+      children: [],
+      childCount: 0,
+      doneChildCount: 0,
+      activeChildCount: 0,
+    };
+    nodes.push(node);
+    if (getTreeItemId(item)) {
+      nodeById.set(id, node);
+    }
+  }
+
+  const parentOf = new Map();
+  const createsCycle = (childId, candidateParentId) => {
+    const seen = new Set([childId]);
+    let cur = candidateParentId;
+    while (cur) {
+      if (seen.has(cur)) return true;
+      seen.add(cur);
+      cur = parentOf.get(cur) ?? null;
+    }
+    return false;
+  };
+
+  const roots = [];
+  for (const node of nodes) {
+    const parentId = getTreeParentId(node.item);
+    if (parentId && parentId !== node.id && nodeById.has(parentId) && !createsCycle(node.id, parentId)) {
+      const parentNode = nodeById.get(parentId);
+      parentNode.children.push(node);
+      parentOf.set(node.id, parentId);
+    } else {
+      roots.push(node);
+    }
+  }
+
+  const hasActiveDescendant = (node) => {
+    for (const child of node.children) {
+      if (!isWatchedIssueCompleted(child.item) || hasActiveDescendant(child)) return true;
+    }
+    return false;
+  };
+
+  const computeStats = (node) => {
+    let done = 0;
+    let activeCount = 0;
+    for (const child of node.children) {
+      computeStats(child);
+      if (isWatchedIssueCompleted(child.item) && !hasActiveDescendant(child)) {
+        done += 1;
+      } else {
+        activeCount += 1;
+      }
+    }
+    node.childCount = node.children.length;
+    node.doneChildCount = done;
+    node.activeChildCount = activeCount;
+  };
+
+  const active = [];
+  const completed = [];
+  for (const root of roots) {
+    computeStats(root);
+    if (isWatchedIssueCompleted(root.item) && !hasActiveDescendant(root)) {
+      completed.push(root);
+    } else {
+      active.push(root);
+    }
+  }
+  return { active, completed };
 }
 
 function formatShortDuration(absMs, locale = "en-GB") {
@@ -537,18 +679,20 @@ function renderStatusIconPath(tone, jsx) {
   }
 }
 
-function renderProgressRing(ring, jsx, jsxs) {
+function renderProgressRing(ring, tooltip, jsx, jsxs) {
   const dashOffset = RING_CIRCUMFERENCE * (1 - ring.percent / 100);
   return jsx("span", {
     className: `t3-wt-ring-wrap t3-wt-ring--${ring.tone}`,
     "data-t3-wt-ring": ring.tone,
-    ...(ring.explicit ? { "data-t3-wt-progress": String(ring.percent) } : {}),
-    "aria-hidden": true,
+    ...(ring.explicit || ring.fromChildren ? { "data-t3-wt-progress": String(ring.percent) } : {}),
+    ...(ring.fromChildren ? { "data-t3-wt-progress-derived": "true" } : {}),
+    ...(tooltip ? { title: tooltip, "aria-label": tooltip, role: "img" } : { "aria-hidden": true }),
     children: jsxs("svg", {
       className: "t3-wt-ring-svg",
       viewBox: "0 0 24 24",
       width: 20,
       height: 20,
+      "aria-hidden": true,
       children: [
         jsx("circle", {
           className: "t3-wt-ring-track",
@@ -617,7 +761,7 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
   } = options ?? {};
 
   function renderDetailPopover(item, copy, locale, allowedOrigin, opts) {
-    const { isPinned, anchorRect, onClose, popoverRef } = opts;
+    const { isPinned, anchorRect, onClose, popoverRef, node = null, nowMs = Date.now() } = opts;
     const itemId = getWatchedItemId(item);
     const refText = getWatchedItemLabel(item);
     const titleText = item.title || refText;
@@ -625,9 +769,10 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
     const statusTone = getWatchedTaskBadgeTone(item.status);
     const priorityLabel = formatWatchedTaskPriority(item.priority);
     const priorityTone = getWatchedTaskPriorityTone(item.priority);
-    const ring = getWatchedTaskProgressRing(item);
-    const leaseSummary = getWatchedIssueLeaseSummary(item, locale);
-    const etaDetail = formatWatchedTaskEtaDetail(item.eta, locale);
+    const ring = getWatchedTaskProgressRing(item, nowMs, node && node.childCount > 0 ? node : null);
+    const showProgress = Boolean(ring.explicit || ring.fromChildren);
+    const leaseSummary = getWatchedIssueLeaseSummary(item, locale, nowMs);
+    const etaDetail = formatWatchedTaskEtaDetail(item.eta, locale, nowMs);
     const openQuestions = Number(item.open_question_count) > 0 ? Math.floor(item.open_question_count) : 0;
     const safeUrl = sanitizeWatchedIssueUrl(item.url, allowedOrigin);
 
@@ -688,10 +833,10 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
         jsxs("dl", {
           className: "t3-wt-popover-grid",
           children: [
-            ring.explicit
+            showProgress
               ? jsx("dt", { className: "t3-wt-popover-dt", children: copy.progressLabel }, "p-dt")
               : null,
-            ring.explicit
+            showProgress
               ? jsx("dd", { className: "t3-wt-popover-dd", children: `${ring.percent}%` }, "p-dd")
               : null,
             etaDetail
@@ -732,25 +877,29 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
     }, `popover:${itemId}`);
   }
 
-  function renderTaskRow(item, copy, locale, allowedOrigin, keyPrefix, interaction) {
+  function renderTaskRow(node, copy, locale, allowedOrigin, keyPrefix, interaction, depth = 0) {
+    const item = node?.item ?? node;
+    const children = Array.isArray(node?.children) ? node.children : [];
+    const hasChildren = children.length > 0;
     const itemId = getWatchedItemId(item);
     const refText = getWatchedItemLabel(item);
     const titleText = item.title || refText;
-    const statusLabel = formatWatchedTaskStatus(item.status, locale);
-    const statusTone = getWatchedTaskBadgeTone(item.status);
     const priorityLabel = formatWatchedTaskPriority(item.priority);
     const priorityTone = getWatchedTaskPriorityTone(item.priority);
-    const ring = getWatchedTaskProgressRing(item);
+    const ring = getWatchedTaskProgressRing(item, Date.now(), hasChildren ? node : null);
+    const iconTooltip = formatWatchedTaskIconTooltip(item, ring, locale);
     const etaText = formatWatchedTaskEta(item.eta, locale);
-    const shortTime = formatWatchedTaskShortTime(item.updated_at, locale);
     const safeUrl = sanitizeWatchedIssueUrl(item.url, allowedOrigin);
     const openQuestions = Number(item.open_question_count) > 0 ? Math.floor(item.open_question_count) : 0;
     const isHovered = interaction.hoveredId === itemId;
     const isPinned = interaction.pinnedId === itemId;
     const showPopover = isPinned || (isHovered && !interaction.pinnedId);
+    const isExpanded = hasChildren && interaction.isParentExpanded(itemId);
+    const hasMetaLeft = Boolean(etaText || ring.leaseExpired || openQuestions > 0);
+    const hasRow2 = Boolean(hasMetaLeft || refText);
 
     const rowInner = [
-      renderProgressRing(ring, jsx, jsxs),
+      renderProgressRing(ring, iconTooltip, jsx, jsxs),
       jsxs("div", {
         className: "t3-wt-row-body",
         children: [
@@ -762,57 +911,92 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
                 title: titleText,
                 children: titleText,
               }, "title"),
-              shortTime
-                ? jsx("span", {
-                  className: "t3-wt-row-time",
-                  children: shortTime,
-                }, "time")
-                : null,
+              jsxs("span", {
+                className: "t3-wt-row-top-right",
+                children: [
+                  priorityLabel
+                    ? jsx("span", {
+                      className: `t3-wt-badge t3-wt-badge--priority t3-wt-badge--priority-${priorityTone}`,
+                      "data-t3-wt-priority-badge": priorityLabel,
+                      children: priorityLabel,
+                    }, "priority")
+                    : null,
+                  hasChildren
+                    ? jsxs("button", {
+                      type: "button",
+                      className: "t3-wt-tree-toggle",
+                      "data-t3-wt-tree-toggle": itemId,
+                      "aria-expanded": isExpanded ? "true" : "false",
+                      "aria-label": isExpanded ? copy.collapseSubtasks(titleText) : copy.expandSubtasks(titleText),
+                      onClick: (evt) => {
+                        evt?.preventDefault?.();
+                        evt?.stopPropagation?.();
+                        interaction.toggleParentExpanded(itemId);
+                      },
+                      onKeyDown: (evt) => {
+                        if (evt?.key === "Enter" || evt?.key === " ") {
+                          evt?.stopPropagation?.();
+                        }
+                      },
+                      children: [
+                        jsx("span", {
+                          className: "t3-wt-tree-count",
+                          "data-t3-wt-child-count": copy.subtaskCount(node.doneChildCount, node.childCount),
+                          children: copy.subtaskCount(node.doneChildCount, node.childCount),
+                        }, "count"),
+                        jsx("span", {
+                          className: `t3-wt-chevron${isExpanded ? " t3-wt-chevron--open" : ""}`,
+                          "aria-hidden": true,
+                          children: "›",
+                        }, "chev"),
+                      ],
+                    }, "tree-toggle")
+                    : null,
+                ],
+              }, "top-right"),
             ],
           }, "title-line"),
-          jsxs("div", {
-            className: "t3-wt-row-meta",
-            children: [
-              jsx("span", {
-                className: "t3-wt-row-ref",
-                title: refText,
-                children: refText,
-              }, "ref"),
-              etaText
-                ? jsx("span", {
-                  className: "t3-wt-row-eta",
-                  "data-t3-wt-eta": etaText,
-                  children: etaText,
-                }, "eta")
-                : null,
-              jsx("span", {
-                className: `t3-wt-badge t3-wt-badge--${statusTone}`,
-                "data-t3-wt-status-badge": statusTone,
-                children: statusLabel,
-              }, "status"),
-              ring.leaseExpired
-                ? jsx("span", {
-                  className: "t3-wt-badge t3-wt-badge--expired",
-                  "data-t3-wt-lease-expired": "true",
-                  children: copy.leaseExpired,
-                }, "lease-expired")
-                : null,
-              priorityLabel
-                ? jsx("span", {
-                  className: `t3-wt-badge t3-wt-badge--priority t3-wt-badge--priority-${priorityTone}`,
-                  "data-t3-wt-priority-badge": priorityLabel,
-                  children: priorityLabel,
-                }, "priority")
-                : null,
-              openQuestions > 0
-                ? jsx("span", {
-                  className: "t3-wt-badge t3-wt-badge--waiting",
-                  "data-t3-wt-questions": String(openQuestions),
-                  children: copy.openQuestions(openQuestions),
-                }, "q")
-                : null,
-            ],
-          }, "meta"),
+          hasRow2
+            ? jsxs("div", {
+              className: "t3-wt-row-meta",
+              children: [
+                jsxs("span", {
+                  className: "t3-wt-row-meta-left",
+                  children: [
+                    etaText
+                      ? jsx("span", {
+                        className: "t3-wt-row-eta",
+                        "data-t3-wt-eta": etaText,
+                        children: etaText,
+                      }, "eta")
+                      : null,
+                    ring.leaseExpired
+                      ? jsx("span", {
+                        className: "t3-wt-row-expired",
+                        "data-t3-wt-lease-expired": "true",
+                        children: copy.leaseExpired,
+                      }, "lease-expired")
+                      : null,
+                    openQuestions > 0
+                      ? jsx("span", {
+                        className: "t3-wt-row-questions",
+                        "data-t3-wt-questions": String(openQuestions),
+                        children: copy.openQuestions(openQuestions),
+                      }, "q")
+                      : null,
+                  ],
+                }, "meta-left"),
+                refText
+                  ? jsx("span", {
+                    className: "t3-wt-row-ref",
+                    "data-t3-wt-ref": refText,
+                    title: refText,
+                    children: refText,
+                  }, "ref")
+                  : null,
+              ],
+            }, "meta")
+            : null,
         ],
       }, "body"),
     ];
@@ -822,9 +1006,13 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
       return rect ? { top: rect.top, left: rect.left, right: rect.right, bottom: rect.bottom } : null;
     };
 
-    const rowClassName = `t3-wt-row${safeUrl ? " t3-wt-row--link" : ""}${ring.leaseExpired ? " t3-wt-row--expired" : ""}${showPopover ? " t3-wt-row--active" : ""}`;
+    const rowClassName = `t3-wt-row${safeUrl ? " t3-wt-row--link" : ""}${ring.leaseExpired ? " t3-wt-row--expired" : ""}${showPopover ? " t3-wt-row--active" : ""}${depth > 0 ? " t3-wt-row--child" : ""}${hasChildren ? " t3-wt-row--parent" : ""}`;
+    const indentStyle = depth > 0 ? { paddingLeft: `${Math.min(depth, 4) * 1.125 + 0.375}rem` } : undefined;
 
     const handleKeyDown = (evt) => {
+      if (evt?.target?.closest?.("[data-t3-wt-tree-toggle]") || evt?.target?.getAttribute?.("data-t3-wt-tree-toggle")) {
+        return;
+      }
       if (evt?.key === "Escape") {
         interaction.closeAll();
       } else if (evt?.key === "Enter" || evt?.key === " ") {
@@ -837,7 +1025,9 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
 
     const rowProps = {
       className: rowClassName,
+      style: indentStyle,
       "data-t3-wt-item": itemId,
+      "data-t3-wt-depth": String(depth),
       "aria-expanded": showPopover ? "true" : "false",
       onClick: (evt) => {
         if (evt?.metaKey || evt?.ctrlKey || evt?.shiftKey || evt?.altKey || (typeof evt?.button === "number" && evt.button !== 0)) {
@@ -857,6 +1047,12 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
         if (nextTarget && interaction.isInsideRowOrPopover(itemId, nextTarget)) return;
         interaction.clearHover(itemId);
       },
+      onMouseEnter: (evt) => {
+        interaction.setHover(itemId, captureAnchor(evt));
+      },
+      onMouseLeave: () => {
+        interaction.clearHover(itemId);
+      },
       children: rowInner,
     };
 
@@ -873,18 +1069,24 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
         type: "button",
       }, `${keyPrefix}:${itemId}`);
 
-    return jsx("div", {
+    return jsxs("div", {
       className: "t3-wt-row-wrap",
+      "data-t3-wt-depth": String(depth),
       ref: (el) => {
         interaction.setRowRef(itemId, el);
       },
-      onMouseEnter: (evt) => {
-        interaction.setHover(itemId, captureAnchor(evt));
-      },
-      onMouseLeave: () => {
-        interaction.clearHover(itemId);
-      },
-      children: rowEl,
+      children: [
+        rowEl,
+        hasChildren && isExpanded
+          ? jsx("div", {
+            className: "t3-wt-children",
+            "data-t3-wt-children": itemId,
+            children: children.map((childNode) =>
+              renderTaskRow(childNode, copy, locale, allowedOrigin, keyPrefix, interaction, depth + 1),
+            ),
+          }, `${keyPrefix}:children:${itemId}`)
+          : null,
+      ],
     }, `${keyPrefix}:${itemId}`);
   }
 
@@ -920,11 +1122,13 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
       pinnedId: null,
       anchorRect: null,
     });
+    const [expandedParentIds, setExpandedParentIds] = React.useState(() => new Set());
     const rowWrapRefs = React.useRef(new Map());
     const popoverRef = React.useRef(null);
 
     React.useEffect(() => {
       setPopoverState({ hoveredId: null, pinnedId: null, anchorRect: null });
+      setExpandedParentIds(new Set());
     }, [threadId]);
 
     React.useEffect(() => {
@@ -1093,6 +1297,16 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
       hoveredId: popoverState.hoveredId,
       pinnedId: popoverState.pinnedId,
       anchorRect: popoverState.anchorRect,
+      isParentExpanded: (id) => expandedParentIds.has(id),
+      toggleParentExpanded: (id) => {
+        if (!id) return;
+        setExpandedParentIds((prev) => {
+          const next = new Set(prev);
+          if (next.has(id)) next.delete(id);
+          else next.add(id);
+          return next;
+        });
+      },
       setRowRef: (id, el) => {
         if (!id) return;
         if (el) rowWrapRefs.current.set(id, el);
@@ -1121,18 +1335,31 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
       },
     };
 
-    const { active, completed } = partitionWatchedIssues(items);
+    const { active, completed } = buildWatchedIssuesTree(items);
+    const nowMs = Date.now();
+    const treeNodeById = new Map();
+    const indexTreeNodes = (list) => {
+      for (const n of list) {
+        treeNodeById.set(getWatchedItemId(n.item), n);
+        if (Array.isArray(n.children) && n.children.length > 0) indexTreeNodes(n.children);
+      }
+    };
+    indexTreeNodes(active);
+    indexTreeNodes(completed);
     const allowedOrigin = client.origin ?? null;
     const activePopoverId = popoverState.pinnedId || popoverState.hoveredId;
-    const activePopoverItem = activePopoverId
-      ? items.find((entry) => getWatchedItemId(entry) === activePopoverId) ?? null
-      : null;
+    const activePopoverNode = activePopoverId ? treeNodeById.get(activePopoverId) ?? null : null;
+    const activePopoverItem = activePopoverNode
+      ? activePopoverNode.item
+      : (activePopoverId ? items.find((entry) => getWatchedItemId(entry) === activePopoverId) ?? null : null);
     const rawPopoverEl = activePopoverItem
       ? renderDetailPopover(activePopoverItem, copy, locale, allowedOrigin, {
         isPinned: popoverState.pinnedId === activePopoverId,
         anchorRect: popoverState.anchorRect,
         onClose: interaction.closeAll,
         popoverRef,
+        node: activePopoverNode,
+        nowMs,
       })
       : null;
     const createPortalFn = typeof props?.createPortal === "function"
@@ -1148,7 +1375,7 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
       : rawPopoverEl;
 
     return jsxs("section", {
-      className: "t3-rt-card t3-wt-card rounded-xl border bg-popover/95 shadow-sm",
+      className: "t3-rt-card t3-wt-card",
       "data-t3-watched-tasks": "true",
       "data-t3-watched-thread": threadId,
       "data-locale": locale,

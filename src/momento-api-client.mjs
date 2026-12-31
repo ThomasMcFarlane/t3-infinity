@@ -4889,13 +4889,15 @@ function normalizeWatchedIssueItem(raw, allowedOrigin) {
     priority: typeof raw.priority === "string" && raw.priority.trim()
       ? raw.priority.trim()
       : (typeof raw.priority === "number" && Number.isFinite(raw.priority) ? `P${raw.priority}` : null),
+    parent_id: typeof raw.parent_id === "string" && raw.parent_id.trim() ? raw.parent_id.trim() : null,
     parent_ref: typeof raw.parent_ref === "string" && raw.parent_ref.trim() ? raw.parent_ref.trim() : null,
+    parent_title: typeof raw.parent_title === "string" && raw.parent_title.trim() ? raw.parent_title.trim() : null,
     updated_at: typeof raw.updated_at === "string" ? raw.updated_at : null,
     finished_at: typeof raw.finished_at === "string" ? raw.finished_at : null,
     watched_at: typeof raw.watched_at === "string" ? raw.watched_at : null,
     note: typeof raw.note === "string" && raw.note.trim() ? raw.note.trim() : null,
     open_question_count: Number.isFinite(openCount) && openCount > 0 ? Math.floor(openCount) : 0,
-    progress: normalizeWatchedIssueProgress(raw.progress),
+    progress: normalizeWatchedIssueProgress(raw.progress ?? raw.progress_pct),
     eta: typeof raw.eta === "string" && raw.eta.trim() ? raw.eta.trim() : null,
     lease_expired: raw.lease_expired === true ? true : (raw.lease_expired === false ? false : null),
     lease_expires_at: typeof raw.lease_expires_at === "string" && raw.lease_expires_at.trim()
