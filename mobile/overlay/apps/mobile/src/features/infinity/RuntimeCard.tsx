@@ -133,34 +133,35 @@ export function RuntimeCard({
     if (!effectiveLimitsBaseUrl || pendingKind || nextValue === null) return;
     setErrorText(null);
     setPendingKind(kind);
-    try {
-      const result = await updateThreadRuntimeLimits({
-        baseUrl: effectiveLimitsBaseUrl,
-        threadId,
-        authToken: limitsAuthToken,
-        locale,
-        reason: "Manual limit adjustment from T3 Infinity Android",
-        ...(kind === "cpu" ? { cpuMilli: nextValue } : { memoryBytes: nextValue }),
-      });
-      if (!result.ok) {
-        setErrorText(result.error);
-      } else {
-        const data = result.data;
-        if (data?.bounds && typeof data.bounds === "object") {
-          setBounds(data.bounds as RuntimeLimitBounds);
-        }
-        const applied = data?.applied as Record<string, unknown> | undefined;
-        if (typeof applied?.cpuLimitMilli === "number" && applied.cpuLimitMilli > 0) {
-          setAppliedCpuLimit(applied.cpuLimitMilli);
-        }
-        if (typeof applied?.memoryLimitBytes === "number" && applied.memoryLimitBytes > 0) {
-          setAppliedMemLimit(applied.memoryLimitBytes);
-        }
-        onRefresh?.();
-      }
-    } finally {
-      setPendingKind(null);
+    const result = await updateThreadRuntimeLimits({
+      baseUrl: effectiveLimitsBaseUrl,
+      threadId,
+      authToken: limitsAuthToken,
+      locale,
+      reason: "Manual limit adjustment from T3 Infinity Android",
+      ...(kind === "cpu" ? { cpuMilli: nextValue } : { memoryBytes: nextValue }),
+    }).catch(() => null);
+    setPendingKind(null);
+    if (!result) {
+      setErrorText(copy.networkError);
+      return;
     }
+    if (!result.ok) {
+      setErrorText(result.error);
+      return;
+    }
+    const data = result.data;
+    if (data?.bounds && typeof data.bounds === "object") {
+      setBounds(data.bounds as RuntimeLimitBounds);
+    }
+    const applied = data?.applied as Record<string, unknown> | undefined;
+    if (typeof applied?.cpuLimitMilli === "number" && applied.cpuLimitMilli > 0) {
+      setAppliedCpuLimit(applied.cpuLimitMilli);
+    }
+    if (typeof applied?.memoryLimitBytes === "number" && applied.memoryLimitBytes > 0) {
+      setAppliedMemLimit(applied.memoryLimitBytes);
+    }
+    onRefresh?.();
   };
 
   const nextCpuDown = cpuLimit ? computeNextCpuLimit(cpuLimit, -1, bounds) : null;
