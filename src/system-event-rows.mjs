@@ -1,14 +1,40 @@
 // Compact, muted system/event row renderer for MCP and Momento bridge deliveries.
 
-import { readEventEnvelope, readPartialAnswer } from "./structured-envelopes.mjs";
-import { parseLegacyEvent, parsePartialAnswer } from "./legacy/system-event-rows.mjs";
+import { readEventEnvelope, readPartialAnswer, validateEventEnvelope } from "./structured-envelopes.mjs";
+import { parseLegacyEvent, parsePartialAnswer, getMessageOriginMeta } from "./legacy/system-event-rows.mjs";
 import { answeredEvent, promptLabel, summariseAnswers } from "./event-answers.mjs";
+import {
+  formatStopHookLabel,
+  formatStopHookSeverity,
+  getStopHookCopy,
+  isStopHookEvent,
+  normalizeStopHookEvent,
+  parseStopHookTextEnvelope,
+  STOP_HOOK_EVENT_KIND,
+} from "./stop-hook-event.mjs";
 
-export { getMessageOriginMeta } from "./legacy/system-event-rows.mjs";
-export { summariseAnswers };
+export { getMessageOriginMeta, summariseAnswers };
 
 function eventFromEnvelope(envelope) {
   const rawText = JSON.stringify(envelope, null, 2);
+  if (isStopHookEvent(envelope)) {
+    const stopHook = normalizeStopHookEvent(envelope);
+    return {
+      ...envelope,
+      kind: STOP_HOOK_EVENT_KIND,
+      eventType: STOP_HOOK_EVENT_KIND,
+      badge: "Stop hook blocked",
+      summary: stopHook.reason || stopHook.gateId || "Stop hook blocked",
+      stopHook,
+      gateId: stopHook.gateId,
+      severity: stopHook.severity,
+      reason: stopHook.reason,
+      runId: stopHook.runId,
+      createdAt: stopHook.createdAt,
+      envelope,
+      rawText,
+    };
+  }
   if (envelope.kind !== "momento.question.answered") return { ...envelope, envelope, rawText };
   const answer = answeredEvent({
     prefix: envelope.schema, rawText, fields: envelope.fields, answers: envelope.answers,
@@ -16,10 +42,74 @@ function eventFromEnvelope(envelope) {
   return { ...envelope, ...answer, envelope, title: answer.title || envelope.summary, answersJson: rawText };
 }
 
+const KNOWN_STOP_HOOK_TOP_KEYS = new Set([
+  "schema",
+  "kind",
+  "eventType",
+  "badge",
+  "summary",
+  "gateId",
+  "gate_id",
+  "severity",
+  "reason",
+  "message",
+  "runId",
+  "run_id",
+  "createdAt",
+  "created_at",
+  "source",
+  "payload",
+  "fields",
+]);
+
+const KNOWN_STOP_HOOK_NESTED_KEYS = new Set([
+  "eventType",
+  "gateId",
+  "gate_id",
+  "severity",
+  "reason",
+  "summary",
+  "message",
+  "runId",
+  "run_id",
+  "createdAt",
+  "created_at",
+]);
+
+function hasExtraStopHookFields(envelope) {
+  if (!envelope || typeof envelope !== "object") return false;
+  for (const key of Object.keys(envelope)) {
+    if (!KNOWN_STOP_HOOK_TOP_KEYS.has(key)) return true;
+  }
+  for (const slot of ["payload", "fields"]) {
+    const nested = Object.getOwnPropertyDescriptor(envelope, slot)?.value;
+    if (!nested || typeof nested !== "object" || Array.isArray(nested)) continue;
+    for (const key of Object.keys(nested)) {
+      if (!KNOWN_STOP_HOOK_NESTED_KEYS.has(key)) return true;
+    }
+  }
+  return false;
+}
+
+function isUserAuthoredWebMessage(options) {
+  const { creationSource, createdBy } = getMessageOriginMeta(options?.message, options?.projectedItem);
+  return creationSource === "web" || createdBy === "user";
+}
+
 // Defer reading message text until we know there is no complete envelope.
 function parseDelivery(options, legacyText) {
   const envelope = readEventEnvelope(options);
-  if (envelope === undefined) return parseLegacyEvent(legacyText(), options);
+  if (envelope === undefined) {
+    const text = legacyText();
+    if (!isUserAuthoredWebMessage(options)) {
+      const rawStopHook = parseStopHookTextEnvelope(text);
+      if (rawStopHook) {
+        const validated = validateEventEnvelope(rawStopHook);
+        return validated ? eventFromEnvelope(validated) : null;
+      }
+    }
+    return parseLegacyEvent(text, options);
+  }
   if (envelope) return eventFromEnvelope(envelope);
   const partial = readPartialAnswer(options);
   return partial ? parsePartialAnswer(legacyText(), options, partial) : null;
@@ -35,11 +125,60 @@ export function isSystemEventMessage(message, projectedItem = null, parsedMessag
 }
 
 function buildCompactSummaryText(parsed) {
+  if (parsed.kind === STOP_HOOK_EVENT_KIND) return parsed.reason || "";
   if (parsed.envelope) return parsed.summary;
   if (parsed.kind === "momento-question-answered") {
     return parsed.title || parsed.questionId || "Momento question";
   }
   return parsed.summary || parsed.eventType || parsed.prefix;
+}
+
+function stopHookDetails(parsed, jsx, locale) {
+  const { jsx: el, jsxs: group = el } = jsx;
+  const copy = getStopHookCopy(locale);
+  const stopHook = parsed.stopHook ?? normalizeStopHookEvent(parsed);
+  const metaRows = [];
+  if (stopHook.gateId) {
+    metaRows.push({ key: "gate", label: copy.gateLabel, value: stopHook.gateId });
+  }
+  metaRows.push({
+    key: "severity",
+    label: copy.severityLabel,
+    value: formatStopHookSeverity(stopHook.severity, locale),
+  });
+  if (stopHook.runId) {
+    metaRows.push({ key: "run", label: copy.runLabel, value: stopHook.runId });
+  }
+  if (stopHook.createdAt) {
+    metaRows.push({ key: "time", label: copy.timeLabel, value: stopHook.createdAt });
+  }
+  const hasExtras = hasExtraStopHookFields(parsed.envelope ?? parsed);
+  const details = [
+    el("p", {
+      className: "t3-stop-hook-reason",
+      children: stopHook.reason || copy.noReason,
+    }),
+    el("dl", {
+      className: "t3-stop-hook-meta",
+      children: metaRows.map(({ key, label, value }) => group("div", {
+        className: "t3-stop-hook-meta-row",
+        children: [
+          el("dt", { children: label }),
+          el("dd", { children: value }),
+        ],
+      }, key)),
+    }),
+  ];
+  if (hasExtras && parsed.rawText) {
+    details.push(group("details", {
+      className: "t3-answered-debug",
+      children: [
+        el("summary", { children: "Raw JSON" }),
+        el("pre", { className: "t3-system-event-raw", children: parsed.rawText }),
+      ],
+    }));
+  }
+  return details;
 }
 
 function answeredDetails(parsed, jsx) {
@@ -90,12 +229,16 @@ export function SystemEventRow({
   note = null,
   state = null,
   defaultExpanded = false,
+  locale = undefined,
 }) {
   const [expanded, setExpanded] = React.useState(Boolean(defaultExpanded));
   const jsxFn = jsx.jsx;
   const jsxsFn = jsx.jsxs ?? jsx.jsx;
 
   const isQuestionAnswered = parsed.kind === "momento-question-answered";
+  const isStopHook = parsed.kind === STOP_HOOK_EVENT_KIND;
+  const stopHookCopy = isStopHook ? getStopHookCopy(locale) : null;
+  const stopHookData = isStopHook ? (parsed.stopHook ?? normalizeStopHookEvent(parsed)) : null;
   const primarySummary = buildCompactSummaryText(parsed);
   const secondaryId = isQuestionAnswered && parsed.title && parsed.questionId
     ? parsed.questionId
@@ -114,6 +257,20 @@ export function SystemEventRow({
         jsxFn("path", { d: "m6.5 10 2.25 2.25 4.75-4.75" }),
       ],
     }),
+  }) : isStopHook ? jsxsFn("svg", {
+    className: "t3-system-event-icon t3-stop-hook-icon",
+    viewBox: "0 0 16 16",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: "1.5",
+    strokeLinecap: "round",
+    strokeLinejoin: "round",
+    "aria-hidden": true,
+    children: [
+      jsxFn("path", { d: "M8 1.75l4.75 1.85v3.65c0 3.05-2.05 5.45-4.75 6.9-2.7-1.45-4.75-3.85-4.75-6.9V3.6L8 1.75z" }),
+      jsxFn("path", { d: "M8 5.25v3.25" }),
+      jsxFn("circle", { cx: "8", cy: "10.75", r: "0.45", fill: "currentColor" }),
+    ],
   }) : jsxsFn("svg", {
     className: "t3-system-event-icon",
     viewBox: "0 0 16 16",
@@ -153,7 +310,11 @@ export function SystemEventRow({
     iconNode,
     jsxFn("span", {
       className: "t3-system-event-badge",
-      children: isQuestionAnswered ? "Answered" : parsed.badge,
+      children: isQuestionAnswered
+        ? "Answered"
+        : isStopHook
+          ? formatStopHookLabel(stopHookData.gateId, locale)
+          : parsed.badge,
     }),
   ];
 
@@ -188,11 +349,15 @@ export function SystemEventRow({
   }
   headerChildren.push(chevronNode);
 
+  const toggleLabel = isStopHook
+    ? (expanded ? stopHookCopy.hideReason : stopHookCopy.showReason)
+    : undefined;
   const pillChildren = [
     jsxsFn("button", {
       type: "button",
       className: "t3-system-event-toggle",
       "aria-expanded": expanded,
+      ...(toggleLabel ? { "aria-label": `${formatStopHookLabel(stopHookData.gateId, locale)} — ${toggleLabel}`, title: toggleLabel } : {}),
       "data-scroll-anchor-ignore": true,
       onClick: () => setExpanded((prev) => !prev),
       children: headerChildren,
@@ -206,7 +371,9 @@ export function SystemEventRow({
         "data-thread-find-text": "true",
         children: isQuestionAnswered
           ? answeredDetails(parsed, jsx)
-          : jsxFn("pre", { className: "t3-system-event-raw", children: parsed.rawText }),
+          : isStopHook
+            ? stopHookDetails(parsed, jsx, locale)
+            : jsxFn("pre", { className: "t3-system-event-raw", children: parsed.rawText }),
       }),
     );
   }
@@ -214,6 +381,7 @@ export function SystemEventRow({
   const pillClasses = ["t3-system-event-pill"];
   if (expanded) pillClasses.push("t3-system-event-pill--expanded");
   if (isQuestionAnswered) pillClasses.push("t3-answered");
+  if (isStopHook) pillClasses.push("t3-stop-hook");
   const children = [
     jsxsFn("div", {
       className: pillClasses.join(" "),
@@ -236,6 +404,8 @@ export function SystemEventRow({
     ...(state ? { "data-t3-system-event-state": state } : {}),
     ...(parsed.questionId ? { "data-question-id": parsed.questionId } : {}),
     ...(parsed.decision ? { "data-decision": parsed.decision } : {}),
+    ...(isStopHook && stopHookData.severity ? { "data-stop-hook-severity": stopHookData.severity } : {}),
+    ...(isStopHook && stopHookData.gateId ? { "data-stop-hook-gate": stopHookData.gateId } : {}),
     "data-user-message-attribution": "system-event",
     children,
   });
