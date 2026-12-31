@@ -176,3 +176,56 @@ test("partial keyboard overlap clamps smoothly and ignores non-positive heights"
   assert.equal(insetGap, 416);
   assert.equal(effectiveKeyboardHeight(300, insetGap), 0);
 });
+
+import {
+  dispatchSidebarThreadDrag,
+  getActiveSidebarDrag,
+  isSplitWorkspaceActive,
+  openThreadInSplit,
+  registerSplitWorkspace,
+  SPLIT_EDGE_ACTIONS,
+  subscribeSidebarDrag,
+  subscribeSplitWorkspace,
+} from "../mobile/overlay/apps/mobile/src/features/infinity/mobileSplitBridge.ts";
+
+test("mobileSplitBridge routes open commands and sidebar drags and cleans up on unregister", () => {
+  const availability = [];
+  const dragEvents = [];
+  const unsubAvail = subscribeSplitWorkspace(() => availability.push(isSplitWorkspaceActive()));
+  const unsubDrag = subscribeSidebarDrag(() => dragEvents.push(getActiveSidebarDrag()));
+
+  assert.equal(isSplitWorkspaceActive(), false);
+  assert.equal(openThreadInSplit(b, "right"), false);
+  assert.equal(dispatchSidebarThreadDrag({ phase: "move", thread: b, title: "B", x: 500, y: 120 }), false);
+  assert.equal(getActiveSidebarDrag()?.title, "B");
+  assert.equal(dispatchSidebarThreadDrag({ phase: "cancel", thread: b, title: "B", x: 0, y: 0 }), false);
+  assert.equal(getActiveSidebarDrag(), null);
+
+  const received = [];
+  const unregister = registerSplitWorkspace({
+    onOpen: (thread, edge) => received.push({ kind: "open", thread, edge }),
+    onDrag: (event) => received.push({ kind: "drag", event }),
+  });
+  assert.equal(isSplitWorkspaceActive(), true);
+  assert.deepEqual(availability, [true]);
+
+  for (const edge of ["left", "right", "top", "bottom"]) {
+    assert.equal(openThreadInSplit(b, edge), true);
+    assert.equal(SPLIT_EDGE_ACTIONS[edge], `Open in ${edge[0].toUpperCase()}${edge.slice(1)}`);
+  }
+  assert.equal(received.length, 4);
+
+  assert.equal(dispatchSidebarThreadDrag({ phase: "move", thread: c, title: "C", x: 600, y: 300 }), true);
+  assert.equal(getActiveSidebarDrag()?.thread, c);
+  assert.equal(dispatchSidebarThreadDrag({ phase: "drop", thread: c, title: "C", x: 600, y: 300 }), true);
+  assert.equal(getActiveSidebarDrag(), null);
+  assert.equal(received.length, 6);
+
+  unregister();
+  assert.equal(isSplitWorkspaceActive(), false);
+  assert.deepEqual(availability, [true, false]);
+  assert.ok(dragEvents.length >= 4);
+
+  unsubAvail();
+  unsubDrag();
+});

@@ -5,11 +5,12 @@ import type {
 } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
-import { useState, type ReactNode } from "react";
+import { useLayoutEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
   Alert,
   KeyboardAvoidingView,
   Modal,
+  PanResponder,
   Platform,
   Pressable,
   ScrollView,
@@ -19,10 +20,21 @@ import {
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
 import { AppText as Text } from "../../components/ui/AppText";
+import { OverlayPortal } from "../../components/ui/OverlayPortal";
 import { uuidv4 } from "../../lib/uuid";
 import { setThreadGroups } from "../threads/threadGroupActions";
 import { MOBILE_SIDEBAR_LOCALE_OPTIONS } from "./mobile-sidebar-parity.mjs";
+import {
+  dispatchSidebarThreadDrag,
+  getActiveSidebarDrag,
+  isSplitWorkspaceActive,
+  openThreadInSplit,
+  SPLIT_EDGE_ACTIONS,
+  subscribeSidebarDrag,
+  subscribeSplitWorkspace,
+} from "./mobileSplitBridge";
 import { SymbolIcon } from "./PillBar";
+import { edges } from "./splitTree";
 import {
   assignGroup,
   assignProjectGroup,
@@ -180,6 +192,96 @@ export function SectionHeader({ sidebar, section }: { sidebar: Sidebar; section:
   );
 }
 
+function SidebarDragHandle({ thread }: { thread: Thread }) {
+  const [pan] = useState(() => {
+    let latestThread = thread;
+    const ref = {
+      environmentId: latestThread.environmentId,
+      threadId: latestThread.id,
+    };
+    let currentRef = ref;
+    let currentTitle = latestThread.title;
+    const responder = PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onPanResponderTerminationRequest: () => false,
+      onShouldBlockNativeResponder: () => true,
+      onPanResponderMove: (_, g) => {
+        dispatchSidebarThreadDrag({
+          phase: "move",
+          thread: currentRef,
+          title: currentTitle,
+          x: g.moveX,
+          y: g.moveY,
+        });
+      },
+      onPanResponderRelease: (_, g) => {
+        dispatchSidebarThreadDrag({
+          phase: g.dx || g.dy ? "drop" : "cancel",
+          thread: currentRef,
+          title: currentTitle,
+          x: g.moveX,
+          y: g.moveY,
+        });
+      },
+      onPanResponderTerminate: () => {
+        dispatchSidebarThreadDrag({
+          phase: "cancel",
+          thread: currentRef,
+          title: currentTitle,
+          x: 0,
+          y: 0,
+        });
+      },
+    });
+    return {
+      responder,
+      update(next: Thread) {
+        latestThread = next;
+        currentRef = { environmentId: next.environmentId, threadId: next.id };
+        currentTitle = next.title;
+      },
+    };
+  });
+  useLayoutEffect(() => {
+    pan.update(thread);
+  });
+  return (
+    <View
+      {...pan.responder.panHandlers}
+      accessibilityRole="button"
+      accessibilityLabel={`Drag ${thread.title} to split pane`}
+      className="h-9 w-7 shrink-0 items-center justify-center"
+    >
+      <Text className="text-base text-foreground-muted">⠿</Text>
+    </View>
+  );
+}
+
+function SidebarDragChip() {
+  const drag = useSyncExternalStore(
+    subscribeSidebarDrag,
+    getActiveSidebarDrag,
+    getActiveSidebarDrag,
+  );
+  if (!drag) return null;
+  return (
+    <OverlayPortal>
+      <View
+        pointerEvents="none"
+        className="absolute max-w-[220px] rounded-xl border border-border bg-card px-3 py-1.5 shadow-md"
+        style={{
+          left: Math.max(8, drag.x - 24),
+          top: Math.max(8, drag.y - 44),
+        }}
+      >
+        <Text numberOfLines={1} className="text-sm font-t3-bold text-foreground">
+          {drag.title}
+        </Text>
+      </View>
+    </OverlayPortal>
+  );
+}
+
 export function ThreadTools({
   sidebar,
   thread,
@@ -189,6 +291,11 @@ export function ThreadTools({
   thread: Thread;
   children: ReactNode;
 }) {
+  const splitActive = useSyncExternalStore(
+    subscribeSplitWorkspace,
+    isSplitWorkspaceActive,
+    isSplitWorkspaceActive,
+  );
   const key = keyOf(thread);
   const flags = sidebar.attention.get(key);
   const section = sidebar.owners.get(key);
@@ -205,11 +312,14 @@ export function ThreadTools({
           ) : null}
           {pinned ? <Text accessibilityLabel={sidebar.strings.pinnedBadge}>↑</Text> : null}
         </View>
-        <Action
-          label={sidebar.strings.organiseThread(thread.title)}
-          icon="•••"
-          press={() => sidebar.open({ kind: "thread", thread })}
-        />
+        <View className="flex-row items-center">
+          {splitActive ? <SidebarDragHandle thread={thread} /> : null}
+          <Action
+            label={sidebar.strings.organiseThread(thread.title)}
+            icon="•••"
+            press={() => sidebar.open({ kind: "thread", thread })}
+          />
+        </View>
       </View>
     </View>
   );
@@ -219,6 +329,7 @@ export function SidebarBar({ sidebar, permissions }: Props) {
   const { open, menu, strings, hiddenCount } = sidebar;
   return (
     <View className="min-w-0 shrink-0 flex-row flex-wrap items-center justify-end gap-x-1 overflow-hidden px-2">
+      <SidebarDragChip />
       {hiddenCount > 0 ? (
         <Action
           label={strings.hiddenButton(hiddenCount)}
@@ -295,6 +406,11 @@ function LanguageDropdown({ sidebar }: { sidebar: Sidebar }) {
 
 function Options({ menu, sidebar, permissions }: Props & { menu: Menu }) {
   const insets = useSafeAreaInsets();
+  const splitActive = useSyncExternalStore(
+    subscribeSplitWorkspace,
+    isSplitWorkspaceActive,
+    isSplitWorkspaceActive,
+  );
   const { prefs, open, byKey, groups, owners, ordered, view, strings, hiddenCount } = sidebar;
   const close = () => open(null);
   const thread = menu.kind === "thread" || menu.kind === "create" ? menu.thread : undefined;
@@ -607,6 +723,23 @@ function Options({ menu, sidebar, permissions }: Props & { menu: Menu }) {
             ) : null}
             {menu.kind === "thread" && thread ? (
               <>
+                {splitActive ? (
+                  <>
+                    {edges.map((edge) => (
+                      <Action
+                        key={edge}
+                        label={SPLIT_EDGE_ACTIONS[edge]}
+                        press={() => {
+                          openThreadInSplit(
+                            { environmentId: thread.environmentId, threadId: thread.id },
+                            edge,
+                          );
+                          close();
+                        }}
+                      />
+                    ))}
+                  </>
+                ) : null}
                 <Text className="px-3 text-sm text-foreground-muted">
                   {canSync(thread) ? strings.serverGroups : strings.deviceGroups}
                 </Text>

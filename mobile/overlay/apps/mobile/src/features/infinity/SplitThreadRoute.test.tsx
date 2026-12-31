@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { expect, it, vi } from "vite-plus/test";
 import { deriveFileInspectorPaneLayout, deriveLayout } from "../../lib/layout";
+import { openThreadInSplit } from "./mobileSplitBridge";
 import { SplitThreadRoute } from "./SplitThreadRoute";
 import type { Thread } from "./splitTree";
 
@@ -36,9 +37,10 @@ vi.mock("@react-navigation/native", () => ({
   },
 }));
 vi.mock("react-native", () => ({
-  View: ({ children }: { children: ReactNode }) => <div>{children}</div>,
+  View: ({ children, style }: { children?: ReactNode; style?: unknown }) => (
+    <div data-padding-top={Object.assign({}, ...[style].flat()).paddingTop}>{children}</div>
+  ),
   Text: ({ children }: { children: ReactNode }) => <span>{children}</span>,
-  ScrollView: ({ children }: { children: ReactNode }) => <section>{children}</section>,
   Pressable: ({
     onPress,
     children,
@@ -70,7 +72,7 @@ vi.mock("react-native", () => ({
   Platform: { OS: process.env.T3_MOBILE_TEST_PLATFORM ?? "android" },
 }));
 vi.mock("react-native-safe-area-context", () => ({
-  SafeAreaView: ({ children }: { children: ReactNode }) => <section>{children}</section>,
+  useSafeAreaInsets: () => ({ top: 24, bottom: 0, left: 0, right: 0 }),
 }));
 vi.mock("../../lib/useMobileNavigationTheme", () => ({
   useMobileNavigationTheme: () => ({ colors: {} }),
@@ -187,9 +189,14 @@ function setup(width: number) {
       button!.click();
     });
   act(() => root.render(<Host />));
-  press("◫");
-  press("B");
-  press("Open in Right");
+  // Single-pane mode renders no ◫ button and zero extra top safe-area padding.
+  expect(container.textContent).not.toContain("◫");
+  expect((container.firstElementChild as HTMLElement)?.dataset.paddingTop).toBe("0");
+  // Split via the sidebar bridge.
+  act(() => {
+    expect(openThreadInSplit({ environmentId: "local", threadId: "B" }, "right")).toBe(true);
+  });
+  expect((container.firstElementChild as HTMLElement)?.dataset.paddingTop).toBe("24");
   return {
     container,
     press,

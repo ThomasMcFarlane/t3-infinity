@@ -3,24 +3,31 @@ import { act, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
 import { deriveLayout } from "../../lib/layout";
+import {
+  dispatchSidebarThreadDrag,
+  isSplitWorkspaceActive,
+  openThreadInSplit,
+} from "./mobileSplitBridge";
 import { MobileSplitWorkspace } from "./MobileSplitWorkspace";
 import { PaneBackActionContext } from "./paneVisits";
-import type { Thread } from "./splitTree";
+import type { Edge, Thread } from "./splitTree";
 
-const backListeners: (() => boolean)[] = [];
 vi.mock("react-native", () => ({
   View: ({
     children,
     accessibilityLabel,
+    onLayout,
     style,
   }: {
     children?: ReactNode;
     accessibilityLabel?: string;
+    onLayout?: (event: { nativeEvent: { layout: { width: number; height: number } } }) => void;
     style?: unknown;
   }) => (
     <div
       aria-label={accessibilityLabel}
       hidden={Object.assign({}, ...[style].flat()).display === "none"}
+      data-on-layout={onLayout ? "true" : undefined}
     >
       {children}
     </div>
@@ -28,7 +35,6 @@ vi.mock("react-native", () => ({
   Text: ({ children, style }: { children: ReactNode; style?: unknown }) => (
     <span data-color={Object.assign({}, ...[style].flat()).color}>{children}</span>
   ),
-  ScrollView: ({ children }: { children: ReactNode }) => <section>{children}</section>,
   Pressable: ({
     children,
     onPress,
@@ -45,18 +51,6 @@ vi.mock("react-native", () => ({
   StyleSheet: { create: (styles: object) => styles, absoluteFill: {}, hairlineWidth: 1 },
   PanResponder: { create: () => ({ panHandlers: {} }) },
   useWindowDimensions: () => ({ width: 840, height: 900 }),
-  Platform: { OS: "android" },
-  BackHandler: {
-    addEventListener: (_event: string, listener: () => boolean) => {
-      backListeners.push(listener);
-      return {
-        remove: () => {
-          const idx = backListeners.indexOf(listener);
-          if (idx >= 0) backListeners.splice(idx, 1);
-        },
-      };
-    },
-  },
 }));
 
 const threads = [
@@ -64,6 +58,8 @@ const threads = [
   { environmentId: "b", threadId: "same", title: "Second" },
 ];
 const first = threads[0]!;
+const second = threads[1]!;
+
 function Editor({ id }: { id: string }) {
   const [dirty, setDirty] = useState(false);
   const onBack = use(PaneBackActionContext);
@@ -100,9 +96,14 @@ function Screen({ width, onBack }: { width: number; onBack?: () => void }) {
   );
 }
 
-it.each(["Left", "Right", "Top", "Bottom"])(
-  "Open in %s, focus, fold, restore and close",
-  (edge) => {
+it.each([
+  ["Left", "left"],
+  ["Right", "right"],
+  ["Top", "top"],
+  ["Bottom", "bottom"],
+] as [string, Edge][])(
+  "Open in %s via sidebar bridge, focus, fold, restore and close back to clean single-pane",
+  (label, edge) => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     using _globals = { [Symbol.dispose]: () => vi.unstubAllGlobals() };
     const container = document.createElement("div");
@@ -121,21 +122,34 @@ it.each(["Left", "Right", "Top", "Bottom"])(
         expect(button, name).toBeDefined();
         button!.click();
       });
+
+    // Compact mode: no split registration, no extra chrome.
     render(390);
+    expect(isSplitWorkspaceActive()).toBe(false);
     expect(feeds()).toEqual(["a"]);
     expect(container.querySelector("button")).toBeNull();
+    expect(container.textContent).not.toContain("◫");
+    expect(container.querySelector('[aria-label="Split thread"]')).toBeNull();
+
+    // Expanded single-pane mode: registered with bridge, ZERO extra pane header bar, ZERO picker/◫.
     render(840);
-    press("Split thread");
-    press("Second");
-    const action = [...container.querySelectorAll("span")].find(
-      (t) => t.textContent === `Open in ${edge}`,
-    );
-    // React Navigation light primary on white is only 4.017:1. Use the card foreground.
-    expect(action?.dataset.color).toBe("#1c1c1e");
-    press(`Open in ${edge}`);
-    const order = ["Left", "Top"].includes(edge) ? ["b", "a"] : ["a", "b"];
+    expect(isSplitWorkspaceActive()).toBe(true);
+    expect(container.textContent).not.toContain("◫");
+    expect(container.querySelector('[aria-label="Split thread"]')).toBeNull();
+    expect(container.querySelector('[aria-label="Close pane"]')).toBeNull();
+    expect(container.querySelector('[aria-label="Select First"]')).toBeNull();
+    expect(container.querySelector('[aria-label="Drag thread to a pane edge"]')).toBeNull();
+
+    // Split from left sidebar bridge action ("Open in Left/Right/Top/Bottom").
+    act(() => {
+      expect(openThreadInSplit(second, edge)).toBe(true);
+    });
+    const order = ["Left", "Top"].includes(label) ? ["b", "a"] : ["a", "b"];
     expect(feeds()).toEqual(order);
     expect(container.querySelector('[aria-label="Resize panes"]')).not.toBeNull();
+    expect(container.querySelector('[aria-label="Close pane"]')).not.toBeNull();
+    expect(container.querySelector('[aria-label="Drag thread to a pane edge"]')).not.toBeNull();
+
     const feed = (id: string) =>
       container.querySelector<HTMLTextAreaElement>(`textarea[aria-label="${id}"]`)!;
     const before = feed("b");
@@ -150,30 +164,39 @@ it.each(["Left", "Right", "Top", "Bottom"])(
     focused.scrollTop = 64;
     press("Select First");
     expect(container.querySelector('textarea[aria-label="b"]')).toBe(before);
+
+    // Fold to compact: keeps tree state and drafts, shows only active pane with zero split chrome.
     render(390);
+    expect(isSplitWorkspaceActive()).toBe(false);
     expect(feeds()).toEqual(["a"]);
     expect(feed("a")).toBe(focused);
     expect(focused.dataset.dirty).toBe("true");
     expect([focused.value, focused.scrollTop]).toEqual(["local edit", 64]);
     focused.value = "compact edit";
     focused.scrollTop = 72;
+
+    // Unfold: restores both panes with intact state.
     render(960);
+    expect(isSplitWorkspaceActive()).toBe(true);
     expect(feed("a")).toBe(focused);
     expect(focused.dataset.dirty).toBe("true");
     expect([focused.value, focused.scrollTop]).toEqual(["compact edit", 72]);
     expect(feed("b")).toBe(before);
     expect([before.value, before.scrollTop]).toEqual(["inactive draft", 31]);
     expect(feeds()).toEqual(order);
+
+    // Closing back to 1 pane removes pane header bar and resize handle cleanly.
     press("Close pane");
     expect(feeds()).toEqual(order.slice(1));
     expect(container.querySelector('[aria-label="Resize panes"]')).toBeNull();
+    expect(container.querySelector('[aria-label="Close pane"]')).toBeNull();
+    expect(container.querySelector('[aria-label="Drag thread to a pane edge"]')).toBeNull();
   },
 );
 
-it("closes the split picker on Android back and provides host back action to panes when folded", () => {
+it("cancels sidebar drag cleanly and provides host back action to panes when folded", () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   using _globals = { [Symbol.dispose]: () => vi.unstubAllGlobals() };
-  backListeners.length = 0;
   const onBack = vi.fn();
   const container = document.createElement("div");
   const root = createRoot(container);
@@ -186,18 +209,33 @@ it("closes the split picker on Android back and provides host back action to pan
       expect(button, name).toBeDefined();
       button!.click();
     });
+
   act(() => root.render(<Screen width={840} onBack={onBack} />));
-  press("Split thread");
-  expect(backListeners.length).toBe(1);
+  // Cancel drag should keep single-pane mode untouched.
   act(() => {
-    expect(backListeners.at(-1)!()).toBe(true);
+    expect(
+      dispatchSidebarThreadDrag({
+        phase: "move",
+        thread: second,
+        title: "Second",
+        x: 500,
+        y: 200,
+      }),
+    ).toBe(true);
+    dispatchSidebarThreadDrag({
+      phase: "cancel",
+      thread: second,
+      title: "Second",
+      x: 0,
+      y: 0,
+    });
   });
-  expect(backListeners.length).toBe(0);
-  expect(onBack).not.toHaveBeenCalled();
+  expect(container.querySelector('[aria-label="Resize panes"]')).toBeNull();
+
   // Split and then fold: no duplicate "Back to threads" row, and pane back action invokes host onBack.
-  press("Split thread");
-  press("Second");
-  press("Open in Right");
+  act(() => {
+    openThreadInSplit(second, "right");
+  });
   act(() => root.render(<Screen width={390} onBack={onBack} />));
   expect(container.querySelector('button[aria-label="Back to threads"]')).toBeNull();
   expect(container.querySelector('button[aria-label="Split thread"]')).toBeNull();

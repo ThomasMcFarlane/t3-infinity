@@ -1,0 +1,83 @@
+diff --git a/apps/mobile/src/features/threads/thread-list-items.tsx b/apps/mobile/src/features/threads/thread-list-items.tsx
+--- a/apps/mobile/src/features/threads/thread-list-items.tsx
++++ b/apps/mobile/src/features/threads/thread-list-items.tsx
+@@ -1,5 +1,11 @@
+ import { ThreadRowAttentionBadges } from "../infinity/ThreadRowAttentionBadges";
+ import type { RowAttentionSummary } from "../infinity/rowAttention";
++import {
++  isSplitWorkspaceActive,
++  openThreadInSplit,
++  SPLIT_EDGE_ACTIONS,
++  subscribeSplitWorkspace,
++} from "../infinity/mobileSplitBridge";
+ import {
+   threadGroupRowLayout,
+   type ThreadGroupDestination,
+@@ -71,6 +77,7 @@
+   useMemo,
+   useRef,
+   useState,
++  useSyncExternalStore,
+   type ComponentProps,
+   type ReactNode,
+ } from "react";
+@@ -1623,6 +1630,11 @@
+ 
+   const theme = useUniwindTheme();
+   const sidebarPane = props.pane === "sidebar";
++  const splitWorkspaceActive = useSyncExternalStore(
++    subscribeSplitWorkspace,
++    isSplitWorkspaceActive,
++    isSplitWorkspaceActive,
++  );
+   const selected = props.selected === true;
+   const grouped = props.outline !== undefined;
+   const rowAppearance = getThreadListRowAppearance(theme, sidebarPane, selected);
+@@ -1995,7 +2007,24 @@
+     // iOS MenuView encodes only three menu levels, so More > Organize > group
+     // submenu would lose its children there.
+     const groupsUnderMore = Platform.OS === "ios";
++    const splitMenuItems: MenuAction[] =
++      sidebarPane && splitWorkspaceActive && !selectionMode
++        ? [
++            {
++              id: "split-pane",
++              title: gt`Split pane`,
++              image: "rectangle.split.2x1",
++              subactions: [
++                { id: "split:left", title: SPLIT_EDGE_ACTIONS.left },
++                { id: "split:right", title: SPLIT_EDGE_ACTIONS.right },
++                { id: "split:top", title: SPLIT_EDGE_ACTIONS.top },
++                { id: "split:bottom", title: SPLIT_EDGE_ACTIONS.bottom },
++              ],
++            },
++          ]
++        : [];
+     const organizeBase: MenuAction[] = [
++      ...splitMenuItems,
+       ...(groupsUnderMore ? [] : groupMenuItems),
+       ...(canMoveWorkspace
+         ? [
+@@ -2135,5 +2164,8 @@
+     snoozePresetActions,
+     snoozedRow,
++    selectionMode,
++    sidebarPane,
++    splitWorkspaceActive,
+     gt,
+     m,
+     swipeActions.secondary,
+@@ -2148,6 +2179,13 @@
+         onStartMultiSelect?.(thread);
+         return;
+       }
++      if (nativeEvent.event.startsWith("split:")) {
++        const edge = nativeEvent.event.slice("split:".length);
++        if (edge === "left" || edge === "right" || edge === "top" || edge === "bottom") {
++          openThreadInSplit({ environmentId: thread.environmentId, threadId: thread.id }, edge);
++        }
++        return;
++      }
+       if (nativeEvent.event === "new-thread-on-branch") onNewThreadOnBranch(thread);
+       if (nativeEvent.event === "group:new") addThreadToNewGroup(thread, m);
+       if (nativeEvent.event === "group:remove") removeThreadFromGroup(thread, m);
