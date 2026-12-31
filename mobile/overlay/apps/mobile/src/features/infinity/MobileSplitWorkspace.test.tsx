@@ -52,6 +52,10 @@ vi.mock("react-native", () => ({
   PanResponder: { create: () => ({ panHandlers: {} }) },
   useWindowDimensions: () => ({ width: 840, height: 900 }),
 }));
+vi.mock("./useSidebarList", () => ({
+  readSidebarLocale: () => "en-GB",
+  subscribeSidebarLocale: () => () => {},
+}));
 
 const threads = [
   { environmentId: "a", threadId: "same", title: "First" },
