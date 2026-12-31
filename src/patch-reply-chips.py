@@ -32,6 +32,10 @@ CTX_PROP_PATTERNS = (
     ("onImageExpand", re.compile(r"^([A-Za-z_$][\w$]*)\.onImageExpand$")),
     ("threadRef", re.compile(r"^([A-Za-z_$][\w$]*)\.threadRef\b")),
 )
+SENT_MESSAGE_DISPATCH_RE = re.compile(
+    r"""([A-Za-z_$][\w$]*)\.kind===[`"']sent-message[`"']\?\(0,([A-Za-z_$][\w$]*)\.jsx\)\(([A-Za-z_$][\w$]*),\{row:\1\}\):null"""
+)
+ROW_DESTRUCTURE_RE = re.compile(r"\{row:([A-Za-z_$][\w$]*)\}")
 BOOLEAN_CALL_RE = re.compile(r"^Boolean\([^()]+\)$")
 MEMO_TERNARY_HEAD_RE = re.compile(r"\?\(([A-Za-z_$][\w$]*)=$")
 MEMO_COND_START_RE = re.compile(r"^([A-Za-z_$][\w$]*)\[\d+\]\s*[!=]==")
@@ -365,6 +369,97 @@ def wrap_assistant_markdown(code: str) -> str:
     )
 
 
+def _find_sent_message_markdown_calls(
+    code: str, start: int, end: int
+) -> list[tuple[int, int, str, str, str, dict[str, str]]]:
+    """Locate sent-message ChatMarkdown JSX calls inside [start, end)."""
+    found = []
+    for match in JSX_CALL_RE.finditer(code, start, end):
+        props_open = match.end() - 1
+        try:
+            props_close = _find_matching_brace(code, props_open)
+        except ValueError:
+            continue
+        if props_close >= end or props_close + 1 >= len(code) or code[props_close + 1] != ")":
+            continue
+        props_literal = code[props_open : props_close + 1]
+        props = _parse_top_level_props(props_literal)
+        if (
+            props.get("previewMarkdownFences") in TRUTHY_FLAG_VALUES
+            and "renderInsights" not in props
+            and "text" in props
+        ):
+            jsx_var, md_comp = match.groups()
+            found.append((match.start(), props_close + 2, jsx_var, md_comp, props_literal, props))
+    return found
+
+
+def wrap_sent_message_markdown(code: str) -> str:
+    """Wrap sent-message ChatMarkdown in AssistantReplyBlocks when present."""
+    dispatches = list(SENT_MESSAGE_DISPATCH_RE.finditer(code))
+    if len(dispatches) == 0:
+        return code
+    if len(dispatches) > 1:
+        raise ValueError(
+            f"Expected at most one sent-message dispatch anchor, found {len(dispatches)}"
+        )
+
+    comp_name = dispatches[0].group(3)
+    fn_matches = list(re.finditer(rf"function {re.escape(comp_name)}\([^)]*\)\{{", code))
+    if len(fn_matches) != 1:
+        raise ValueError(
+            f"Expected one sent-message component '{comp_name}', found {len(fn_matches)}"
+        )
+    fn_open = fn_matches[0].end() - 1
+    fn_close = _find_matching_brace(code, fn_open)
+    fn_body = code[fn_open : fn_close + 1]
+
+    md_calls = _find_sent_message_markdown_calls(code, fn_open, fn_close + 1)
+    if len(md_calls) != 1:
+        raise ValueError(
+            f"Expected one sent-message ChatMarkdown anchor in '{comp_name}', found {len(md_calls)}"
+        )
+
+    call_start, call_end, jsx_var, md_comp, props_literal, props = md_calls[0]
+    ctx_var = _resolve_ctx_var(code, call_start, props)
+    text_expr = props["text"]
+    row_match = ROW_DESTRUCTURE_RE.search(fn_body)
+    if row_match:
+        message_id_expr = f"{row_match.group(1)}.id"
+    elif text_expr.endswith(".text"):
+        message_id_expr = f"{text_expr[:-5]}.id"
+    else:
+        raise ValueError(
+            f"Could not locate row id expression for sent-message component '{comp_name}'"
+        )
+
+    replacement = (
+        f"(0,{jsx_var}.jsx)(AssistantReplyBlocks,{{"
+        f"jsx:{jsx_var},"
+        f"text:{text_expr},"
+        f"messageId:{message_id_expr},"
+        f"isStreaming:!1,"
+        f"timelineEntries:{ctx_var}.trialTimelineEntries,"
+        f"listRef:{ctx_var}.listRef,"
+        f"chatKey:{ctx_var}.routeThreadKey,"
+        f"renderMarkdown:trialReplyText=>(0,{jsx_var}.jsx)({md_comp},{{...({props_literal}),text:trialReplyText}})"
+        f"}})"
+    )
+    updated = code[:call_start] + replacement + code[call_end:]
+    new_call_end = call_start + len(replacement)
+    return _extend_react_compiler_memo(
+        updated,
+        call_start,
+        new_call_end,
+        [
+            f"{ctx_var}.trialTimelineEntries",
+            f"{ctx_var}.listRef",
+            f"{ctx_var}.routeThreadKey",
+            message_id_expr,
+        ],
+    )
+
+
 def patch_reply_chips(patch, add_module):
     add_module("reply-chips.mjs", "trial-reply-chips.mjs")
     patch(
@@ -372,6 +467,7 @@ def patch_reply_chips(patch, add_module):
         [
             inject_timeline_entries,
             wrap_assistant_markdown,
+            wrap_sent_message_markdown,
         ],
         prefix=IMPORTS,
     )

@@ -329,7 +329,7 @@ class PatcherTests(unittest.TestCase):
         self.assertEqual([b[0] for b in bundles], ["ReadOnlyThreadTimeline"])
         _, replacements, prefix = bundles[0]
         self.assertEqual(prefix, 'import {AssistantReplyBlocks} from "./trial-reply-chips.mjs";\n')
-        self.assertEqual(len(replacements), 2)
+        self.assertEqual(len(replacements), 3)
 
         sample_bundle = (
             "function Timeline(){let Yr={pendingApprovals:a,respondingRequestIds:b,"
@@ -514,6 +514,82 @@ class PatcherTests(unittest.TestCase):
             reply_chips_src.count("renderMarkdown(unwrapBacktickedLinks(block"),
             2,
         )
+
+    def test_patch_reply_chips_wraps_sent_message_renderer_mo_qti048(self):
+        ns = runpy.run_path(str(SRC / "patch-reply-chips.py"))
+        bundle = (
+            "function Timeline(e){let t=(0,Q.c)(20),{rows:pr}=e;"
+            "let ko;t[0]!==a?(ko={pendingApprovals:a,respondingRequestIds:b,"
+            "canOperateThread:c,onRespondToApproval:d,"
+            "onCiteAssistantText:l,onAskAssistantTextInSideChat:d2,"
+            "citationRequest:gi,onReplyToResponse:f,listRef:j,timestampFormat:Ce},t[0]=a):ko=t[0];"
+            "let X={identity:k,rowCount:pr.length,sharedState:ko};return X;}"
+            "function n5(e){let t=(0,Q.c)(40),{row:n}=e,r=(0,$.use)(Rf),u=n.message.text;"
+            "let O;t[1]!==u?(O=(0,Z.jsx)(Zl,{text:u,renderInsights:!0,"
+            "previewMarkdownFences:!0,cwd:r.markdownCwd,isStreaming:Boolean(n.message.streaming),"
+            "streamingId:n.message.id,mediaSizes:n.message.mediaSizes}),t[1]=u,t[2]=O):O=t[2];return O;}"
+            "function c5(e){let t=(0,Q.c)(23),{row:n}=e,r=(0,$.use)(Rf),u=n.text,d=r.markdownCwd,"
+            "f=r.threadRef??void 0,p;t[5]===n.text?p=t[6]:(p=p8(n.text),t[5]=n.text,t[6]=p);"
+            "let m;t[7]!==r.markdownCwd||t[8]!==r.onImageExpand||t[9]!==r.onRunShellCommand"
+            "||t[10]!==r.onUseArtifactTemplate||t[11]!==r.skills||t[12]!==n.text||t[13]!==p||t[14]!==f?"
+            "(m=(0,Z.jsx)(Zl,{text:u,previewMarkdownFences:!0,cwd:d,threadRef:f,lineBreaks:p,"
+            "skills:r.skills,headingLevelOffset:3,onUseArtifactTemplate:r.onUseArtifactTemplate,"
+            "onRunShellCommand:r.onRunShellCommand,onImageExpand:r.onImageExpand}),"
+            "t[7]=r.markdownCwd,t[8]=r.onImageExpand,t[9]=r.onRunShellCommand,"
+            "t[10]=r.onUseArtifactTemplate,t[11]=r.skills,t[12]=n.text,t[13]=p,t[14]=f,t[15]=m):m=t[15];"
+            "return m;}"
+            "function Other(e){let r=(0,$.use)(Rf);return (0,Z.jsx)(Zl,{text:e.text,previewMarkdownFences:!0,cwd:r.markdownCwd});}"
+            "function Row(n){return n.kind===`sent-message`?(0,Z.jsx)(c5,{row:n}):null;}"
+        )
+        patched = ns["IMPORTS"]
+        transformed = bundle
+        for fn in (
+            ns["inject_timeline_entries"],
+            ns["wrap_assistant_markdown"],
+            ns["wrap_sent_message_markdown"],
+        ):
+            transformed = fn(transformed)
+        patched += transformed
+
+        # sent-message c5 memo cache bumped 23 -> 27 and tracks trialTimelineEntries, listRef, routeThreadKey, and n.id.
+        self.assertIn("function c5(e){let t=(0,Q.c)(27),{row:n}=e", patched)
+        self.assertIn(
+            "let m;t[23]!==r.trialTimelineEntries||t[24]!==r.listRef||t[25]!==r.routeThreadKey||t[26]!==n.id||t[7]!==r.markdownCwd||",
+            patched,
+        )
+        self.assertIn(
+            "(m=(0,Z.jsx)(AssistantReplyBlocks,{jsx:Z,text:u,messageId:n.id,isStreaming:!1,"
+            "timelineEntries:r.trialTimelineEntries,listRef:r.listRef,chatKey:r.routeThreadKey,"
+            "renderMarkdown:trialReplyText=>(0,Z.jsx)(Zl,{...({text:u,previewMarkdownFences:!0,",
+            patched,
+        )
+        self.assertIn(
+            "onImageExpand:r.onImageExpand}),text:trialReplyText})}),"
+            "t[23]=r.trialTimelineEntries,t[24]=r.listRef,t[25]=r.routeThreadKey,t[26]=n.id,t[7]=r.markdownCwd,",
+            patched,
+        )
+        # Unrelated previewMarkdownFences call outside sent-message must stay untouched.
+        self.assertIn(
+            "function Other(e){let r=(0,$.use)(Rf);return (0,Z.jsx)(Zl,{text:e.text,previewMarkdownFences:!0,cwd:r.markdownCwd});}",
+            patched,
+        )
+
+        # Single-anchor safety: duplicate dispatch or missing component function fails loudly.
+        with self.assertRaises(ValueError):
+            ns["wrap_sent_message_markdown"](
+                "a.kind===`sent-message`?(0,Z.jsx)(c5,{row:a}):null;"
+                "b.kind===`sent-message`?(0,Z.jsx)(c5,{row:b}):null;"
+            )
+        with self.assertRaises(ValueError):
+            ns["wrap_sent_message_markdown"](
+                "a.kind===`sent-message`?(0,Z.jsx)(MissingComp,{row:a}):null;"
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mjs = Path(tmp) / "ReadOnlyThreadTimeline-sent-message.mjs"
+            mjs.write_text(patched)
+            res = subprocess.run(["node", "--check", str(mjs)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
 
     def test_patch_voice_reconnect_registers_module_and_transforms_bundles(self):
         ns = runpy.run_path(str(SRC / "patch-voice-reconnect.py"))
