@@ -40,6 +40,16 @@ function formatImplStatus(status: string | undefined, copy: ReturnType<typeof ge
   }
 }
 
+function isConflictError(err: unknown): boolean {
+  return Boolean(err && typeof err === "object" && (err as { status?: unknown }).status === 409);
+}
+
+let inlineCommentSeq = 0;
+function makeInlineCommentId(): string {
+  inlineCommentSeq += 1;
+  return `c-${Date.now().toString(36)}-${inlineCommentSeq}`;
+}
+
 export type AdrDetailProps = {
   adr: AdrSummary | AdrDetailModel;
   onSelectAdr?: (adrId: string) => void;
@@ -69,24 +79,29 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
 
-  const fetchDetail = async (adrId: string, signal?: AbortSignal) => {
+  const fetchDetail = async (adrId: string, signal?: AbortSignal, options?: { notifyRevisionReset?: boolean; previousRevision?: number }) => {
     setLoading(true);
     setLoadError(null);
-    try {
-      const res = await client.getAdr(adrId, signal);
-      if (signal?.aborted) return;
-      const norm = normalizeAdrDetail(res);
+    const result = await client.getAdr(adrId, signal).then(
+      (res) => ({ ok: true as const, res }),
+      (err) => ({ ok: false as const, err }),
+    );
+    if (signal?.aborted) return;
+    if (result.ok) {
+      const norm = normalizeAdrDetail(result.res);
       if (norm) {
         setDetail(norm);
         setEditedMarkdown(norm.body_markdown);
         setInlineComments(norm.inline_comments ?? []);
+        if (options?.notifyRevisionReset && options.previousRevision !== undefined && norm.revision !== options.previousRevision) {
+          setEditing(false);
+          setActionNotice(copy.adrUpdatedRemotely);
+        }
       }
-    } catch (err) {
-      if (signal?.aborted) return;
-      setLoadError(err instanceof Error ? err.message : copy.adrLoadError);
-    } finally {
-      if (!signal?.aborted) setLoading(false);
+    } else {
+      setLoadError(result.err instanceof Error ? result.err.message : copy.adrLoadError);
     }
+    setLoading(false);
   };
 
   useEffect(() => {
@@ -118,9 +133,10 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
     const c = inlineCommentDraft.trim();
     if (!c) return;
     const q = quoteDraft.trim();
+    const id = makeInlineCommentId();
     setInlineComments((prev) => [
       ...prev,
-      { id: `c-${Date.now().toString(36)}-${prev.length + 1}`, quote: q || GENERAL_COMMENT_QUOTE, comment: c },
+      { id, quote: q || GENERAL_COMMENT_QUOTE, comment: c },
     ]);
     setQuoteDraft("");
     setInlineCommentDraft("");
@@ -133,28 +149,35 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
 
   const handleSaveEdit = async () => {
     if (!detail || submitting) return;
+    const prevRevision = detail.revision;
     setSubmitting(true);
     setActionError(null);
     setActionNotice(null);
-    try {
-      const res = await client.patchAdr(detail.id, {
-        body_markdown: editedMarkdown,
-        expected_revision: detail.revision,
-      });
-      const norm = normalizeAdrDetail(res) ?? { ...detail, body_markdown: editedMarkdown, revision: detail.revision + 1 };
+    const result = await client.patchAdr(detail.id, {
+      body_markdown: editedMarkdown,
+      expected_revision: prevRevision,
+    }).then(
+      (res) => ({ ok: true as const, res }),
+      (err) => ({ ok: false as const, err }),
+    );
+    if (result.ok) {
+      const norm = normalizeAdrDetail(result.res) ?? { ...detail, body_markdown: editedMarkdown, revision: prevRevision + 1 };
       setDetail(norm);
       setEditedMarkdown(norm.body_markdown);
       setEditing(false);
       setActionNotice(copy.adrEditSaved);
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : copy.adrEditSaveError);
-    } finally {
-      setSubmitting(false);
+    } else {
+      setActionError(result.err instanceof Error ? result.err.message : copy.adrEditSaveError);
+      if (isConflictError(result.err)) {
+        void fetchDetail(detail.id, undefined, { notifyRevisionReset: true, previousRevision: prevRevision });
+      }
     }
+    setSubmitting(false);
   };
 
   const handleDecision = async (decision: AdrDecision) => {
     if (!detail || loading || loadError || submitting) return;
+    const prevRevision = detail.revision;
     const sanitizedInlineComments = inlineComments.map((item) => ({
       ...item,
       quote: (typeof item.quote === "string" && item.quote.trim()) ? item.quote.trim() : GENERAL_COMMENT_QUOTE,
@@ -163,7 +186,7 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
       decision,
       comment: comment.trim() || undefined,
       inline_comments: sanitizedInlineComments,
-      expected_revision: detail.revision,
+      expected_revision: prevRevision,
       ...(isModified ? { edited_markdown: editedMarkdown } : {}),
     };
     const validation = validateAdrDecisionPayload(payload);
@@ -174,15 +197,20 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
     setSubmitting(true);
     setActionError(null);
     setActionNotice(null);
-    try {
-      await client.decideAdr(detail.id, payload);
+    const result = await client.decideAdr(detail.id, payload).then(
+      () => ({ ok: true as const }),
+      (err) => ({ ok: false as const, err }),
+    );
+    if (result.ok) {
       setActionNotice(copy.adrDecisionSuccess);
       onDone?.();
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : copy.adrDecisionError);
-    } finally {
-      setSubmitting(false);
+    } else {
+      setActionError(result.err instanceof Error ? result.err.message : copy.adrDecisionError);
+      if (isConflictError(result.err)) {
+        void fetchDetail(detail.id, undefined, { notifyRevisionReset: true, previousRevision: prevRevision });
+      }
     }
+    setSubmitting(false);
   };
 
   const mutedBorder = dark ? "rgba(255,255,255,0.18)" : "rgba(0,0,0,0.16)";

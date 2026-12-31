@@ -20,6 +20,7 @@ import {
   DEFAULT_DURATION_STOPS_SECS,
   FETCH_KEEPALIVE_MAX_BYTES,
   GENERAL_COMMENT_QUOTE,
+  MAX_ADR_CONTENT_BYTES,
   MAX_ANSWERS_BYTES_DEFAULT,
   MAX_ANSWERS_BYTES_MARKDOWN_REVIEW,
   MAX_MARKDOWN_REVIEW_COMMENTS,
@@ -3596,6 +3597,7 @@ const PILL_COPY_BY_LOCALE = {
     adrEditSaved: "ADR edits saved.",
     adrEditSaveError: "Failed to save ADR edits.",
     adrEditUnavailable: "ADR editing is unavailable.",
+    adrUpdatedRemotely: "This ADR was updated remotely to a newer revision. Your draft was reset to the latest version.",
     adrOpenInMomento: "Open in Momento",
     expand: "Expand",
     collapse: "Collapse",
@@ -3731,6 +3733,7 @@ const PILL_COPY_BY_LOCALE = {
     adrEditSaved: "บันทึกการแก้ไข ADR แล้ว",
     adrEditSaveError: "ไม่สามารถบันทึกการแก้ไข ADR ได้",
     adrEditUnavailable: "ไม่สามารถแก้ไข ADR ได้ในขณะนี้",
+    adrUpdatedRemotely: "ADR นี้ได้รับการอัปเดตเป็นฉบับใหม่จากเซิร์ฟเวอร์แล้ว แบบร่างเดิมของคุณถูกรีเซ็ตเป็นฉบับล่าสุดแล้ว",
     adrOpenInMomento: "เปิดใน Momento",
     expand: "ขยาย",
     collapse: "ย่อ",
@@ -8624,6 +8627,8 @@ export function NativeBottomPill({
   expandedAdrIdRef.current = expandedAdrId;
   const adrDetailByIdRef = useRef(adrDetailById);
   adrDetailByIdRef.current = adrDetailById;
+  const adrReviewDraftByIdRef = useRef(adrReviewDraftById);
+  adrReviewDraftByIdRef.current = adrReviewDraftById;
   const loadAdrDetailRef = useRef(null);
   const [questionsLoaded, setQuestionsLoaded] = useState(() => {
     if (hasExplicitInitialQuestions || Boolean(disableLiveUpdates)) return true;
@@ -10248,6 +10253,7 @@ export function NativeBottomPill({
       setExpanded(false);
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
+      setExpandedAdrId(null);
       setQuestionsLoaded(Boolean(cachedForThread?.questionsLoaded || disableLiveUpdates));
       scopeQuestionsSettledRef.current = Boolean(disableLiveUpdates);
       if (pendingOpenTargetRef.current?.chatKey && pendingOpenTargetRef.current.chatKey !== chatKey) {
@@ -10298,6 +10304,7 @@ export function NativeBottomPill({
       scopeQuestionsSettledRef.current = Boolean(disableLiveUpdates);
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
+      setExpandedAdrId(null);
       setErrorByQuestionId({});
       setDraftErrorByQuestionId({});
       setApprovalError(null);
@@ -10742,6 +10749,13 @@ export function NativeBottomPill({
           rawQuestionsRef.current = EMPTY_LIST;
           setRawQuestions(EMPTY_LIST);
           setRawIssues(EMPTY_LIST);
+          setRawAdrs(EMPTY_LIST);
+          setAdrDetailById({});
+          setAdrHydratingId(null);
+          setAdrHydrationError(null);
+          setAdrReviewDraftById({});
+          setAdrCommentById({});
+          setExpandedAdrId(null);
           setFeedState(EMPTY_FEED_STATE);
           cachedMomentoScopeKeyRef.current = null;
           hasCachedMomentoItemsForScopeRef.current = false;
@@ -11736,6 +11750,13 @@ export function NativeBottomPill({
       rawQuestionsRef.current = EMPTY_LIST;
       setRawQuestions(EMPTY_LIST);
       setRawIssues(EMPTY_LIST);
+      setRawAdrs(EMPTY_LIST);
+      setAdrDetailById({});
+      setAdrHydratingId(null);
+      setAdrHydrationError(null);
+      setAdrReviewDraftById({});
+      setAdrCommentById({});
+      setExpandedAdrId(null);
       setFeedState(EMPTY_FEED_STATE);
       cachedMomentoScopeKeyRef.current = null;
       hasCachedMomentoItemsForScopeRef.current = false;
@@ -12798,9 +12819,20 @@ export function NativeBottomPill({
   }, [effectiveExpanded, effectiveTab, activeTab]);
 
   // Clear any active markdown editor modal state whenever the pill collapses, leaves the
-  // question/RFT tabs, or the owning question/prompt disappears or is no longer active.
+  // question/RFT/ADR tabs, or the owning question/prompt/ADR disappears or is no longer active.
   useEffect(() => {
     if (!activeMdrEditKey) return;
+    if (effectiveExpanded && effectiveTab === "adr" && expandedAdrId) {
+      const expectedAdrKey = `adr:${expandedAdrId}`;
+      const isProposedAdr = openAdrDetailObj
+        && typeof openAdrDetailObj.body_markdown === "string"
+        && String(openAdrDetailObj.status ?? "").toLowerCase() === "proposed";
+      if (activeMdrEditKey === expectedAdrKey && isProposedAdr) {
+        return;
+      }
+      cancelActiveMdrEditModal(activeMdrEditKey);
+      return;
+    }
     const canShowMdrModal = Boolean(
       effectiveExpanded
       && (effectiveTab === "input" || effectiveTab === "ready_for_test")
@@ -12821,7 +12853,7 @@ export function NativeBottomPill({
     if (expectedKey !== activeMdrEditKey) {
       cancelActiveMdrEditModal(activeMdrEditKey);
     }
-  }, [activeMdrEditKey, effectiveExpanded, effectiveTab, openQuestionDetail, stepIndexByQuestionId, cancelActiveMdrEditModal]);
+  }, [activeMdrEditKey, effectiveExpanded, effectiveTab, expandedAdrId, openAdrDetailObj, openQuestionDetail, stepIndexByQuestionId, cancelActiveMdrEditModal]);
 
   // Lazily resolve Bearer-authenticated Momento attachment images only when the pill is
   // expanded on the input or ready_for_test tab with an explicitly selected question (list-first rule).
@@ -13559,6 +13591,7 @@ export function NativeBottomPill({
       setTaskSelection(null);
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
+      setExpandedAdrId(null);
     }
   }, [effectiveExpanded, isCollapsing, motionStage]);
 
@@ -13605,6 +13638,7 @@ export function NativeBottomPill({
       setMotionStage("closed");
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
+      setExpandedAdrId(null);
       lockedOpenTabRef.current = null;
       setExpanded(false);
     };
@@ -13648,6 +13682,7 @@ export function NativeBottomPill({
       }
       pendingOpenTargetRef.current = null;
       setExpandedInputId(null);
+      setExpandedAdrId(null);
       lockedOpenTabRef.current = "approval";
       setActiveTab("approval");
       setExpandedApprovalKey(resolvedKey);
@@ -13680,6 +13715,7 @@ export function NativeBottomPill({
       const resolvedInputId = matchedQuestion ? matchedQuestion.id : null;
       const targetTab = matchedQuestion && isReadyForTestQuestion(matchedQuestion) ? "ready_for_test" : "input";
       setExpandedApprovalKey(null);
+      setExpandedAdrId(null);
       lockedOpenTabRef.current = targetTab;
       setActiveTab(targetTab);
       setExpandedInputId(resolvedInputId);
@@ -13711,6 +13747,7 @@ export function NativeBottomPill({
       pendingOpenTargetRef.current = null;
       const key = matchedHost ? `host:${matchedHost.requestId}` : `momento:${matchedMomento.id}`;
       setExpandedInputId(null);
+      setExpandedAdrId(null);
       lockedOpenTabRef.current = "approval";
       setActiveTab("approval");
       setExpandedApprovalKey(key);
@@ -13721,6 +13758,7 @@ export function NativeBottomPill({
       pendingOpenTargetRef.current = null;
       const targetTab = isReadyForTestQuestion(matchedQuestion) ? "ready_for_test" : "input";
       setExpandedApprovalKey(null);
+      setExpandedAdrId(null);
       lockedOpenTabRef.current = targetTab;
       setActiveTab(targetTab);
       setExpandedInputId(matchedQuestion.id);
@@ -13733,6 +13771,7 @@ export function NativeBottomPill({
       // Clear any unrelated open selection and collapse cleanly so another item never stays visible.
       setExpandedInputId(null);
       setExpandedApprovalKey(null);
+      setExpandedAdrId(null);
       lockedOpenTabRef.current = null;
       setExpanded(false);
     }
@@ -13914,17 +13953,35 @@ export function NativeBottomPill({
       if (!isMountedRef.current) return;
       const norm = normalizeAdrDetail(detail);
       if (norm) {
+        const prevDraft = adrReviewDraftByIdRef.current[cleanId];
+        const prevDetail = adrDetailByIdRef.current[cleanId];
+        const revisionChanged = Boolean(
+          (prevDraft && prevDraft.baseRevision !== undefined && prevDraft.baseRevision !== norm.revision)
+          || (prevDetail && prevDetail.revision !== undefined && prevDetail.revision !== norm.revision),
+        );
         setAdrDetailById((prev) => ({ ...prev, [cleanId]: norm }));
         setAdrReviewDraftById((prev) => {
-          if (prev[cleanId]) return prev;
+          const existing = prev[cleanId];
+          if (existing && existing.baseRevision === norm.revision) return prev;
           return {
             ...prev,
             [cleanId]: {
+              baseRevision: norm.revision,
               editedContent: undefined,
               comments: Array.isArray(norm.inline_comments) ? norm.inline_comments : [],
             },
           };
         });
+        if (revisionChanged) {
+          const adrKey = `adr:${cleanId}`;
+          setMdrEditDraftByPromptKey((prev) => {
+            if (!(adrKey in prev)) return prev;
+            const next = { ...prev };
+            delete next[adrKey];
+            return next;
+          });
+          setAdrActionNotice(pillCopy.adrUpdatedRemotely);
+        }
       }
     } catch (err) {
       if (!isMountedRef.current) return;
@@ -13934,7 +13991,7 @@ export function NativeBottomPill({
         setAdrHydratingId((cur) => (cur === cleanId ? null : cur));
       }
     }
-  }, [client, pillCopy.adrLoadError]);
+  }, [client, pillCopy.adrLoadError, pillCopy.adrUpdatedRemotely]);
   loadAdrDetailRef.current = loadAdrDetail;
 
   const handleOpenAdr = useCallback((adrId, event) => {
@@ -13952,10 +14009,11 @@ export function NativeBottomPill({
       void loadAdrDetail(cleanId);
     } else {
       setAdrReviewDraftById((prev) => {
-        if (prev[cleanId]) return prev;
+        if (prev[cleanId] && prev[cleanId].baseRevision === cached.revision) return prev;
         return {
           ...prev,
           [cleanId]: {
+            baseRevision: cached.revision,
             editedContent: undefined,
             comments: Array.isArray(cached.inline_comments) ? cached.inline_comments : [],
           },
@@ -13972,6 +14030,7 @@ export function NativeBottomPill({
     setAdrReviewDraftById((prev) => ({
       ...prev,
       [adrId]: {
+        baseRevision: prev[adrId]?.baseRevision ?? adrDetailByIdRef.current[adrId]?.revision,
         editedContent: nextReviewValue?.editedContent,
         comments: Array.isArray(nextReviewValue?.comments) ? nextReviewValue.comments : [],
       },
@@ -13980,7 +14039,9 @@ export function NativeBottomPill({
 
   const handleAdrSaveEdit = useCallback(async (adr) => {
     if (!adr?.id || adrSubmitting || typeof adr.body_markdown !== "string") return;
-    const draft = adrReviewDraftById[adr.id] ?? {};
+    const rawDraft = adrReviewDraftById[adr.id] ?? {};
+    const draftMatchesRevision = rawDraft.baseRevision === undefined || rawDraft.baseRevision === adr.revision;
+    const draft = draftMatchesRevision ? rawDraft : {};
     const editedMarkdown = typeof draft.editedContent === "string" ? draft.editedContent : adr.body_markdown;
     if (typeof client?.patchAdr !== "function") {
       setAdrActionError(pillCopy.adrEditUnavailable);
@@ -14005,8 +14066,11 @@ export function NativeBottomPill({
       setAdrReviewDraftById((prev) => ({
         ...prev,
         [adr.id]: {
+          baseRevision: norm.revision,
           editedContent: undefined,
-          comments: Array.isArray(prev[adr.id]?.comments) ? prev[adr.id].comments : norm.inline_comments,
+          comments: Array.isArray(prev[adr.id]?.comments) && (prev[adr.id].baseRevision === undefined || prev[adr.id].baseRevision === adr.revision)
+            ? prev[adr.id].comments
+            : norm.inline_comments,
         },
       }));
       setAdrActionNotice(pillCopy.adrEditSaved);
@@ -14025,7 +14089,9 @@ export function NativeBottomPill({
     if (!adr?.id || adrSubmitting) return;
     const hasLoadedBody = typeof adr.body_markdown === "string";
     if (!hasLoadedBody) return;
-    const draft = adrReviewDraftById[adr.id] ?? {};
+    const rawDraft = adrReviewDraftById[adr.id] ?? {};
+    const draftMatchesRevision = rawDraft.baseRevision === undefined || rawDraft.baseRevision === adr.revision;
+    const draft = draftMatchesRevision ? rawDraft : {};
     const comment = typeof adrCommentById[adr.id] === "string" ? adrCommentById[adr.id].trim() : "";
     const hasDraftComments = Array.isArray(draft.comments);
     const inlineComments = hasDraftComments
@@ -18357,7 +18423,30 @@ export function NativeBottomPill({
       } else if (!openAdrDetailObj && scopedAdrs.length === 0) {
         panelChildren = [
           renderAdrHeader(0),
-          jsx("div", { className: "ast-empty", children: pillCopy.adrEmpty }, "adr-empty"),
+          jsx("div", {
+            className: "ast-empty",
+            "data-t3-pill-empty-state": "adr",
+            children: [
+              jsx("span", {
+                className: "ast-empty-text",
+                children: hasActiveInboxProjectFilter
+                  ? inboxFilterStrings.emptyAdrsFiltered
+                  : pillCopy.adrEmpty,
+              }, "empty-text"),
+              ...(hasActiveInboxProjectFilter
+                ? [jsx("button", {
+                  type: "button",
+                  className: "t3-np-clear-filter-btn",
+                  "data-t3-pill-clear-project-filter": "true",
+                  onClick: (event) => {
+                    stopEvent(event);
+                    handleClearInboxProjects(event);
+                  },
+                  children: inboxFilterStrings.clearProjectFilterButton,
+                }, "clear-filter")]
+                : []),
+            ],
+          }, "adr-empty"),
         ];
       } else if (!openAdrDetailObj) {
         panelChildren = [
@@ -18434,7 +18523,10 @@ export function NativeBottomPill({
         const isHydrating = adrHydratingId === adr.id;
         const isProposed = String(adr.status ?? "").toLowerCase() === "proposed";
         const decisionDisabled = adrSubmitting || !hasBody || isHydrating;
-        const draft = adrReviewDraftById[adr.id] ?? { editedContent: undefined, comments: adr.inline_comments ?? [] };
+        const rawDraft = adrReviewDraftById[adr.id];
+        const draft = rawDraft && (rawDraft.baseRevision === undefined || rawDraft.baseRevision === adr.revision)
+          ? rawDraft
+          : { baseRevision: adr.revision, editedContent: undefined, comments: adr.inline_comments ?? [] };
         const isBodyModified = hasBody && typeof draft.editedContent === "string" && draft.editedContent !== adr.body_markdown;
         const synthQuestion = { id: adrKey };
         const synthPrompt = {
@@ -18446,6 +18538,7 @@ export function NativeBottomPill({
             content: hasBody ? adr.body_markdown : (adr.summary || ""),
             allow_edit: isProposed && hasBody && !adrSubmitting,
             allow_comments: isProposed && hasBody && !adrSubmitting,
+            max_content_bytes: MAX_ADR_CONTENT_BYTES,
           },
         };
         const synthDraft = { markdownReview: draft };

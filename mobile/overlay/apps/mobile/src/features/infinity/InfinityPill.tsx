@@ -153,6 +153,10 @@ function RowStatusDot({ color }: { color: string }) {
   );
 }
 
+function isPendingTargetExpired(expiresAt: number): boolean {
+  return Date.now() >= expiresAt;
+}
+
 export function InfinityPill(props: Props) {
   const { questions, adrs, refreshAdrs, feed, paused, retrying, focused, refresh, resolve, projectIcons: hookProjectIcons } = useMomento(props);
   const globalMomentoSnapshot = useSyncExternalStore(subscribeMomento, getMomentoSnapshot);
@@ -493,7 +497,7 @@ export function InfinityPill(props: Props) {
   };
   useEffect(() => {
     if (!focused || !pendingTarget) return;
-    if (Date.now() >= pendingTarget.expiresAt) {
+    if (isPendingTargetExpired(pendingTarget.expiresAt)) {
       clearPendingNotificationTarget();
       return;
     }

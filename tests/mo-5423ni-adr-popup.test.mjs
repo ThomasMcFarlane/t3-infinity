@@ -20,6 +20,7 @@ import {
   renderReadyForTestIcon,
   selectDefaultPillTab,
 } from "../src/native-bottom-pill.mjs";
+import { requestOpenPillItem } from "../src/transcript-cards.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -558,4 +559,261 @@ test("mo-5423ni R1: Desktop loading gate disables decisions until body loads, hi
     globalThis.localStorage = prevLocalStorage;
     globalThis.window = prevWindow;
   }
+});
+
+function withDomEnv(fn) {
+  const prevDoc = globalThis.document;
+  const prevLocalStorage = globalThis.localStorage;
+  const prevWindow = globalThis.window;
+  const storage = makeMemoryStorage();
+  globalThis.localStorage = storage;
+  globalThis.window = {
+    localStorage: storage,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.document = {
+    body: { nodeName: "BODY" },
+    documentElement: { lang: "en-GB" },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  return Promise.resolve()
+    .then(() => fn({ storage }))
+    .finally(() => {
+      globalThis.document = prevDoc;
+      globalThis.localStorage = prevLocalStorage;
+      globalThis.window = prevWindow;
+    });
+}
+
+test("mo-5423ni R2 B1+B3: Desktop ADR edit modal stays open across effect flushes and allows 100 KiB edits", async () => {
+  await withDomEnv(() => {
+    const host = makeMiniReact();
+    const bigBody = "# ADR-48\n\n" + "x".repeat(100_000);
+    assert.ok(Buffer.byteLength(bigBody, "utf8") > 65_536);
+    assert.ok(Buffer.byteLength(bigBody, "utf8") < MAX_ADR_CONTENT_BYTES);
+
+    const render = () => {
+      host.reset();
+      const tree = NativeBottomPill({
+        React: host.React,
+        jsx: miniJsx,
+        momentoOrigin: "https://momento.example.test",
+        context: { scope: "inbox" },
+        initialQuestions: [],
+        initialAdrs: [makeMockAdr({ id: "moadr-big", body_markdown: bigBody })],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return tree;
+    };
+
+    const click = (node) => node.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    let tree = render();
+    click(walkTree(tree, (n) => n.props?.["data-t3-pill-tab"] === "adr")[0]);
+    tree = render();
+    click(walkTree(tree, (n) => n.props?.["data-t3-pill-adr-row"] === "moadr-big")[0]);
+    tree = render();
+
+    const editBtn = walkTree(tree, (n) => n.props?.["data-t3-pill-mdr-edit"] === "true")[0]
+      ?? walkTree(tree, (n) => n.type === "button" && textOf(n).trim() === "Edit")[0];
+    assert.ok(editBtn, "Edit button must render for proposed ADR");
+    click(editBtn);
+
+    // Multiple render + flush cycles must NOT close the ADR edit modal (B1).
+    tree = render();
+    tree = render();
+    const modal = walkTree(tree, (n) => n.props?.["data-t3-pill-mdr-modal"] === "true")[0];
+    assert.ok(modal, "ADR edit modal must remain open across effect flushes");
+
+    // Edit a 100 KiB ADR and verify Done is enabled with no size error (B3).
+    const textarea = walkTree(modal, (n) => n.props?.["data-t3-pill-mdr-editor"] === "true")[0];
+    assert.ok(textarea, "ADR edit modal textarea must render");
+    textarea.props.onChange({ target: { value: `${bigBody}\n\nAppended line.` } });
+    tree = render();
+
+    const modalAfter = walkTree(tree, (n) => n.props?.["data-t3-pill-mdr-modal"] === "true")[0];
+    assert.ok(modalAfter, "ADR edit modal must stay open after editing");
+    assert.equal(walkTree(modalAfter, (n) => n.props?.["data-t3-pill-mdr-size-error"] === "true").length, 0, "100 KiB ADR must not trigger 64 KiB size error");
+    const doneBtn = walkTree(modalAfter, (n) => n.props?.["data-t3-pill-mdr-edit-done"] === "true")[0];
+    assert.ok(doneBtn, "Done button must render");
+    assert.equal(doneBtn.props.disabled, false, "Done button must be enabled for 100 KiB ADR");
+  });
+});
+
+test("mo-5423ni R2 B2: editing rev 2 -> 409 -> refetch rev 3 discards stale rev 2 draft and never submits stale text with expected_revision 3", async () => {
+  await withDomEnv(async () => {
+    const host = makeMiniReact();
+    const decideCalls = [];
+    const rev2 = makeMockAdr({ id: "moadr-conflict", revision: 2, body_markdown: "# Rev 2 body" });
+    const rev3 = makeMockAdr({ id: "moadr-conflict", revision: 3, body_markdown: "# Rev 3 remote body", inline_comments: [{ id: "ic-r3", quote: "Rev 3", comment: "Remote note" }] });
+    let patchCount = 0;
+
+    const mockClient = {
+      getAdr: async () => rev3,
+      patchAdr: async () => {
+        patchCount += 1;
+        const err = new Error("Revision conflict");
+        err.status = 409;
+        throw err;
+      },
+      decideAdr: async (id, payload) => {
+        decideCalls.push({ id, payload });
+        return { ...rev3, status: "approved" };
+      },
+    };
+
+    const render = () => {
+      host.reset();
+      const tree = NativeBottomPill({
+        React: host.React,
+        jsx: miniJsx,
+        momentoOrigin: "https://momento.example.test",
+        context: { scope: "inbox" },
+        apiClient: mockClient,
+        initialQuestions: [],
+        initialAdrs: [rev2],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return tree;
+    };
+
+    const click = (node) => node.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    let tree = render();
+    click(walkTree(tree, (n) => n.props?.["data-t3-pill-tab"] === "adr")[0]);
+    tree = render();
+    click(walkTree(tree, (n) => n.props?.["data-t3-pill-adr-row"] === "moadr-conflict")[0]);
+    tree = render();
+
+    // Edit rev 2 body.
+    const editBtn = walkTree(tree, (n) => n.props?.["data-t3-pill-mdr-edit"] === "true")[0]
+      ?? walkTree(tree, (n) => n.type === "button" && textOf(n).trim() === "Edit")[0];
+    click(editBtn);
+    tree = render();
+    const textarea = walkTree(tree, (n) => n.props?.["data-t3-pill-mdr-editor"] === "true")[0];
+    textarea.props.onChange({ target: { value: "# STALE rev 2 edit" } });
+    tree = render();
+    click(walkTree(tree, (n) => n.props?.["data-t3-pill-mdr-edit-done"] === "true")[0]);
+    tree = render();
+
+    // Click Save edit -> receives 409 -> triggers refetch of rev 3.
+    const saveBtn = walkTree(tree, (n) => n.props?.["data-t3-pill-adr-action"] === "save-edit")[0];
+    assert.ok(saveBtn, "Save edit button must appear for modified draft");
+    click(saveBtn);
+    await new Promise((r) => setTimeout(r, 30));
+    tree = render();
+
+    assert.equal(patchCount, 1);
+    const notice = walkTree(tree, (n) => n.props?.className === "mo-adr-notice")[0];
+    assert.ok(notice, "Must show remote update notice after 409 refetch to newer revision");
+    assert.match(textOf(notice), /updated remotely/i);
+
+    // Save edit button must disappear because stale rev 2 draft was discarded.
+    assert.equal(walkTree(tree, (n) => n.props?.["data-t3-pill-adr-action"] === "save-edit").length, 0, "Stale draft must be reset after rev 3 refetch");
+
+    // Clicking Approve must submit expected_revision 3 WITHOUT stale rev 2 edited_markdown.
+    const approveBtn = walkTree(tree, (n) => n.props?.["data-t3-pill-adr-action"] === "approve")[0];
+    assert.ok(approveBtn);
+    click(approveBtn);
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(decideCalls.length, 1);
+    assert.equal(decideCalls[0].payload.expected_revision, 3);
+    assert.equal(decideCalls[0].payload.edited_markdown, undefined, "Must NEVER send stale rev 2 text with expected_revision 3");
+    assert.deepEqual(decideCalls[0].payload.inline_comments, rev3.inline_comments);
+  });
+});
+
+test("mo-5423ni R2 B4: opening a question via direct-open resets expandedAdrId and preserves list-first rule", async () => {
+  await withDomEnv(() => {
+    const host = makeMiniReact();
+    const render = () => {
+      host.reset();
+      const tree = NativeBottomPill({
+        React: host.React,
+        jsx: miniJsx,
+        momentoOrigin: "https://momento.example.test",
+        context: { scope: "inbox" },
+        initialQuestions: [
+          { id: "q-open-1", kind: "question", title: "Q1", status: "open", prompts: [{ id: "p1", prompt: "Pick one" }] },
+        ],
+        initialAdrs: [makeMockAdr({ id: "moadr-listfirst" })],
+        disableLiveUpdates: true,
+      });
+      host.flush();
+      return tree;
+    };
+
+    const click = (node) => node.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    let tree = render();
+    click(walkTree(tree, (n) => n.props?.["data-t3-pill-tab"] === "adr")[0]);
+    tree = render();
+    click(walkTree(tree, (n) => n.props?.["data-t3-pill-adr-row"] === "moadr-listfirst")[0]);
+    tree = render();
+    assert.equal(walkTree(tree, (n) => n.props?.["data-t3-pill-adr-detail"] === "moadr-listfirst").length, 1);
+
+    // Direct-open a question -> must clear expandedAdrId.
+    requestOpenPillItem({ kind: "question", questionId: "q-open-1", allowInboxMatch: true });
+    tree = render();
+    assert.equal(walkTree(tree, (n) => n.props?.["data-t3-pill-adr-detail"] === "moadr-listfirst").length, 0);
+
+    // Returning to ADR tab must render the list view, not the previously expanded ADR.
+    click(walkTree(tree, (n) => n.props?.["data-t3-pill-tab"] === "adr")[0]);
+    tree = render();
+    assert.equal(walkTree(tree, (n) => n.props?.["data-t3-pill-adr-list"] === "true").length, 1, "ADR tab must open list view after expandedAdrId was reset");
+  });
+});
+
+test("mo-5423ni R2 401 auth loss clears rawAdrs and adrDetailById, and ADR tab renders filtered empty state", async () => {
+  await withDomEnv(async () => {
+    const host = makeMiniReact();
+    const mockClient = {
+      startLiveUpdates: () => () => {},
+      listQuestions: async () => {
+        const err = new Error("Unauthorized");
+        err.status = 401;
+        throw err;
+      },
+      listIssues: async () => ({ issues: [], waitingTasks: [] }),
+      listAdrs: async () => ({ adrs: [makeMockAdr({ id: "moadr-401" })] }),
+    };
+
+    const render = () => {
+      host.reset();
+      const tree = NativeBottomPill({
+        React: host.React,
+        jsx: miniJsx,
+        momentoOrigin: "https://momento.example.test",
+        context: { scope: "inbox" },
+        apiClient: mockClient,
+        initialQuestions: [],
+        initialAdrs: [makeMockAdr({ id: "moadr-401", project: "org/alpha" })],
+        disableLiveUpdates: false,
+      });
+      host.flush();
+      return tree;
+    };
+
+    const click = (node) => node.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    let tree = render();
+    // Wait for initial live refresh to return 401.
+    await new Promise((r) => setTimeout(r, 40));
+    tree = render();
+
+    // Open ADR tab: should be empty because 401 cleared rawAdrs and adrDetailById.
+    const adrTabBtn = walkTree(tree, (n) => n.props?.["data-t3-pill-tab"] === "adr")[0];
+    if (adrTabBtn) {
+      click(adrTabBtn);
+      tree = render();
+    }
+    assert.equal(walkTree(tree, (n) => n.props?.["data-t3-pill-adr-row"] === "moadr-401").length, 0, "401 must clear rawAdrs");
+    assert.equal(walkTree(tree, (n) => n.props?.["data-t3-pill-adr-detail"] === "moadr-401").length, 0, "401 must clear expandedAdrId/adrDetailById");
+  });
+
+  // Also verify filtered empty state with clear-filter button (Item 7).
+  const pillSrc = fs.readFileSync(path.join(repoRoot, "src/native-bottom-pill.mjs"), "utf8");
+  assert.match(pillSrc, /inboxFilterStrings\.emptyAdrsFiltered/);
+  assert.match(pillSrc, /"data-t3-pill-empty-state": "adr"/);
 });

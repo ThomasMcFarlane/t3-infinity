@@ -71,6 +71,7 @@ export type PillCopy = {
   adrImplNotApplicable: string;
   adrEditSaved: string;
   adrEditSaveError: string;
+  adrUpdatedRemotely: string;
   adrDecisionSuccess: string;
   adrDecisionError: string;
   adrInvalidDecision: string;
@@ -183,6 +184,7 @@ const COPY: Record<PillLocale, PillCopy> = {
     adrImplNotApplicable: "Not applicable",
     adrEditSaved: "ADR edits saved.",
     adrEditSaveError: "Failed to save ADR edits.",
+    adrUpdatedRemotely: "This ADR was updated remotely to a newer revision. Your draft was reset to the latest version.",
     adrDecisionSuccess: "Decision recorded.",
     adrDecisionError: "Failed to record ADR decision.",
     adrInvalidDecision: "Invalid decision.",
@@ -293,6 +295,7 @@ const COPY: Record<PillLocale, PillCopy> = {
     adrImplNotApplicable: "ไม่เกี่ยวข้อง",
     adrEditSaved: "บันทึกการแก้ไข ADR แล้ว",
     adrEditSaveError: "ไม่สามารถบันทึกการแก้ไข ADR ได้",
+    adrUpdatedRemotely: "ADR นี้ได้รับการอัปเดตเป็นฉบับใหม่จากเซิร์ฟเวอร์แล้ว แบบร่างเดิมของคุณถูกรีเซ็ตเป็นฉบับล่าสุดแล้ว",
     adrDecisionSuccess: "บันทึกการตัดสินใจแล้ว",
     adrDecisionError: "ไม่สามารถบันทึกการตัดสินใจ ADR ได้",
     adrInvalidDecision: "การตัดสินใจไม่ถูกต้อง",
