@@ -1,7 +1,7 @@
 // Compact, muted system/event row renderer for MCP and Momento bridge deliveries.
 
 import { readEventEnvelope, readPartialAnswer, validateEventEnvelope } from "./structured-envelopes.mjs";
-import { parseLegacyEvent, parsePartialAnswer } from "./legacy/system-event-rows.mjs";
+import { parseLegacyEvent, parsePartialAnswer, getMessageOriginMeta } from "./legacy/system-event-rows.mjs";
 import { answeredEvent, promptLabel, summariseAnswers } from "./event-answers.mjs";
 import {
   formatStopHookLabel,
@@ -13,8 +13,7 @@ import {
   STOP_HOOK_EVENT_KIND,
 } from "./stop-hook-event.mjs";
 
-export { getMessageOriginMeta } from "./legacy/system-event-rows.mjs";
-export { summariseAnswers };
+export { getMessageOriginMeta, summariseAnswers };
 
 function eventFromEnvelope(envelope) {
   const rawText = JSON.stringify(envelope, null, 2);
@@ -43,15 +42,71 @@ function eventFromEnvelope(envelope) {
   return { ...envelope, ...answer, envelope, title: answer.title || envelope.summary, answersJson: rawText };
 }
 
+const KNOWN_STOP_HOOK_TOP_KEYS = new Set([
+  "schema",
+  "kind",
+  "eventType",
+  "badge",
+  "summary",
+  "gateId",
+  "gate_id",
+  "severity",
+  "reason",
+  "message",
+  "runId",
+  "run_id",
+  "createdAt",
+  "created_at",
+  "source",
+  "payload",
+  "fields",
+]);
+
+const KNOWN_STOP_HOOK_NESTED_KEYS = new Set([
+  "eventType",
+  "gateId",
+  "gate_id",
+  "severity",
+  "reason",
+  "summary",
+  "message",
+  "runId",
+  "run_id",
+  "createdAt",
+  "created_at",
+]);
+
+function hasExtraStopHookFields(envelope) {
+  if (!envelope || typeof envelope !== "object") return false;
+  for (const key of Object.keys(envelope)) {
+    if (!KNOWN_STOP_HOOK_TOP_KEYS.has(key)) return true;
+  }
+  for (const slot of ["payload", "fields"]) {
+    const nested = Object.getOwnPropertyDescriptor(envelope, slot)?.value;
+    if (!nested || typeof nested !== "object" || Array.isArray(nested)) continue;
+    for (const key of Object.keys(nested)) {
+      if (!KNOWN_STOP_HOOK_NESTED_KEYS.has(key)) return true;
+    }
+  }
+  return false;
+}
+
+function isUserAuthoredWebMessage(options) {
+  const { creationSource, createdBy } = getMessageOriginMeta(options?.message, options?.projectedItem);
+  return creationSource === "web" || createdBy === "user";
+}
+
 // Defer reading message text until we know there is no complete envelope.
 function parseDelivery(options, legacyText) {
   const envelope = readEventEnvelope(options);
   if (envelope === undefined) {
     const text = legacyText();
-    const rawStopHook = parseStopHookTextEnvelope(text);
-    if (rawStopHook) {
-      const validated = validateEventEnvelope(rawStopHook);
-      return validated ? eventFromEnvelope(validated) : null;
+    if (!isUserAuthoredWebMessage(options)) {
+      const rawStopHook = parseStopHookTextEnvelope(text);
+      if (rawStopHook) {
+        const validated = validateEventEnvelope(rawStopHook);
+        return validated ? eventFromEnvelope(validated) : null;
+      }
     }
     return parseLegacyEvent(text, options);
   }
@@ -97,7 +152,8 @@ function stopHookDetails(parsed, jsx, locale) {
   if (stopHook.createdAt) {
     metaRows.push({ key: "time", label: copy.timeLabel, value: stopHook.createdAt });
   }
-  return [
+  const hasExtras = hasExtraStopHookFields(parsed.envelope ?? parsed);
+  const details = [
     el("p", {
       className: "t3-stop-hook-reason",
       children: stopHook.reason || copy.noReason,
@@ -113,6 +169,16 @@ function stopHookDetails(parsed, jsx, locale) {
       }, key)),
     }),
   ];
+  if (hasExtras && parsed.rawText) {
+    details.push(group("details", {
+      className: "t3-answered-debug",
+      children: [
+        el("summary", { children: "Raw JSON" }),
+        el("pre", { className: "t3-system-event-raw", children: parsed.rawText }),
+      ],
+    }));
+  }
+  return details;
 }
 
 function answeredDetails(parsed, jsx) {

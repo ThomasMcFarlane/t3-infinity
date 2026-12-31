@@ -1,0 +1,31 @@
+--- a/apps/mobile/src/features/threads/ThreadFeed.tsx
++++ b/apps/mobile/src/features/threads/ThreadFeed.tsx
+@@ -91,6 +91,9 @@
+ import { FeedbackRequestCard } from "./FeedbackRequestCard";
+ import { HandoffRequestCard } from "./HandoffRequestCard";
+ import { SecretRequestCard } from "./SecretRequestCard";
++import { StopHookRow } from "../infinity/StopHookRow";
++import { resolveStopHookEvent } from "../infinity/stopHookRow";
++import { resolvePillLocale } from "../infinity/pillI18n";
+ import { PullRequestGlyph } from "../pull-requests/pullRequestGlyphs";
+ import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
+ import {
+@@ -2775,6 +2778,18 @@
+           />
+           {modelSwitchNote ? <View className="items-end">{modelSwitchNote}</View> : null}
+         </>
++      );
++    }
++    const stopHookEvent = isUser ? resolveStopHookEvent(message, renderedText) : null;
++    if (stopHookEvent) {
++      return (
++        <>
++          <StopHookRow
++            event={stopHookEvent}
++            locale={resolvePillLocale(props.locale)}
++          />
++          {modelSwitchNote ? <View className="items-end">{modelSwitchNote}</View> : null}
++        </>
+       );
+     }
+     if (isCompactionCommandFeedEntry(entry)) {

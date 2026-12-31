@@ -105,8 +105,33 @@ test("StopHookRow.tsx stays compact, accessible, safe, and free of thick left ac
   assert.doesNotMatch(COMPONENT_SRC, /dangerouslySetInnerHTML/);
   assert.doesNotMatch(COMPONENT_SRC, /borderLeftWidth\s*:\s*[34]/);
   assert.match(COMPONENT_SRC, /min-w-0/);
+  assert.match(COMPONENT_SRC, /min-w-0 shrink font-mono/);
   assert.match(COMPONENT_SRC, /numberOfLines=\{1\}/);
   assert.match(COMPONENT_SRC, /ellipsizeMode="tail"/);
   assert.match(COMPONENT_SRC, /accessibilityState=\{\{ expanded \}\}/);
   assert.match(COMPONENT_SRC, /useState\(defaultExpanded\)/);
+});
+
+test("mobile patch wires StopHookRow and resolveStopHookEvent into ThreadFeed.tsx with locale", () => {
+  const patch = readFileSync("mobile/patches/17-stop-hook-row.patch", "utf8");
+  assert.match(patch, /\+\+\+ b\/apps\/mobile\/src\/features\/threads\/ThreadFeed\.tsx/);
+  assert.match(patch, /import \{ StopHookRow \} from "\.\.\/infinity\/StopHookRow"/);
+  assert.match(patch, /resolveStopHookEvent\(message, renderedText\)/);
+  assert.match(patch, /<StopHookRow/);
+  assert.match(patch, /locale=\{resolvePillLocale\(props\.locale\)\}/);
+});
+
+test("buildStopHookRowViewModel severity lookup is prototype-safe for __proto__ and constructor", () => {
+  for (const dangerous of ["__proto__", "constructor"]) {
+    const vm = buildStopHookRowViewModel(
+      { gateId: "g1", severity: dangerous, reason: "test", runId: "", createdAt: "" },
+      { expanded: true, locale: "en-GB" },
+    );
+    const sevRow = vm.metaRows.find((r) => r.key === "severity");
+    assert.ok(sevRow);
+    assert.equal(typeof sevRow.value, "string");
+    assert.equal(sevRow.value, dangerous);
+    assert.notEqual(sevRow.value, Object.prototype);
+    assert.notEqual(typeof sevRow.value, "function");
+  }
 });

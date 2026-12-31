@@ -110,7 +110,7 @@ export function StopHookRow({
                 </Text>
                 <Text
                   selectable
-                  className="min-w-0 font-mono text-[12px]"
+                  className="min-w-0 shrink font-mono text-[12px]"
                   style={{ color: primaryInk }}
                 >
                   {row.value}

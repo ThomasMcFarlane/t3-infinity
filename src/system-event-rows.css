@@ -366,6 +366,7 @@
 }
 
 .t3-stop-hook .t3-system-event-badge {
+  flex: 0 1 auto;
   min-width: 0;
   max-width: 100%;
   overflow: hidden;

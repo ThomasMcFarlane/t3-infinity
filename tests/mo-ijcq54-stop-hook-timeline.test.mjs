@@ -6,8 +6,10 @@ import { readEventEnvelope, validateEventEnvelope } from "../src/structured-enve
 import {
   STOP_HOOK_COPY,
   formatStopHookLabel,
+  formatStopHookSeverity,
   isStopHookEvent,
   normalizeStopHookEvent,
+  resolveStopHookLocale,
 } from "../src/stop-hook-event.mjs";
 import {
   isSystemEventMessage,
@@ -249,6 +251,100 @@ test("renderSystemEventOrUserRow dispatches stop_hook.blocked and transcript rai
 test("system-event-rows.css has no thick left accent border and sets min-width: 0", () => {
   const css = fs.readFileSync(new URL("../src/system-event-rows.css", import.meta.url), "utf8");
   assert.doesNotMatch(css, /border-left\s*:\s*[34]px\s+solid/i);
+  assert.match(css, /\.t3-stop-hook\s+\.t3-system-event-badge[\s\S]*flex:\s*0\s+1\s+auto/);
   assert.match(css, /\.t3-stop-hook\s+\.t3-system-event-summary[\s\S]*min-width:\s*0/);
   assert.match(css, /\.t3-stop-hook-reason[\s\S]*overflow-wrap:\s*anywhere/);
+});
+
+test("formatStopHookSeverity is prototype-safe for __proto__ and constructor", () => {
+  for (const dangerous of ["__proto__", "constructor"]) {
+    const enLabel = formatStopHookSeverity(dangerous, "en-GB");
+    const thLabel = formatStopHookSeverity(dangerous, "th");
+    assert.equal(typeof enLabel, "string");
+    assert.equal(typeof thLabel, "string");
+    assert.equal(enLabel, dangerous);
+    assert.equal(thLabel, dangerous);
+    assert.notEqual(enLabel, Object.prototype);
+    assert.notEqual(typeof enLabel, "function");
+  }
+});
+
+test("raw-text stop_hook.blocked parsing rejects user-authored web messages", () => {
+  const raw = JSON.stringify(FULL_EVENT);
+  assert.equal(parseSystemEventMessage(raw, { message: { creationSource: "web" } }), null);
+  assert.equal(parseSystemEventMessage(raw, { message: { createdBy: "user" } }), null);
+  assert.equal(isSystemEventMessage({ text: raw, creationSource: "web" }), false);
+  assert.equal(isSystemEventMessage({ text: raw, createdBy: "user" }), false);
+  assert.ok(parseSystemEventMessage(raw, { message: { creationSource: "mcp" } }));
+});
+
+test("expanded stop_hook.blocked shows Raw JSON disclosure only when extra unknown fields exist", () => {
+  const jsx = createFakeJsx();
+  const React = createFakeReact();
+  const withExtras = parseSystemEventMessage("", { message: { envelope: FULL_EVENT } });
+  const extraTree = SystemEventRow({ React, jsx, parsed: withExtras, defaultExpanded: true });
+  const debugSections = collectByClass(extraTree, "t3-answered-debug");
+  assert.equal(debugSections.length, 1);
+  assert.equal(debugSections[0].props.children[0].props.children, "Raw JSON");
+  assert.match(debugSections[0].props.children[1].props.children, /extraUnknownField/);
+
+  React.reset();
+  const cleanEvent = {
+    schema: "t3.event.v1",
+    kind: "stop_hook.blocked",
+    gateId: "clean-gate",
+    severity: "block",
+    reason: "No unknown fields.",
+  };
+  const cleanParsed = parseSystemEventMessage("", { message: { envelope: cleanEvent } });
+  const cleanTree = SystemEventRow({ React, jsx, parsed: cleanParsed, defaultExpanded: true });
+  assert.equal(collectByClass(cleanTree, "t3-answered-debug").length, 0);
+});
+
+test("railPreviewText uses normalised stop-hook text and ignores non-string summary", () => {
+  const stopRow = { id: "s1", kind: "message", message: { role: "user", envelope: FULL_EVENT } };
+  const stopEntries = mapT3RowsToRailEntries({ rows: [stopRow], includeIcons: true, projects: [], threadShells: [] });
+  assert.equal(stopEntries[0].text, FULL_EVENT.reason);
+
+  const labelOnlyRow = {
+    id: "s2",
+    kind: "message",
+    message: {
+      role: "user",
+      envelope: { schema: "t3.event.v1", kind: "stop_hook.blocked", gateId: "gate-only" },
+    },
+  };
+  const labelEntries = mapT3RowsToRailEntries({ rows: [labelOnlyRow], includeIcons: true, projects: [], threadShells: [] });
+  assert.equal(labelEntries[0].text, "Stop hook blocked · gate-only");
+
+  const objSummaryRow = {
+    id: "s3",
+    kind: "message",
+    message: {
+      role: "user",
+      text: "Fallback row text",
+      envelope: { schema: "t3.event.v1", kind: "stop_hook.blocked", summary: { bad: true } },
+    },
+  };
+  const objEntries = mapT3RowsToRailEntries({ rows: [objSummaryRow], includeIcons: true, projects: [], threadShells: [] });
+  assert.notEqual(objEntries[0].text, "[object Object]");
+});
+
+test("resolveStopHookLocale checks document.documentElement.lang before navigator.language", () => {
+  const prevDoc = globalThis.document;
+  const prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  try {
+    globalThis.document = { documentElement: { lang: "th-TH" } };
+    Object.defineProperty(globalThis, "navigator", { value: { language: "en-US" }, configurable: true });
+    assert.equal(resolveStopHookLocale(), "th");
+
+    globalThis.document = { documentElement: { lang: "en-GB" } };
+    Object.defineProperty(globalThis, "navigator", { value: { language: "th-TH" }, configurable: true });
+    assert.equal(resolveStopHookLocale(), "en-GB");
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+    if (prevNav) Object.defineProperty(globalThis, "navigator", prevNav);
+    else delete globalThis.navigator;
+  }
 });

@@ -44,6 +44,16 @@ function readCandidateEnvelope(source: unknown): Record<string, unknown> | null 
   if (isStopHookEvent(itemEnvelope)) return itemEnvelope;
   const itemMetaEnvelope = ownRecord(ownRecord(item, "metadata"), "envelope");
   if (isStopHookEvent(itemMetaEnvelope)) return itemMetaEnvelope;
+  const projectedItem = ownRecord(source, "projectedItem");
+  const projectedEnvelope = ownRecord(projectedItem, "envelope");
+  if (isStopHookEvent(projectedEnvelope)) return projectedEnvelope;
+  const projectedMetaEnvelope = ownRecord(ownRecord(projectedItem, "metadata"), "envelope");
+  if (isStopHookEvent(projectedMetaEnvelope)) return projectedMetaEnvelope;
+  const projectedInner = ownRecord(projectedItem, "item");
+  const projectedInnerEnvelope = ownRecord(projectedInner, "envelope");
+  if (isStopHookEvent(projectedInnerEnvelope)) return projectedInnerEnvelope;
+  const projectedInnerMetaEnvelope = ownRecord(ownRecord(projectedInner, "metadata"), "envelope");
+  if (isStopHookEvent(projectedInnerMetaEnvelope)) return projectedInnerMetaEnvelope;
   return null;
 }
 

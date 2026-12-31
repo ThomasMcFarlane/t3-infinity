@@ -54,13 +54,33 @@ The source environment and project ID together identify the project.
 }
 ```
 
-`kind` is one of `momento.question.answered`, `momento.bridge`, `t3.relay`
-or `system.event`. The three source IDs, `badge`, `eventType` and `summary`
-are non-empty strings. `fields` is a required object. Optional `answers`
-accepts an object or array. Optional `attachments` is an array of objects. All
-objects must use ordinary object prototypes. Prototype-polluting keys,
-control characters, HTML-looking strings, unsafe URL schemes, cycles, and
+`kind` is one of `momento.question.answered`, `momento.bridge`, `t3.relay`,
+`system.event` or `stop_hook.blocked`. For the first four kinds (except
+stop-hook `system.event` variants), the three source IDs, `badge`, `eventType`
+and `summary` are non-empty strings, `fields` is a required object, optional
+`answers` accepts an object or array, and optional `attachments` is an array of
+objects. All objects must use ordinary object prototypes. Prototype-polluting
+keys, control characters, HTML-looking strings, unsafe URL schemes, cycles, and
 non-finite numbers are rejected. Consumers render validated values as text.
+
+### `stop_hook.blocked`
+
+Stop-hook blocked events use either:
+
+- `schema: "t3.event.v1"` with `kind: "stop_hook.blocked"`, or
+- `schema: "t3.event.v1"` with `kind: "system.event"` and `eventType` set on
+  the envelope, `payload`, or `fields` to `"stop_hook.blocked"`.
+
+Optional metadata (`gateId`/`gate_id`, `severity`, `reason`/`summary`/`message`,
+`runId`/`run_id`, `createdAt`/`created_at`) is normalised from the envelope,
+`payload`, and `fields`. Unknown extra fields are preserved and surfaced via a
+collapsible **Raw JSON** disclosure when the row is expanded. Attachments must
+still pass strict text/URL safety checks. Text fields allow angle brackets
+because consumers render them strictly as plain text (never HTML).
+
+Raw JSON message text carrying a `stop_hook.blocked` envelope is parsed only
+when no structured `envelope` slot is present **and** the message is not
+user-authored web input (`creationSource === "web"` or `createdBy === "user"`).
 
 ## Legacy boundary
 

@@ -45,7 +45,9 @@ export const STOP_HOOK_COPY = Object.freeze({
 export function resolveStopHookLocale(rawLocale) {
   const candidate = typeof rawLocale === "string" && rawLocale.trim()
     ? rawLocale
-    : (typeof globalThis.navigator?.language === "string" ? globalThis.navigator.language : "en-GB");
+    : (typeof globalThis.document?.documentElement?.lang === "string" && globalThis.document.documentElement.lang.trim()
+      ? globalThis.document.documentElement.lang
+      : (typeof globalThis.navigator?.language === "string" ? globalThis.navigator.language : "en-GB"));
   const normalized = candidate.trim().toLowerCase();
   if (normalized === "th" || normalized.startsWith("th-")) return "th";
   return "en-GB";
@@ -138,7 +140,7 @@ export function formatStopHookLabel(gateId, locale = "en-GB") {
 export function formatStopHookSeverity(severity, locale = "en-GB") {
   const copy = getStopHookCopy(locale);
   const key = typeof severity === "string" ? severity.trim().toLowerCase() : "block";
-  return copy.severity[key] ?? (key || copy.severity.block);
+  return Object.hasOwn(copy.severity, key) ? copy.severity[key] : (key || copy.severity.block);
 }
 
 /**
