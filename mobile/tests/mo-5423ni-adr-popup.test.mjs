@@ -44,6 +44,31 @@ test("mo-5423ni Android: AdrDetail uses standardized monochrome buttons, conflic
   assert.match(src, /copy\.adrApprove/);
   assert.doesNotMatch(src, /borderLeftWidth:\s*[34]/);
   assert.doesNotMatch(src, /backgroundColor:\s*["']#(16a34a|22c55e|d97706|f59e0b|dc2626|ef4444)/i);
+  // R1 regression checks: QuestionText children (never text=), valid theme key, loading gate, non-proposed read-only, non-empty quote fallback, localized errors.
+  assert.doesNotMatch(src, /<QuestionText\s+text=/);
+  assert.match(src, /<QuestionText>\{/);
+  assert.doesNotMatch(src, /colors\["--color-background"\]/);
+  assert.match(src, /colors\["--color-card"\]/);
+  assert.match(src, /GENERAL_COMMENT_QUOTE/);
+  assert.match(src, /const detailLoaded = Boolean\(detail\) && !loading && !loadError;/);
+  assert.match(src, /const isProposed = String\(active\.status \?\? ""\)\.toLowerCase\(\) === "proposed";/);
+  assert.match(src, /copy\.adrEditSaveError/);
+  assert.match(src, /copy\.adrDecisionError/);
+  assert.match(src, /copy\.adrInvalidDecision/);
+});
+
+test("mo-5423ni Android R1: InfinityPill uses resolveMobileIconUrl, emptyAdrsFiltered, and fetches linked ADRs outside list", () => {
+  const pillSrc = fs.readFileSync(path.join(infinityDir, "InfinityPill.tsx"), "utf8");
+  assert.match(pillSrc, /const adrProjIconUrl = resolveMobileIconUrl\(rawAdrProjIconUrl\);/);
+  assert.match(pillSrc, /filterStrings\.emptyAdrsFiltered/);
+  assert.match(pillSrc, /setLinkedAdrId\(cleanId\)/);
+
+  const inboxSrc = fs.readFileSync(path.join(infinityDir, "inbox.ts"), "utf8");
+  assert.match(inboxSrc, /isAdrRefreshEvent\(evt, eventName\)/);
+  assert.match(inboxSrc, /subscribeAdrRefresh/);
+
+  const hookSrc = fs.readFileSync(path.join(infinityDir, "useMomento.ts"), "utf8");
+  assert.match(hookSrc, /inbox\.subscribeAdrRefresh/);
 });
 
 test("mo-5423ni Android: pillI18n provides en-GB and th ADR strings", () => {
@@ -56,6 +81,9 @@ test("mo-5423ni Android: pillI18n provides en-GB and th ADR strings", () => {
     "adrRequestChanges",
     "adrReject",
     "adrSaveEdit",
+    "adrEditSaveError",
+    "adrDecisionError",
+    "adrInvalidDecision",
     "adrConflictsTitle",
     "adrCommentRequired",
     "adrStatusProposed",

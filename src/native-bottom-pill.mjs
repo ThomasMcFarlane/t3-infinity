@@ -3591,7 +3591,11 @@ const PILL_COPY_BY_LOCALE = {
     adrImplVerified: "Verified",
     adrImplNotApplicable: "Not applicable",
     adrDecisionSuccess: "Decision recorded.",
+    adrDecisionError: "Failed to record ADR decision.",
+    adrDecisionUnavailable: "ADR decisions are unavailable.",
     adrEditSaved: "ADR edits saved.",
+    adrEditSaveError: "Failed to save ADR edits.",
+    adrEditUnavailable: "ADR editing is unavailable.",
     adrOpenInMomento: "Open in Momento",
     expand: "Expand",
     collapse: "Collapse",
@@ -3722,7 +3726,11 @@ const PILL_COPY_BY_LOCALE = {
     adrImplVerified: "ตรวจสอบแล้ว",
     adrImplNotApplicable: "ไม่เกี่ยวข้อง",
     adrDecisionSuccess: "บันทึกการตัดสินใจแล้ว",
+    adrDecisionError: "ไม่สามารถบันทึกการตัดสินใจ ADR ได้",
+    adrDecisionUnavailable: "ไม่สามารถบันทึกการตัดสินใจ ADR ได้ในขณะนี้",
     adrEditSaved: "บันทึกการแก้ไข ADR แล้ว",
+    adrEditSaveError: "ไม่สามารถบันทึกการแก้ไข ADR ได้",
+    adrEditUnavailable: "ไม่สามารถแก้ไข ADR ได้ในขณะนี้",
     adrOpenInMomento: "เปิดใน Momento",
     expand: "ขยาย",
     collapse: "ย่อ",
@@ -8612,6 +8620,11 @@ export function NativeBottomPill({
   const [adrActionError, setAdrActionError] = useState(null);
   const [adrActionNotice, setAdrActionNotice] = useState(null);
   const [adrSubmitting, setAdrSubmitting] = useState(false);
+  const expandedAdrIdRef = useRef(null);
+  expandedAdrIdRef.current = expandedAdrId;
+  const adrDetailByIdRef = useRef(adrDetailById);
+  adrDetailByIdRef.current = adrDetailById;
+  const loadAdrDetailRef = useRef(null);
   const [questionsLoaded, setQuestionsLoaded] = useState(() => {
     if (hasExplicitInitialQuestions || Boolean(disableLiveUpdates)) return true;
     const cached = readCachedPillEntry(pillStoreKey, pillStoreMetaRef.current);
@@ -10966,6 +10979,14 @@ export function NativeBottomPill({
         const list = Array.isArray(res?.adrs) ? res.adrs : EMPTY_LIST;
         setRawAdrs(list);
         setAdrsLoaded(true);
+        const openId = expandedAdrIdRef.current;
+        if (openId) {
+          const summaryRow = list.find((row) => row?.id === openId);
+          const cached = adrDetailByIdRef.current[openId];
+          if (summaryRow && cached && summaryRow.revision !== cached.revision) {
+            void loadAdrDetailRef.current?.(openId);
+          }
+        }
         return res;
       }).catch(() => {
         // Graceful fallback: missing/failing /api/v1/adrs must never block Momento sync.
@@ -11028,7 +11049,8 @@ export function NativeBottomPill({
     let qResult;
     let iResult;
     try {
-      [qResult, iResult] = await Promise.allSettled([applyQuestions, feedPromise, adrsPromise]);
+      void adrsPromise;
+      [qResult, iResult] = await Promise.allSettled([applyQuestions, feedPromise]);
     } finally {
       if (refreshInFlightRef.current?.controller === controller) {
         refreshInFlightRef.current = null;
@@ -11897,7 +11919,8 @@ export function NativeBottomPill({
           || (typeof eventName === "string" ? eventName.trim() : "");
         const evtType = rawType.toLowerCase();
         if (isAdrRefreshEvent(evt, eventName)) {
-          const evtAdrId = (typeof evt?.adr_id === "string" && evt.adr_id.trim())
+          const evtAdrId = (typeof evt?.after?.adr_id === "string" && evt.after.adr_id.trim())
+            || (typeof evt?.adr_id === "string" && evt.adr_id.trim())
             || (typeof evt?.after?.id === "string" && evt.after.id.trim())
             || (typeof evt?.id === "string" && evt.id.trim())
             || null;
@@ -11908,6 +11931,11 @@ export function NativeBottomPill({
               delete next[evtAdrId];
               return next;
             });
+            if (expandedAdrIdRef.current === evtAdrId) {
+              void loadAdrDetailRef.current?.(evtAdrId);
+            }
+          } else if (evtAdrId && expandedAdrIdRef.current === evtAdrId && evtType === "adr.decided") {
+            void loadAdrDetailRef.current?.(evtAdrId);
           }
           requestLiveRefresh(ac.signal);
           return;
@@ -12532,6 +12560,7 @@ export function NativeBottomPill({
     collectProject(feedState.project);
     for (const q of scopedQuestionsAll) collectProject(q?.project ?? projectKey);
     for (const h of allEnrichedHostApprovals) collectProject(h?.projectKey);
+    for (const a of (Array.isArray(rawAdrs) ? rawAdrs : EMPTY_LIST)) collectProject(a?.project);
     for (const t of activeTasks) collectProject(t?.project ?? t?.project_key ?? projectKey);
     for (const t of waitingTasks) collectProject(t?.project ?? t?.project_key ?? projectKey);
     if (needed.size === 0) return undefined;
@@ -12587,7 +12616,7 @@ export function NativeBottomPill({
         }
       }
     };
-  }, [client, projectKey, feedState.project, scopedQuestionsAll, activeTasks, waitingTasks, allEnrichedHostApprovals, resolveRawProjectIconUrl, isMomentoApiIconUrl]);
+  }, [client, projectKey, feedState.project, scopedQuestionsAll, activeTasks, waitingTasks, allEnrichedHostApprovals, rawAdrs, resolveRawProjectIconUrl, isMomentoApiIconUrl]);
 
   // Clear expandedInputId when the selected question resolves (never during initial load
   // while a pending direct-open target is waiting for pill data).
@@ -12734,7 +12763,7 @@ export function NativeBottomPill({
   const openAdrDetailObj = expandedAdrId
     ? (adrDetailById[expandedAdrId] ?? scopedAdrs.find((a) => a.id === expandedAdrId) ?? unfilteredScopedAdrs.find((a) => a.id === expandedAdrId) ?? null)
     : null;
-  const hasOpenAdrDetail = Boolean(expandedAdrId && openAdrDetailObj);
+  const hasOpenAdrDetail = Boolean(expandedAdrId);
   const detailPinnedTab = hasOpenQuestionDetail
     ? (isReadyForTestQuestion(openQuestionDetail) ? "ready_for_test" : "input")
     : (hasOpenApprovalDetail ? "approval" : (hasOpenAdrDetail ? "adr" : null));
@@ -13906,6 +13935,7 @@ export function NativeBottomPill({
       }
     }
   }, [client, pillCopy.adrLoadError]);
+  loadAdrDetailRef.current = loadAdrDetail;
 
   const handleOpenAdr = useCallback((adrId, event) => {
     stopEvent(event);
@@ -13915,22 +13945,24 @@ export function NativeBottomPill({
     setAdrActionNotice(null);
     setAdrHydrationError(null);
     setExpandedAdrId(cleanId);
-    if (!adrDetailById[cleanId]) {
+    const cached = adrDetailById[cleanId];
+    const summaryRow = (Array.isArray(rawAdrs) ? rawAdrs : EMPTY_LIST).find((row) => row?.id === cleanId);
+    const revisionMismatch = Boolean(cached && summaryRow && summaryRow.revision !== cached.revision);
+    if (!cached || revisionMismatch) {
       void loadAdrDetail(cleanId);
     } else {
       setAdrReviewDraftById((prev) => {
         if (prev[cleanId]) return prev;
-        const norm = adrDetailById[cleanId];
         return {
           ...prev,
           [cleanId]: {
             editedContent: undefined,
-            comments: Array.isArray(norm.inline_comments) ? norm.inline_comments : [],
+            comments: Array.isArray(cached.inline_comments) ? cached.inline_comments : [],
           },
         };
       });
     }
-  }, [adrDetailById, loadAdrDetail]);
+  }, [adrDetailById, loadAdrDetail, rawAdrs]);
 
   const handleAdrReviewChange = useCallback((_synthQuestion, synthPrompt, nextReviewValue) => {
     const adrId = typeof synthPrompt?.__adrId === "string" ? synthPrompt.__adrId : null;
@@ -13947,11 +13979,11 @@ export function NativeBottomPill({
   }, []);
 
   const handleAdrSaveEdit = useCallback(async (adr) => {
-    if (!adr?.id || adrSubmitting) return;
+    if (!adr?.id || adrSubmitting || typeof adr.body_markdown !== "string") return;
     const draft = adrReviewDraftById[adr.id] ?? {};
     const editedMarkdown = typeof draft.editedContent === "string" ? draft.editedContent : adr.body_markdown;
     if (typeof client?.patchAdr !== "function") {
-      setAdrActionError("ADR editing is unavailable.");
+      setAdrActionError(pillCopy.adrEditUnavailable);
       return;
     }
     setAdrSubmitting(true);
@@ -13980,21 +14012,29 @@ export function NativeBottomPill({
       setAdrActionNotice(pillCopy.adrEditSaved);
     } catch (err) {
       if (!isMountedRef.current) return;
-      setAdrActionError(err?.message || "Failed to save ADR edits.");
+      if (err?.status === 409) {
+        void loadAdrDetail(adr.id);
+      }
+      setAdrActionError(err?.message || pillCopy.adrEditSaveError);
     } finally {
       if (isMountedRef.current) setAdrSubmitting(false);
     }
-  }, [adrReviewDraftById, adrSubmitting, client, pillCopy.adrEditSaved]);
+  }, [adrReviewDraftById, adrSubmitting, client, loadAdrDetail, pillCopy.adrEditSaveError, pillCopy.adrEditSaved, pillCopy.adrEditUnavailable]);
 
   const handleAdrDecision = useCallback(async (adr, decision) => {
     if (!adr?.id || adrSubmitting) return;
+    const hasLoadedBody = typeof adr.body_markdown === "string";
+    if (!hasLoadedBody) return;
     const draft = adrReviewDraftById[adr.id] ?? {};
     const comment = typeof adrCommentById[adr.id] === "string" ? adrCommentById[adr.id].trim() : "";
-    const inlineComments = Array.isArray(draft.comments) ? draft.comments : (Array.isArray(adr.inline_comments) ? adr.inline_comments : []);
+    const hasDraftComments = Array.isArray(draft.comments);
+    const inlineComments = hasDraftComments
+      ? draft.comments
+      : (hasLoadedBody && Array.isArray(adr.inline_comments) ? adr.inline_comments : null);
     const payload = {
       decision,
       comment: comment || undefined,
-      inline_comments: inlineComments,
+      ...(inlineComments !== null ? { inline_comments: inlineComments } : {}),
       expected_revision: adr.revision,
       ...(typeof draft.editedContent === "string" && draft.editedContent !== adr.body_markdown
         ? { edited_markdown: draft.editedContent }
@@ -14006,7 +14046,7 @@ export function NativeBottomPill({
       return;
     }
     if (typeof client?.decideAdr !== "function") {
-      setAdrActionError("ADR decisions are unavailable.");
+      setAdrActionError(pillCopy.adrDecisionUnavailable);
       return;
     }
     setAdrSubmitting(true);
@@ -14035,6 +14075,12 @@ export function NativeBottomPill({
         delete next[adr.id];
         return next;
       });
+      setAdrReviewDraftById((prev) => {
+        if (!(adr.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[adr.id];
+        return next;
+      });
       setAdrActionNotice(pillCopy.adrDecisionSuccess);
       setExpandedAdrId(null);
       if (!disableLiveUpdates) {
@@ -14042,11 +14088,14 @@ export function NativeBottomPill({
       }
     } catch (err) {
       if (!isMountedRef.current) return;
-      setAdrActionError(err?.message || "Failed to record ADR decision.");
+      if (err?.status === 409) {
+        void loadAdrDetail(adr.id);
+      }
+      setAdrActionError(err?.message || pillCopy.adrDecisionError);
     } finally {
       if (isMountedRef.current) setAdrSubmitting(false);
     }
-  }, [adrCommentById, adrReviewDraftById, adrSubmitting, client, disableLiveUpdates, pillCopy.adrCommentRequired, pillCopy.adrDecisionSuccess, requestLiveRefresh]);
+  }, [adrCommentById, adrReviewDraftById, adrSubmitting, client, disableLiveUpdates, loadAdrDetail, pillCopy.adrCommentRequired, pillCopy.adrDecisionError, pillCopy.adrDecisionSuccess, pillCopy.adrDecisionUnavailable, requestLiveRefresh]);
 
   const getDraftForQuestion = (question) => {
     if (!question?.id) return {};
@@ -18267,7 +18316,45 @@ export function NativeBottomPill({
             ],
           }, "tab-head-adr")
       );
-      if (!openAdrDetailObj && scopedAdrs.length === 0) {
+      if (expandedAdrId && !openAdrDetailObj) {
+        panelChildren = [
+          jsx("div", {
+            className: "ast-head t3-np-detail-head",
+            "data-t3-pill-adr-detail": expandedAdrId,
+            children: [
+              jsx("button", {
+                type: "button",
+                className: "ast-btn is-ghost t3-np-back",
+                "data-t3-pill-adr-back": "true",
+                onClick: (event) => {
+                  stopEvent(event);
+                  setExpandedAdrId(null);
+                  setAdrHydrationError(null);
+                  setAdrActionError(null);
+                  setAdrActionNotice(null);
+                },
+                children: `← ${pillCopy.all(scopedAdrs.length)}`,
+              }, "back"),
+              jsx("span", { className: "ast-head-title", children: expandedAdrId }, "title"),
+            ],
+          }, "adr-detail-head-pending"),
+          adrHydrationError
+            ? jsx("div", {
+              className: "mo-adr-error",
+              role: "alert",
+              children: [
+                jsx("span", { children: adrHydrationError }, "msg"),
+                jsx("button", {
+                  type: "button",
+                  className: "ast-btn",
+                  onClick: () => void loadAdrDetail(expandedAdrId),
+                  children: pillCopy.adrRetry,
+                }, "retry"),
+              ],
+            }, "hydr-err-pending")
+            : jsx("div", { className: "ast-empty", children: pillCopy.adrLoading }, "loading-pending"),
+        ];
+      } else if (!openAdrDetailObj && scopedAdrs.length === 0) {
         panelChildren = [
           renderAdrHeader(0),
           jsx("div", { className: "ast-empty", children: pillCopy.adrEmpty }, "adr-empty"),
@@ -18280,7 +18367,7 @@ export function NativeBottomPill({
             "data-t3-pill-adr-list": "true",
             role: "list",
             children: scopedAdrs.map((adr) => {
-              const adrProjIcon = resolveRawProjectIconUrl(adr.project);
+              const adrProjIcon = resolveProjectIconUrl(adr.project);
               const numLabel = adr.adr_number ? `ADR-${adr.adr_number}` : adr.id;
               const titleText = adr.title ? `${numLabel}: ${adr.title}` : numLabel;
               const hasConflicts = Array.isArray(adr.conflicts_with) && adr.conflicts_with.length > 0;
@@ -18345,6 +18432,8 @@ export function NativeBottomPill({
         const adrKey = `adr:${adr.id}`;
         const hasBody = typeof adr.body_markdown === "string";
         const isHydrating = adrHydratingId === adr.id;
+        const isProposed = String(adr.status ?? "").toLowerCase() === "proposed";
+        const decisionDisabled = adrSubmitting || !hasBody || isHydrating;
         const draft = adrReviewDraftById[adr.id] ?? { editedContent: undefined, comments: adr.inline_comments ?? [] };
         const isBodyModified = hasBody && typeof draft.editedContent === "string" && draft.editedContent !== adr.body_markdown;
         const synthQuestion = { id: adrKey };
@@ -18355,12 +18444,12 @@ export function NativeBottomPill({
             title: adr.adr_number ? `ADR-${adr.adr_number}: ${adr.title}` : (adr.title || adr.id),
             filename: adr.source?.path || undefined,
             content: hasBody ? adr.body_markdown : (adr.summary || ""),
-            allow_edit: hasBody && !adrSubmitting,
-            allow_comments: hasBody && !adrSubmitting,
+            allow_edit: isProposed && hasBody && !adrSubmitting,
+            allow_comments: isProposed && hasBody && !adrSubmitting,
           },
         };
         const synthDraft = { markdownReview: draft };
-        const adrProjIcon = resolveRawProjectIconUrl(adr.project);
+        const adrProjIcon = resolveProjectIconUrl(adr.project);
         const conflicts = Array.isArray(adr.conflicts_with) ? adr.conflicts_with : [];
         const supersedesList = Array.isArray(adr.supersedes) ? adr.supersedes : [];
         const adrUrl = momentoOrigin ? `${momentoOrigin}/adrs/${encodeURIComponent(adr.id)}` : null;
@@ -18529,7 +18618,7 @@ export function NativeBottomPill({
                     onReviewChange: handleAdrReviewChange,
                     keyPrefix: `adr-mdr-${adr.id}`,
                   })),
-              jsx("div", {
+              isProposed ? jsx("div", {
                 className: "mo-adr-comment-box",
                 children: [
                   jsx("label", {
@@ -18541,7 +18630,7 @@ export function NativeBottomPill({
                     id: `mo-adr-comment-${adr.id}`,
                     className: "ast-textarea mo-adr-comment-input",
                     rows: 2,
-                    disabled: adrSubmitting,
+                    disabled: decisionDisabled,
                     placeholder: pillCopy.adrCommentPlaceholder,
                     value: adrCommentById[adr.id] ?? "",
                     onChange: (e) => {
@@ -18551,10 +18640,10 @@ export function NativeBottomPill({
                     },
                   }, "ta"),
                 ],
-              }, "comment-box"),
+              }, "comment-box") : null,
               adrActionError ? jsx("div", { className: "mo-adr-error", role: "alert", children: adrActionError }, "err") : null,
               adrActionNotice ? jsx("div", { className: "mo-adr-notice", role: "status", children: adrActionNotice }, "ok") : null,
-              jsx("div", {
+              isProposed ? jsx("div", {
                 className: "ast-foot mo-adr-actions",
                 children: [
                   jsx("div", {
@@ -18563,7 +18652,7 @@ export function NativeBottomPill({
                       isBodyModified ? jsx("button", {
                         type: "button",
                         className: "ast-btn",
-                        disabled: adrSubmitting,
+                        disabled: decisionDisabled,
                         "data-t3-pill-adr-action": "save-edit",
                         onClick: () => void handleAdrSaveEdit(adr),
                         children: adrSubmitting ? pillCopy.adrSaving : pillCopy.adrSaveEdit,
@@ -18571,7 +18660,7 @@ export function NativeBottomPill({
                       jsx("button", {
                         type: "button",
                         className: "ast-btn is-ghost",
-                        disabled: adrSubmitting,
+                        disabled: decisionDisabled,
                         "data-t3-pill-adr-action": "reject",
                         onClick: () => void handleAdrDecision(adr, "reject"),
                         children: pillCopy.adrReject,
@@ -18579,7 +18668,7 @@ export function NativeBottomPill({
                       jsx("button", {
                         type: "button",
                         className: "ast-btn",
-                        disabled: adrSubmitting,
+                        disabled: decisionDisabled,
                         "data-t3-pill-adr-action": "request_changes",
                         onClick: () => void handleAdrDecision(adr, "request_changes"),
                         children: pillCopy.adrRequestChanges,
@@ -18587,7 +18676,7 @@ export function NativeBottomPill({
                       jsx("button", {
                         type: "button",
                         className: "ast-btn is-primary",
-                        disabled: adrSubmitting,
+                        disabled: decisionDisabled,
                         "data-t3-pill-adr-action": "approve",
                         onClick: () => void handleAdrDecision(adr, "approve"),
                         children: adrSubmitting ? pillCopy.adrSubmitting : pillCopy.adrApprove,
@@ -18595,7 +18684,7 @@ export function NativeBottomPill({
                     ].filter(Boolean),
                   }, "btns"),
                 ],
-              }, "foot"),
+              }, "foot") : null,
             ],
           }, `adr-detail:${adr.id}`),
         ];

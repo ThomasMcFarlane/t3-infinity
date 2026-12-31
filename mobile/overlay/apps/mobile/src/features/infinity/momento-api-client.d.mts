@@ -335,6 +335,8 @@ export interface AdrListResponse {
 export const ADR_STATUSES: readonly AdrStatus[];
 export const ADR_IMPLEMENTATION_STATUSES: readonly AdrImplementationStatus[];
 export const ADR_DECISIONS: readonly AdrDecision[];
+export const MAX_ADR_CONTENT_BYTES: number;
+export const GENERAL_COMMENT_QUOTE: string;
 export function createEmptyAdrCounts(): Record<AdrStatus, number>;
 export function isAdrRefreshEvent(evt: unknown, eventName?: string | null): boolean;
 export function buildAdrIdempotencyKey(prefix?: string): string;

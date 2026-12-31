@@ -495,9 +495,11 @@ export function useMomento({
     if (!focused) return;
     const ac = new AbortController();
     void fetchAdrs(ac.signal);
+    const unsubscribeAdr = inbox.subscribeAdrRefresh(() => void fetchAdrs(ac.signal));
     const timer = setInterval(() => void fetchAdrs(ac.signal), 30_000);
     return () => {
       ac.abort();
+      unsubscribeAdr();
       clearInterval(timer);
     };
   }, [focused, fetchAdrs]);

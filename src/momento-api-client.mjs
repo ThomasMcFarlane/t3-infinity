@@ -3495,6 +3495,7 @@ async function mapWithConcurrency(items, limit, fn) {
 export const MAX_ANSWERS_BYTES_DEFAULT = 32768;
 export const MAX_ANSWERS_BYTES_MARKDOWN_REVIEW = 196608;
 export const MAX_MARKDOWN_REVIEW_CONTENT_BYTES = 65536;
+export const MAX_ADR_CONTENT_BYTES = 131072;
 export const FETCH_KEEPALIVE_MAX_BYTES = 65536;
 export const MAX_MARKDOWN_REVIEW_COMMENTS = 100;
 export const MAX_MARKDOWN_REVIEW_QUOTE_CHARS = 2000;
@@ -4752,11 +4753,11 @@ export function validateAdrDecisionPayload(payload) {
   }
   if (typeof payload.edited_markdown === "string") {
     const bytes = utf8ByteLength(payload.edited_markdown);
-    if (bytes > MAX_MARKDOWN_REVIEW_CONTENT_BYTES) {
+    if (bytes > MAX_ADR_CONTENT_BYTES) {
       return {
         valid: false,
         code: "MARKDOWN_REVIEW_CONTENT_TOO_LARGE",
-        error: `Edited markdown exceeds the ${MAX_MARKDOWN_REVIEW_CONTENT_BYTES.toLocaleString("en-US")}-byte limit (${bytes.toLocaleString("en-US")} bytes).`,
+        error: `Edited markdown exceeds the ${MAX_ADR_CONTENT_BYTES.toLocaleString("en-US")}-byte limit (${bytes.toLocaleString("en-US")} bytes).`,
       };
     }
   }
@@ -4782,7 +4783,7 @@ export function filterAdrsByScope(adrs, {
   if (scope === "inbox") {
     if (Array.isArray(inboxProjectFilter) || inboxProjectFilter instanceof Set) {
       for (const p of inboxProjectFilter) addAllowed(p);
-      if (allowedLower.size === 0) return adrs;
+      if (allowedLower.size === 0) return [];
     } else if (typeof inboxProjectFilter === "string" && inboxProjectFilter.trim()) {
       addAllowed(inboxProjectFilter);
     } else {
@@ -4793,7 +4794,7 @@ export function filterAdrsByScope(adrs, {
     if (Array.isArray(projectAliases) || projectAliases instanceof Set) {
       for (const p of projectAliases) addAllowed(p);
     }
-    if (allowedLower.size === 0) return adrs;
+    if (allowedLower.size === 0) return [];
   }
   return adrs.filter((adr) => {
     if (!adr || typeof adr !== "object") return false;
@@ -6052,9 +6053,9 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       throw new Error("body_markdown string is required.");
     }
     const bytes = utf8ByteLength(body.body_markdown);
-    if (bytes > MAX_MARKDOWN_REVIEW_CONTENT_BYTES) {
+    if (bytes > MAX_ADR_CONTENT_BYTES) {
       const err = new Error(
-        `Edited markdown exceeds the ${MAX_MARKDOWN_REVIEW_CONTENT_BYTES.toLocaleString("en-US")}-byte limit (${bytes.toLocaleString("en-US")} bytes).`,
+        `Edited markdown exceeds the ${MAX_ADR_CONTENT_BYTES.toLocaleString("en-US")}-byte limit (${bytes.toLocaleString("en-US")} bytes).`,
       );
       err.code = "MARKDOWN_REVIEW_CONTENT_TOO_LARGE";
       throw err;

@@ -29,6 +29,7 @@ export interface InboxProjectFilterStrings {
   readonly emptyQuestionsFiltered: string;
   readonly emptyReadyForTestFiltered: string;
   readonly emptyApprovalsFiltered: string;
+  readonly emptyAdrsFiltered: string;
   readonly clearProjectFilterButton: string;
   readonly closeLabel: string;
   readonly languageToggle: string;

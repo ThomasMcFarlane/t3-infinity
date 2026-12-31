@@ -4,6 +4,7 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { useControlTheme } from "../../components/ui/useControlTheme";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import {
+  GENERAL_COMMENT_QUOTE,
   normalizeAdrDetail,
   validateAdrDecisionPayload,
   type AdrDecision,
@@ -106,7 +107,10 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
 
   const active = detail ?? initialAdr;
   const bodyMarkdown = detail?.body_markdown ?? "";
+  const detailLoaded = Boolean(detail) && !loading && !loadError;
+  const isProposed = String(active.status ?? "").toLowerCase() === "proposed";
   const isModified = Boolean(detail && editedMarkdown !== bodyMarkdown);
+  const actionsDisabled = submitting || !detailLoaded;
   const conflicts = Array.isArray(active.conflicts_with) ? active.conflicts_with : [];
   const supersedesList = Array.isArray(active.supersedes) ? active.supersedes : [];
 
@@ -116,7 +120,7 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
     const q = quoteDraft.trim();
     setInlineComments((prev) => [
       ...prev,
-      { id: `c-${Date.now().toString(36)}-${prev.length + 1}`, quote: q, comment: c },
+      { id: `c-${Date.now().toString(36)}-${prev.length + 1}`, quote: q || GENERAL_COMMENT_QUOTE, comment: c },
     ]);
     setQuoteDraft("");
     setInlineCommentDraft("");
@@ -143,35 +147,39 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
       setEditing(false);
       setActionNotice(copy.adrEditSaved);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Failed to save ADR edits.");
+      setActionError(err instanceof Error ? err.message : copy.adrEditSaveError);
     } finally {
       setSubmitting(false);
     }
   };
 
   const handleDecision = async (decision: AdrDecision) => {
-    if (submitting) return;
+    if (!detail || loading || loadError || submitting) return;
+    const sanitizedInlineComments = inlineComments.map((item) => ({
+      ...item,
+      quote: (typeof item.quote === "string" && item.quote.trim()) ? item.quote.trim() : GENERAL_COMMENT_QUOTE,
+    }));
     const payload = {
       decision,
       comment: comment.trim() || undefined,
-      inline_comments: inlineComments,
-      expected_revision: active.revision,
+      inline_comments: sanitizedInlineComments,
+      expected_revision: detail.revision,
       ...(isModified ? { edited_markdown: editedMarkdown } : {}),
     };
     const validation = validateAdrDecisionPayload(payload);
     if (!validation.valid) {
-      setActionError(validation.code === "ADR_COMMENT_REQUIRED" ? copy.adrCommentRequired : (validation.error ?? "Invalid decision."));
+      setActionError(validation.code === "ADR_COMMENT_REQUIRED" ? copy.adrCommentRequired : (validation.error ?? copy.adrInvalidDecision));
       return;
     }
     setSubmitting(true);
     setActionError(null);
     setActionNotice(null);
     try {
-      await client.decideAdr(active.id, payload);
+      await client.decideAdr(detail.id, payload);
       setActionNotice(copy.adrDecisionSuccess);
       onDone?.();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Failed to record ADR decision.");
+      setActionError(err instanceof Error ? err.message : copy.adrDecisionError);
     } finally {
       setSubmitting(false);
     }
@@ -183,7 +191,7 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
   const warnBg = dark ? "rgba(251,191,36,0.1)" : "rgba(217,119,6,0.08)";
   const warnText = dark ? "#fcd34d" : "#92400e";
   const primaryBg = colors["--color-foreground"] ?? (dark ? "#fafafa" : "#18181b");
-  const primaryFg = colors["--color-background"] ?? (dark ? "#18181b" : "#fafafa");
+  const primaryFg = colors["--color-card"] ?? (dark ? "#18181b" : "#fafafa");
 
   return (
     <ScrollView
@@ -286,14 +294,16 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
         <View className="min-w-0 gap-2">
           <View className="flex-row items-center justify-between">
             <Text className="text-xs font-t3-bold text-foreground-muted">{copy.mdrDefaultTitle}</Text>
-            <Pressable
-              onPress={() => setEditing((v) => !v)}
-              style={{ borderWidth: 1, borderColor: mutedBorder, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 4 }}
-            >
-              <Text className="text-xs text-foreground">{editing ? copy.mdrDone : copy.mdrEdit}</Text>
-            </Pressable>
+            {isProposed ? (
+              <Pressable
+                onPress={() => setEditing((v) => !v)}
+                style={{ borderWidth: 1, borderColor: mutedBorder, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 4 }}
+              >
+                <Text className="text-xs text-foreground">{editing ? copy.mdrDone : copy.mdrEdit}</Text>
+              </Pressable>
+            ) : null}
           </View>
-          {editing ? (
+          {editing && isProposed ? (
             <TextInput
               value={editedMarkdown}
               onChangeText={setEditedMarkdown}
@@ -313,7 +323,7 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
             />
           ) : (
             <View style={{ borderWidth: 1, borderColor: mutedBorder, borderRadius: 8, padding: 8 }}>
-              <QuestionText text={editedMarkdown || active.summary || copy.mdrEmptyPreview} />
+              <QuestionText>{editedMarkdown || active.summary || copy.mdrEmptyPreview}</QuestionText>
             </View>
           )}
 
@@ -323,36 +333,22 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
                 {ic.quote ? <Text className="text-[11px] italic text-foreground-muted">{`"${ic.quote}"`}</Text> : null}
                 <View className="flex-row items-center justify-between gap-2">
                   <Text className="min-w-0 flex-1 text-xs text-foreground">{ic.comment}</Text>
-                  <Pressable onPress={() => handleRemoveInlineComment(ic.id)}>
-                    <Text className="text-[11px] text-foreground-muted">{copy.mdrRemoveComment}</Text>
-                  </Pressable>
+                  {isProposed ? (
+                    <Pressable onPress={() => handleRemoveInlineComment(ic.id)}>
+                      <Text className="text-[11px] text-foreground-muted">{copy.mdrRemoveComment}</Text>
+                    </Pressable>
+                  ) : null}
                 </View>
               </View>
             ))}
-            <View className="gap-1">
-              <TextInput
-                value={quoteDraft}
-                onChangeText={setQuoteDraft}
-                placeholder={copy.mdrQuotedTextPlaceholder}
-                placeholderTextColor={dark ? "#71717a" : "#a1a1aa"}
-                style={{
-                  borderWidth: 1,
-                  borderColor: mutedBorder,
-                  borderRadius: 8,
-                  paddingHorizontal: 8,
-                  paddingVertical: 6,
-                  fontSize: 12,
-                  color: dark ? "#f4f4f5" : "#18181b",
-                }}
-              />
-              <View className="flex-row items-center gap-2">
+            {isProposed ? (
+              <View className="gap-1">
                 <TextInput
-                  value={inlineCommentDraft}
-                  onChangeText={setInlineCommentDraft}
-                  placeholder={copy.mdrCommentPlaceholder}
+                  value={quoteDraft}
+                  onChangeText={setQuoteDraft}
+                  placeholder={copy.mdrQuotedTextPlaceholder}
                   placeholderTextColor={dark ? "#71717a" : "#a1a1aa"}
                   style={{
-                    flex: 1,
                     borderWidth: 1,
                     borderColor: mutedBorder,
                     borderRadius: 8,
@@ -362,79 +358,107 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
                     color: dark ? "#f4f4f5" : "#18181b",
                   }}
                 />
-                <Pressable
-                  onPress={handleAddInlineComment}
-                  style={{ borderWidth: 1, borderColor: mutedBorder, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6 }}
-                >
-                  <Text className="text-xs text-foreground">{copy.mdrAddComment}</Text>
-                </Pressable>
+                <View className="flex-row items-center gap-2">
+                  <TextInput
+                    value={inlineCommentDraft}
+                    onChangeText={setInlineCommentDraft}
+                    placeholder={copy.mdrCommentPlaceholder}
+                    placeholderTextColor={dark ? "#71717a" : "#a1a1aa"}
+                    style={{
+                      flex: 1,
+                      borderWidth: 1,
+                      borderColor: mutedBorder,
+                      borderRadius: 8,
+                      paddingHorizontal: 8,
+                      paddingVertical: 6,
+                      fontSize: 12,
+                      color: dark ? "#f4f4f5" : "#18181b",
+                    }}
+                  />
+                  <Pressable
+                    onPress={handleAddInlineComment}
+                    style={{ borderWidth: 1, borderColor: mutedBorder, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6 }}
+                  >
+                    <Text className="text-xs text-foreground">{copy.mdrAddComment}</Text>
+                  </Pressable>
+                </View>
               </View>
-            </View>
+            ) : null}
           </View>
         </View>
       )}
 
-      <View className="gap-1">
-        <Text className="text-xs font-t3-bold text-foreground-muted">{copy.adrCommentLabel}</Text>
-        <TextInput
-          value={comment}
-          onChangeText={(val) => {
-            setComment(val);
-            setActionError(null);
-          }}
-          multiline
-          placeholder={copy.adrCommentPlaceholder}
-          placeholderTextColor={dark ? "#71717a" : "#a1a1aa"}
-          style={{
-            minHeight: 56,
-            borderWidth: 1,
-            borderColor: mutedBorder,
-            borderRadius: 8,
-            padding: 8,
-            fontSize: 12,
-            color: dark ? "#f4f4f5" : "#18181b",
-            textAlignVertical: "top",
-          }}
-        />
-      </View>
+      {isProposed ? (
+        <>
+          <View className="gap-1">
+            <Text className="text-xs font-t3-bold text-foreground-muted">{copy.adrCommentLabel}</Text>
+            <TextInput
+              value={comment}
+              onChangeText={(val) => {
+                setComment(val);
+                setActionError(null);
+              }}
+              editable={!actionsDisabled}
+              multiline
+              placeholder={copy.adrCommentPlaceholder}
+              placeholderTextColor={dark ? "#71717a" : "#a1a1aa"}
+              style={{
+                minHeight: 56,
+                borderWidth: 1,
+                borderColor: mutedBorder,
+                borderRadius: 8,
+                padding: 8,
+                fontSize: 12,
+                color: dark ? "#f4f4f5" : "#18181b",
+                textAlignVertical: "top",
+              }}
+            />
+          </View>
 
-      {actionError ? <Text className="text-xs text-red-500">{actionError}</Text> : null}
-      {actionNotice ? <Text className="text-xs text-foreground-muted">{actionNotice}</Text> : null}
+          {actionError ? <Text className="text-xs text-red-500">{actionError}</Text> : null}
+          {actionNotice ? <Text className="text-xs text-foreground-muted">{actionNotice}</Text> : null}
 
-      <View className="flex-row flex-wrap items-center justify-end gap-2 pb-2">
-        {isModified ? (
-          <Pressable
-            disabled={submitting}
-            onPress={() => void handleSaveEdit()}
-            style={{ borderWidth: 1, borderColor: mutedBorder, borderRadius: 8, paddingHorizontal: 12, paddingVertical: 7 }}
-          >
-            <Text className="text-xs text-foreground">{submitting ? copy.adrSaving : copy.adrSaveEdit}</Text>
-          </Pressable>
-        ) : null}
-        <Pressable
-          disabled={submitting}
-          onPress={() => void handleDecision("reject")}
-          style={{ borderRadius: 8, paddingHorizontal: 10, paddingVertical: 7 }}
-        >
-          <Text className="text-xs text-foreground-muted">{copy.adrReject}</Text>
-        </Pressable>
-        <Pressable
-          disabled={submitting}
-          onPress={() => void handleDecision("request_changes")}
-          style={{ borderWidth: 1, borderColor: mutedBorder, borderRadius: 8, paddingHorizontal: 12, paddingVertical: 7 }}
-        >
-          <Text className="text-xs text-foreground">{copy.adrRequestChanges}</Text>
-        </Pressable>
-        <Pressable
-          disabled={submitting}
-          onPress={() => void handleDecision("approve")}
-          style={{ backgroundColor: primaryBg, borderRadius: 8, paddingHorizontal: 14, paddingVertical: 7 }}
-        >
-          <Text style={{ color: primaryFg, fontSize: 12, fontWeight: "600" }}>
-            {submitting ? copy.adrSubmitting : copy.adrApprove}
-          </Text>
-        </Pressable>
-      </View>
+          <View className="flex-row flex-wrap items-center justify-end gap-2 pb-2">
+            {isModified ? (
+              <Pressable
+                disabled={actionsDisabled}
+                onPress={() => void handleSaveEdit()}
+                style={{ borderWidth: 1, borderColor: mutedBorder, borderRadius: 8, paddingHorizontal: 12, paddingVertical: 7, opacity: actionsDisabled ? 0.45 : 1 }}
+              >
+                <Text className="text-xs text-foreground">{submitting ? copy.adrSaving : copy.adrSaveEdit}</Text>
+              </Pressable>
+            ) : null}
+            <Pressable
+              disabled={actionsDisabled}
+              onPress={() => void handleDecision("reject")}
+              style={{ borderRadius: 8, paddingHorizontal: 10, paddingVertical: 7, opacity: actionsDisabled ? 0.45 : 1 }}
+            >
+              <Text className="text-xs text-foreground-muted">{copy.adrReject}</Text>
+            </Pressable>
+            <Pressable
+              disabled={actionsDisabled}
+              onPress={() => void handleDecision("request_changes")}
+              style={{ borderWidth: 1, borderColor: mutedBorder, borderRadius: 8, paddingHorizontal: 12, paddingVertical: 7, opacity: actionsDisabled ? 0.45 : 1 }}
+            >
+              <Text className="text-xs text-foreground">{copy.adrRequestChanges}</Text>
+            </Pressable>
+            <Pressable
+              disabled={actionsDisabled}
+              onPress={() => void handleDecision("approve")}
+              style={{ backgroundColor: primaryBg, borderRadius: 8, paddingHorizontal: 14, paddingVertical: 7, opacity: actionsDisabled ? 0.45 : 1 }}
+            >
+              <Text style={{ color: primaryFg, fontSize: 12, fontWeight: "600" }}>
+                {submitting ? copy.adrSubmitting : copy.adrApprove}
+              </Text>
+            </Pressable>
+          </View>
+        </>
+      ) : (
+        <>
+          {actionError ? <Text className="text-xs text-red-500">{actionError}</Text> : null}
+          {actionNotice ? <Text className="text-xs text-foreground-muted">{actionNotice}</Text> : null}
+        </>
+      )}
     </ScrollView>
   );
 }

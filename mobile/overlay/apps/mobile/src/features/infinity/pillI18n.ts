@@ -70,7 +70,10 @@ export type PillCopy = {
   adrImplVerified: string;
   adrImplNotApplicable: string;
   adrEditSaved: string;
+  adrEditSaveError: string;
   adrDecisionSuccess: string;
+  adrDecisionError: string;
+  adrInvalidDecision: string;
   all: (n: number) => string;
   step: (index: number, total: number) => string;
   testStep: (index: number, total: number) => string;
@@ -179,7 +182,10 @@ const COPY: Record<PillLocale, PillCopy> = {
     adrImplVerified: "Verified",
     adrImplNotApplicable: "Not applicable",
     adrEditSaved: "ADR edits saved.",
+    adrEditSaveError: "Failed to save ADR edits.",
     adrDecisionSuccess: "Decision recorded.",
+    adrDecisionError: "Failed to record ADR decision.",
+    adrInvalidDecision: "Invalid decision.",
     all: (n) => `All (${n})`,
     step: (index, total) => `${index} / ${total}`,
     testStep: (index, total) => `Test ${index} / ${total}`,
@@ -286,7 +292,10 @@ const COPY: Record<PillLocale, PillCopy> = {
     adrImplVerified: "ตรวจสอบแล้ว",
     adrImplNotApplicable: "ไม่เกี่ยวข้อง",
     adrEditSaved: "บันทึกการแก้ไข ADR แล้ว",
+    adrEditSaveError: "ไม่สามารถบันทึกการแก้ไข ADR ได้",
     adrDecisionSuccess: "บันทึกการตัดสินใจแล้ว",
+    adrDecisionError: "ไม่สามารถบันทึกการตัดสินใจ ADR ได้",
+    adrInvalidDecision: "การตัดสินใจไม่ถูกต้อง",
     all: (n) => `ทั้งหมด (${n})`,
     step: (index, total) => `${index} / ${total}`,
     testStep: (index, total) => `ทดสอบ ${index} / ${total}`,

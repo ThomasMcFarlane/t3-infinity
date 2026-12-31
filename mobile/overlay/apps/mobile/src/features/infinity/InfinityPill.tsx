@@ -177,6 +177,7 @@ export function InfinityPill(props: Props) {
   const voiceDock = useInlineVoiceDock(focused);
   const [showReason, setShowReason] = useState(false);
   const [drawer, setDrawer] = useState<Drawer>(null);
+  const [linkedAdrId, setLinkedAdrId] = useState<string | null>(null);
   const [closingDrawer, setClosingDrawer] = useState<Drawer>(null);
   const [closingStage, setClosingStage] = useState<"closing-y" | "closing-x" | null>(null);
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -208,6 +209,7 @@ export function InfinityPill(props: Props) {
   const threadKey = props.threadId ? `${props.environmentId ?? ""}:${props.threadId}` : null;
   useEffect(() => {
     setDrawer(null);
+    setLinkedAdrId(null);
     setClosingDrawer(null);
     setClosingStage(null);
     setShowReason(false);
@@ -614,6 +616,7 @@ export function InfinityPill(props: Props) {
     setClosingDrawer(closingSnapshot);
     setClosingStage(nextPillChoreographyStage("open", "close") === "closing-y" ? "closing-y" : "closing-x");
     setDrawer(null);
+    setLinkedAdrId(null);
     // Stage 1: collapse downward (closing-y), Stage 2: collapse horizontally (closing-x)
     closeTimerRef.current = setTimeout(() => {
       setClosingStage("closing-x");
@@ -627,6 +630,10 @@ export function InfinityPill(props: Props) {
   const back = () => {
     if (!activeDrawer) {
       clearClosing();
+      return;
+    }
+    if (linkedAdrId) {
+      setLinkedAdrId(null);
       return;
     }
     if (!activeDrawer.selected) return close();
@@ -653,6 +660,7 @@ export function InfinityPill(props: Props) {
     setShowReason(false);
     if (!next) return close();
     clearClosing();
+    setLinkedAdrId(null);
     setPinnedDeepLinkTarget(null);
     if (activeDrawer) Keyboard.dismiss();
     withAnchor(() => setDrawer(next));
@@ -888,12 +896,45 @@ export function InfinityPill(props: Props) {
                     </Text>
                     {selected.adr ? (
                       <AdrDetail
-                        adr={selected.adr}
+                        key={linkedAdrId ?? selected.adr.id}
+                        adr={
+                          linkedAdrId && linkedAdrId !== selected.adr.id
+                            ? {
+                                id: linkedAdrId,
+                                project: "",
+                                issue_id: null,
+                                issue_ids: [],
+                                adr_number: null,
+                                title: linkedAdrId,
+                                status: "proposed",
+                                revision: 0,
+                                summary: "",
+                                source: null,
+                                implementation_status: "not_started",
+                                implementation_progress: null,
+                                implementation_notes: "",
+                                supersedes: [],
+                                superseded_by: null,
+                                conflicts_with: [],
+                                inline_comments_count: 0,
+                                created_at: null,
+                                updated_at: null,
+                              }
+                            : selected.adr
+                        }
                         onSelectAdr={(adrId) => {
-                          const target = rows.find((r) => r.adr?.id === adrId);
-                          if (target) open(target);
+                          const cleanId = typeof adrId === "string" ? adrId.trim() : "";
+                          if (!cleanId) return;
+                          const target = rows.find((r) => r.adr?.id === cleanId);
+                          if (target) {
+                            setLinkedAdrId(null);
+                            open(target);
+                          } else {
+                            setLinkedAdrId(cleanId);
+                          }
                         }}
                         onDone={() => {
+                          setLinkedAdrId(null);
                           setDrawer({ tab: "adr" });
                           void refreshAdrs();
                         }}
@@ -937,9 +978,10 @@ export function InfinityPill(props: Props) {
                     const isCurrentTurn = row.id.startsWith("run:");
                     const isUnread = !isOwnLive && seen[row.id] !== row.revision;
                     const showDivider = idx < visible.length - 1;
-                    const adrProjIconUrl = isAdrRow && row.project
+                    const rawAdrProjIconUrl = isAdrRow && row.project
                       ? mergedIconSources.map((src) => src[row.project] ?? null).find((u): u is string => typeof u === "string" && u.length > 0) ?? null
                       : null;
+                    const adrProjIconUrl = resolveMobileIconUrl(rawAdrProjIconUrl);
                     const metaParts = isCurrentTurn
                       ? [row.project, pillCopy.currentTurn]
                       : [row.project, ...(isRftRow ? [pillCopy.readyForTestLabel] : []), ...(row.severity && row.severity !== "Normal" ? [row.severity] : [])];
@@ -990,14 +1032,16 @@ export function InfinityPill(props: Props) {
                       </Pressable>
                     );
                   })
-                ) : hasActiveProjectFilter && (current.tab === "ready_for_test" || current.tab === "input" || current.tab === "approval") ? (
+                ) : hasActiveProjectFilter && (current.tab === "ready_for_test" || current.tab === "input" || current.tab === "approval" || current.tab === "adr") ? (
                   <View className="min-w-0 items-center gap-2 px-3 py-4">
                     <Text className="text-center text-xs text-foreground-muted">
                       {current.tab === "ready_for_test"
                         ? filterStrings.emptyReadyForTestFiltered
                         : current.tab === "input"
                           ? filterStrings.emptyQuestionsFiltered
-                          : filterStrings.emptyApprovalsFiltered}
+                          : current.tab === "adr"
+                            ? filterStrings.emptyAdrsFiltered
+                            : filterStrings.emptyApprovalsFiltered}
                     </Text>
                     <Choice
                       label={filterStrings.clearProjectFilterButton}

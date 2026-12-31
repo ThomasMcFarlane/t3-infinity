@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  MAX_ADR_CONTENT_BYTES,
   createMomentoApiClient,
   filterAdrsByScope,
   isAdrRefreshEvent,
@@ -403,4 +404,158 @@ test("mo-5423ni: en-GB and th ADR copy is complete and CSS bans thick left accen
   assert.match(css, /\.mo-adr-icon/);
   assert.match(css, /\.mo-adr-conflicts/);
   assert.doesNotMatch(css, /border-left:\s*[34]px\s+solid/);
+});
+
+test("mo-5423ni R1: filterAdrsByScope returns empty array when non-inbox thread has no project", () => {
+  const adrs = [
+    normalizeAdrSummary({ id: "adr-1", project: "dynacom/alpha", status: "proposed", title: "Alpha" }),
+    normalizeAdrSummary({ id: "adr-2", project: "dynacom/beta", status: "proposed", title: "Beta" }),
+  ];
+  assert.deepEqual(filterAdrsByScope(adrs, { scope: "thread", projectKey: null }), []);
+  assert.deepEqual(filterAdrsByScope(adrs, { scope: "project", projectKey: "" }), []);
+  assert.equal(filterAdrsByScope(adrs, { scope: "inbox" }).length, 2);
+});
+
+test("mo-5423ni R1: MAX_ADR_CONTENT_BYTES allows 128 KiB and rejects larger edits", () => {
+  assert.equal(MAX_ADR_CONTENT_BYTES, 131072);
+  const okBody = "a".repeat(MAX_ADR_CONTENT_BYTES);
+  const tooBigBody = "a".repeat(MAX_ADR_CONTENT_BYTES + 1);
+  assert.equal(validateAdrDecisionPayload({ decision: "approve", edited_markdown: okBody }).valid, true);
+  const bad = validateAdrDecisionPayload({ decision: "approve", edited_markdown: tooBigBody });
+  assert.equal(bad.valid, false);
+  assert.equal(bad.code, "MARKDOWN_REVIEW_CONTENT_TOO_LARGE");
+});
+
+test("mo-5423ni R1: Desktop loading gate disables decisions until body loads, hides buttons on non-proposed ADRs, and keeps linked-ADR error visible", async () => {
+  const prevDoc = globalThis.document;
+  const prevLocalStorage = globalThis.localStorage;
+  const prevWindow = globalThis.window;
+  const storage = makeMemoryStorage();
+  globalThis.localStorage = storage;
+  globalThis.window = {
+    localStorage: storage,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.document = {
+    body: { nodeName: "BODY" },
+    documentElement: { lang: "en-GB" },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  try {
+    const host = makeMiniReact();
+    let getAdrReject = null;
+    const mockClient = {
+      listAdrs: async () => ({
+        adrs: [
+          {
+            id: "moadr-summary-only",
+            project: "ThomasMcFarlane/t3-infinity",
+            adr_number: "0099",
+            title: "Summary only ADR",
+            status: "proposed",
+            revision: 1,
+            summary: "Short summary",
+            supersedes: ["moadr-missing"],
+          },
+        ],
+      }),
+      getAdr: (id) => {
+        if (id === "moadr-missing") {
+          return Promise.reject(new Error("ADR not found"));
+        }
+        return new Promise((_resolve, reject) => {
+          getAdrReject = reject;
+        });
+      },
+      decideAdr: async () => { throw new Error("Must not decide while loading"); },
+    };
+
+    const render = () => {
+      host.reset();
+      const tree = NativeBottomPill({
+        React: host.React,
+        jsx: miniJsx,
+        momentoOrigin: "https://momento.example.test",
+        context: { scope: "inbox" },
+        apiClient: mockClient,
+        disableLiveUpdates: true,
+        initialQuestions: [],
+        initialAdrs: [
+          {
+            id: "moadr-summary-only",
+            project: "ThomasMcFarlane/t3-infinity",
+            adr_number: "0099",
+            title: "Summary only ADR",
+            status: "proposed",
+            revision: 1,
+            summary: "Short summary",
+            supersedes: ["moadr-missing"],
+          },
+          {
+            id: "moadr-approved",
+            project: "ThomasMcFarlane/t3-infinity",
+            adr_number: "0050",
+            title: "Already approved",
+            status: "approved",
+            revision: 2,
+            body_markdown: "# Approved body",
+          },
+        ],
+      });
+      host.flush();
+      return tree;
+    };
+
+    const click = (node) => node.props.onClick({ preventDefault() {}, stopPropagation() {} });
+
+    let tree = render();
+    const adrTabBtn = walkTree(tree, (n) => n.props?.["data-t3-pill-tab"] === "adr")[0];
+    click(adrTabBtn);
+    tree = render();
+    const adrRow = walkTree(tree, (n) => n.props?.["data-t3-pill-adr-row"] === "moadr-summary-only")[0];
+    assert.ok(adrRow);
+    click(adrRow);
+    tree = render();
+
+    // Decision buttons MUST be disabled while body_markdown has not loaded.
+    const approveBtn = walkTree(tree, (n) => n.props?.["data-t3-pill-adr-action"] === "approve")[0];
+    const reqChangesBtn = walkTree(tree, (n) => n.props?.["data-t3-pill-adr-action"] === "request_changes")[0];
+    const rejectBtn = walkTree(tree, (n) => n.props?.["data-t3-pill-adr-action"] === "reject")[0];
+    assert.equal(approveBtn.props.disabled, true, "Approve must be disabled before ADR body loads");
+    assert.equal(reqChangesBtn.props.disabled, true, "Request changes must be disabled before ADR body loads");
+    assert.equal(rejectBtn.props.disabled, true, "Reject must be disabled before ADR body loads");
+
+    // Clicking a linked ADR that is not in the list and fails to fetch keeps an inline error visible.
+    const refBtn = walkTree(tree, (n) => n.props?.className === "mo-adr-ref-btn")[0];
+    assert.ok(refBtn);
+    click(refBtn);
+    await new Promise((r) => setTimeout(r, 20));
+    tree = render();
+    const detailHead = walkTree(tree, (n) => n.props?.["data-t3-pill-adr-detail"] === "moadr-missing")[0];
+    assert.ok(detailHead, "Must stay on linked ADR error view instead of silently dropping to list");
+    const errBox = walkTree(tree, (n) => n.props?.className === "mo-adr-error")[0];
+    assert.ok(errBox, "Must render inline error for failed linked ADR fetch");
+    assert.match(textOf(errBox), /ADR not found/);
+
+    if (getAdrReject) getAdrReject(new Error("cleanup"));
+
+    // Verify source guards for R1 fixes: non-proposed hides buttons, after.adr_id, resolveProjectIconUrl, stalled listAdrs decoupled, en-GB+th error copy.
+    const pillSrc = fs.readFileSync(path.join(repoRoot, "src/native-bottom-pill.mjs"), "utf8");
+    assert.match(pillSrc, /void adrsPromise;\s*\[qResult, iResult\] = await Promise\.allSettled\(\[applyQuestions, feedPromise\]\);/);
+    assert.match(pillSrc, /evt\?\.after\?\.adr_id/);
+    assert.match(pillSrc, /const adrProjIcon = resolveProjectIconUrl\(adr\.project\);/);
+    assert.match(pillSrc, /for \(const a of \(Array\.isArray\(rawAdrs\) \? rawAdrs : EMPTY_LIST\)\) collectProject\(a\?\.project\);/);
+    assert.match(pillSrc, /isProposed \? jsx\("div", \{\s*className: "ast-foot mo-adr-actions"/);
+    assert.match(pillSrc, /adrEditSaveError:/);
+    assert.match(pillSrc, /adrDecisionError:/);
+    assert.match(pillSrc, /adrEditUnavailable:/);
+    assert.match(pillSrc, /adrDecisionUnavailable:/);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.localStorage = prevLocalStorage;
+    globalThis.window = prevWindow;
+  }
 });
