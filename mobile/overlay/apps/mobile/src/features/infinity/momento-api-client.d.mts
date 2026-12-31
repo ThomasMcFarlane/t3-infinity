@@ -269,6 +269,87 @@ export interface Context {
   projectAliases?: string[];
   subtaskThreadKeys?: string[];
 }
+export type AdrStatus =
+  | "proposed"
+  | "approved"
+  | "changes_requested"
+  | "rejected"
+  | "deprecated"
+  | "superseded";
+export type AdrImplementationStatus =
+  | "not_started"
+  | "in_progress"
+  | "partial"
+  | "implemented"
+  | "verified"
+  | "not_applicable";
+export type AdrDecision = "approve" | "request_changes" | "reject" | "deprecate" | "supersede";
+export interface AdrInlineComment {
+  id: string;
+  quote: string;
+  comment: string;
+  prefix?: string;
+  suffix?: string;
+  start_offset?: number;
+  end_offset?: number;
+  author?: string;
+  created_at?: string;
+}
+export interface AdrSource {
+  path?: string | null;
+  [key: string]: unknown;
+}
+export interface AdrSummary {
+  id: string;
+  project: string;
+  issue_id: string | null;
+  issue_ids: string[];
+  adr_number: string | null;
+  title: string;
+  status: AdrStatus | string;
+  revision: number;
+  summary: string;
+  source: AdrSource | null;
+  implementation_status: AdrImplementationStatus | string;
+  implementation_progress: number | null;
+  implementation_notes: string;
+  supersedes: string[];
+  superseded_by: string | null;
+  conflicts_with: Array<string | Record<string, unknown>>;
+  inline_comments_count: number;
+  created_at: string | null;
+  updated_at: string | null;
+}
+export interface AdrDetail extends AdrSummary {
+  body_markdown: string;
+  body_sha256: string | null;
+  size_bytes: number;
+  inline_comments: AdrInlineComment[];
+}
+export interface AdrListResponse {
+  adrs: AdrSummary[];
+  next_cursor: string | null;
+  counts_by_status: Record<AdrStatus, number>;
+  unsupported?: boolean;
+}
+export const ADR_STATUSES: readonly AdrStatus[];
+export const ADR_IMPLEMENTATION_STATUSES: readonly AdrImplementationStatus[];
+export const ADR_DECISIONS: readonly AdrDecision[];
+export function createEmptyAdrCounts(): Record<AdrStatus, number>;
+export function isAdrRefreshEvent(evt: unknown, eventName?: string | null): boolean;
+export function buildAdrIdempotencyKey(prefix?: string): string;
+export function normalizeAdrSummary(raw: unknown): AdrSummary | null;
+export function normalizeAdrDetail(raw: unknown): AdrDetail | null;
+export function validateAdrDecisionPayload(payload: unknown): { valid: boolean; code?: string; error?: string };
+export function filterAdrsByScope(
+  adrs: AdrSummary[],
+  options?: {
+    scope?: "inbox" | "project" | "thread";
+    projectKey?: string | null;
+    projectAliases?: string[] | Set<string> | null;
+    inboxProjectFilter?: string | string[] | Set<string> | null;
+  },
+): AdrSummary[];
 export function createMomentoApiClient(options: { origin: string; fetchImpl: unknown }): {
   origin: string;
   fetchProjectIconDataUri(rawUrl: string, signal?: AbortSignal): Promise<string | null>;
@@ -312,6 +393,37 @@ export function createMomentoApiClient(options: { origin: string; fetchImpl: unk
   answerQuestion(id: string, body: unknown): Promise<unknown>;
   dismissQuestion(id: string): Promise<unknown>;
   saveQuestionDraft(id: string, body: unknown): Promise<unknown>;
+  listAdrs(
+    options?: {
+      project?: string | null;
+      status?: string | null;
+      issueId?: string | null;
+      q?: string | null;
+      cursor?: string | null;
+      limit?: number | null;
+      implementationStatus?: string | null;
+      hasConflicts?: boolean | null;
+    },
+    signal?: AbortSignal,
+  ): Promise<AdrListResponse>;
+  getAdr(id: string, signal?: AbortSignal): Promise<AdrDetail>;
+  decideAdr(
+    id: string,
+    body: {
+      decision: AdrDecision;
+      comment?: string;
+      edited_markdown?: string;
+      inline_comments?: AdrInlineComment[];
+      expected_revision?: number;
+      superseded_by?: string;
+    },
+    options?: { idempotencyKey?: string | null; signal?: AbortSignal },
+  ): Promise<unknown>;
+  patchAdr(
+    id: string,
+    body: { body_markdown: string; expected_revision?: number },
+    options?: { idempotencyKey?: string | null; signal?: AbortSignal },
+  ): Promise<unknown>;
   resetAuthBackoff(): void;
 };
 export function resolveProjectKey(context: Context): string | null;

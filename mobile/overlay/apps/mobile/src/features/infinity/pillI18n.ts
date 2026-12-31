@@ -37,6 +37,40 @@ export type PillCopy = {
   tabReadyForTest: string;
   tabQuestions: string;
   tabApprovals: string;
+  tabAdrs: string;
+  adrEmpty: string;
+  adrLoading: string;
+  adrLoadError: string;
+  adrRetry: string;
+  adrRevision: (n: number) => string;
+  adrApprove: string;
+  adrRequestChanges: string;
+  adrReject: string;
+  adrSaveEdit: string;
+  adrSaving: string;
+  adrSubmitting: string;
+  adrCommentLabel: string;
+  adrCommentPlaceholder: string;
+  adrCommentRequired: string;
+  adrConflictsTitle: string;
+  adrSupersedes: string;
+  adrSupersededBy: string;
+  adrSourcePath: string;
+  adrImplementation: string;
+  adrStatusProposed: string;
+  adrStatusApproved: string;
+  adrStatusChangesRequested: string;
+  adrStatusRejected: string;
+  adrStatusDeprecated: string;
+  adrStatusSuperseded: string;
+  adrImplNotStarted: string;
+  adrImplInProgress: string;
+  adrImplPartial: string;
+  adrImplImplemented: string;
+  adrImplVerified: string;
+  adrImplNotApplicable: string;
+  adrEditSaved: string;
+  adrDecisionSuccess: string;
   all: (n: number) => string;
   step: (index: number, total: number) => string;
   testStep: (index: number, total: number) => string;
@@ -112,6 +146,40 @@ const COPY: Record<PillLocale, PillCopy> = {
     tabReadyForTest: "Ready for test",
     tabQuestions: "Questions",
     tabApprovals: "Approvals",
+    tabAdrs: "ADRs",
+    adrEmpty: "No proposed ADRs in this scope.",
+    adrLoading: "Loading ADR…",
+    adrLoadError: "Unable to load ADR details.",
+    adrRetry: "Retry",
+    adrRevision: (n) => `Rev ${n}`,
+    adrApprove: "Approve",
+    adrRequestChanges: "Request changes",
+    adrReject: "Reject",
+    adrSaveEdit: "Save edit",
+    adrSaving: "Saving…",
+    adrSubmitting: "Submitting…",
+    adrCommentLabel: "Review comment",
+    adrCommentPlaceholder: "Optional comment (required for Request changes unless inline comments are added)...",
+    adrCommentRequired: "Add a review comment or at least one inline comment before requesting changes.",
+    adrConflictsTitle: "Conflicts with",
+    adrSupersedes: "Supersedes",
+    adrSupersededBy: "Superseded by",
+    adrSourcePath: "Source",
+    adrImplementation: "Implementation",
+    adrStatusProposed: "Proposed",
+    adrStatusApproved: "Approved",
+    adrStatusChangesRequested: "Changes requested",
+    adrStatusRejected: "Rejected",
+    adrStatusDeprecated: "Deprecated",
+    adrStatusSuperseded: "Superseded",
+    adrImplNotStarted: "Not started",
+    adrImplInProgress: "In progress",
+    adrImplPartial: "Partial",
+    adrImplImplemented: "Implemented",
+    adrImplVerified: "Verified",
+    adrImplNotApplicable: "Not applicable",
+    adrEditSaved: "ADR edits saved.",
+    adrDecisionSuccess: "Decision recorded.",
     all: (n) => `All (${n})`,
     step: (index, total) => `${index} / ${total}`,
     testStep: (index, total) => `Test ${index} / ${total}`,
@@ -185,6 +253,40 @@ const COPY: Record<PillLocale, PillCopy> = {
     tabReadyForTest: "พร้อมทดสอบ",
     tabQuestions: "คำถาม",
     tabApprovals: "รออนุมัติ",
+    tabAdrs: "ADR",
+    adrEmpty: "ไม่มี ADR ที่รอพิจารณาในขอบเขตนี้",
+    adrLoading: "กำลังโหลด ADR…",
+    adrLoadError: "ไม่สามารถโหลดรายละเอียด ADR ได้",
+    adrRetry: "ลองอีกครั้ง",
+    adrRevision: (n) => `ฉบับที่ ${n}`,
+    adrApprove: "อนุมัติ",
+    adrRequestChanges: "ขอแก้ไข",
+    adrReject: "ปฏิเสธ",
+    adrSaveEdit: "บันทึกการแก้ไข",
+    adrSaving: "กำลังบันทึก…",
+    adrSubmitting: "กำลังส่ง…",
+    adrCommentLabel: "ความคิดเห็นประกอบการตรวจสอบ",
+    adrCommentPlaceholder: "ความคิดเห็นเพิ่มเติม (จำเป็นเมื่อเลือกขอแก้ไข หากไม่มีความคิดเห็นในเอกสาร)...",
+    adrCommentRequired: "กรุณาเพิ่มความคิดเห็นหรือความคิดเห็นในเอกสารอย่างน้อยหนึ่งรายการก่อนขอแก้ไข",
+    adrConflictsTitle: "ขัดแย้งกับ",
+    adrSupersedes: "แทนที่",
+    adrSupersededBy: "ถูกแทนที่โดย",
+    adrSourcePath: "ไฟล์ต้นทาง",
+    adrImplementation: "การพัฒนา",
+    adrStatusProposed: "เสนอแล้ว",
+    adrStatusApproved: "อนุมัติแล้ว",
+    adrStatusChangesRequested: "ขอแก้ไข",
+    adrStatusRejected: "ปฏิเสธ",
+    adrStatusDeprecated: "เลิกใช้แล้ว",
+    adrStatusSuperseded: "ถูกแทนที่แล้ว",
+    adrImplNotStarted: "ยังไม่เริ่ม",
+    adrImplInProgress: "กำลังดำเนินการ",
+    adrImplPartial: "บางส่วน",
+    adrImplImplemented: "พัฒนาเสร็จแล้ว",
+    adrImplVerified: "ตรวจสอบแล้ว",
+    adrImplNotApplicable: "ไม่เกี่ยวข้อง",
+    adrEditSaved: "บันทึกการแก้ไข ADR แล้ว",
+    adrDecisionSuccess: "บันทึกการตัดสินใจแล้ว",
     all: (n) => `ทั้งหมด (${n})`,
     step: (index, total) => `${index} / ${total}`,
     testStep: (index, total) => `ทดสอบ ${index} / ${total}`,

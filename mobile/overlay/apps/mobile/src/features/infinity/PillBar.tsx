@@ -8,7 +8,7 @@ import Animated, {
   withRepeat,
   withTiming,
 } from "react-native-reanimated";
-import { Circle, Path, Rect, Svg } from "react-native-svg";
+import { Circle, Path, Svg } from "react-native-svg";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useControlTheme } from "../../components/ui/useControlTheme";
 import { ProviderIcon } from "../../components/ProviderIcon";
@@ -23,17 +23,18 @@ export const titles = {
   ready_for_test: "Ready for test",
   input: "Questions",
   approval: "Approvals",
+  adr: "ADRs",
 };
-const segments = ["waiting", "ready_for_test", "input", "approval"] as const;
+const segments = ["waiting", "ready_for_test", "input", "approval", "adr"] as const;
 
 /**
- * Dedicated Ready-for-Test / sign-off icon (clipboard with check).
- * Distinct from Prompts (question circle) and Approvals (shield exclamation),
- * with no green segment fill per owner specification (mo-tp7pn0).
+ * Dedicated Ready-for-Test / sign-off icon (Beaker / Erlenmeyer Flask).
+ * Distinct from Prompts (question circle), Approvals (shield exclamation),
+ * and ADRs (decision scroll & seal). Green accent with no green segment fill.
  */
 export function ReadyForTestIcon({ size = 13, color }: { size?: number; color?: string }) {
   const dark = useControlTheme().colorScheme === "dark";
-  const stroke = color ?? (dark ? "#d4d4d8" : "#52525b");
+  const stroke = color ?? (dark ? "#4ade80" : "#15803d");
   return (
     <Svg
       width={size}
@@ -47,9 +48,37 @@ export function ReadyForTestIcon({ size = 13, color }: { size?: number; color?: 
       accessibilityElementsHidden
       importantForAccessibility="no"
     >
-      <Rect x={5} y={4} width={14} height={17} rx={2} />
-      <Path d="M9 4V2h6v2" />
-      <Path d="M9 13l2 2 4-4" />
+      <Path d="M9 3h6M10 3v5.5L4.5 19a2 2 0 0 0 1.8 2.9h11.4a2 2 0 0 0 1.8-2.9L14 8.5V3" />
+      <Path d="M7.5 15h9" />
+    </Svg>
+  );
+}
+
+/**
+ * Dedicated ADR icon — Option B: Decision Scroll & Seal (purple/violet accent).
+ * Distinct from Ready for Test (beaker), Prompts (question circle), and Approvals (shield).
+ */
+export function AdrIcon({ size = 13, color }: { size?: number; color?: string }) {
+  const dark = useControlTheme().colorScheme === "dark";
+  const stroke = color ?? (dark ? "#a78bfa" : "#7c3aed");
+  return (
+    <Svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke={stroke}
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      accessibilityElementsHidden
+      importantForAccessibility="no"
+    >
+      <Path d="M15 11V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h5" />
+      <Path d="M8 9h4" />
+      <Path d="M8 13h2.5" />
+      <Circle cx={17} cy={17} r={3.5} />
+      <Path d="M15.6 17l1 1 2-2" />
     </Svg>
   );
 }
@@ -58,6 +87,9 @@ export function SymbolIcon({ tab }: { tab: (typeof segments)[number] }) {
   const dark = useControlTheme().colorScheme === "dark";
   if (tab === "ready_for_test") {
     return <ReadyForTestIcon size={13} />;
+  }
+  if (tab === "adr") {
+    return <AdrIcon size={13} />;
   }
   const color =
     tab === "waiting"
@@ -297,6 +329,13 @@ function activeSegmentStyle(tab: Tab, dark: boolean, neutralHighlight: string) {
       borderWidth: 1,
     };
   }
+  if (tab === "adr") {
+    return {
+      backgroundColor: dark ? "rgba(167, 139, 250, 0.2)" : "rgba(124, 58, 237, 0.12)",
+      borderColor: dark ? "rgba(167, 139, 250, 0.45)" : "rgba(124, 58, 237, 0.35)",
+      borderWidth: 1,
+    };
+  }
   if (tab === "own") {
     return {
       backgroundColor: dark ? "rgba(57, 198, 120, 0.18)" : "rgba(22, 128, 66, 0.12)",
@@ -358,7 +397,9 @@ export function PillBar({
           ? pillCopy.tabReadyForTest
           : tab === "input"
             ? pillCopy.tabQuestions
-            : pillCopy.tabApprovals;
+            : tab === "adr"
+              ? pillCopy.tabAdrs
+              : pillCopy.tabApprovals;
   return (
     <View
       pointerEvents="auto"

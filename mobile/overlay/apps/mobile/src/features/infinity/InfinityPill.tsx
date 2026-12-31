@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
   Keyboard,
+  Image,
   Pressable,
   ScrollView,
   View,
@@ -47,6 +48,7 @@ import {
   isReadyForTestQuestion,
   extractThreadIdFromLink,
   parseThreadRef,
+  type AdrSummary,
   type Task,
   type Question,
 } from "./momento-api-client.mjs";
@@ -64,7 +66,8 @@ import {
   type ThreadWorkingLatch,
 } from "./attention";
 import { Choice, pruneApprovalReasonDrafts, QuestionDetail, expired } from "./QuestionDetail";
-import { PillBar, ReadyForTestIcon } from "./PillBar";
+import { AdrDetail } from "./AdrDetail";
+import { AdrIcon, PillBar, ReadyForTestIcon } from "./PillBar";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { getPillCopy } from "./pillI18n";
 import { InboxProjectsButton, InboxProjectsPicker } from "./InboxProjectsPicker";
@@ -106,7 +109,7 @@ type Props = {
   projectIcons?: Record<string, string | null | undefined>;
   allowedIconOrigins?: ReadonlyArray<string>;
 };
-type Item = Row & { task?: Task; question?: Question; detail?: ReactNode };
+type Item = Row & { task?: Task; question?: Question; adr?: AdrSummary; detail?: ReactNode };
 const seenKey = "infinity.attention.seen";
 
 function CompactChip({
@@ -151,7 +154,7 @@ function RowStatusDot({ color }: { color: string }) {
 }
 
 export function InfinityPill(props: Props) {
-  const { questions, feed, paused, retrying, focused, refresh, resolve, projectIcons: hookProjectIcons } = useMomento(props);
+  const { questions, adrs, refreshAdrs, feed, paused, retrying, focused, refresh, resolve, projectIcons: hookProjectIcons } = useMomento(props);
   const globalMomentoSnapshot = useSyncExternalStore(subscribeMomento, getMomentoSnapshot);
   useEffect(() => {
     if (!hasMomentoSynced()) return;
@@ -280,6 +283,18 @@ export function InfinityPill(props: Props) {
       revision: q.updated_at ?? q.created_at ?? q.id,
     });
   }
+  for (const adr of adrs ?? []) {
+    if (String(adr.status ?? "").toLowerCase() !== "proposed") continue;
+    rows.push({
+      id: "adr:" + adr.id,
+      title: adr.adr_number ? `ADR-${adr.adr_number}: ${adr.title}` : (adr.title || adr.id),
+      project: adr.project ?? "",
+      tab: "adr",
+      adr,
+      severity: Array.isArray(adr.conflicts_with) && adr.conflicts_with.length > 0 ? "High" : "Normal",
+      revision: String(adr.revision ?? adr.updated_at ?? adr.id),
+    });
+  }
   function taskRow(task: Task, tab: Tab) {
     rows.push({
       id: "task:" + task.id,
@@ -302,7 +317,7 @@ export function InfinityPill(props: Props) {
       project,
       revision: props.startedAt ?? "running",
     });
-  const unfilteredCounts = { own: 0, waiting: 0, ready_for_test: 0, input: 0, approval: 0 };
+  const unfilteredCounts = { own: 0, waiting: 0, ready_for_test: 0, input: 0, approval: 0, adr: 0 };
   for (const row of rows) unfilteredCounts[row.tab]++;
   const trustedIconOrigins = props.allowedIconOrigins?.length
     ? props.allowedIconOrigins
@@ -336,7 +351,7 @@ export function InfinityPill(props: Props) {
   const projectCatalog = isInboxPill
     ? buildInboxProjectCatalog(
         rows
-          .filter((row) => row.tab === "ready_for_test" || row.tab === "input" || row.tab === "approval")
+          .filter((row) => row.tab === "ready_for_test" || row.tab === "input" || row.tab === "approval" || row.tab === "adr")
           .map((row) => ({
             projectKey: row.project || null,
             iconUrl:
@@ -374,7 +389,7 @@ export function InfinityPill(props: Props) {
   };
   const displayRows = hasActiveProjectFilter
     ? rows.filter((row) => {
-        if (row.tab !== "ready_for_test" && row.tab !== "input" && row.tab !== "approval") return true;
+        if (row.tab !== "ready_for_test" && row.tab !== "input" && row.tab !== "approval" && row.tab !== "adr") return true;
         if (
           matchesDeepLinkRow(row, pendingTarget) ||
           (drawer?.selected ? matchesDeepLinkRow(row, pinnedDeepLinkTarget) : false)
@@ -384,7 +399,7 @@ export function InfinityPill(props: Props) {
         return matchesSelectedProjects(row.project || null, activeSelectedProjects);
       })
     : rows;
-  const counts = { own: 0, waiting: 0, ready_for_test: 0, input: 0, approval: 0 };
+  const counts = { own: 0, waiting: 0, ready_for_test: 0, input: 0, approval: 0, adr: 0 };
   for (const row of displayRows) counts[row.tab]++;
   const anchored = focused && anchor?.windowWidth === width && anchor.windowHeight === height;
   const rawReconciled = anchored ? reconcile(drawer, displayRows) : null;
@@ -392,7 +407,7 @@ export function InfinityPill(props: Props) {
     anchored &&
       hasActiveProjectFilter &&
       drawer &&
-      (drawer.tab === "ready_for_test" || drawer.tab === "input" || drawer.tab === "approval") &&
+      (drawer.tab === "ready_for_test" || drawer.tab === "input" || drawer.tab === "approval" || drawer.tab === "adr") &&
       unfilteredCounts[drawer.tab] > 0,
   );
   const activeDrawer =
@@ -558,7 +573,7 @@ export function InfinityPill(props: Props) {
   const selected = visible.find((row) => row.id === current?.selected);
   const selectedIndex = selected ? visible.findIndex((row) => row.id === selected.id) : -1;
   const showInboxFilterHeader = Boolean(
-    isInboxPill && current && !selected && (current.tab === "ready_for_test" || current.tab === "input" || current.tab === "approval"),
+    isInboxPill && current && !selected && (current.tab === "ready_for_test" || current.tab === "input" || current.tab === "approval" || current.tab === "adr"),
   );
   const toggleInboxProject = (canonicalKey: string) => {
     setSelectedProjects((prev) => {
@@ -688,7 +703,9 @@ export function InfinityPill(props: Props) {
           ? (showInboxFilterHeader ? filterStrings.readyForTestLabel : pillCopy.tabReadyForTest)
           : tab === "input"
             ? (showInboxFilterHeader ? filterStrings.questionsLabel : pillCopy.tabQuestions)
-            : (showInboxFilterHeader ? filterStrings.approvalsLabel : pillCopy.tabApprovals);
+            : tab === "adr"
+              ? pillCopy.tabAdrs
+              : (showInboxFilterHeader ? filterStrings.approvalsLabel : pillCopy.tabApprovals);
   // The bottom pill MUST always show global/unfiltered counts; project filters
   // only mutate the contents rendered inside the expanded popup.
   const bar = (
@@ -797,6 +814,8 @@ export function InfinityPill(props: Props) {
                   <View className="min-w-0 flex-1 flex-row items-center gap-1.5 px-1">
                     {current.tab === "ready_for_test" ? (
                       <ReadyForTestIcon size={13} />
+                    ) : current.tab === "adr" ? (
+                      <AdrIcon size={13} />
                     ) : (
                       <RowStatusDot color={accentColor(current.tab)} />
                     )}
@@ -867,7 +886,19 @@ export function InfinityPill(props: Props) {
                     <Text selectable className="min-w-0 font-t3-bold text-base text-foreground">
                       {approvalMeta ? approvalMeta.title : selected.title}
                     </Text>
-                    {selected.detail}
+                    {selected.adr ? (
+                      <AdrDetail
+                        adr={selected.adr}
+                        onSelectAdr={(adrId) => {
+                          const target = rows.find((r) => r.adr?.id === adrId);
+                          if (target) open(target);
+                        }}
+                        onDone={() => {
+                          setDrawer({ tab: "adr" });
+                          void refreshAdrs();
+                        }}
+                      />
+                    ) : selected.detail}
                     {task && (
                       <Text selectable className="min-w-0 text-sm text-foreground-muted">
                         {[task.status, task.activityLabel, task.description]
@@ -901,10 +932,14 @@ export function InfinityPill(props: Props) {
                 ) : visible.length ? (
                   visible.map((row, idx) => {
                     const isOwnLive = row.tab === "own";
+                    const isAdrRow = row.tab === "adr";
                     const isRftRow = Boolean(row.question && isReadyForTestQuestion(row.question));
                     const isCurrentTurn = row.id.startsWith("run:");
                     const isUnread = !isOwnLive && seen[row.id] !== row.revision;
                     const showDivider = idx < visible.length - 1;
+                    const adrProjIconUrl = isAdrRow && row.project
+                      ? mergedIconSources.map((src) => src[row.project] ?? null).find((u): u is string => typeof u === "string" && u.length > 0) ?? null
+                      : null;
                     const metaParts = isCurrentTurn
                       ? [row.project, pillCopy.currentTurn]
                       : [row.project, ...(isRftRow ? [pillCopy.readyForTestLabel] : []), ...(row.severity && row.severity !== "Normal" ? [row.severity] : [])];
@@ -919,6 +954,14 @@ export function InfinityPill(props: Props) {
                           <View className="size-6 shrink-0 items-center justify-center rounded-full border border-emerald-500">
                             <ProviderIcon provider={activeProvider} size={13} />
                           </View>
+                        ) : isAdrRow ? (
+                          adrProjIconUrl ? (
+                            <Image
+                              source={{ uri: adrProjIconUrl }}
+                              style={{ width: 16, height: 16, borderRadius: 3 }}
+                              accessibilityElementsHidden
+                            />
+                          ) : null
                         ) : isRftRow ? (
                           <View className="w-4 shrink-0 items-center justify-center">
                             <ReadyForTestIcon size={13} />

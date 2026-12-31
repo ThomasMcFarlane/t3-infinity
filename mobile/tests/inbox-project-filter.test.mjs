@@ -32,7 +32,7 @@ test("Android InfinityPill gates Option A Projects button/picker strictly on inb
     "utf8",
   );
   assert.match(source, /const isInboxPill = isInboxFilterScope\(widgetScope\);/);
-  assert.match(source, /const showInboxFilterHeader = Boolean\(\s*isInboxPill && current && !selected && \(current\.tab === "ready_for_test" \|\| current\.tab === "input" \|\| current\.tab === "approval"\),/);
+  assert.match(source, /const showInboxFilterHeader = Boolean\(\s*isInboxPill && current && !selected && \(current\.tab === "ready_for_test" \|\| current\.tab === "input" \|\| current\.tab === "approval" \|\| current\.tab === "adr"\),/);
   assert.match(source, /readPersistedInboxProjectFilter\(Storage\)/);
   assert.match(source, /writePersistedInboxProjectFilter\(Storage, next\)/);
   assert.match(source, /filterStrings\.projectsButtonCount/);

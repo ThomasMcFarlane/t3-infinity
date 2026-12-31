@@ -28,16 +28,18 @@ test("Android approvalCard exports single-field duration string parser with en-G
   assert.match(thMax.error, /ระยะเวลาสูงสุดคือ 1h/);
 });
 
-test("Android PillBar defines dedicated ReadyForTestIcon without green fill and uses pillI18n", () => {
+test("Android PillBar defines dedicated ReadyForTestIcon beaker without green fill and uses pillI18n", () => {
   const src = readFileSync(new URL("PillBar.tsx", INFINITY_DIR), "utf8");
   assert.match(src, /export function ReadyForTestIcon\(/);
   assert.match(src, /getPillCopy\(/);
-  assert.match(src, /const segments = \["waiting", "ready_for_test", "input", "approval"\]/);
+  assert.match(src, /const segments = \["waiting", "ready_for_test", "input", "approval", "adr"\]/);
   const start = src.indexOf("export function ReadyForTestIcon(");
-  const nextFn = src.indexOf("\nfunction ", start + 1);
+  const nextFn = src.indexOf("\nexport function AdrIcon(", start + 1);
   const fnBody = nextFn === -1 ? src.slice(start) : src.slice(start, nextFn);
-  assert.match(fnBody, /<Rect x=\{5\} y=\{4\} width=\{14\} height=\{17\} rx=\{2\} \/>/);
-  assert.match(fnBody, /M9 13l2 2 4-4/);
+  assert.match(fnBody, /M9 3h6M10 3v5\.5/);
+  assert.match(fnBody, /M7\.5 15h9/);
+  assert.match(fnBody, /#4ade80/);
+  assert.match(fnBody, /#15803d/);
   assert.doesNotMatch(fnBody, /#39c678/);
 });
 

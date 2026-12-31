@@ -127,15 +127,16 @@ test("Ready-for-Test detection only groups real question.prompts (no dead items/
   assert.equal(realPrompts[1].id, "p-2");
 });
 
-test("dedicated Ready-for-Test icon uses clipboard-check SVG without green segment fill", () => {
+test("dedicated Ready-for-Test icon uses beaker SVG with green accent and no green segment fill", () => {
   const icon = renderReadyForTestIcon(jsx, "rft-test");
   assert.equal(icon.type, "svg");
-  assert.equal(icon.props.className, "mo-rft-icon");
+  assert.equal(icon.props.className, "mo-rft-icon c-green");
   assert.equal(icon.props["data-t3-rft-icon"], "true");
+  assert.equal(icon.props["data-t3-rft-glyph"], "beaker");
   assert.equal(icon.props.fill, "none");
   assert.ok(Array.isArray(icon.props.children));
-  assert.ok(icon.props.children.some((c) => c.type === "rect"));
-  assert.ok(icon.props.children.some((c) => c.type === "path" && c.props.d.includes("M9 13l2 2 4-4")));
+  assert.ok(icon.props.children.some((c) => c.type === "path" && c.props.d.includes("M9 3h6M10 3v5.5")));
+  assert.ok(icon.props.children.some((c) => c.type === "path" && c.props.d.includes("M7.5 15h9")));
 });
 
 test("i18n supports en-GB and th with non-empty copy", () => {
