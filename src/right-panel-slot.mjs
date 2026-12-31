@@ -34,6 +34,19 @@ import {
 import { getVoiceDockStore } from "./voice-dock.mjs";
 import { DEFAULT_MOMENTO_BASE_URL } from "./momento-bridge.mjs";
 import {
+  LIGHTBOX_ZOOM_MAX,
+  LIGHTBOX_ZOOM_MIN,
+  buildZoomTransformStyle,
+  clampPanOffset,
+  createInitialZoomState,
+  formatZoomPercent,
+  isZoomed,
+  stepZoomScale,
+  toggleZoomAtPoint,
+  wheelZoomScale,
+  zoomAtPoint,
+} from "./lightbox-zoom.mjs";
+import {
   isOpaqueThreadId,
   parseScopedThreadId,
   sanitizeAspectRatio,
@@ -1608,10 +1621,22 @@ export function RightPanelSurfaceFrame({
   const [lightboxObjectUrl, setLightboxObjectUrl] = typeof React.useState === "function"
     ? React.useState(null)
     : [null, () => {}];
+  const [lightboxZoom, setLightboxZoom] = typeof React.useState === "function"
+    ? React.useState(() => createInitialZoomState())
+    : [createInitialZoomState(), () => {}];
+  const [lightboxPanning, setLightboxPanning] = typeof React.useState === "function"
+    ? React.useState(false)
+    : [false, () => {}];
   const lightboxDialogRef = React.useRef(null);
   const lightboxCloseBtnRef = React.useRef(null);
+  const lightboxViewportRef = React.useRef(null);
+  const lightboxImgRef = React.useRef(null);
+  const lightboxZoomRef = React.useRef(lightboxZoom);
+  const lightboxPanDragRef = React.useRef(null);
+  const lightboxSuppressBackdropClickRef = React.useRef(false);
   const lightboxPrevFocusRef = React.useRef(null);
   const lightboxOpenRef = React.useRef(false);
+  lightboxZoomRef.current = lightboxZoom;
   const visibleRef = React.useRef(visible);
   visibleRef.current = visible;
   const bootstrapClearTimerRef = React.useRef(null);
@@ -2212,6 +2237,7 @@ export function RightPanelSurfaceFrame({
         lightboxCloseBtnRef.current?.focus?.();
       }
     } else if (!isLightboxOpen && wasOpen) {
+      lightboxSuppressBackdropClickRef.current = false;
       if (dlg && dlg.open && typeof dlg.close === "function") {
         try {
           dlg.close();
@@ -2240,16 +2266,120 @@ export function RightPanelSurfaceFrame({
     };
   }, [isLightboxOpen]);
 
+  const resetLightboxZoom = typeof React.useCallback === "function"
+    ? React.useCallback(() => {
+      const initial = createInitialZoomState();
+      lightboxZoomRef.current = initial;
+      lightboxPanDragRef.current = null;
+      lightboxSuppressBackdropClickRef.current = false;
+      setLightboxPanning(false);
+      setLightboxZoom(initial);
+    }, [])
+    : () => {};
+
+  const getLightboxViewportSize = (targetEl) => {
+    const vpEl = targetEl ?? lightboxViewportRef.current;
+    const imgEl = lightboxImgRef.current;
+    const rect = vpEl?.getBoundingClientRect?.();
+    const rawW = (imgEl?.offsetWidth > 0 ? imgEl.offsetWidth : 0)
+      || (vpEl?.clientWidth > 0 ? vpEl.clientWidth : 0)
+      || (rect && rect.width > 0 ? rect.width : 0);
+    const rawH = (imgEl?.offsetHeight > 0 ? imgEl.offsetHeight : 0)
+      || (vpEl?.clientHeight > 0 ? vpEl.clientHeight : 0)
+      || (rect && rect.height > 0 ? rect.height : 0);
+    if (rawW > 0 && rawH > 0) {
+      const left = rect && Number.isFinite(rect.left) ? rect.left : 0;
+      const top = rect && Number.isFinite(rect.top) ? rect.top : 0;
+      const centerX = rect && Number.isFinite(rect.width) && rect.width > 0 ? left + rect.width / 2 : left + rawW / 2;
+      const centerY = rect && Number.isFinite(rect.height) && rect.height > 0 ? top + rect.height / 2 : top + rawH / 2;
+      return { width: rawW, height: rawH, left, top, centerX, centerY };
+    }
+    const vw = typeof globalThis?.window?.innerWidth === "number" ? globalThis.window.innerWidth : 960;
+    const vh = typeof globalThis?.window?.innerHeight === "number" ? globalThis.window.innerHeight : 640;
+    return { width: vw, height: vh, left: 0, top: 0, centerX: vw / 2, centerY: vh / 2 };
+  };
+
+  const applyLightboxZoom = (nextState) => {
+    lightboxZoomRef.current = nextState;
+    setLightboxZoom(nextState);
+  };
+
+  const stepLightboxZoom = (direction) => {
+    const cur = lightboxZoomRef.current;
+    const vp = getLightboxViewportSize();
+    const nextScale = stepZoomScale(cur.scale, direction);
+    applyLightboxZoom(
+      zoomAtPoint(cur, nextScale, {
+        viewportWidth: vp.width,
+        viewportHeight: vp.height,
+      }),
+    );
+  };
+
+  const lightboxKey = lightbox ? `${lightbox.kind ?? "image"}:${lightbox.src ?? ""}:${Boolean(lightbox.blob)}` : "";
+  React.useEffect(() => {
+    resetLightboxZoom();
+  }, [lightboxKey, resetLightboxZoom]);
+
+  const isImageLightboxActive = Boolean(lightbox && lightbox.kind !== "html" && lightbox.kind !== "video");
+  React.useEffect(() => {
+    if (!isImageLightboxActive) return undefined;
+    const vpEl = lightboxViewportRef.current;
+    if (!vpEl || typeof vpEl.addEventListener !== "function") return undefined;
+    const onWheel = (event) => {
+      if (!event || !Number.isFinite(event.deltaY) || event.deltaY === 0) return;
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      const vp = getLightboxViewportSize(vpEl);
+      const focalX = typeof event.clientX === "number" ? event.clientX - vp.centerX : 0;
+      const focalY = typeof event.clientY === "number" ? event.clientY - vp.centerY : 0;
+      const cur = lightboxZoomRef.current;
+      const nextScale = wheelZoomScale(cur.scale, event.deltaY);
+      applyLightboxZoom(
+        zoomAtPoint(cur, nextScale, {
+          focalX,
+          focalY,
+          viewportWidth: vp.width,
+          viewportHeight: vp.height,
+        }),
+      );
+    };
+    vpEl.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      vpEl.removeEventListener?.("wheel", onWheel);
+    };
+  }, [isImageLightboxActive, lightboxKey, lightboxObjectUrl]);
+
   React.useEffect(() => {
     if (!isLightboxOpen) return undefined;
     const target = globalThis?.window ?? globalThis?.document ?? null;
     if (!target || typeof target.addEventListener !== "function") return undefined;
+    const isImageLightbox = Boolean(lightbox && lightbox.kind !== "html" && lightbox.kind !== "video");
     const onKeyDown = (event) => {
       const key = event?.key;
       if (key === "Escape") {
         event?.preventDefault?.();
         event?.stopPropagation?.();
         setLightbox(null);
+        return;
+      }
+      const hasZoomModifier = Boolean(event?.ctrlKey || event?.metaKey || event?.altKey);
+      if (isImageLightbox && !hasZoomModifier && (key === "+" || key === "=")) {
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        stepLightboxZoom(1);
+        return;
+      }
+      if (isImageLightbox && !hasZoomModifier && (key === "-" || key === "_")) {
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        stepLightboxZoom(-1);
+        return;
+      }
+      if (isImageLightbox && !hasZoomModifier && key === "0") {
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        resetLightboxZoom();
         return;
       }
       if (key === "Tab") {
@@ -2508,6 +2638,8 @@ export function RightPanelSurfaceFrame({
       src: lightbox.src ?? "",
     })
     : "";
+  const lightboxIsImage = Boolean(lightbox && lightbox.kind !== "html" && lightbox.kind !== "video" && activeLightboxSrc);
+  const lightboxIsZoomed = lightboxIsImage && isZoomed(lightboxZoom.scale);
   const lightboxMediaEl = (() => {
     if (!lightbox) return [];
     if (lightbox.kind === "html" && lightbox.html) {
@@ -2529,12 +2661,94 @@ export function RightPanelSurfaceFrame({
         "aria-label": lightbox.alt || lightbox.label || "Video preview",
       }, "lb-video")];
     }
-    return [jsx("img", {
-      className: "mo-preview-lightbox-img",
-      src: activeLightboxSrc,
-      alt: lightbox.alt || lightbox.label || "",
-      referrerPolicy: "no-referrer",
-    }, "lb-img")];
+    return [jsx("div", {
+      ref: lightboxViewportRef,
+      className: `mo-preview-lightbox-viewport${lightboxIsZoomed ? " is-zoomed" : ""}${lightboxPanning ? " is-panning" : ""}`,
+      children: jsx("img", {
+        ref: lightboxImgRef,
+        className: `mo-preview-lightbox-img${lightboxIsZoomed ? " is-zoomed" : ""}${lightboxPanning ? " is-panning" : ""}`,
+        src: activeLightboxSrc,
+        alt: lightbox.alt || lightbox.label || "",
+        referrerPolicy: "no-referrer",
+        draggable: false,
+        style: {
+          transform: buildZoomTransformStyle(lightboxZoom),
+          transformOrigin: "center center",
+        },
+        onDoubleClick: (event) => {
+          event?.preventDefault?.();
+          event?.stopPropagation?.();
+          const vp = getLightboxViewportSize();
+          const focalX = typeof event?.clientX === "number" ? event.clientX - vp.centerX : 0;
+          const focalY = typeof event?.clientY === "number" ? event.clientY - vp.centerY : 0;
+          applyLightboxZoom(
+            toggleZoomAtPoint(lightboxZoomRef.current, {
+              focalX,
+              focalY,
+              viewportWidth: vp.width,
+              viewportHeight: vp.height,
+            }),
+          );
+        },
+        onPointerDown: (event) => {
+          lightboxSuppressBackdropClickRef.current = false;
+          const cur = lightboxZoomRef.current;
+          if (!isZoomed(cur.scale)) return;
+          if (typeof event?.button === "number" && event.button !== 0) return;
+          event?.preventDefault?.();
+          event?.stopPropagation?.();
+          lightboxPanDragRef.current = {
+            pointerId: event?.pointerId ?? null,
+            startX: event?.clientX ?? 0,
+            startY: event?.clientY ?? 0,
+            startOffsetX: cur.offsetX,
+            startOffsetY: cur.offsetY,
+            moved: false,
+          };
+          event?.currentTarget?.setPointerCapture?.(event.pointerId);
+          setLightboxPanning(true);
+        },
+        onPointerMove: (event) => {
+          const drag = lightboxPanDragRef.current;
+          if (!drag) return;
+          if (drag.pointerId !== null && event?.pointerId !== undefined && event.pointerId !== drag.pointerId) return;
+          const dx = (event?.clientX ?? 0) - drag.startX;
+          const dy = (event?.clientY ?? 0) - drag.startY;
+          if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+            drag.moved = true;
+          }
+          const vp = getLightboxViewportSize();
+          const cur = lightboxZoomRef.current;
+          const clamped = clampPanOffset(
+            drag.startOffsetX + dx,
+            drag.startOffsetY + dy,
+            cur.scale,
+            vp.width,
+            vp.height,
+          );
+          applyLightboxZoom({
+            scale: cur.scale,
+            offsetX: clamped.offsetX,
+            offsetY: clamped.offsetY,
+          });
+        },
+        onPointerUp: (event) => {
+          const drag = lightboxPanDragRef.current;
+          if (!drag) return;
+          if (drag.moved) {
+            lightboxSuppressBackdropClickRef.current = true;
+          }
+          lightboxPanDragRef.current = null;
+          event?.currentTarget?.releasePointerCapture?.(event.pointerId);
+          setLightboxPanning(false);
+        },
+        onPointerCancel: (event) => {
+          lightboxPanDragRef.current = null;
+          event?.currentTarget?.releasePointerCapture?.(event.pointerId);
+          setLightboxPanning(false);
+        },
+      }, "lb-img"),
+    }, "lb-viewport")];
   })();
   const lightboxFooterChildren = [
     ...(lightbox?.caption
@@ -2577,6 +2791,7 @@ export function RightPanelSurfaceFrame({
       "aria-label": lightbox.alt || lightbox.label || (lightbox.kind === "video" ? "Video preview" : "Image preview"),
       "data-t3-pill-lightbox": "true",
       "data-t3-right-panel-lightbox": "true",
+      "data-t3-pill-lightbox-zoom": lightboxIsImage ? formatZoomPercent(lightboxZoom.scale) : undefined,
       onCancel: (event) => {
         event?.preventDefault?.();
         event?.stopPropagation?.();
@@ -2584,26 +2799,91 @@ export function RightPanelSurfaceFrame({
       },
       onClick: (event) => {
         event?.stopPropagation?.();
+        if (lightboxSuppressBackdropClickRef.current) {
+          lightboxSuppressBackdropClickRef.current = false;
+          return;
+        }
         setLightbox(null);
       },
       children: jsx("div", {
         className: "mo-preview-lightbox-card",
         onClick: (event) => {
           event?.stopPropagation?.();
+          lightboxSuppressBackdropClickRef.current = false;
         },
         children: [
-          jsx("button", {
-            ref: lightboxCloseBtnRef,
-            type: "button",
-            className: "mo-preview-lightbox-close",
-            "aria-label": "Close preview",
-            title: "Close",
-            onClick: (event) => {
-              event?.stopPropagation?.();
-              setLightbox(null);
-            },
-            children: "×",
-          }, "lb-close"),
+          jsx("div", {
+            className: "mo-preview-lightbox-topbar",
+            children: [
+              jsx("span", { className: "mo-preview-lightbox-spacer" }, "lb-spacer"),
+              ...(lightbox.label && lightbox.label !== lightbox.caption
+                ? [jsx("span", {
+                  className: "mo-preview-lightbox-title",
+                  title: lightbox.label,
+                  children: lightbox.label,
+                }, "lb-title")]
+                : []),
+              ...(lightboxIsImage
+                ? [jsx("div", {
+                  className: "mo-preview-lightbox-zoom-controls",
+                  role: "group",
+                  "aria-label": "Image preview",
+                  children: [
+                    jsx("button", {
+                      type: "button",
+                      className: "mo-preview-lightbox-zoom-ctrl",
+                      "aria-label": "Zoom out",
+                      title: "Zoom out",
+                      "data-t3-pill-lightbox-zoom-out": "true",
+                      disabled: lightboxZoom.scale <= LIGHTBOX_ZOOM_MIN,
+                      onClick: (event) => {
+                        event?.stopPropagation?.();
+                        stepLightboxZoom(-1);
+                      },
+                      children: "−",
+                    }, "lb-zoom-out"),
+                    jsx("button", {
+                      type: "button",
+                      className: "mo-preview-lightbox-zoom-ctrl is-label",
+                      "aria-label": "Reset zoom to fit",
+                      title: "Reset zoom to fit",
+                      "data-t3-pill-lightbox-zoom-reset": "true",
+                      onClick: (event) => {
+                        event?.stopPropagation?.();
+                        resetLightboxZoom();
+                      },
+                      children: lightboxIsZoomed ? formatZoomPercent(lightboxZoom.scale) : "Fit",
+                    }, "lb-zoom-reset"),
+                    jsx("button", {
+                      type: "button",
+                      className: "mo-preview-lightbox-zoom-ctrl",
+                      "aria-label": "Zoom in",
+                      title: "Zoom in",
+                      "data-t3-pill-lightbox-zoom-in": "true",
+                      disabled: lightboxZoom.scale >= LIGHTBOX_ZOOM_MAX,
+                      onClick: (event) => {
+                        event?.stopPropagation?.();
+                        stepLightboxZoom(1);
+                      },
+                      children: "+",
+                    }, "lb-zoom-in"),
+                  ],
+                }, "lb-zoom-controls")]
+                : []),
+              jsx("button", {
+                ref: lightboxCloseBtnRef,
+                type: "button",
+                className: "mo-preview-lightbox-close",
+                "aria-label": "Close preview",
+                title: "Close",
+                onClick: (event) => {
+                  event?.stopPropagation?.();
+                  setLightbox(null);
+                },
+                children: "×",
+              }, "lb-close"),
+            ],
+          }, "lb-top"),
           ...lightboxMediaEl,
           ...(lightboxFooterChildren.length > 0
             ? [jsx("div", {

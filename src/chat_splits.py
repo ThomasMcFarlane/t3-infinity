@@ -1010,6 +1010,7 @@ def apply_splits(dist: Path, write_changed) -> None:
         "theme-store.mjs",
         "momento-api-client.mjs",
         "inbox-project-filter.mjs",
+        "lightbox-zoom.mjs",
         "native-bottom-pill.mjs",
         "native-bottom-pill.css",
         "right-panel-slot.mjs",

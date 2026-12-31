@@ -39,7 +39,7 @@ test("mo-ype8tt: Android QuestionMedia renders horizontal thumbnail strip, safe-
   assert.match(src, /useSafeAreaInsets/);
   assert.match(src, /StatusBar\.currentHeight/);
   assert.match(src, /pagingEnabled/);
-  assert.match(src, /onRequestClose=\{onClose\}/);
+  assert.match(src, /onRequestClose=\{(?:onClose|handleClose)\}/);
   assert.match(src, /resizeMode="contain"/);
   assert.match(src, /galleryCount/);
   assert.match(src, /galleryCounter/);

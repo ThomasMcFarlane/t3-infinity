@@ -104,6 +104,10 @@ export type PillCopy = {
   galleryPrev: string;
   galleryNext: string;
   galleryClose: string;
+  galleryZoomIn: string;
+  galleryZoomOut: string;
+  galleryZoomReset: string;
+  galleryZoomFit: string;
   galleryLoading: string;
   galleryUnavailable: string;
   galleryRetry: string;
@@ -217,6 +221,10 @@ const COPY: Record<PillLocale, PillCopy> = {
     galleryPrev: "Previous image",
     galleryNext: "Next image",
     galleryClose: "Close preview",
+    galleryZoomIn: "Zoom in",
+    galleryZoomOut: "Zoom out",
+    galleryZoomReset: "Reset zoom to fit",
+    galleryZoomFit: "Fit",
     galleryLoading: "Loading image…",
     galleryUnavailable: "Image unavailable",
     galleryRetry: "Retry",
@@ -328,6 +336,10 @@ const COPY: Record<PillLocale, PillCopy> = {
     galleryPrev: "ภาพก่อนหน้า",
     galleryNext: "ภาพถัดไป",
     galleryClose: "ปิดภาพตัวอย่าง",
+    galleryZoomIn: "ขยายภาพ",
+    galleryZoomOut: "ย่อภาพ",
+    galleryZoomReset: "รีเซ็ตขนาดภาพ",
+    galleryZoomFit: "พอดี",
     galleryLoading: "กำลังโหลดภาพ…",
     galleryUnavailable: "ไม่สามารถโหลดภาพได้",
     galleryRetry: "ลองอีกครั้ง",
