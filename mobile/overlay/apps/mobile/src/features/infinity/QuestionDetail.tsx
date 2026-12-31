@@ -743,6 +743,50 @@ function PromptEditor({
   );
 }
 
+type PickedSecretFileResult =
+  | { kind: "canceled" }
+  | { kind: "too_large" }
+  | { kind: "read_error" }
+  | { kind: "ok"; encoded: string; name: string; bytes: number };
+
+async function pickAndReadSecretIntakeFile(): Promise<PickedSecretFileResult> {
+  const picked = await getDocumentAsync({
+    copyToCacheDirectory: true,
+    multiple: false,
+  });
+  if (picked.canceled || !picked.assets?.[0]) {
+    return { kind: "canceled" };
+  }
+  const asset = picked.assets[0];
+  try {
+    const size = typeof asset.size === "number" ? asset.size : null;
+    if (size !== null && size > MAX_SECRET_INTAKE_FILE_BYTES) {
+      return { kind: "too_large" };
+    }
+    const fileObj = new File(asset.uri);
+    const encoded = await fileObj.base64();
+    const byteLen = estimateBase64ByteLength(encoded);
+    if (byteLen === null) {
+      return { kind: "read_error" };
+    }
+    if (byteLen > MAX_SECRET_INTAKE_FILE_BYTES) {
+      return { kind: "too_large" };
+    }
+    return {
+      kind: "ok",
+      encoded,
+      name: asset.name || "secret",
+      bytes: byteLen,
+    };
+  } finally {
+    try {
+      await removeDocumentPickerCacheFiles([asset.uri]);
+    } catch {
+      // Best-effort cleanup of picker cache copy.
+    }
+  }
+}
+
 async function updateFiles(questionId: string, files: Uploaded[], remove?: Uploaded) {
   if (remove) {
     await client.deleteQuestionAttachment(questionId, remove.id);
@@ -2132,44 +2176,22 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
                           secretReadTokenRef.current = token;
                           void (async () => {
                             try {
-                              const picked = await getDocumentAsync({
-                                copyToCacheDirectory: true,
-                                multiple: false,
-                              });
-                              if (picked.canceled || !picked.assets?.[0]) return;
-                              const asset = picked.assets[0];
-                              try {
-                                const size = typeof asset.size === "number" ? asset.size : null;
-                                if (size !== null && size > MAX_SECRET_INTAKE_FILE_BYTES) {
-                                  setSecretFileError(secretCopy.fileTooLarge);
-                                  setSecretValue("");
-                                  setSecretFileMeta(null);
-                                  return;
-                                }
-                                const fileObj = new File(asset.uri);
-                                const encoded = await fileObj.base64();
-                                if (secretReadTokenRef.current !== token) return;
-                                const byteLen = estimateBase64ByteLength(encoded);
-                                if (byteLen === null) {
-                                  setSecretFileError(secretCopy.fileReadError);
-                                  return;
-                                }
-                                if (byteLen > MAX_SECRET_INTAKE_FILE_BYTES) {
-                                  setSecretFileError(secretCopy.fileTooLarge);
-                                  setSecretValue("");
-                                  setSecretFileMeta(null);
-                                  return;
-                                }
-                                setSecretFileError(null);
-                                setSecretValue(encoded);
-                                setSecretFileMeta({ name: asset.name || "secret", bytes: byteLen });
-                              } finally {
-                                try {
-                                  await removeDocumentPickerCacheFiles([asset.uri]);
-                                } catch {
-                                  // Best-effort cleanup of picker cache copy.
-                                }
+                              const result = await pickAndReadSecretIntakeFile();
+                              if (secretReadTokenRef.current !== token) return;
+                              if (result.kind === "canceled") return;
+                              if (result.kind === "too_large") {
+                                setSecretFileError(secretCopy.fileTooLarge);
+                                setSecretValue("");
+                                setSecretFileMeta(null);
+                                return;
                               }
+                              if (result.kind === "read_error") {
+                                setSecretFileError(secretCopy.fileReadError);
+                                return;
+                              }
+                              setSecretFileError(null);
+                              setSecretValue(result.encoded);
+                              setSecretFileMeta({ name: result.name, bytes: result.bytes });
                             } catch {
                               if (secretReadTokenRef.current === token) {
                                 setSecretFileError(secretCopy.fileReadError);
