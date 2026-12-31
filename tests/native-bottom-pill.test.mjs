@@ -24140,3 +24140,177 @@ test("mo-vd5dy6: Desktop popup title bars show bucket type icon and list rows sh
     assert.ok(findOne(apRow, (n) => typeof n.props?.className === "string" && n.props.className.includes("ast-project-icon")), `${mode.label}: approval row must render project icon`);
   }
 });
+
+test("mo-84q815: Desktop/Web pill rows show bucket-coloured seen/unseen dot, clear on open, persist, and re-mark unread on revision change", (t) => {
+  const css = fs.readFileSync(new URL("../src/native-bottom-pill.css", import.meta.url), "utf8");
+  assert.match(css, /\.t3-native-bottom-pill\s+\.ast-seen-dot-slot\s*\{[\s\S]*?width:\s*10px;/);
+  assert.match(css, /\.t3-native-bottom-pill\s+\.ast-seen-dot\.is-ready_for_test\s*\{\s*background:\s*var\(--ast-green\);/);
+  assert.match(css, /\.t3-native-bottom-pill\s+\.ast-seen-dot\.is-input\s*\{\s*background:\s*var\(--ast-blue\);/);
+  assert.match(css, /\.t3-native-bottom-pill\s+\.ast-seen-dot\.is-approval\s*\{\s*background:\s*var\(--ast-amber\);/);
+  assert.match(css, /\.t3-native-bottom-pill\s+\.ast-seen-dot\.is-adr\s*\{\s*background:\s*var\(--ast-purple\);/);
+  assert.match(css, /\.t3-native-bottom-pill\s+\.ast-row\.is-unread\s+\.ast-row-main\s+b\s*\{\s*font-weight:\s*700;/);
+  assert.match(css, /\.t3-native-bottom-pill\s+\.mo-adr-row\.is-unread\s+\.mo-adr-row-title\s*\{\s*font-weight:\s*700;/);
+
+  const backing = new Map();
+  const prevWindow = globalThis.window;
+  const mockLocalStorage = {
+    getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+    setItem: (k, v) => { backing.set(k, String(v)); },
+    removeItem: (k) => { backing.delete(k); },
+  };
+  globalThis.window = prevWindow
+    ? Object.assign(Object.create(prevWindow), { localStorage: mockLocalStorage })
+    : { localStorage: mockLocalStorage };
+  t.after(() => {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  });
+
+  const makeItems = (rev) => ({
+    rft: {
+      id: "moq-84q-rft",
+      status: "open",
+      kind: "sign_off",
+      project: "DynacomSolutions/alpha",
+      thread_id: "thr-alpha",
+      title: "Verify RFT seen dot",
+      updated_at: `2026-12-31T10:0${rev}:00Z`,
+      prompts: [{ id: "p1", prompt: "Check screenshot", options: [{ id: "ok", label: "Approve" }] }],
+    },
+    q: {
+      id: "moq-84q-q",
+      status: "open",
+      kind: "question",
+      project: "DynacomSolutions/beta",
+      thread_id: "thr-beta",
+      title: "Verify question seen dot",
+      updated_at: `2026-12-31T10:0${rev}:00Z`,
+      prompts: [{ id: "p1", prompt: "Pick option", options: [{ id: "a", label: "A" }] }],
+    },
+    ap: {
+      id: "moq-84q-ap",
+      status: "open",
+      kind: "approval",
+      project: "DynacomSolutions/gamma",
+      thread_id: "thr-gamma",
+      title: "Verify approval seen dot",
+      updated_at: `2026-12-31T10:0${rev}:00Z`,
+      approval: { title: "Verify approval seen dot", action: "db_read" },
+    },
+    adr: {
+      id: "adr-84q-1",
+      adr_number: 42,
+      title: "Verify ADR seen dot",
+      project: "DynacomSolutions/delta",
+      status: "proposed",
+      revision: rev,
+      summary: "Summary",
+      updated_at: `2026-12-31T10:0${rev}:00Z`,
+    },
+  });
+
+  const projectIcons = {
+    "DynacomSolutions/alpha": "https://example.test/icons/alpha.png",
+    "DynacomSolutions/beta": "https://example.test/icons/beta.png",
+    "DynacomSolutions/gamma": "https://example.test/icons/gamma.png",
+    "DynacomSolutions/delta": "https://example.test/icons/delta.png",
+  };
+
+  const mountPill = (items) => {
+    const questions = [items.rft, items.q, items.ap];
+    const adrs = [items.adr];
+    const host = makeStatefulReact();
+    t.after(() => host.cleanup());
+    const client = {
+      async listQuestions() { return { questions }; },
+      async listIssues() { return { issues: [] }; },
+      async listAdrs() { return { adrs }; },
+      async getAdr(id) { return { ...items.adr, id, body_markdown: "# ADR" }; },
+      async getProjectIcons() { return projectIcons; },
+    };
+    const render = () => {
+      host.reset();
+      const tree = NativeBottomPill({
+        React: host.React,
+        jsx,
+        apiClient: client,
+        momentoOrigin: "https://example.test",
+        allowedIconOrigins: ["https://example.test"],
+        disableLiveUpdates: true,
+        context: {
+          environmentId: "hq0",
+          threadId: "thr-alpha",
+          chatKey: "hq0:thr-alpha",
+          scope: "inbox",
+          projectIcons,
+        },
+        initialQuestions: questions,
+        initialAdrs: adrs,
+        initialExpanded: false,
+      });
+      host.flush();
+      return tree;
+    };
+    const openTab = (tabName) => {
+      const tree = render();
+      const btn = findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === tabName);
+      assert.ok(btn, `expected ${tabName} tab button`);
+      btn.props.onClick?.({ stopPropagation() {}, preventDefault() {} });
+      return render();
+    };
+    return { render, openTab };
+  };
+
+  const checkBuckets = (items, expectedUnread) => {
+    const { render, openTab } = mountPill(items);
+    const checks = [
+      { tab: "ready_for_test", rowPred: (n) => n.props?.["data-t3-pill-question-row"] === items.rft.id },
+      { tab: "input", rowPred: (n) => n.props?.["data-t3-pill-question-row"] === items.q.id },
+      { tab: "approval", rowPred: (n) => n.props?.["data-t3-pill-approval-id"] === items.ap.id },
+      { tab: "adr", rowPred: (n) => n.props?.["data-t3-pill-adr-row"] === items.adr.id },
+    ];
+    for (const c of checks) {
+      const tree = openTab(c.tab);
+      const row = findOne(tree, c.rowPred);
+      assert.ok(row, `${c.tab}: row must render`);
+      // Bucket icon in header only; no bucket/prompt-type icons on row
+      assert.equal(findOne(row, (n) => n.props?.["data-t3-rft-icon"] === "true"), null, `${c.tab}: no RFT icon on row`);
+      assert.equal(findOne(row, (n) => n.type === "svg" && n.props?.className === "c-blue"), null, `${c.tab}: no question icon on row`);
+      assert.equal(findOne(row, (n) => n.type === "svg" && n.props?.className === "c-amber"), null, `${c.tab}: no approval icon on row`);
+      assert.equal(findOne(row, (n) => n.type === "svg" && n.props?.className === "c-purple"), null, `${c.tab}: no ADR icon on row`);
+      const dot = findOne(row, (n) => n.props?.["data-t3-pill-unread-dot"] === c.tab);
+      if (expectedUnread) {
+        assert.ok(dot, `${c.tab}: unseen dot must render`);
+        assert.equal(row.props?.["data-t3-pill-row-unread"], "true", `${c.tab}: row must carry unread attribute`);
+        row.props.onClick?.({ stopPropagation() {}, preventDefault() {} });
+        const detailTree = render();
+        const backBtn = findOne(
+          detailTree,
+          (n) => n.props?.["data-t3-pill-back-list"] === "true" || n.props?.["data-t3-pill-adr-back"] === "true",
+        );
+        assert.ok(backBtn, `${c.tab}: detail view must render back button`);
+        backBtn.props.onClick?.({ stopPropagation() {}, preventDefault() {} });
+        const listAfter = render();
+        const rowAfter = findOne(listAfter, c.rowPred);
+        assert.ok(rowAfter, `${c.tab}: row must still render after opening`);
+        assert.equal(findOne(rowAfter, (n) => n.props?.["data-t3-pill-unread-dot"] === c.tab), null, `${c.tab}: dot must clear after opening`);
+      } else {
+        assert.equal(dot, null, `${c.tab}: dot must stay cleared when persisted as seen`);
+      }
+    }
+  };
+
+  // First visit: all 4 unread, opening each clears dot and persists in localStorage
+  checkBuckets(makeItems(1), true);
+  const persisted = JSON.parse(backing.get("t3.infinity.attention.seen") ?? "{}");
+  assert.equal(persisted["question:moq-84q-rft"], "2026-12-31T10:01:00Z");
+  assert.equal(persisted["question:moq-84q-q"], "2026-12-31T10:01:00Z");
+  assert.equal(persisted["question:moq-84q-ap"], "2026-12-31T10:01:00Z");
+  assert.equal(persisted["adr:adr-84q-1"], "1");
+
+  // Remount with same revisions: stays seen
+  checkBuckets(makeItems(1), false);
+
+  // Remount with new revisions: re-marks all 4 unread
+  checkBuckets(makeItems(2), true);
+});

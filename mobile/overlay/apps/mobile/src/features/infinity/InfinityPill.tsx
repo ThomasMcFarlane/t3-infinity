@@ -781,11 +781,15 @@ export function InfinityPill(props: Props) {
   const accentColor = (tab: Tab) =>
     tab === "own"
       ? (dark ? "#39c678" : "#168042")
-      : tab === "input"
-        ? (dark ? "#7ba7ff" : "#2563eb")
-        : tab === "approval"
-          ? (dark ? "#fbbf24" : "#a16207")
-          : mutedColor;
+      : tab === "ready_for_test"
+        ? (dark ? "#4ade80" : "#15803d")
+        : tab === "input"
+          ? (dark ? "#7ba7ff" : "#2563eb")
+          : tab === "approval"
+            ? (dark ? "#fbbf24" : "#a16207")
+            : tab === "adr"
+              ? (dark ? "#a78bfa" : "#7c3aed")
+              : mutedColor;
   return (
     <View
       pointerEvents="box-none"
@@ -1036,16 +1040,21 @@ export function InfinityPill(props: Props) {
                             <ProviderIcon provider={activeProvider} size={13} />
                           </View>
                         ) : isProjectIconRow ? (
-                          rowProjectKey ? (
-                            <RowProjectAvatar
-                              projectKey={rowProjectKey}
-                              directIconUrl={rowDirectIconUrl}
-                              iconSources={mergedIconSources}
-                              canonicalProjectGroupIndex={canonicalProjectGroupIndex}
-                              resolveMobileIconUrl={resolveMobileIconUrl}
-                              dark={dark}
-                            />
-                          ) : null
+                          <View className="shrink-0 flex-row items-center gap-1.5">
+                            <View className="w-2.5 shrink-0 items-center justify-center">
+                              {isUnread && <RowStatusDot color={accentColor(row.tab)} />}
+                            </View>
+                            {rowProjectKey ? (
+                              <RowProjectAvatar
+                                projectKey={rowProjectKey}
+                                directIconUrl={rowDirectIconUrl}
+                                iconSources={mergedIconSources}
+                                canonicalProjectGroupIndex={canonicalProjectGroupIndex}
+                                resolveMobileIconUrl={resolveMobileIconUrl}
+                                dark={dark}
+                              />
+                            ) : null}
+                          </View>
                         ) : (
                           <View className="w-2.5 shrink-0 items-center justify-center">
                             {isUnread && <RowStatusDot color={accentColor(row.tab)} />}
