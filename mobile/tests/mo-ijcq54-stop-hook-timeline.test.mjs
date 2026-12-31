@@ -135,11 +135,11 @@ test("resolveStopHookEvent skips raw-text parsing for user-authored web messages
   assert.ok(resolveStopHookEvent({ creationSource: "mcp", text: raw }));
 });
 
-test("mobile patch skips StopHookRow when message has attachments or pendingAttachments", () => {
+test("mobile patch skips StopHookRow for pending messages and messages with attachments", () => {
   const patch = readFileSync("mobile/patches/17-stop-hook-row.patch", "utf8");
-  assert.match(patch, /Array\.isArray\(message\?\.attachments\) && message\.attachments\.length > 0/);
-  assert.match(patch, /Array\.isArray\(message\?\.pendingAttachments\) && message\.pendingAttachments\.length > 0/);
-  assert.match(patch, /isUser && !hasStopHookAttachments/);
+  assert.match(patch, /entry\.pendingMessage === undefined/);
+  assert.match(patch, /attachments\.length === 0/);
+  assert.doesNotMatch(patch, /message\??\.pendingAttachments/);
 });
 
 test("buildStopHookRowViewModel severity lookup is prototype-safe for __proto__ and constructor", () => {
