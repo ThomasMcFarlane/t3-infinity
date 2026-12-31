@@ -7,6 +7,7 @@ import {
   LIGHTBOX_DOUBLE_TAP_MS,
   clampPanOffset,
   isZoomed,
+  resolveGalleryPagerSwipe,
   toggleZoomAtPoint,
   zoomAtPoint,
   type LightboxZoomState,
@@ -235,19 +236,23 @@ function createGalleryPagerController(initial: PagerControllerInput) {
           const atEnd = state.activeIndex >= state.count - 1 && rawX < 0;
           commitDragOffset(atStart || atEnd ? rawX * PAGER_EDGE_RESISTANCE : rawX);
         })
-        .onEnd((event) => {
+        .onEnd((event, success) => {
           if (!dragging) return;
           dragging = false;
           commitDragOffset(0);
-          if (!state.enabled || state.count <= 1 || state.width <= 0) return;
-          const threshold = state.width * PAGER_SWIPE_THRESHOLD_RATIO;
-          const fastFlick = Math.abs(event.velocityX) >= PAGER_FLICK_VELOCITY_THRESHOLD;
-          const goNext = event.translationX <= -threshold || (fastFlick && event.velocityX < 0);
-          const goPrev = event.translationX >= threshold || (fastFlick && event.velocityX > 0);
-          if (goNext && state.activeIndex < state.count - 1) {
-            state.onIndexChange(state.activeIndex + 1);
-          } else if (goPrev && state.activeIndex > 0) {
-            state.onIndexChange(state.activeIndex - 1);
+          if (!success || !state.enabled || state.count <= 1 || state.width <= 0) return;
+          const nextIndex = resolveGalleryPagerSwipe({
+            activeIndex: state.activeIndex,
+            count: state.count,
+            width: state.width,
+            translationX: event.translationX,
+            velocityX: event.velocityX,
+            success,
+            thresholdRatio: PAGER_SWIPE_THRESHOLD_RATIO,
+            flickVelocity: PAGER_FLICK_VELOCITY_THRESHOLD,
+          });
+          if (nextIndex !== state.activeIndex) {
+            state.onIndexChange(nextIndex);
           }
         })
         .onFinalize(() => {

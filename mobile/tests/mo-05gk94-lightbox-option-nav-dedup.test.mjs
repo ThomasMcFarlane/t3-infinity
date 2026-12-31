@@ -50,7 +50,7 @@ test("mo-05gk94: Android QuestionMedia exports OptionImagePreviewThumb and Image
   // Retry inside failed option preview thumbnail also stops propagation
   assert.match(src, /event\.stopPropagation\(\);\s*retry\(\);/);
   // Lightbox keeps swipe paging, Prev/Next buttons, counter, and safe-area insets
-  assert.match(src, /pagingEnabled/);
+  assert.match(src, /<LightboxGalleryPager\b/);
   assert.match(src, /pillCopy\.galleryPrev/);
   assert.match(src, /pillCopy\.galleryNext/);
   assert.match(src, /pillCopy\.galleryCounter/);

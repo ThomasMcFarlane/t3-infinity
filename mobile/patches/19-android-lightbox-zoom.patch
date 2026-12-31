@@ -311,7 +311,7 @@ diff --git a/apps/mobile/src/components/ui/FilePreviewSession.test.tsx b/apps/mo
 index 5a2da78..c2de8f4 100644
 --- a/apps/mobile/src/components/ui/FilePreviewSession.test.tsx
 +++ b/apps/mobile/src/components/ui/FilePreviewSession.test.tsx
-@@ -90,35 +90,44 @@ vi.mock("expo", () => ({ requireNativeModule: vi.fn() }));
+@@ -90,35 +90,43 @@ vi.mock("expo", () => ({ requireNativeModule: vi.fn() }));
  vi.mock("expo-clipboard", () => ({ setStringAsync: vi.fn() }));
  vi.mock("expo-haptics", () => ({ notificationAsync: vi.fn() }));
  vi.mock("react-native", () => ({
@@ -365,13 +365,12 @@ index 5a2da78..c2de8f4 100644
 +    const images: { uri?: string }[] = [];
 +    const slides: ReactNode[] = [];
 +    for (let idx = 0; idx < props.count; idx += 1) {
-+      const slide = props.renderSlide(idx, idx === props.activeIndex) as {
-+        props?: { children?: { props?: { uri?: string } } };
-+      } | null;
++      const slideNode = props.renderSlide(idx, idx === props.activeIndex);
++      const slide = slideNode as { props?: { children?: { props?: { uri?: string } } } } | null;
 +      if (slide?.props?.children?.props && "uri" in slide.props.children.props) {
 +        images.push({ uri: slide.props.children.props.uri });
 +      }
-+      slides.push(slide);
++      slides.push(slideNode);
 +    }
 +    harness.previews.push({ kind: "image", images, selectedIndex: props.activeIndex });
 +    return slides;

@@ -219,3 +219,28 @@ export function buildZoomTransformStyle(state) {
   const offsetY = toFiniteNumber(state?.offsetY, 0);
   return `translate3d(${offsetX.toFixed(2)}px, ${offsetY.toFixed(2)}px, 0px) scale(${scale.toFixed(4)})`;
 }
+
+export function resolveGalleryPagerSwipe({
+  activeIndex,
+  count,
+  width,
+  translationX,
+  velocityX,
+  success,
+  thresholdRatio = 0.2,
+  flickVelocity = 500,
+}) {
+  const safeIndex = Math.max(0, Math.min(Math.max(0, count - 1), Math.trunc(toFiniteNumber(activeIndex, 0))));
+  if (!success || count <= 1 || !Number.isFinite(width) || width <= 0) {
+    return safeIndex;
+  }
+  const tx = toFiniteNumber(translationX, 0);
+  const vx = toFiniteNumber(velocityX, 0);
+  const threshold = width * thresholdRatio;
+  const fastFlick = Math.abs(vx) >= flickVelocity;
+  const goNext = tx <= -threshold || (fastFlick && vx < 0);
+  const goPrev = tx >= threshold || (fastFlick && vx > 0);
+  if (goNext && safeIndex < count - 1) return safeIndex + 1;
+  if (goPrev && safeIndex > 0) return safeIndex - 1;
+  return safeIndex;
+}

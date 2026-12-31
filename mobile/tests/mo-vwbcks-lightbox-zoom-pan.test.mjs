@@ -72,9 +72,13 @@ test("mo-vwbcks: Android ZoomableLightboxImage uses native react-native-gesture-
   assert.match(src, /clampPanOffset\(/);
   assert.match(src, /toggleZoomAtPoint\(/);
   assert.match(src, /LIGHTBOX_DOUBLE_TAP_MS/);
-  // B2: no RNGH ScrollView native handler stealing horizontal two-finger pinches.
+  // B2: no RNGH ScrollView native handler stealing horizontal two-finger pinches,
+  // and cancelled pager drags (success=false when second finger lands) never flip pages.
   assert.doesNotMatch(src, /Gesture\.Native\(\)/);
   assert.doesNotMatch(src, /blocksExternalGesture/);
+  assert.match(src, /\.onEnd\(\(event,\s*success\)\s*=>/);
+  assert.match(src, /if \(!success\b/);
+  assert.match(src, /resolveGalleryPagerSwipe\(/);
   assert.match(src, /Math\.abs\(idx - safeIndex\) <= 1/);
   // B4: SVG / mimeType / Image.getSize failure / RN Image onError fallback via expo-image.
   assert.match(src, /export function isSvgImageUri\(uri: string, mimeType\?: string\)/);
@@ -188,4 +192,65 @@ test("mo-vwbcks: Desktop/Web pill and right-panel lightboxes wire zoom controls,
   assert.match(css, /\.mo-preview-lightbox-zoom-controls/);
   assert.match(css, /\.mo-preview-lightbox-img[\s\S]*?max-height:\s*calc\(92vh - 116px\)/);
   assert.doesNotMatch(css, /border-left:\s*[34]px\s+solid/);
+});
+
+test("mo-vwbcks: resolveGalleryPagerSwipe ignores cancelled drags when a second finger lands (B2)", async () => {
+  const { resolveGalleryPagerSwipe } = await import(join(repoRoot, "src/lightbox-zoom.mjs"));
+  // Cancelled drag (success=false) past threshold and with high flick velocity must NOT flip page.
+  assert.equal(
+    resolveGalleryPagerSwipe({
+      activeIndex: 1,
+      count: 3,
+      width: 390,
+      translationX: -200,
+      velocityX: -900,
+      success: false,
+    }),
+    1,
+  );
+  assert.equal(
+    resolveGalleryPagerSwipe({
+      activeIndex: 1,
+      count: 3,
+      width: 390,
+      translationX: 200,
+      velocityX: 900,
+      success: false,
+    }),
+    1,
+  );
+  // Completed drag (success=true) advances/retreats cleanly and clamps at bounds.
+  assert.equal(
+    resolveGalleryPagerSwipe({
+      activeIndex: 1,
+      count: 3,
+      width: 390,
+      translationX: -120,
+      velocityX: -100,
+      success: true,
+    }),
+    2,
+  );
+  assert.equal(
+    resolveGalleryPagerSwipe({
+      activeIndex: 1,
+      count: 3,
+      width: 390,
+      translationX: 120,
+      velocityX: 100,
+      success: true,
+    }),
+    0,
+  );
+  assert.equal(
+    resolveGalleryPagerSwipe({
+      activeIndex: 0,
+      count: 3,
+      width: 390,
+      translationX: 200,
+      velocityX: 900,
+      success: true,
+    }),
+    0,
+  );
 });
