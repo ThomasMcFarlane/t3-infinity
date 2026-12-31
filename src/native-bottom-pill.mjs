@@ -16,6 +16,19 @@
  */
 
 import {
+  LIGHTBOX_ZOOM_MAX,
+  LIGHTBOX_ZOOM_MIN,
+  buildZoomTransformStyle,
+  clampPanOffset,
+  createInitialZoomState,
+  formatZoomPercent,
+  isZoomed,
+  stepZoomScale,
+  toggleZoomAtPoint,
+  wheelZoomScale,
+  zoomAtPoint,
+} from "./lightbox-zoom.mjs";
+import {
   DEFAULT_DRAFT_SAVE_DEBOUNCE_MS,
   DEFAULT_DURATION_STOPS_SECS,
   FETCH_KEEPALIVE_MAX_BYTES,
@@ -3644,6 +3657,10 @@ const PILL_COPY_BY_LOCALE = {
     galleryPrev: "Previous image",
     galleryNext: "Next image",
     galleryClose: "Close preview",
+    galleryZoomIn: "Zoom in",
+    galleryZoomOut: "Zoom out",
+    galleryZoomReset: "Reset zoom to fit",
+    galleryZoomFit: "Fit",
     galleryLoading: "Loading image…",
     galleryUnavailable: "Image unavailable",
     galleryRetry: "Retry",
@@ -3780,6 +3797,10 @@ const PILL_COPY_BY_LOCALE = {
     galleryPrev: "ภาพก่อนหน้า",
     galleryNext: "ภาพถัดไป",
     galleryClose: "ปิดภาพตัวอย่าง",
+    galleryZoomIn: "ขยายภาพ",
+    galleryZoomOut: "ย่อภาพ",
+    galleryZoomReset: "รีเซ็ตขนาดภาพ",
+    galleryZoomFit: "พอดี",
     galleryLoading: "กำลังโหลดภาพ…",
     galleryUnavailable: "ไม่สามารถโหลดภาพได้",
     galleryRetry: "ลองอีกครั้ง",
@@ -8595,6 +8616,8 @@ export function NativeBottomPill({
   const [resolvedIconDataUris, setResolvedIconDataUris] = useState(() => ({}));
   const [resolvedImageUrls, setResolvedImageUrls] = useState(() => ({}));
   const [lightbox, setLightbox] = useState(null);
+  const [lightboxZoom, setLightboxZoom] = useState(() => createInitialZoomState());
+  const [lightboxPanning, setLightboxPanning] = useState(false);
   const [failedIconUrls, setFailedIconUrls] = useState(() => new Set());
   const [mediaObjectUrls, setMediaObjectUrls] = useState(() => ({}));
   const [mediaLoadState, setMediaLoadState] = useState(() => ({}));
@@ -8714,10 +8737,18 @@ export function NativeBottomPill({
   const composerTextareaRef = useRef(null);
   const lightboxDialogRef = useRef(null);
   const lightboxCloseBtnRef = useRef(null);
+  const lightboxZoomOutBtnRef = useRef(null);
+  const lightboxZoomResetBtnRef = useRef(null);
+  const lightboxZoomInBtnRef = useRef(null);
   const lightboxPrevBtnRef = useRef(null);
   const lightboxNextBtnRef = useRef(null);
+  const lightboxImgRef = useRef(null);
+  const lightboxZoomRef = useRef(lightboxZoom);
+  const lightboxPanDragRef = useRef(null);
+  const lightboxSuppressBackdropClickRef = useRef(false);
   const lightboxPrevFocusRef = useRef(null);
   const lightboxOpenRef = useRef(false);
+  lightboxZoomRef.current = lightboxZoom;
   const attachmentLocalSeqRef = useRef(0);
   const fetchedIconAttemptedRef = useRef(new Set());
   const fetchedImageAttemptedRef = useRef(new Set());
@@ -9839,6 +9870,49 @@ export function NativeBottomPill({
     };
   }, []);
 
+  const resetLightboxZoom = () => {
+    const initial = createInitialZoomState();
+    lightboxZoomRef.current = initial;
+    lightboxPanDragRef.current = null;
+    setLightboxPanning(false);
+    setLightboxZoom(initial);
+  };
+
+  const getLightboxViewportSize = (targetEl) => {
+    const el = targetEl ?? lightboxImgRef.current;
+    const rect = el?.getBoundingClientRect?.();
+    if (rect && rect.width > 0 && rect.height > 0) {
+      return { width: rect.width, height: rect.height, left: rect.left, top: rect.top };
+    }
+    const vw = typeof globalThis?.window?.innerWidth === "number" ? globalThis.window.innerWidth : 960;
+    const vh = typeof globalThis?.window?.innerHeight === "number" ? globalThis.window.innerHeight : 640;
+    return { width: vw, height: vh, left: 0, top: 0 };
+  };
+
+  const applyLightboxZoom = (nextState) => {
+    lightboxZoomRef.current = nextState;
+    setLightboxZoom(nextState);
+  };
+
+  const stepLightboxZoom = (direction, focalX = 0, focalY = 0) => {
+    const cur = lightboxZoomRef.current;
+    const vp = getLightboxViewportSize();
+    const nextScale = stepZoomScale(cur.scale, direction);
+    applyLightboxZoom(
+      zoomAtPoint(cur, nextScale, {
+        focalX,
+        focalY,
+        viewportWidth: vp.width,
+        viewportHeight: vp.height,
+      }),
+    );
+  };
+
+  const lightboxIndexKey = lightbox ? `${lightbox.kind ?? "image"}:${lightbox.index ?? 0}:${lightbox.src ?? ""}` : "";
+  useEffect(() => {
+    resetLightboxZoom();
+  }, [lightboxIndexKey]);
+
   // Manage focus entry/restore and keyboard trap while lightbox is open.
   const isLightboxOpen = Boolean(lightbox);
   useEffect(() => {
@@ -9932,6 +10006,30 @@ export function NativeBottomPill({
         }
         return;
       }
+      if (key === "+" || key === "=") {
+        if (lightbox.kind !== "html") {
+          event?.preventDefault?.();
+          event?.stopPropagation?.();
+          stepLightboxZoom(1);
+        }
+        return;
+      }
+      if (key === "-" || key === "_") {
+        if (lightbox.kind !== "html") {
+          event?.preventDefault?.();
+          event?.stopPropagation?.();
+          stepLightboxZoom(-1);
+        }
+        return;
+      }
+      if (key === "0") {
+        if (lightbox.kind !== "html") {
+          event?.preventDefault?.();
+          event?.stopPropagation?.();
+          resetLightboxZoom();
+        }
+        return;
+      }
       if (key === "Tab") {
         event?.preventDefault?.();
         event?.stopPropagation?.();
@@ -9942,6 +10040,9 @@ export function NativeBottomPill({
           lightboxPrevBtnRef.current,
           ...dotEls,
           lightboxNextBtnRef.current,
+          lightboxZoomOutBtnRef.current,
+          lightboxZoomResetBtnRef.current,
+          lightboxZoomInBtnRef.current,
           lightboxCloseBtnRef.current,
         ].filter((el) => el && typeof el.focus === "function" && !el.disabled);
         if (focusables.length <= 1) {
@@ -9964,6 +10065,9 @@ export function NativeBottomPill({
         const isAllowed = activeBtn === lightboxCloseBtnRef.current
           || activeBtn === lightboxPrevBtnRef.current
           || activeBtn === lightboxNextBtnRef.current
+          || activeBtn === lightboxZoomOutBtnRef.current
+          || activeBtn === lightboxZoomResetBtnRef.current
+          || activeBtn === lightboxZoomInBtnRef.current
           || isDot;
         if (!isAllowed) {
           event?.preventDefault?.();
@@ -15192,6 +15296,9 @@ export function NativeBottomPill({
           lightboxPrevBtnRef.current,
           ...dotEls,
           lightboxNextBtnRef.current,
+          lightboxZoomOutBtnRef.current,
+          lightboxZoomResetBtnRef.current,
+          lightboxZoomInBtnRef.current,
           lightboxCloseBtnRef.current,
         ].filter((el) => el && typeof el.focus === "function" && !el.disabled);
         if (focusables.length <= 1) {
@@ -15207,6 +15314,30 @@ export function NativeBottomPill({
         focusables[nextIdx]?.focus?.();
         return;
       }
+      if (key === "+" || key === "=") {
+        if (lightbox.kind !== "html") {
+          event?.preventDefault?.();
+          event?.stopPropagation?.();
+          stepLightboxZoom(1);
+        }
+        return;
+      }
+      if (key === "-" || key === "_") {
+        if (lightbox.kind !== "html") {
+          event?.preventDefault?.();
+          event?.stopPropagation?.();
+          stepLightboxZoom(-1);
+        }
+        return;
+      }
+      if (key === "0") {
+        if (lightbox.kind !== "html") {
+          event?.preventDefault?.();
+          event?.stopPropagation?.();
+          resetLightboxZoom();
+        }
+        return;
+      }
       if (key === " " || key === "Spacebar" || key === "Enter") {
         const activeBtn = event?.target;
         const isDot = activeBtn?.classList?.contains?.("mo-preview-lightbox-dot")
@@ -15214,6 +15345,9 @@ export function NativeBottomPill({
         const isAllowed = activeBtn === lightboxCloseBtnRef.current
           || activeBtn === lightboxPrevBtnRef.current
           || activeBtn === lightboxNextBtnRef.current
+          || activeBtn === lightboxZoomOutBtnRef.current
+          || activeBtn === lightboxZoomResetBtnRef.current
+          || activeBtn === lightboxZoomInBtnRef.current
           || isDot;
         if (!isAllowed) {
           event?.preventDefault?.();
@@ -19422,6 +19556,8 @@ export function NativeBottomPill({
   };
 
   const lightboxHasGallery = Boolean(safeLightbox?.items && safeLightbox.items.length > 1);
+  const lightboxIsImage = Boolean(safeLightbox && safeLightbox.kind !== "html");
+  const lightboxIsZoomed = lightboxIsImage && isZoomed(lightboxZoom.scale);
   const lightboxDialogEl = safeLightbox
     ? jsx("dialog", {
       ref: lightboxDialogRef,
@@ -19432,6 +19568,7 @@ export function NativeBottomPill({
       "data-t3-pill-lightbox": "true",
       "data-t3-pill-lightbox-count": lightboxHasGallery ? String(safeLightbox.items.length) : "1",
       "data-t3-pill-lightbox-index": lightboxHasGallery ? String(safeLightbox.index) : "0",
+      "data-t3-pill-lightbox-zoom": lightboxIsImage ? formatZoomPercent(lightboxZoom.scale) : undefined,
       onCancel: (event) => {
         event?.preventDefault?.();
         event?.stopPropagation?.();
@@ -19440,6 +19577,10 @@ export function NativeBottomPill({
       onKeyDown: handleContainerKeyDown,
       onClick: (event) => {
         event?.stopPropagation?.();
+        if (lightboxSuppressBackdropClickRef.current) {
+          lightboxSuppressBackdropClickRef.current = false;
+          return;
+        }
         setLightbox(null);
       },
       children: jsx("div", {
@@ -19465,6 +19606,56 @@ export function NativeBottomPill({
                   children: safeLightbox.label,
                 }, "lb-title")]
                 : []),
+              ...(lightboxIsImage
+                ? [jsx("div", {
+                  className: "mo-preview-lightbox-zoom-controls",
+                  role: "group",
+                  "aria-label": pillCopy.galleryImagePreview,
+                  children: [
+                    jsx("button", {
+                      ref: lightboxZoomOutBtnRef,
+                      type: "button",
+                      className: "mo-preview-lightbox-zoom-ctrl",
+                      "aria-label": pillCopy.galleryZoomOut,
+                      title: pillCopy.galleryZoomOut,
+                      "data-t3-pill-lightbox-zoom-out": "true",
+                      disabled: lightboxZoom.scale <= LIGHTBOX_ZOOM_MIN,
+                      onClick: (event) => {
+                        event?.stopPropagation?.();
+                        stepLightboxZoom(-1);
+                      },
+                      children: "−",
+                    }, "lb-zoom-out"),
+                    jsx("button", {
+                      ref: lightboxZoomResetBtnRef,
+                      type: "button",
+                      className: "mo-preview-lightbox-zoom-ctrl is-label",
+                      "aria-label": pillCopy.galleryZoomReset,
+                      title: pillCopy.galleryZoomReset,
+                      "data-t3-pill-lightbox-zoom-reset": "true",
+                      onClick: (event) => {
+                        event?.stopPropagation?.();
+                        resetLightboxZoom();
+                      },
+                      children: lightboxIsZoomed ? formatZoomPercent(lightboxZoom.scale) : pillCopy.galleryZoomFit,
+                    }, "lb-zoom-reset"),
+                    jsx("button", {
+                      ref: lightboxZoomInBtnRef,
+                      type: "button",
+                      className: "mo-preview-lightbox-zoom-ctrl",
+                      "aria-label": pillCopy.galleryZoomIn,
+                      title: pillCopy.galleryZoomIn,
+                      "data-t3-pill-lightbox-zoom-in": "true",
+                      disabled: lightboxZoom.scale >= LIGHTBOX_ZOOM_MAX,
+                      onClick: (event) => {
+                        event?.stopPropagation?.();
+                        stepLightboxZoom(1);
+                      },
+                      children: "+",
+                    }, "lb-zoom-in"),
+                  ],
+                }, "lb-zoom-controls")]
+                : []),
               jsx("button", {
                 ref: lightboxCloseBtnRef,
                 type: "button",
@@ -19481,6 +19672,26 @@ export function NativeBottomPill({
           }, "lb-top"),
           jsx("div", {
             className: "mo-preview-lightbox-stage",
+            onWheel: lightboxIsImage
+              ? (event) => {
+                if (!event || !Number.isFinite(event.deltaY) || event.deltaY === 0) return;
+                event.preventDefault?.();
+                event.stopPropagation?.();
+                const vp = getLightboxViewportSize(event.currentTarget);
+                const focalX = typeof event.clientX === "number" ? event.clientX - (vp.left + vp.width / 2) : 0;
+                const focalY = typeof event.clientY === "number" ? event.clientY - (vp.top + vp.height / 2) : 0;
+                const cur = lightboxZoomRef.current;
+                const nextScale = wheelZoomScale(cur.scale, event.deltaY);
+                applyLightboxZoom(
+                  zoomAtPoint(cur, nextScale, {
+                    focalX,
+                    focalY,
+                    viewportWidth: vp.width,
+                    viewportHeight: vp.height,
+                  }),
+                );
+              }
+              : undefined,
             children: [
               ...(lightboxHasGallery
                 ? [jsx("button", {
@@ -19502,11 +19713,91 @@ export function NativeBottomPill({
                   title: safeLightbox.alt || safeLightbox.label || "Option preview",
                   style: safeLightbox.aspectRatio ? { aspectRatio: safeLightbox.aspectRatio } : undefined,
                 }, "lb-iframe")]
-                : [jsx("img", {
-                  className: "mo-preview-lightbox-img",
-                  src: safeLightbox.src,
-                  alt: safeLightbox.alt || safeLightbox.label || "",
-                }, "lb-img")]),
+                : [jsx("div", {
+                  className: `mo-preview-lightbox-viewport${lightboxIsZoomed ? " is-zoomed" : ""}${lightboxPanning ? " is-panning" : ""}`,
+                  children: jsx("img", {
+                    ref: lightboxImgRef,
+                    className: `mo-preview-lightbox-img${lightboxIsZoomed ? " is-zoomed" : ""}${lightboxPanning ? " is-panning" : ""}`,
+                    src: safeLightbox.src,
+                    alt: safeLightbox.alt || safeLightbox.label || "",
+                    draggable: false,
+                    style: {
+                      transform: buildZoomTransformStyle(lightboxZoom),
+                      transformOrigin: "center center",
+                    },
+                    onDoubleClick: (event) => {
+                      event?.preventDefault?.();
+                      event?.stopPropagation?.();
+                      const vp = getLightboxViewportSize(event?.currentTarget);
+                      const focalX = typeof event?.clientX === "number" ? event.clientX - (vp.left + vp.width / 2) : 0;
+                      const focalY = typeof event?.clientY === "number" ? event.clientY - (vp.top + vp.height / 2) : 0;
+                      applyLightboxZoom(
+                        toggleZoomAtPoint(lightboxZoomRef.current, {
+                          focalX,
+                          focalY,
+                          viewportWidth: vp.width,
+                          viewportHeight: vp.height,
+                        }),
+                      );
+                    },
+                    onPointerDown: (event) => {
+                      const cur = lightboxZoomRef.current;
+                      if (!isZoomed(cur.scale)) return;
+                      if (typeof event?.button === "number" && event.button !== 0) return;
+                      event?.preventDefault?.();
+                      event?.stopPropagation?.();
+                      lightboxPanDragRef.current = {
+                        pointerId: event?.pointerId ?? null,
+                        startX: event?.clientX ?? 0,
+                        startY: event?.clientY ?? 0,
+                        startOffsetX: cur.offsetX,
+                        startOffsetY: cur.offsetY,
+                        moved: false,
+                      };
+                      event?.currentTarget?.setPointerCapture?.(event.pointerId);
+                      setLightboxPanning(true);
+                    },
+                    onPointerMove: (event) => {
+                      const drag = lightboxPanDragRef.current;
+                      if (!drag) return;
+                      if (drag.pointerId !== null && event?.pointerId !== undefined && event.pointerId !== drag.pointerId) return;
+                      const dx = (event?.clientX ?? 0) - drag.startX;
+                      const dy = (event?.clientY ?? 0) - drag.startY;
+                      if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+                        drag.moved = true;
+                      }
+                      const vp = getLightboxViewportSize(event?.currentTarget);
+                      const cur = lightboxZoomRef.current;
+                      const clamped = clampPanOffset(
+                        drag.startOffsetX + dx,
+                        drag.startOffsetY + dy,
+                        cur.scale,
+                        vp.width,
+                        vp.height,
+                      );
+                      applyLightboxZoom({
+                        scale: cur.scale,
+                        offsetX: clamped.offsetX,
+                        offsetY: clamped.offsetY,
+                      });
+                    },
+                    onPointerUp: (event) => {
+                      const drag = lightboxPanDragRef.current;
+                      if (!drag) return;
+                      if (drag.moved) {
+                        lightboxSuppressBackdropClickRef.current = true;
+                      }
+                      lightboxPanDragRef.current = null;
+                      event?.currentTarget?.releasePointerCapture?.(event.pointerId);
+                      setLightboxPanning(false);
+                    },
+                    onPointerCancel: (event) => {
+                      lightboxPanDragRef.current = null;
+                      event?.currentTarget?.releasePointerCapture?.(event.pointerId);
+                      setLightboxPanning(false);
+                    },
+                  }, "lb-img"),
+                }, "lb-viewport")]),
               ...(lightboxHasGallery
                 ? [jsx("button", {
                   ref: lightboxNextBtnRef,

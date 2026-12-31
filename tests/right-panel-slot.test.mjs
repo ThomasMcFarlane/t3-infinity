@@ -4196,7 +4196,8 @@ test("mo-iljuv3: RightPanelSurfaceFrame keeps strict React hook order across loa
     const imgDlg = portalNodes.at(-1)?.node;
     assert.ok(imgDlg, "expected portaled dialog");
     const imgCardKids = imgDlg.props.children.props.children;
-    const imgEl = imgCardKids.find((c) => c?.type === "img");
+    const viewportEl = imgCardKids.find((c) => c?.props?.className?.includes?.("mo-preview-lightbox-viewport"));
+    const imgEl = viewportEl?.props?.children ?? imgCardKids.find((c) => c?.type === "img");
     assert.equal(imgEl?.props?.src, "https://momento.dynacom.dev/api/v1/projects/org/repo/attachments/a.png");
     assert.equal(imgEl?.props?.referrerPolicy, "no-referrer");
     const footerEl = imgCardKids.find((c) => c?.props?.className === "mo-preview-lightbox-footer");
@@ -4457,7 +4458,9 @@ test("mo-iljuv3: lightbox keyboard navigation cycles Tab/Shift+Tab through Close
     const dlgNode = portalNodes.at(-1)?.node;
     assert.ok(dlgNode, "expected dialog node");
     dlgNode.props.ref.current = fakeDialog;
-    const closeBtnNode = dlgNode.props.children.props.children.find((c) => c?.type === "button");
+    const cardKids = dlgNode.props.children.props.children;
+    const topbarEl = cardKids.find((c) => c?.props?.className === "mo-preview-lightbox-topbar");
+    const closeBtnNode = (topbarEl?.props?.children ?? cardKids).find((c) => c?.type === "button");
     closeBtnNode.props.ref.current = closeEl;
     render();
 
