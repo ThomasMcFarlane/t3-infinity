@@ -1496,7 +1496,7 @@ test("mo-lsmwj9 R1 fixes: stale refresh cannot resurrect answered question, sele
   assert.match(detailsText, /hq0/);
   assert.doesNotMatch(detailsText, /thread_tree/, "Scope belongs in .mo-ap-badges, not extra <dl> rows");
   const scopeBadge = findOne(apprTree, (n) => n.props?.["data-ap-scope"] === "1");
-  assert.equal(scopeBadge?.props?.children, "Thread tree");
+  assert.equal(scopeBadge?.props?.children, "This thread & children");
   const expiryBadge = findOne(apprTree, (n) => n.props?.["data-ap-expiry"] === "1");
   assert.ok(expiryBadge, "expiry countdown badge must render");
   const durBadge = findOne(apprTree, (n) => n.props?.["data-t3-duration-badge"] === "qa-1");
@@ -2957,7 +2957,7 @@ test("mo-tp7pn0, mo-2hpb78: interactive grant_scope_select segmented bar renders
     assert.equal(threadTree.props.tabIndex, -1);
     assert.equal(oneShot.props.children, "One-shot");
     assert.equal(sameThread.props.children, "This thread");
-    assert.equal(threadTree.props.children, "Thread & children");
+    assert.equal(threadTree.props.children, "This thread & children");
 
     // Static scope badge reflects live selected scope (not stale q.approval.grant_scope)
     let scopeBadge = findOne(tree, (n) => n.props?.["data-ap-scope"] === "1");
@@ -2984,7 +2984,7 @@ test("mo-tp7pn0, mo-2hpb78: interactive grant_scope_select segmented bar renders
     helper = findOne(tree, (n) => n.props?.["data-t3-grant-scope-helper"] != null);
     assert.equal(helper.props["data-t3-grant-scope-helper"], "thread_tree");
     scopeBadge = findOne(tree, (n) => n.props?.["data-ap-scope"] === "1");
-    assert.equal(scopeBadge.props.children, "Thread & children");
+    assert.equal(scopeBadge.props.children, "This thread & children");
 
     // ArrowRight wraps from thread_tree -> one_shot and focuses target button
     let focusedSelector = null;
@@ -3510,7 +3510,7 @@ test("mo-h1d9zw R2 fixes (findings 2-8): canonical /p/ URLs, hidden-char scan on
   assert.equal(formatActionBadge("ssh_lease"), "SSH lease");
   assert.equal(formatGrantScope("same_thread"), "Same thread");
   assert.equal(formatGrantScope("one_shot"), "One-shot");
-  assert.equal(formatGrantScope("thread_tree"), "Thread tree");
+  assert.equal(formatGrantScope("thread_tree"), "This thread & children");
   const baseNow = Date.parse("2026-12-26T12:00:00Z");
   assert.equal(formatElapsedClock("2026-12-26T11:56:48Z", baseNow), "3m 12s");
   assert.equal(formatElapsedClock("2026-12-26T11:59:15Z", baseNow), "45s");
@@ -22353,7 +22353,86 @@ test("mo-tp7pn0 R1: Desktop grant_scope submits one_shot with memoised callbacks
   const thText = collectText(thTree);
   assert.match(thText, /ขอบเขตสิทธิ์/, `expected Thai grant scope heading, got: ${thText}`);
   assert.match(thText, /ครั้งเดียว/, `expected Thai one_shot label, got: ${thText}`);
-  assert.match(thText, /เธรดนี้และเธรดลูก \(ถาวร\)/, `expected Thai permanent helper copy, got: ${thText}`);
+  assert.match(thText, /เธรดนี้และเธรดลูก · thread_tree — อนุญาตในเธรดนี้และเธรดลูกตามระยะเวลาที่เลือก/, `expected Thai thread_tree helper copy, got: ${thText}`);
+
+  // 2b. Scope-only approval card (no duration_select, e.g. gws_token) omits time-limit wording in both en-GB and th.
+  const scopeOnlyQ = {
+    id: "moq-scope-only",
+    status: "open",
+    title: "Grant Gmail scope",
+    approval: {
+      action: "gws_token",
+      title: "Grant Gmail scope",
+      controls: [
+        {
+          type: "grant_scope_select",
+          id: "grant_scope",
+          label: "Grant scope",
+          options: ["one_shot", "same_thread", "thread_tree"],
+          default_scope: "thread_tree",
+        },
+      ],
+    },
+  };
+  const thScopeOnlyHost = makeStatefulReact();
+  t.after(() => thScopeOnlyHost.cleanup());
+  const renderThScopeOnly = () => {
+    thScopeOnlyHost.reset();
+    const out = NativeBottomPill({
+      React: thScopeOnlyHost.React,
+      jsx,
+      apiClient: fakeClient,
+      momentoOrigin: "https://example.test",
+      disableLiveUpdates: true,
+      context: { environmentId: "hq0", threadId: "thr-th", chatKey: "hq0:thr-th", scope: "inbox" },
+      initialQuestions: [scopeOnlyQ],
+      initialExpanded: true,
+      initialTab: "approval",
+    });
+    thScopeOnlyHost.flush();
+    return out;
+  };
+  let thScopeOnlyTree = renderThScopeOnly();
+  findOne(thScopeOnlyTree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-scope-only")
+    .props.onClick({ stopPropagation() {}, preventDefault() {} });
+  thScopeOnlyTree = renderThScopeOnly();
+  const thScopeOnlyText = collectText(thScopeOnlyTree);
+  assert.match(thScopeOnlyText, /เธรดนี้และเธรดลูก · thread_tree — อนุญาตในเธรดนี้และเธรดลูก/);
+  assert.doesNotMatch(thScopeOnlyText, /ระยะเวลาที่เลือก/);
+
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    writable: true,
+    value: {
+      getItem: (key) => (key === "t3-infinity:locale" ? "en-GB" : null),
+    },
+  });
+  globalThis.document = { documentElement: { lang: "en-GB" } };
+  const enScopeOnlyHost = makeStatefulReact();
+  t.after(() => enScopeOnlyHost.cleanup());
+  const renderEnScopeOnly = () => {
+    enScopeOnlyHost.reset();
+    const out = NativeBottomPill({
+      React: enScopeOnlyHost.React,
+      jsx,
+      apiClient: fakeClient,
+      momentoOrigin: "https://example.test",
+      disableLiveUpdates: true,
+      context: { environmentId: "hq0", threadId: "thr-en", chatKey: "hq0:thr-en", scope: "inbox" },
+      initialQuestions: [scopeOnlyQ],
+      initialExpanded: true,
+      initialTab: "approval",
+    });
+    enScopeOnlyHost.flush();
+    return out;
+  };
+  let enScopeOnlyTree = renderEnScopeOnly();
+  findOne(enScopeOnlyTree, (n) => n.props?.["data-t3-pill-approval-id"] === "moq-scope-only")
+    .props.onClick({ stopPropagation() {}, preventDefault() {} });
+  enScopeOnlyTree = renderEnScopeOnly();
+  const enScopeOnlyText = collectText(enScopeOnlyTree);
+  assert.match(enScopeOnlyText, /This thread & children · thread_tree — allows access in this thread and child threads\./);
+  assert.doesNotMatch(enScopeOnlyText, /time limit/i);
 
   // 3. Collapsed pill bar shows dedicated Ready-for-Test clipboard-check icon when RFT items are queued
   const rftHost = makeStatefulReact();

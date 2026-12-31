@@ -76,6 +76,7 @@ import {
   resolveApprovalOptions,
   resolveCpuControlSpec,
   resolveDurationControlSpec,
+  resolveEffectiveApprovalControls,
   resolveGrantScopeControlSpec,
   resolveGrantScopeLocale,
   resolveMemoryControlSpec,
@@ -1012,7 +1013,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
   const approval = isApprovalQuestion(q);
   const parsedApproval = approval ? parseApprovalCard(q) : null;
   const labels = resolveApprovalOptions(q);
-  const controls = q.approval?.controls;
+  const controls = resolveEffectiveApprovalControls(q);
   const effectiveExpiresAt = parsedApproval?.expiresAt ?? null;
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
@@ -1028,6 +1029,11 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
   const spec = resolveDurationControlSpec(
     controls?.find((c) => c?.type === "duration_select"),
   );
+  const specLabel = spec
+    ? (uiLocale === "th" && (spec.label === "Time limit" || spec.label === "Grant duration")
+      ? pillCopy.timeLimitLabel
+      : spec.label)
+    : "";
   const memSpec = resolveMemoryControlSpec(
     controls?.find((c) => c?.type === "memory_slider"),
   );
@@ -1054,12 +1060,12 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
       : grantScopeSpec.defaultScope)
     : null;
   const grantScopeLabel = grantScopeSpec
-    ? (uiLocale === "th" && grantScopeSpec.label === "Grant scope"
+    ? (uiLocale === "th" && (grantScopeSpec.label === "Grant scope" || grantScopeSpec.label === "Scope")
       ? getGrantScopeHeading(uiLocale)
       : grantScopeSpec.label)
     : "";
   const grantScopeHelper = grantScopeSpec && selectedGrantScope
-    ? getGrantScopeHelper(selectedGrantScope, uiLocale)
+    ? getGrantScopeHelper(selectedGrantScope, uiLocale, { hasDuration: Boolean(spec) })
     : null;
   const durationParsed = spec
     ? parseDurationString(durationText, {
@@ -1436,7 +1442,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
             <View className="min-w-0 gap-1.5 border-b border-input-border/60 pb-2.5">
               <View className="min-w-0 flex-row items-center justify-between gap-2">
                 <Text className="min-w-0 shrink text-xs font-t3-medium text-foreground-muted">
-                  {spec.label}
+                  {specLabel}
                 </Text>
                 <Text className="font-mono text-xs font-t3-bold text-foreground">
                   {formatDurationShort(seconds)}

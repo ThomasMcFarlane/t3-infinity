@@ -72,6 +72,7 @@ import {
   resolveContextProjectIconUrl,
   resolveCpuControlSpec,
   resolveDurationControlSpec,
+  resolveEffectiveApprovalControls,
   resolveGrantScopeControlSpec,
   resolveGrantScopeLocale,
   resolveMemoryControlSpec,
@@ -151,6 +152,7 @@ export {
   isReadyForTestQuestion,
   resolveCpuControlSpec,
   resolveDurationControlSpec,
+  resolveEffectiveApprovalControls,
   resolveGrantScopeControlSpec,
   resolveGrantScopeLocale,
   resolveMemoryControlSpec,
@@ -3523,6 +3525,7 @@ const PILL_COPY_BY_LOCALE = {
     decrease: (label) => `Decrease ${label}`,
     increase: (label) => `Increase ${label}`,
     grantScopeLabel: "Grant scope",
+    timeLimitLabel: "Time limit",
     readyForTestLabel: "Ready for test",
     approve: "Approve",
     requestChanges: "Request changes",
@@ -3616,6 +3619,7 @@ const PILL_COPY_BY_LOCALE = {
     decrease: (label) => `ลด${label}`,
     increase: (label) => `เพิ่ม${label}`,
     grantScopeLabel: "ขอบเขตสิทธิ์",
+    timeLimitLabel: "ระยะเวลา",
     readyForTestLabel: "พร้อมทดสอบ",
     approve: "อนุมัติ",
     requestChanges: "ขอแก้ไข",
@@ -6408,7 +6412,7 @@ const APPROVAL_ACTION_LABELS = Object.freeze({
 const GRANT_SCOPE_LABELS = Object.freeze({
   one_shot: "One-shot",
   same_thread: "Same thread",
-  thread_tree: "Thread tree",
+  thread_tree: "This thread & children",
 });
 
 export function formatActionBadge(action) {
@@ -14347,22 +14351,26 @@ export function NativeBottomPill({
     stopEvent(event);
     if (!question?.id || !client) return;
     if (inFlightSubmitIdsRef.current.has(question.id)) return;
-    const durationControl = getDurationControl(question.approval);
+    const effectiveControls = resolveEffectiveApprovalControls(question);
+    const effectiveApprovalObj = effectiveControls.length > 0
+      ? { ...(question.approval ?? {}), controls: effectiveControls }
+      : question.approval;
+    const durationControl = getDurationControl(effectiveApprovalObj);
     const durationSpec = durationControl ? resolveDurationControlSpec(durationControl) : null;
     const selectedDurationSecs = durationSpec
       ? (durationSecsById[question.id] ?? durationSpec.requestedSecs)
       : null;
-    const memoryControl = getMemoryControl(question.approval);
+    const memoryControl = getMemoryControl(effectiveApprovalObj);
     const memorySpec = memoryControl ? resolveMemoryControlSpec(memoryControl) : null;
     const selectedMemoryBytes = memorySpec
       ? (memoryBytesById[question.id] ?? memorySpec.requestedBytes)
       : null;
-    const cpuControl = getCpuControl(question.approval);
+    const cpuControl = getCpuControl(effectiveApprovalObj);
     const cpuSpec = cpuControl ? resolveCpuControlSpec(cpuControl) : null;
     const selectedCpuMillis = cpuSpec
       ? (cpuMillisById[question.id] ?? cpuSpec.requestedMilli)
       : null;
-    const grantScopeControl = getGrantScopeControl(question.approval);
+    const grantScopeControl = getGrantScopeControl(effectiveApprovalObj);
     const grantScopeSpec = grantScopeControl ? resolveGrantScopeControlSpec(grantScopeControl) : null;
     const storedGrantScope = grantScopeById[question.id];
     const selectedGrantScope = grantScopeSpec
@@ -16816,8 +16824,17 @@ export function NativeBottomPill({
                     children: text,
                   }, keySuffix);
                 };
-                const durationControl = getDurationControl(q.approval);
+                const effectiveControls = resolveEffectiveApprovalControls(q);
+                const effectiveApprovalObj = effectiveControls.length > 0
+                  ? { ...(q.approval ?? {}), controls: effectiveControls }
+                  : q.approval;
+                const durationControl = getDurationControl(effectiveApprovalObj);
                 const durationSpec = durationControl ? resolveDurationControlSpec(durationControl) : null;
+                const durationLabel = durationSpec
+                  ? (uiLocale === "th" && (durationSpec.label === "Time limit" || durationSpec.label === "Grant duration")
+                    ? pillCopy.timeLimitLabel
+                    : durationSpec.label)
+                  : "";
                 const selectedDurationSecs = durationSpec
                   ? (durationSecsById[q.id] ?? durationSpec.requestedSecs)
                   : null;
@@ -16830,7 +16847,7 @@ export function NativeBottomPill({
                 const sliderIndex = durationSpec
                   ? nearestStopIndex(durationSpec.stops, selectedDurationSecs)
                   : 0;
-                const memoryControl = getMemoryControl(q.approval);
+                const memoryControl = getMemoryControl(effectiveApprovalObj);
                 const memorySpec = memoryControl ? resolveMemoryControlSpec(memoryControl) : null;
                 const selectedMemoryBytes = memorySpec
                   ? (memoryBytesById[q.id] ?? memorySpec.requestedBytes)
@@ -16842,7 +16859,7 @@ export function NativeBottomPill({
                   ? (q.id in memoryInputById ? memoryInputById[q.id] : formatBytesAsGibInput(selectedMemoryBytes))
                   : "";
                 const memoryError = memorySpec && q.id in memoryErrorById ? memoryErrorById[q.id] : null;
-                const cpuControl = getCpuControl(q.approval);
+                const cpuControl = getCpuControl(effectiveApprovalObj);
                 const cpuSpec = cpuControl ? resolveCpuControlSpec(cpuControl) : null;
                 const selectedCpuMillis = cpuSpec
                   ? (cpuMillisById[q.id] ?? cpuSpec.requestedMilli)
@@ -16854,7 +16871,7 @@ export function NativeBottomPill({
                   ? (q.id in cpuInputById ? cpuInputById[q.id] : formatMillisAsCoresInput(selectedCpuMillis))
                   : "";
                 const cpuError = cpuSpec && q.id in cpuErrorById ? cpuErrorById[q.id] : null;
-                const grantScopeControl = getGrantScopeControl(q.approval);
+                const grantScopeControl = getGrantScopeControl(effectiveApprovalObj);
                 const grantScopeSpec = grantScopeControl ? resolveGrantScopeControlSpec(grantScopeControl) : null;
                 const storedGrantScope = grantScopeById[q.id];
                 const selectedGrantScope = grantScopeSpec
@@ -16863,12 +16880,12 @@ export function NativeBottomPill({
                     : grantScopeSpec.defaultScope)
                   : null;
                 const grantScopeLabel = grantScopeSpec
-                  ? (uiLocale === "th" && grantScopeSpec.label === "Grant scope"
+                  ? (uiLocale === "th" && (grantScopeSpec.label === "Grant scope" || grantScopeSpec.label === "Scope")
                     ? getGrantScopeHeading(uiLocale)
                     : grantScopeSpec.label)
                   : "";
                 const grantScopeHelper = grantScopeSpec && selectedGrantScope
-                  ? getGrantScopeHelper(selectedGrantScope, uiLocale)
+                  ? getGrantScopeHelper(selectedGrantScope, uiLocale, { hasDuration: Boolean(durationSpec) })
                   : null;
                 const keylineAccent = grantScopeSpec
                   ? "acc-violet"
@@ -17115,7 +17132,7 @@ export function NativeBottomPill({
                                     jsx("div", {
                                       className: "mo-ap-control-head",
                                       children: [
-                                        jsx("span", { className: "mo-ap-control-label", children: durationSpec.label }, "dlbl"),
+                                        jsx("span", { className: "mo-ap-control-label", children: durationLabel }, "dlbl"),
                                         jsx("span", {
                                           className: "mo-ap-control-readout",
                                           children: [

@@ -171,10 +171,15 @@ export interface Question extends Task, Expiry {
   draftUpdatedAt?: string | number | null;
   host_context?: {
     kind?: string;
+    type?: string;
+    action?: string;
+    approval_kind?: string;
+    source?: string;
     chat_key?: string;
     environment_id?: string;
     environmentId?: string;
   };
+  approval_kind?: string;
   approval?: Expiry & {
     controls?: Array<{ type: string }>;
     action?: string;
@@ -321,6 +326,12 @@ export function filterQuestionsByScope(
   options: Context & { subtaskThreadKeys?: string[]; issueIds?: string[]; requireValidRows?: boolean },
 ): Question[];
 export function isApprovalQuestion(question: Question): boolean;
+export function resolveEffectiveApprovalControls(question: Question): Array<{
+  type: string;
+  id?: string;
+  label?: string;
+  [key: string]: unknown;
+}>;
 export function isReadyForTestQuestion(question: Question): boolean;
 export function groupReadyForTestPrompts(question: Question): Prompt[];
 export function hasConflictingQuestionEnvs(question: Question): boolean;
@@ -366,7 +377,14 @@ export function resolveCpuControlSpec(control: unknown): {
   sliderMinMilli: number;
   sliderMaxMilli: number;
 } | null;
-export type ApprovalGrantScope = "one_shot" | "same_thread" | "thread_tree";
+export type ApprovalGrantScope =
+  | "one_shot"
+  | "same_thread"
+  | "thread_tree"
+  | "thread_and_children"
+  | "this_thread_and_children"
+  | "thread_lineage"
+  | "permanent";
 export const APPROVAL_GRANT_SCOPES: readonly ApprovalGrantScope[];
 export function resolveGrantScopeLocale(locale?: string | null): "en-GB" | "th";
 export function getGrantScopeHeading(locale?: string | null): string;
@@ -374,6 +392,7 @@ export function getGrantScopeOptionLabel(scope: string, locale?: string | null):
 export function getGrantScopeHelper(
   scope: string,
   locale?: string | null,
+  options?: { hasDuration?: boolean },
 ): { title: string; description: string };
 export function resolveGrantScopeControlSpec(control: unknown): {
   id: string;

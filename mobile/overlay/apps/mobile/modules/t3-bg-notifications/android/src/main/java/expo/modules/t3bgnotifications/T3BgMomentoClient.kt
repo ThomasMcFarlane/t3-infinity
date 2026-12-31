@@ -56,6 +56,10 @@ object T3BgMomentoClient {
     "rft",
   )
 
+  private fun normalizeApprovalToken(raw: String?): String {
+    return raw?.trim()?.lowercase(Locale.ROOT)?.replace('-', '_') ?: ""
+  }
+
   private val APPROVAL_HOST_CONTEXT_KINDS = setOf(
     "approval",
     "approval_request",
@@ -73,44 +77,79 @@ object T3BgMomentoClient {
     "host_raise",
     "mcp_approval",
     "mcp_permission",
+    "pod_exec",
     "pod_raise",
+    "lan_egress",
     "resource",
     "resource_raise",
+    "db_read",
+    "ssh",
     "ssh_approval",
+    "ssh_extend",
     "ssh_lease",
     "ssh_request",
     "keywarden",
     "keywarden_approval",
+    "gws_token",
+  )
+
+  private val EXPLICIT_APPROVAL_KINDS = setOf(
+    "ssh",
+    "host_ssh",
+    "host_ssh_approval",
+    "ssh_approval",
+    "ssh_extend",
+    "ssh_lease",
+    "ssh_request",
+    "pod_exec",
+    "pod_raise",
+    "host_raise",
+    "lan_egress",
+    "resource_raise",
+    "db_read",
+    "secret_request",
+    "access_approval",
+    "command_approval",
+    "host_approval",
+    "keywarden_approval",
+    "gws_token",
   )
 
   private val APPROVAL_SOURCES = setOf(
     "cloudwarden",
     "keywarden",
-    "keywarden-ssh",
     "keywarden_ssh",
-    "agent-resource",
+    "keywarden_approval",
     "agent_resource",
-    "agent-resource-broker",
     "agent_resource_broker",
-    "agent-ssh",
     "agent_ssh",
-    "agent-access",
     "agent_access",
-    "host-ssh",
     "host_ssh",
-    "ssh_approval",
     "host_ssh_approval",
+    "ssh",
+    "ssh_approval",
+    "ssh_extend",
+    "ssh_lease",
+    "ssh_request",
     "access_approval",
+    "command_approval",
+    "secret_request",
+    "pod_exec",
     "pod_raise",
+    "host_raise",
+    "lan_egress",
+    "resource_raise",
+    "db_read",
+    "gws_token",
   )
 
   private val APPROVAL_TITLE_SIGNAL_REGEX = Regex(
-    "^\\s*(?!.*\\?\\s*$)(?:(?:keywarden(?:\\s+t3)?[_\\s-]+ssh|keywarden|cloudwarden|agent[-_]resource|host[_\\s-]?ssh|ssh|command|host|access|pod[_\\s-]?raise|host[_\\s-]?raise)[_\\s-]+(?:approval|lease|request|grant)|cloudwarden[_\\s-]+secret[_\\s-]?request|secret[_\\s-]?request|allow[_\\s-]+access|permission[_\\s-]+(?:request|prompt|approval)|approval[_\\s-]+request)(?:\\s+v\\d+)?(?:\\s*[:\\u2014\\u2013-].*|\\s+(?:for|to|on)\\b.*)?\\s*$",
+    "^\\s*(?!.*\\?\\s*$)(?:(?:keywarden(?:\\s+t3)?[_\\s-]+ssh|keywarden|cloudwarden|agent[-_]resource|host[_\\s-]?ssh|ssh|command|host|access|pod[_\\s-]?raise|host[_\\s-]?raise|resource[_\\s-]?raise|db[_\\s-]?read)[_\\s-]+(?:approval|lease|request|grant)|cloudwarden[_\\s-]+secret[_\\s-]?request|secret[_\\s-]?request|db[_\\s-]?read|allow[_\\s-]+access|permission[_\\s-]+(?:request|prompt|approval)|approval[_\\s-]+request)(?:\\s+v\\d+)?(?:\\s*[:\\u2014\\u2013-].*|\\s+(?:for|to|on)\\b.*)?\\s*$",
     RegexOption.IGNORE_CASE,
   )
 
   private val APPROVAL_PROMPT_ID_REGEX = Regex(
-    "^(?:ssh[_\\s-]?(?:approval|lease|request)|host[_\\s-]?ssh(?:[_\\s-]?(?:approval|lease|request))?|keywarden[_\\s-]?(?:approval|lease|request)|cloudwarden[_\\s-]?(?:approval|request)|agent[-_]resource(?:[_\\s-]?(?:approval|raise|request))?|command[_\\s-]?approval|host[_\\s-]?approval|access[_\\s-]?(?:approval|request|grant)|secret[_\\s-]?request|pod[_\\s-]?raise|host[_\\s-]?raise|permission[_\\s-]?(?:request|approval)|approval[_\\s-]?request)$",
+    "^(?:ssh[_\\s-]?(?:approval|lease|request)|host[_\\s-]?ssh(?:[_\\s-]?(?:approval|lease|request))?|keywarden[_\\s-]?(?:approval|lease|request)|cloudwarden[_\\s-]?(?:approval|request)|agent[-_]resource(?:[_\\s-]?(?:approval|raise|request))?|command[_\\s-]?approval|host[_\\s-]?approval|access[_\\s-]?(?:approval|request|grant)|secret[_\\s-]?request|pod[_\\s-]?raise|host[_\\s-]?raise|resource[_\\s-]?raise|db[_\\s-]?read|gws[_\\s-]?token|permission[_\\s-]?(?:request|approval)|approval[_\\s-]?request)$",
     RegexOption.IGNORE_CASE,
   )
 
@@ -539,8 +578,10 @@ object T3BgMomentoClient {
     if (isReadyForTestQuestion(question)) {
       return false
     }
-    val kind = nonEmpty(question.optString("kind", ""))?.lowercase(Locale.ROOT) ?: ""
-    val hasStructuredMark = APPROVAL_HOST_CONTEXT_KINDS.contains(kind) || hasApprovalHostContext(question)
+    val kind = normalizeApprovalToken(question.optString("kind", ""))
+    val hasStructuredMark = hasExplicitStructuredApprovalKind(question) ||
+      APPROVAL_HOST_CONTEXT_KINDS.contains(kind) ||
+      hasApprovalHostContext(question)
     if (hasStructuredMark) {
       return hasValidApprovalOptions(question, requireExplicitVerbs = false)
     }
@@ -550,49 +591,85 @@ object T3BgMomentoClient {
     return false
   }
 
-  private fun hasApprovalHostContext(question: JSONObject): Boolean {
-    val ctx = question.optJSONObject("host_context") ?: return false
-    if (ctx.optBoolean("approval", false) || ctx.optBoolean("permission", false)) return true
+  private fun collectApprovalTokens(question: JSONObject): Pair<List<String>, List<String>> {
+    val ctx = question.optJSONObject("host_context")
+    val meta = question.optJSONObject("metadata")
+    val approvalObj = question.optJSONObject("approval")
+    val kinds = listOf(
+      question.optString("kind", ""),
+      question.optString("type", ""),
+      question.optString("question_kind", ""),
+      question.optString("approval_kind", ""),
+      question.optString("approvalKind", ""),
+      ctx?.optString("kind", ""),
+      ctx?.optString("type", ""),
+      ctx?.optString("action", ""),
+      ctx?.optString("approval_kind", ""),
+      ctx?.optString("approvalKind", ""),
+      ctx?.optString("request_kind", ""),
+      ctx?.optString("requestKind", ""),
+      ctx?.optString("approval_action", ""),
+      ctx?.optString("approvalAction", ""),
+      ctx?.optString("category", ""),
+      meta?.optString("kind", ""),
+      meta?.optString("type", ""),
+      meta?.optString("approval_kind", ""),
+      meta?.optString("approvalKind", ""),
+      approvalObj?.optString("action", ""),
+      approvalObj?.optString("kind", ""),
+    ).map { normalizeApprovalToken(it) }.filter { it.isNotEmpty() }
+    val sources = listOf(
+      question.optString("asked_by", ""),
+      question.optString("source", ""),
+      ctx?.optString("source", ""),
+      ctx?.optString("tool", ""),
+      ctx?.optString("provider", ""),
+      meta?.optString("source", ""),
+      meta?.optString("tool", ""),
+      meta?.optString("provider", ""),
+    ).map { normalizeApprovalToken(it) }.filter { it.isNotEmpty() }
+    return Pair(kinds, sources)
+  }
 
-    val kind = nonEmpty(ctx.optString("kind", ""))?.lowercase(Locale.ROOT) ?: ""
-    val type = nonEmpty(ctx.optString("type", ""))?.lowercase(Locale.ROOT) ?: ""
-    val action = nonEmpty(ctx.optString("action", ""))?.lowercase(Locale.ROOT) ?: ""
-    if (
-      APPROVAL_HOST_CONTEXT_KINDS.contains(kind) ||
-      APPROVAL_HOST_CONTEXT_KINDS.contains(type) ||
-      APPROVAL_HOST_CONTEXT_KINDS.contains(action)
-    ) {
-      return true
-    }
-
-    val source = nonEmpty(ctx.optString("source", ""))?.lowercase(Locale.ROOT) ?: ""
-    val tool = nonEmpty(ctx.optString("tool", ""))?.lowercase(Locale.ROOT) ?: ""
-    val provider = nonEmpty(ctx.optString("provider", ""))?.lowercase(Locale.ROOT) ?: ""
-    if (
-      APPROVAL_SOURCES.contains(source) ||
-      APPROVAL_SOURCES.contains(tool) ||
-      APPROVAL_SOURCES.contains(provider) ||
-      source == "secret_request" ||
-      tool == "secret_request"
-    ) {
-      return true
-    }
-
+  private fun hasExplicitApprovalFlags(ctx: JSONObject?): Boolean {
+    if (ctx == null) return false
+    if (ctx.optBoolean("approval", false) || ctx.optBoolean("mcp_approval", false)) return true
     val payloadKeys = arrayOf(
       "secret_request",
-      "access_request",
       "access_approval",
       "ssh_approval",
       "host_ssh_approval",
       "ssh_lease",
       "ssh_request",
       "keywarden_approval",
+      "command_approval",
       "pod_raise",
+      "host_raise",
+      "resource_raise",
+      "db_read",
     )
     for (key in payloadKeys) {
       if (isTruthyFlagOrPayload(ctx, key)) return true
     }
-    if (ctx.optBoolean("mcp_approval", false) || ctx.optBoolean("mcp_permission", false)) return true
+    return false
+  }
+
+  private fun hasExplicitStructuredApprovalKind(question: JSONObject): Boolean {
+    val (kinds, sources) = collectApprovalTokens(question)
+    if (kinds.any { EXPLICIT_APPROVAL_KINDS.contains(it) }) return true
+    if (sources.any { EXPLICIT_APPROVAL_KINDS.contains(it) }) return true
+    return hasExplicitApprovalFlags(question.optJSONObject("host_context"))
+  }
+
+  private fun hasApprovalHostContext(question: JSONObject): Boolean {
+    val (kinds, sources) = collectApprovalTokens(question)
+    if (kinds.any { APPROVAL_HOST_CONTEXT_KINDS.contains(it) }) return true
+    if (sources.any { APPROVAL_SOURCES.contains(it) }) return true
+    val ctx = question.optJSONObject("host_context") ?: return false
+    if (ctx.optBoolean("approval", false) || ctx.optBoolean("permission", false)) return true
+    if (hasExplicitApprovalFlags(ctx)) return true
+    if (isTruthyFlagOrPayload(ctx, "access_request")) return true
+    if (ctx.optBoolean("mcp_permission", false)) return true
     return false
   }
 
