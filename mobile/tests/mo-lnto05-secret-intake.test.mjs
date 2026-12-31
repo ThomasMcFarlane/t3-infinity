@@ -53,6 +53,15 @@ test("mo-lnto05: Android QuestionDetail wires secret_intake with ephemeral state
   assert.doesNotMatch(questionDetail, /Storage\.setItem.*secretValue/);
   assert.doesNotMatch(questionDetail, /drafts.*secretValue/);
 
+  // Confirm react-doctor purity (no inline Date.now() in isSecretIntakeExpired call) and
+  // guaranteed finally-block cleanup of Android DocumentPicker cache copies.
+  assert.doesNotMatch(questionDetail, /isSecretIntakeExpired\([^)]*Date\.now\(\)/);
+  assert.match(
+    questionDetail,
+    /const asset = picked\.assets\[0\];[\s\S]*?try\s*\{[\s\S]*?MAX_SECRET_INTAKE_FILE_BYTES[\s\S]*?fileObj\.base64\(\)[\s\S]*?\}\s*finally\s*\{[\s\S]*?removeDocumentPickerCacheFiles\(\[asset\.uri\]\)/,
+    "Expected removeDocumentPickerCacheFiles([asset.uri]) in a finally block covering oversize and read-error exits",
+  );
+
   const approvalCard = read("mobile/overlay/apps/mobile/src/features/infinity/approvalCard.ts");
   assert.match(approvalCard, /type === "secret_intake"/);
 

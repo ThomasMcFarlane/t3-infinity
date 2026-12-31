@@ -100,6 +100,12 @@ test("validateSecretIntakeUrl rejects insecure, literal, credentialed, port, fra
     ["https://intake.dynacom.dev/\u202esubmit", "bidi_or_hidden"],
     ["https://intake.dynacom.dev/\u200bsubmit", "bidi_or_hidden"],
     ["https://intake.dynacom.dev/\x07submit", "control_char"],
+    ["https://intake.dynacom.dev/\u00adsubmit", "non_ascii"],
+    ["https://intake.dynacom.dev/\u034fsubmit", "non_ascii"],
+    ["https://intake.dynacom.dev/\u180esubmit", "non_ascii"],
+    ["https://good.com\\@evil.com/submit", "malformed_url"],
+    ["https://:@intake.dynacom.dev/submit", "credentials"],
+    ["https://intake.dynacom.dev:443/submit", "custom_port"],
   ];
 
   for (const [url, expectedReason] of badUrls) {
@@ -129,17 +135,25 @@ test("validateSecretReceiptId and parseSecretReceiptId enforce strict charset an
   assert.equal(validateSecretReceiptId("bad/slash", secret), null);
   assert.equal(validateSecretReceiptId("a".repeat(129), secret), null);
 
-  // Echo guards: raw, trimmed, unpadded base64, decoded UTF-8 file plaintext.
+  // Echo guards: raw, trimmed, base64/base64url of text, long substring/prefix, unpadded base64, decoded UTF-8 file plaintext.
   assert.equal(validateSecretReceiptId(secret, secret, "single_line"), null);
   assert.equal(validateSecretReceiptId(`prefix:${secret}`, secret, "single_line"), null);
   assert.equal(validateSecretReceiptId(secret, `  ${secret}  `, "single_line"), null);
+  const textBase64Unpadded = Buffer.from(secret, "utf-8").toString("base64").replace(/=+$/, "");
+  const textBase64Url = textBase64Unpadded.replace(/\+/g, "-").replace(/\//g, "_");
+  assert.equal(validateSecretReceiptId(textBase64Unpadded, secret, "single_line"), null);
+  assert.equal(validateSecretReceiptId(textBase64Url, secret, "single_line"), null);
+  const longSecret = `${secret}_${"x".repeat(160)}`;
+  assert.equal(validateSecretReceiptId(longSecret.slice(0, 128), longSecret, "single_line"), null);
 
   const filePlaintext = makeSyntheticSecret("fileplain");
   const fileBase64Padded = Buffer.from(filePlaintext, "utf-8").toString("base64");
   const fileBase64Unpadded = fileBase64Padded.replace(/=+$/, "");
+  const fileBase64Url = fileBase64Unpadded.replace(/\+/g, "-").replace(/\//g, "_");
   assert.equal(validateSecretReceiptId(filePlaintext, fileBase64Padded, "file"), null);
   assert.equal(validateSecretReceiptId(`rcpt_${filePlaintext}`, fileBase64Padded, "file"), null);
   assert.equal(validateSecretReceiptId(fileBase64Unpadded, fileBase64Padded, "file"), null);
+  assert.equal(validateSecretReceiptId(fileBase64Url, fileBase64Padded, "file"), null);
   assert.equal(validateSecretReceiptId(receipt, fileBase64Padded, "file"), receipt);
 });
 

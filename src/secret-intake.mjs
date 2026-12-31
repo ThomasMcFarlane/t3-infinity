@@ -95,11 +95,19 @@ function hasControlChars(text) {
   return false;
 }
 
+function hasNonPrintableAscii(text) {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x21 || code > 0x7e) return true;
+  }
+  return false;
+}
+
 /**
  * Validate a `secret_intake.submit_url`.
  * Must be a clean `https://` DNS URL with no embedded credentials, custom port,
  * fragment, IPv4/IPv6 literal, `localhost`/`.localhost`, whitespace, control
- * characters, or bidi/hidden characters.
+ * characters, or bidi/hidden/non-ASCII characters.
  *
  * Returns `{ ok: true, url, host }` or `{ ok: false, reason }`.
  */
@@ -123,11 +131,26 @@ export function validateSecretIntakeUrl(rawUrl) {
   if (hasControlChars(trimmed)) {
     return { ok: false, reason: "control_char" };
   }
+  if (hasNonPrintableAscii(trimmed)) {
+    return { ok: false, reason: "non_ascii" };
+  }
   if (!trimmed.startsWith("https://")) {
     return { ok: false, reason: "not_https" };
   }
   if (trimmed.includes("#")) {
     return { ok: false, reason: "fragment" };
+  }
+  const afterScheme = trimmed.slice("https://".length);
+  const authorityEnd = afterScheme.search(/[/?#]/);
+  const authority = authorityEnd === -1 ? afterScheme : afterScheme.slice(0, authorityEnd);
+  if (authority.includes("\\") || trimmed.includes("\\")) {
+    return { ok: false, reason: "malformed_url" };
+  }
+  if (authority.includes("@")) {
+    return { ok: false, reason: "credentials" };
+  }
+  if (authority.includes(":") && !authority.startsWith("[")) {
+    return { ok: false, reason: "custom_port" };
   }
   let parsed;
   try {
@@ -163,7 +186,7 @@ export function validateSecretIntakeUrl(rawUrl) {
   if (!host.includes(".")) {
     return { ok: false, reason: "not_dns" };
   }
-  return { ok: true, url: trimmed, host };
+  return { ok: true, url: parsed.href, host };
 }
 
 export function getSecretSubmitHost(rawUrl) {
@@ -195,6 +218,29 @@ function decodeBase64ToUtf8(encoded) {
   }
 }
 
+function encodeUtf8ToBase64(text) {
+  try {
+    if (typeof Buffer !== "undefined") {
+      return Buffer.from(text, "utf-8").toString("base64");
+    }
+    if (typeof TextEncoder === "function" && typeof btoa === "function") {
+      const bytes = new TextEncoder().encode(text);
+      let binary = "";
+      for (let i = 0; i < bytes.length; i += 1) {
+        binary += String.fromCharCode(bytes[i]);
+      }
+      return btoa(binary);
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function toBase64Url(base64Value) {
+  return base64Value.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
 function addEchoForms(candidates, value) {
   if (typeof value !== "string" || !value) return;
   const trimmed = value.trim();
@@ -207,6 +253,15 @@ function addEchoForms(candidates, value) {
   }
 }
 
+function addEncodedTextForms(candidates, text) {
+  if (typeof text !== "string" || text.length === 0) return;
+  const b64 = encodeUtf8ToBase64(text);
+  if (b64) {
+    addEchoForms(candidates, b64);
+    addEchoForms(candidates, toBase64Url(b64));
+  }
+}
+
 function collectEchoCheckValues(submittedSecrets, format) {
   const candidates = new Set();
   const list = Array.isArray(submittedSecrets)
@@ -215,6 +270,18 @@ function collectEchoCheckValues(submittedSecrets, format) {
   for (const submittedSecret of list) {
     if (typeof submittedSecret !== "string" || submittedSecret.length === 0) continue;
     addEchoForms(candidates, submittedSecret);
+    if (format === "file") {
+      const trimmedB64 = submittedSecret.trim();
+      if (trimmedB64.length > 0) {
+        addEchoForms(candidates, toBase64Url(trimmedB64));
+      }
+    } else {
+      addEncodedTextForms(candidates, submittedSecret);
+      const trimmed = submittedSecret.trim();
+      if (trimmed && trimmed !== submittedSecret) {
+        addEncodedTextForms(candidates, trimmed);
+      }
+    }
     // Always attempt base64-to-UTF-8 decoding when format is "file" or when value looks like base64.
     const trimmedUnpadded = submittedSecret.trim().replace(/=+$/, "");
     if (
@@ -233,10 +300,13 @@ function collectEchoCheckValues(submittedSecrets, format) {
   return Array.from(candidates);
 }
 
+const MIN_SUBSTRING_ECHO_LENGTH = 16;
+
 /**
  * Validate an opaque non-secret receipt ID string.
  * Rejects invalid charset/length and any echoed secret across:
- * raw, trimmed, unpadded base64, and decoded UTF-8 file plaintext forms.
+ * raw, trimmed, base64/base64url, unpadded base64, decoded UTF-8 file plaintext,
+ * and long substring/prefix echoes of longer secrets.
  */
 export function validateSecretReceiptId(rawReceiptId, submittedSecrets, format) {
   if (typeof rawReceiptId !== "string") return null;
@@ -247,7 +317,11 @@ export function validateSecretReceiptId(rawReceiptId, submittedSecrets, format) 
     addEchoForms(candidateForms, rawReceiptId);
     for (const checkValue of checkValues) {
       for (const candidateForm of candidateForms) {
-        if (candidateForm === checkValue || candidateForm.includes(checkValue)) {
+        if (
+          candidateForm === checkValue
+          || candidateForm.includes(checkValue)
+          || (candidateForm.length >= MIN_SUBSTRING_ECHO_LENGTH && checkValue.includes(candidateForm))
+        ) {
           return null;
         }
       }

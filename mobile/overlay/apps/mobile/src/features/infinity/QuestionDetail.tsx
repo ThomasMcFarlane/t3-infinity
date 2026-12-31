@@ -1383,7 +1383,7 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
           if (secretIntakeSpec) {
             let receiptId = pendingSecretReceipts.get(q.id) ?? activeSecretReceiptId;
             if (!receiptId) {
-              if (isSecretIntakeExpired(secretIntakeSpec.expires_at, Date.now())) {
+              if (isSecretIntakeExpired(secretIntakeSpec.expires_at)) {
                 setError(secretCopy.expired);
                 lock.current = false;
                 setBusy(false);
@@ -2138,35 +2138,38 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
                               });
                               if (picked.canceled || !picked.assets?.[0]) return;
                               const asset = picked.assets[0];
-                              const size = typeof asset.size === "number" ? asset.size : null;
-                              if (size !== null && size > MAX_SECRET_INTAKE_FILE_BYTES) {
-                                setSecretFileError(secretCopy.fileTooLarge);
-                                setSecretValue("");
-                                setSecretFileMeta(null);
-                                return;
-                              }
-                              const fileObj = new File(asset.uri);
-                              const encoded = await fileObj.base64();
                               try {
-                                await removeDocumentPickerCacheFiles([asset.uri]);
-                              } catch {
-                                // Best-effort cleanup of picker cache copy.
+                                const size = typeof asset.size === "number" ? asset.size : null;
+                                if (size !== null && size > MAX_SECRET_INTAKE_FILE_BYTES) {
+                                  setSecretFileError(secretCopy.fileTooLarge);
+                                  setSecretValue("");
+                                  setSecretFileMeta(null);
+                                  return;
+                                }
+                                const fileObj = new File(asset.uri);
+                                const encoded = await fileObj.base64();
+                                if (secretReadTokenRef.current !== token) return;
+                                const byteLen = estimateBase64ByteLength(encoded);
+                                if (byteLen === null) {
+                                  setSecretFileError(secretCopy.fileReadError);
+                                  return;
+                                }
+                                if (byteLen > MAX_SECRET_INTAKE_FILE_BYTES) {
+                                  setSecretFileError(secretCopy.fileTooLarge);
+                                  setSecretValue("");
+                                  setSecretFileMeta(null);
+                                  return;
+                                }
+                                setSecretFileError(null);
+                                setSecretValue(encoded);
+                                setSecretFileMeta({ name: asset.name || "secret", bytes: byteLen });
+                              } finally {
+                                try {
+                                  await removeDocumentPickerCacheFiles([asset.uri]);
+                                } catch {
+                                  // Best-effort cleanup of picker cache copy.
+                                }
                               }
-                              if (secretReadTokenRef.current !== token) return;
-                              const byteLen = estimateBase64ByteLength(encoded);
-                              if (byteLen === null) {
-                                setSecretFileError(secretCopy.fileReadError);
-                                return;
-                              }
-                              if (byteLen > MAX_SECRET_INTAKE_FILE_BYTES) {
-                                setSecretFileError(secretCopy.fileTooLarge);
-                                setSecretValue("");
-                                setSecretFileMeta(null);
-                                return;
-                              }
-                              setSecretFileError(null);
-                              setSecretValue(encoded);
-                              setSecretFileMeta({ name: asset.name || "secret", bytes: byteLen });
                             } catch {
                               if (secretReadTokenRef.current === token) {
                                 setSecretFileError(secretCopy.fileReadError);
