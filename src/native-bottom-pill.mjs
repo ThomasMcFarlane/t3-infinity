@@ -8691,14 +8691,16 @@ export function NativeBottomPill({
   const markAttentionSeen = useCallback((rowId, revision) => {
     if (!rowId) return;
     const rev = String(revision ?? "");
+    const stored = readAttentionSeenMap();
+    delete stored[rowId];
+    stored[rowId] = rev;
+    writeAttentionSeenMap(stored);
     setAttentionSeen((prev) => {
-      const current = readAttentionSeenMap();
-      const base = Object.keys(current).length > 0 ? current : (prev && typeof prev === "object" ? prev : {});
-      if (base[rowId] === rev) return prev;
-      const next = { ...base };
+      if (prev[rowId] === rev) return prev;
+      const next = { ...prev, ...stored };
       delete next[rowId];
       next[rowId] = rev;
-      return writeAttentionSeenMap(next);
+      return pruneAttentionSeenMap(next);
     });
   }, []);
   const [rawAdrs, setRawAdrs] = useState(() => (Array.isArray(initialAdrs) ? initialAdrs.map(normalizeAdrSummary).filter(Boolean) : EMPTY_LIST));
@@ -15859,7 +15861,7 @@ export function NativeBottomPill({
                 setExpandedInputId(question.id);
               };
               return jsx("div", {
-                className: `ast-row${isRft ? " is-rft" : ""}${isUnread ? " is-unread" : ""}`,
+                className: `ast-row${isRft ? " is-rft" : ""}${isUnread ? " is-unread" : " is-read"}`,
                 role: "button",
                 tabIndex: 0,
                 "data-qa-open": question.id,
@@ -17104,7 +17106,7 @@ export function NativeBottomPill({
             setExpandedApprovalKey(entryKey);
           };
           return jsx("div", {
-            className: `ast-row${isUnread ? " is-unread" : ""}`,
+            className: `ast-row${isUnread ? " is-unread" : " is-read"}`,
             role: "button",
             tabIndex: 0,
             "data-ap-open": entryKey,
@@ -17172,7 +17174,7 @@ export function NativeBottomPill({
             setExpandedApprovalKey(entryKey);
           };
           return jsx("div", {
-            className: `ast-row${isUnread ? " is-unread" : ""}`,
+            className: `ast-row${isUnread ? " is-unread" : " is-read"}`,
             role: "button",
             tabIndex: 0,
             "data-ap-open": entryKey,
@@ -18680,7 +18682,7 @@ export function NativeBottomPill({
               const isUnread = attentionSeen[adrSeenId] !== adrRevision;
               return jsx("button", {
                 type: "button",
-                className: `ast-row mo-adr-row${isUnread ? " is-unread" : ""}`,
+                className: `ast-row mo-adr-row${isUnread ? " is-unread" : " is-read"}`,
                 "data-t3-pill-adr-row": adr.id,
                 ...(isUnread ? { "data-t3-pill-row-unread": "true" } : {}),
                 onClick: (event) => handleOpenAdr(adr.id, event),

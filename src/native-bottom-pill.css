@@ -956,11 +956,15 @@
 }
 
 .t3-native-bottom-pill .ast-row-main b {
-  font-weight: 500;
+  font-weight: 600;
   color: var(--ast-text);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.t3-native-bottom-pill .ast-row.is-read .ast-row-main b {
+  font-weight: 500;
 }
 
 .t3-native-bottom-pill .ast-row.is-unread .ast-row-main b {
