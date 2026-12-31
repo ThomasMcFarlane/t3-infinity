@@ -7,7 +7,6 @@ export const LIGHTBOX_ZOOM_MIN = 1;
 export const LIGHTBOX_ZOOM_MAX = 5;
 export const LIGHTBOX_ZOOM_STEP = 0.5;
 export const LIGHTBOX_ZOOM_TOGGLE = 2.5;
-export const LIGHTBOX_ZOOM_WHEEL_FACTOR = 1.15;
 export const LIGHTBOX_ZOOM_WHEEL_SENSITIVITY = 0.0025;
 export const LIGHTBOX_ZOOM_WHEEL_MAX_DELTA = 120;
 export const LIGHTBOX_DOUBLE_TAP_MS = 300;

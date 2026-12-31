@@ -19772,6 +19772,7 @@ export function NativeBottomPill({
         className: "mo-preview-lightbox-card",
         onClick: (event) => {
           event?.stopPropagation?.();
+          lightboxSuppressBackdropClickRef.current = false;
         },
         children: [
           jsx("div", {

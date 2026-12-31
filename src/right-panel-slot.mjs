@@ -2348,7 +2348,7 @@ export function RightPanelSurfaceFrame({
     return () => {
       vpEl.removeEventListener?.("wheel", onWheel);
     };
-  }, [isImageLightboxActive, lightboxKey]);
+  }, [isImageLightboxActive, lightboxKey, lightboxObjectUrl]);
 
   React.useEffect(() => {
     if (!isLightboxOpen) return undefined;
@@ -2809,6 +2809,7 @@ export function RightPanelSurfaceFrame({
         className: "mo-preview-lightbox-card",
         onClick: (event) => {
           event?.stopPropagation?.();
+          lightboxSuppressBackdropClickRef.current = false;
         },
         children: [
           jsx("div", {

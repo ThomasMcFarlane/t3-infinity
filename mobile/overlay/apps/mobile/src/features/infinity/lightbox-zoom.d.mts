@@ -2,7 +2,8 @@ export declare const LIGHTBOX_ZOOM_MIN: number;
 export declare const LIGHTBOX_ZOOM_MAX: number;
 export declare const LIGHTBOX_ZOOM_STEP: number;
 export declare const LIGHTBOX_ZOOM_TOGGLE: number;
-export declare const LIGHTBOX_ZOOM_WHEEL_FACTOR: number;
+export declare const LIGHTBOX_ZOOM_WHEEL_SENSITIVITY: number;
+export declare const LIGHTBOX_ZOOM_WHEEL_MAX_DELTA: number;
 export declare const LIGHTBOX_DOUBLE_TAP_MS: number;
 export declare const LIGHTBOX_DOUBLE_TAP_DISTANCE: number;
 
@@ -29,7 +30,8 @@ export interface LightboxStepOptions {
 }
 
 export interface LightboxWheelOptions {
-  factor?: number;
+  sensitivity?: number;
+  maxDelta?: number;
   minScale?: number;
   maxScale?: number;
 }

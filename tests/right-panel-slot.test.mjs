@@ -4792,3 +4792,265 @@ test("mo-vwbcks: RightPanelSurfaceFrame image lightbox clamps pan using untransf
     globalThis.document = origDocument;
   }
 });
+
+test("right-panel lightbox attaches non-passive wheel listener for blob images and clears pan suppress on card click", () => {
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+  const origCreateObjectURL = globalThis.URL.createObjectURL;
+  const origRevokeObjectURL = globalThis.URL.revokeObjectURL;
+  const windowListeners = new Map();
+  const fakeIframeWin = { postMessage() {} };
+  const fakeBody = { nodeType: 1 };
+  globalThis.URL.createObjectURL = () => "blob:https://t3.local/r2-shot";
+  globalThis.URL.revokeObjectURL = () => {};
+  globalThis.window = {
+    innerWidth: 1280,
+    innerHeight: 720,
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+      windowListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      windowListeners.get(type)?.delete(fn);
+    },
+  };
+  globalThis.document = {
+    body: fakeBody,
+    activeElement: null,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  const findNode = (node, predicate) => {
+    if (!node || typeof node !== "object") return null;
+    if (Array.isArray(node)) {
+      for (const child of node) {
+        const match = findNode(child, predicate);
+        if (match) return match;
+      }
+      return null;
+    }
+    if (predicate(node)) return node;
+    return findNode(node.props?.children, predicate);
+  };
+
+  try {
+    const states = [];
+    const refs = [];
+    const effects = [];
+    const callbacks = [];
+    let stateIdx = 0;
+    let refIdx = 0;
+    let effectIdx = 0;
+    let cbIdx = 0;
+    let dirty = false;
+    let jobs = [];
+    const portalNodes = [];
+    const sameDeps = (a, b) => a && b && a.length === b.length && a.every((x, i) => Object.is(x, b[i]));
+    const vpWheelHandlers = [];
+    const vpWheelOptions = [];
+    const fakeViewportEl = {
+      clientWidth: 400,
+      clientHeight: 300,
+      getBoundingClientRect: () => ({ left: 100, top: 50, width: 400, height: 300 }),
+      addEventListener(type, fn, opts) {
+        if (type === "wheel") {
+          vpWheelHandlers.push(fn);
+          vpWheelOptions.push(opts);
+        }
+      },
+      removeEventListener(type, fn) {
+        if (type === "wheel") {
+          const idx = vpWheelHandlers.indexOf(fn);
+          if (idx >= 0) {
+            vpWheelHandlers.splice(idx, 1);
+            vpWheelOptions.splice(idx, 1);
+          }
+        }
+      },
+    };
+    const fakeImgEl = {
+      offsetWidth: 400,
+      offsetHeight: 300,
+      getBoundingClientRect: () => ({ left: 100, top: 50, width: 400, height: 300 }),
+      setPointerCapture() {},
+      releasePointerCapture() {},
+    };
+    let lastVpRef = null;
+
+    const React = {
+      useState(init) {
+        const idx = stateIdx++;
+        if (!(idx in states)) states[idx] = typeof init === "function" ? init() : init;
+        return [
+          states[idx],
+          (next) => {
+            const val = typeof next === "function" ? next(states[idx]) : next;
+            if (!Object.is(val, states[idx])) {
+              states[idx] = val;
+              dirty = true;
+            }
+          },
+        ];
+      },
+      useRef(init) {
+        const idx = refIdx++;
+        if (!(idx in refs)) refs[idx] = { current: init };
+        return refs[idx];
+      },
+      useCallback(fn, deps) {
+        const idx = cbIdx++;
+        if (!callbacks[idx] || !sameDeps(deps, callbacks[idx].deps)) {
+          callbacks[idx] = { fn, deps };
+        }
+        return callbacks[idx].fn;
+      },
+      useMemo(fn) { return fn(); },
+      useSyncExternalStore(_sub, get) { return get(); },
+      useEffect(fn, deps) {
+        const idx = effectIdx++;
+        const prev = effects[idx];
+        const changed = !prev || !deps || !prev.deps || !sameDeps(deps, prev.deps);
+        if (changed) {
+          jobs.push(() => {
+            prev?.cleanup?.();
+            const cleanup = fn();
+            effects[idx] = { deps, cleanup: typeof cleanup === "function" ? cleanup : null };
+          });
+        }
+      },
+    };
+    const jsx = (type, props, key) => ({ type, props: props ?? {}, key });
+    const createPortal = (node, container) => {
+      portalNodes.push({ node, container });
+      return { type: "__PORTAL__", props: { node, container } };
+    };
+    const panel = {
+      id: "momento",
+      title: "Momento",
+      url: "https://momento.dynacom.dev/embed/panel",
+      widgetProtocol: true,
+    };
+
+    const renderOnce = () => {
+      portalNodes.length = 0;
+      stateIdx = 0;
+      refIdx = 0;
+      effectIdx = 0;
+      cbIdx = 0;
+      jobs = [];
+      dirty = false;
+      const tree = RightPanelSurfaceFrame({
+        React,
+        jsx,
+        createPortal,
+        surface: { id: "custom-panel:momento", kind: "custom-panel", panelId: "momento", title: "Momento" },
+        visible: true,
+        chatKey: "hq0:thr-r2",
+        environmentId: "hq0",
+        threadId: "thr-r2",
+        panels: [panel],
+        panelsLoaded: true,
+        theme: "dark",
+      });
+      const dialogEl = portalNodes.map((p) => p.node).find((n) => n?.type === "dialog");
+      const vpNode = dialogEl && findNode(dialogEl, (n) => String(n.props?.className ?? "").includes("mo-preview-lightbox-viewport"));
+      const imgNode = dialogEl && findNode(dialogEl, (n) => n.type === "img");
+      if (vpNode) {
+        lastVpRef = vpNode.props.ref;
+        lastVpRef.current = fakeViewportEl;
+        if (imgNode?.props?.ref) imgNode.props.ref.current = fakeImgEl;
+      } else if (lastVpRef) {
+        lastVpRef.current = null;
+      }
+      for (const job of jobs) job();
+      return tree;
+    };
+
+    const settle = () => {
+      let tree;
+      let i = 0;
+      do {
+        tree = renderOnce();
+      } while (dirty && ++i < 20);
+      return tree;
+    };
+
+    const tree = settle();
+    const iframe = findNode(tree, (n) => n.type === "iframe");
+    iframe.props.ref({ contentWindow: fakeIframeWin });
+
+    for (const listener of windowListeners.get("message") ?? []) {
+      listener({
+        origin: "https://momento.dynacom.dev",
+        source: fakeIframeWin,
+        data: {
+          protocol: WIDGET_PROTOCOL,
+          type: "t3:open_lightbox",
+          kind: "image",
+          alt: "Blob screenshot",
+          blob: new Blob([new Uint8Array(8)], { type: "image/png" }),
+          filename: "shot.png",
+        },
+      });
+    }
+    settle();
+
+    let dialogEl = portalNodes.map((p) => p.node).find((n) => n?.type === "dialog");
+    let imgNode = findNode(dialogEl, (n) => n.type === "img");
+    assert.equal(imgNode.props.src, "blob:https://t3.local/r2-shot", "blob object URL should resolve");
+    assert.equal(vpWheelHandlers.length, 1, "non-passive wheel listener must attach once blob object URL resolves");
+    assert.equal(vpWheelOptions[0]?.passive, false, "blob wheel listener must be non-passive");
+
+    // Wheel zoom in should update lightbox zoom state.
+    let wheelPrevented = false;
+    vpWheelHandlers[0]({
+      deltaY: -100,
+      clientX: 300,
+      clientY: 200,
+      preventDefault() { wheelPrevented = true; },
+      stopPropagation() {},
+    });
+    settle();
+    dialogEl = portalNodes.map((p) => p.node).find((n) => n?.type === "dialog");
+    assert.equal(wheelPrevented, true, "wheel zoom should preventDefault");
+    assert.notEqual(dialogEl.props["data-t3-pill-lightbox-zoom"], "100%", "wheel zoom should increase zoom scale above 100%");
+
+    // S4: pan, release over image, click bubbles to card (stopPropagation), then backdrop click closes on FIRST click.
+    imgNode = findNode(dialogEl, (n) => n.type === "img");
+    const ev = (extra) => ({
+      pointerId: 1,
+      button: 0,
+      clientX: 300,
+      clientY: 200,
+      currentTarget: fakeImgEl,
+      preventDefault() {},
+      stopPropagation() {},
+      ...extra,
+    });
+    imgNode.props.onPointerDown(ev());
+    imgNode.props.onPointerMove(ev({ clientX: 350 }));
+    imgNode.props.onPointerUp(ev({ clientX: 350 }));
+
+    let cardStopped = false;
+    const cardEl = dialogEl.props.children;
+    cardEl.props.onClick({ stopPropagation() { cardStopped = true; } });
+    settle();
+    assert.equal(cardStopped, true, "card click should stop propagation");
+
+    dialogEl = portalNodes.map((p) => p.node).find((n) => n?.type === "dialog");
+    assert.ok(dialogEl, "card click itself must not close lightbox");
+    dialogEl.props.onClick({ stopPropagation() {} });
+    settle();
+    dialogEl = portalNodes.map((p) => p.node).find((n) => n?.type === "dialog");
+    assert.equal(dialogEl, undefined, "first backdrop click after pan+card click must close lightbox");
+
+    for (const e of effects) e?.cleanup?.();
+    assert.equal(vpWheelHandlers.length, 0, "wheel listener must be removed on cleanup");
+  } finally {
+    globalThis.URL.createObjectURL = origCreateObjectURL;
+    globalThis.URL.revokeObjectURL = origRevokeObjectURL;
+    globalThis.window = origWindow;
+    globalThis.document = origDocument;
+  }
+});
