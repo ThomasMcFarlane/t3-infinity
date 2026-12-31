@@ -220,6 +220,7 @@ export function PillBar({
             : pillCopy.tabApprovals;
   return (
     <View
+      pointerEvents="auto"
       className={containerClassName}
       style={
         joined

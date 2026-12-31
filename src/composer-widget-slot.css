@@ -7,6 +7,20 @@
   overflow-y: visible;
 }
 
+/* Pass pointer and wheel events through upstream T3 host wrappers when they
+ * contain the widget slot, while keeping sibling panels and the composer
+ * interactive (mo-0xg3dv). */
+[data-chat-composer-stack="true"]:has(> * > .t3-composer-widget-slot),
+[data-chat-composer-stack="true"] > :has(> .t3-composer-widget-slot),
+[data-chat-composer-stack="true"]:has(> .t3-composer-widget-slot) {
+  pointer-events: none;
+}
+
+[data-chat-composer-stack="true"] > :not(:has(> .t3-composer-widget-slot)):not(.t3-composer-widget-slot),
+[data-chat-composer-stack="true"] > * > :not(.t3-composer-widget-slot) {
+  pointer-events: auto;
+}
+
 .t3-composer-widget-slot {
   position: relative;
   display: flex;
@@ -19,6 +33,7 @@
   overflow-x: clip;
   overflow-y: visible;
   box-sizing: border-box;
+  pointer-events: none;
 }
 
 .t3-composer-widget-slot[data-voice-dock-active="true"] {
@@ -52,6 +67,7 @@
   overflow-x: clip;
   overflow-y: visible;
   box-sizing: border-box;
+  pointer-events: none;
 }
 
 .t3-composer-widget-slot[data-voice-dock-active="false"] .t3-composer-pill-widgets {
@@ -352,6 +368,14 @@
   overflow: hidden;
   overflow-x: clip;
   box-sizing: border-box;
+  pointer-events: none;
+}
+
+.t3-composer-embed-item[data-visible="true"][data-pinned="true"],
+.t3-composer-embed-item[data-visible="true"] > .t3-composer-embed-frame,
+.t3-composer-embed-item[data-visible="true"] > .t3-composer-embed-unpin,
+.t3-composer-embed-item[data-visible="true"] > .t3-composer-embed-collapse {
+  pointer-events: auto;
 }
 
 .t3-composer-embed-item[data-visible="false"] {
@@ -526,6 +550,7 @@
   color: var(--foreground);
   overflow: hidden;
   box-sizing: border-box;
+  pointer-events: auto;
 }
 
 .t3-composer-pinned-header {

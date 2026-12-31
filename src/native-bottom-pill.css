@@ -75,6 +75,7 @@
   box-sizing: border-box;
   overflow-x: clip;
   overflow-y: visible;
+  pointer-events: none;
 }
 
 /* T3 marks dark mode via .dark on html/ancestor (and light by absence of .dark).
@@ -131,6 +132,7 @@
   border: 1px solid var(--ast-hair);
   box-shadow: var(--ast-shadow-open);
   overflow: hidden;
+  pointer-events: auto;
   transition:
     border-radius 0.12s cubic-bezier(0.22, 1, 0.36, 1),
     box-shadow 0.12s ease;
@@ -1746,6 +1748,7 @@
   color: var(--ast-text);
   background: rgba(0, 0, 0, 0.78);
   backdrop-filter: blur(4px);
+  pointer-events: auto;
 }
 
 :root.dark .mo-preview-lightbox,
@@ -3493,6 +3496,7 @@
   text-align: left;
   white-space: normal;
   overflow-wrap: anywhere;
+  pointer-events: auto;
 }
 
 .t3-native-bottom-pill .t3-np-paused-tooltip[hidden] {
@@ -4180,6 +4184,7 @@
   color: var(--ast-text);
   background: rgba(0, 0, 0, 0.55);
   box-sizing: border-box;
+  pointer-events: auto;
 }
 
 :root.dark .mo-mdr-modal-backdrop,
@@ -4926,6 +4931,7 @@
   min-width: 0;
   overflow-x: clip;
   overflow-y: hidden;
+  pointer-events: auto;
 }
 
 :root.dark .t3-np-proj-popover,
