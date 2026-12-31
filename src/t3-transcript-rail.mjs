@@ -434,18 +434,30 @@ export function collectNeedsAttentionIds(attentionEntries, threadLookup, project
 }
 
 function markerFromEnvelope(row, envelope, projectLookup) {
-  const { source, summary } = envelope;
-  if (!source || !source.environmentId || !source.projectId) return null;
-  const project = projectLookup.find(source);
+  const { source } = envelope;
+  if (
+    !source
+    || typeof source !== "object"
+    || typeof source.environmentId !== "string"
+    || !source.environmentId.trim()
+    || typeof source.projectId !== "string"
+    || !source.projectId.trim()
+  ) {
+    return null;
+  }
+  const environmentId = source.environmentId.trim();
+  const projectId = source.projectId.trim();
+  const project = projectLookup.find({ ...source, environmentId, projectId });
   const projectKey = projectKeyForProject(project);
+  const summary = railPreviewText(envelope, row);
   return normaliseTimelineMarker({
-    sourceId: `${source.environmentId}:${source.projectId}`,
-    environmentId: source.environmentId,
-    label: project?.title || projectKey || source.projectId,
+    sourceId: `${environmentId}:${projectId}`,
+    environmentId,
+    label: project?.title || projectKey || projectId,
     state: "seen",
     summary,
     timestamp: formatRowTimestamp(row.createdAt),
-    projectId: source.projectId,
+    projectId,
     projectKey,
   });
 }

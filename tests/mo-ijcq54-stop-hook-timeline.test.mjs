@@ -330,6 +330,87 @@ test("railPreviewText uses normalised stop-hook text and ignores non-string summ
   assert.notEqual(objEntries[0].text, "[object Object]");
 });
 
+test("markerFromEnvelope normalises stop-hook summary and rejects non-string source IDs", () => {
+  const validSource = { environmentId: "hq0", projectId: "proj-1" };
+  const projects = [{ id: "proj-1", environmentId: "hq0", title: "Demo Project" }];
+
+  // (a) summary: { bad: true } never becomes "[object Object]"
+  const badSummaryRow = {
+    id: "m1",
+    kind: "message",
+    message: {
+      role: "user",
+      envelope: {
+        schema: "t3.event.v1",
+        kind: "stop_hook.blocked",
+        source: validSource,
+        gateId: "gate-a",
+        summary: { bad: true },
+      },
+    },
+  };
+  const badSummaryEntries = mapT3RowsToRailEntries({
+    rows: [badSummaryRow],
+    includeIcons: true,
+    projects,
+    threadShells: [],
+  });
+  assert.equal(badSummaryEntries.length, 1);
+  assert.equal(badSummaryEntries[0].role, "anchor");
+  assert.equal(badSummaryEntries[0].source.summary, "Stop hook blocked · gate-a");
+  assert.notEqual(badSummaryEntries[0].text, "[object Object]");
+
+  // (b) reason set with no summary uses reason
+  const reasonOnlyRow = {
+    id: "m2",
+    kind: "message",
+    message: {
+      role: "user",
+      envelope: {
+        schema: "t3.event.v1",
+        kind: "stop_hook.blocked",
+        source: validSource,
+        reason: "Wait for CI green before closing.",
+      },
+    },
+  };
+  const reasonOnlyEntries = mapT3RowsToRailEntries({
+    rows: [reasonOnlyRow],
+    includeIcons: true,
+    projects,
+    threadShells: [],
+  });
+  assert.equal(reasonOnlyEntries.length, 1);
+  assert.equal(reasonOnlyEntries[0].role, "anchor");
+  assert.equal(reasonOnlyEntries[0].source.summary, "Wait for CI green before closing.");
+  assert.equal(reasonOnlyEntries[0].text, "Wait for CI green before closing.");
+
+  // (c) source IDs as objects are rejected (no anchor marker with [object Object])
+  const objSourceRow = {
+    id: "m3",
+    kind: "message",
+    message: {
+      role: "user",
+      envelope: {
+        schema: "t3.event.v1",
+        kind: "stop_hook.blocked",
+        source: { environmentId: { bad: true }, projectId: { bad: true } },
+        reason: "Object source IDs",
+      },
+    },
+  };
+  const objSourceEntries = mapT3RowsToRailEntries({
+    rows: [objSourceRow],
+    includeIcons: true,
+    projects,
+    threadShells: [],
+  });
+  assert.equal(objSourceEntries.length, 1);
+  assert.equal(objSourceEntries[0].source, null);
+  assert.equal(objSourceEntries[0].text, "Object source IDs");
+  assert.doesNotMatch(JSON.stringify(objSourceEntries), /\[object Object\]/);
+});
+
 test("resolveStopHookLocale checks document.documentElement.lang before navigator.language", () => {
   const prevDoc = globalThis.document;
   const prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");

@@ -10,13 +10,18 @@
  import { PullRequestGlyph } from "../pull-requests/pullRequestGlyphs";
  import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
  import {
-@@ -2775,6 +2778,18 @@
+@@ -2775,6 +2778,23 @@
            />
            {modelSwitchNote ? <View className="items-end">{modelSwitchNote}</View> : null}
          </>
 +      );
 +    }
-+    const stopHookEvent = isUser ? resolveStopHookEvent(message, renderedText) : null;
++    const hasStopHookAttachments =
++      (Array.isArray(message?.attachments) && message.attachments.length > 0) ||
++      (Array.isArray(message?.pendingAttachments) && message.pendingAttachments.length > 0);
++    const stopHookEvent = isUser && !hasStopHookAttachments
++      ? resolveStopHookEvent(message, renderedText)
++      : null;
 +    if (stopHookEvent) {
 +      return (
 +        <>

@@ -57,6 +57,12 @@ function readCandidateEnvelope(source: unknown): Record<string, unknown> | null 
   return null;
 }
 
+function isUserAuthoredWebMessage(source: unknown): boolean {
+  const creationSource = ownRecord(source, "creationSource");
+  const createdBy = ownRecord(source, "createdBy");
+  return creationSource === "web" || createdBy === "user";
+}
+
 /**
  * Resolve a stop_hook.blocked event from a timeline item or raw message text.
  * Structured envelope slots win over message text.
@@ -67,6 +73,7 @@ export function resolveStopHookEvent(
 ): NormalizedStopHookEvent | null {
   const envelope = readCandidateEnvelope(source);
   if (envelope) return normalizeStopHookEvent(envelope);
+  if (isUserAuthoredWebMessage(source)) return null;
   const textCandidate = typeof fallbackText === "string"
     ? fallbackText
     : ownRecord(source, "text");

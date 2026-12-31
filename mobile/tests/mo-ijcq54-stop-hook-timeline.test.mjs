@@ -121,6 +121,27 @@ test("mobile patch wires StopHookRow and resolveStopHookEvent into ThreadFeed.ts
   assert.match(patch, /locale=\{resolvePillLocale\(props\.locale\)\}/);
 });
 
+test("resolveStopHookEvent skips raw-text parsing for user-authored web messages", () => {
+  const raw = JSON.stringify({
+    schema: "t3.event.v1",
+    kind: "stop_hook.blocked",
+    gateId: "guard-test",
+    reason: "Should be ignored for user-authored messages.",
+  });
+  assert.equal(resolveStopHookEvent({ creationSource: "web", text: raw }), null);
+  assert.equal(resolveStopHookEvent({ creationSource: "web" }, raw), null);
+  assert.equal(resolveStopHookEvent({ createdBy: "user", text: raw }), null);
+  assert.equal(resolveStopHookEvent({ createdBy: "user" }, raw), null);
+  assert.ok(resolveStopHookEvent({ creationSource: "mcp", text: raw }));
+});
+
+test("mobile patch skips StopHookRow when message has attachments or pendingAttachments", () => {
+  const patch = readFileSync("mobile/patches/17-stop-hook-row.patch", "utf8");
+  assert.match(patch, /Array\.isArray\(message\?\.attachments\) && message\.attachments\.length > 0/);
+  assert.match(patch, /Array\.isArray\(message\?\.pendingAttachments\) && message\.pendingAttachments\.length > 0/);
+  assert.match(patch, /isUser && !hasStopHookAttachments/);
+});
+
 test("buildStopHookRowViewModel severity lookup is prototype-safe for __proto__ and constructor", () => {
   for (const dangerous of ["__proto__", "constructor"]) {
     const vm = buildStopHookRowViewModel(
