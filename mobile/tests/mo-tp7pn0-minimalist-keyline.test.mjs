@@ -62,10 +62,11 @@ test("Android QuestionDetail implements Option C keyline controls, inline durati
   assert.doesNotMatch(src, /accessibilityLabel="Duration in seconds"/);
 });
 
-test("Android InfinityPill renders dedicated ReadyForTestIcon on RFT list rows and passes unfiltered counts to PillBar (mo-2lajwd)", () => {
+test("Android InfinityPill renders SymbolIcon in popup headers, ProjectAvatar on list rows, and passes unfiltered counts to PillBar (mo-2lajwd, mo-vd5dy6)", () => {
   const src = readFileSync(new URL("InfinityPill.tsx", INFINITY_DIR), "utf8");
   assert.match(src, /isReadyForTestQuestion/);
-  assert.match(src, /ReadyForTestIcon/);
+  assert.match(src, /SymbolIcon/);
+  assert.match(src, /ProjectAvatar/);
   assert.match(src, /getPillCopy\(/);
   assert.match(src, /pillCopy\.readyForTestLabel/);
   assert.match(src, /counts=\{unfilteredCounts\}/);

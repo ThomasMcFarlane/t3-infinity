@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import type { EnvironmentProject } from "@t3tools/client-runtime/state/models";
 import {
   Keyboard,
-  Image,
   Pressable,
   ScrollView,
   View,
@@ -67,18 +67,20 @@ import {
 } from "./attention";
 import { Choice, pruneApprovalReasonDrafts, QuestionDetail, expired } from "./QuestionDetail";
 import { AdrDetail } from "./AdrDetail";
-import { AdrIcon, PillBar, ReadyForTestIcon } from "./PillBar";
+import { PillBar, SymbolIcon } from "./PillBar";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { getPillCopy } from "./pillI18n";
-import { InboxProjectsButton, InboxProjectsPicker } from "./InboxProjectsPicker";
+import { InboxProjectsButton, InboxProjectsPicker, ProjectAvatar } from "./InboxProjectsPicker";
 import {
   buildInboxProjectCatalog,
+  canonicalizeProjectKey,
   filterInboxProjectsByQuery,
   getInboxFilterStrings,
   isInboxFilterScope,
   matchesSelectedProjects,
   readPersistedInboxProjectFilter,
   resolveInboxFilterLocale,
+  resolveStrictCanonicalProjectIconUrl,
   sanitizeInboxIconUrl,
   toggleSelectedProjectKey,
   writePersistedInboxProjectFilter,
@@ -150,6 +152,37 @@ function RowStatusDot({ color }: { color: string }) {
     <Svg width={8} height={8} viewBox="0 0 8 8" fill="none">
       <Circle cx={4} cy={4} r={3} fill={color} />
     </Svg>
+  );
+}
+
+function RowProjectAvatar({
+  projectKey,
+  directIconUrl,
+  iconSources,
+  canonicalProjectGroupIndex,
+  resolveMobileIconUrl,
+  dark,
+}: {
+  projectKey: string;
+  directIconUrl: unknown;
+  iconSources: ReadonlyArray<Record<string, string | null | undefined>>;
+  canonicalProjectGroupIndex: ReadonlyMap<string, ReadonlyArray<EnvironmentProject>>;
+  resolveMobileIconUrl: (url: unknown) => string | null;
+  dark: boolean;
+}) {
+  const canonicalKey = canonicalizeProjectKey(projectKey);
+  const envProjects = canonicalKey
+    ? matchCanonicalEnvironmentProjects(canonicalKey, canonicalProjectGroupIndex)
+    : [];
+  const iconUrl =
+    resolveMobileIconUrl(directIconUrl) ??
+    resolveStrictCanonicalProjectIconUrl(projectKey, iconSources, resolveMobileIconUrl);
+  return (
+    <ProjectAvatar
+      project={{ displayKey: projectKey, iconUrl }}
+      envProjects={envProjects}
+      dark={dark}
+    />
   );
 }
 
@@ -824,10 +857,8 @@ export function InfinityPill(props: Props) {
                   </>
                 ) : (
                   <View className="min-w-0 flex-1 flex-row items-center gap-1.5 px-1">
-                    {current.tab === "ready_for_test" ? (
-                      <ReadyForTestIcon size={13} />
-                    ) : current.tab === "adr" ? (
-                      <AdrIcon size={13} />
+                    {current.tab === "ready_for_test" || current.tab === "input" || current.tab === "approval" || current.tab === "adr" ? (
+                      <SymbolIcon tab={current.tab} />
                     ) : (
                       <RowStatusDot color={accentColor(current.tab)} />
                     )}
@@ -977,15 +1008,19 @@ export function InfinityPill(props: Props) {
                 ) : visible.length ? (
                   visible.map((row, idx) => {
                     const isOwnLive = row.tab === "own";
-                    const isAdrRow = row.tab === "adr";
+                    const isProjectIconRow =
+                      row.tab === "ready_for_test" || row.tab === "input" || row.tab === "approval" || row.tab === "adr";
                     const isRftRow = Boolean(row.question && isReadyForTestQuestion(row.question));
                     const isCurrentTurn = row.id.startsWith("run:");
                     const isUnread = !isOwnLive && seen[row.id] !== row.revision;
                     const showDivider = idx < visible.length - 1;
-                    const rawAdrProjIconUrl = isAdrRow && row.project
-                      ? mergedIconSources.map((src) => src[row.project] ?? null).find((u): u is string => typeof u === "string" && u.length > 0) ?? null
-                      : null;
-                    const adrProjIconUrl = resolveMobileIconUrl(rawAdrProjIconUrl);
+                    const rowProjectKey = row.project.trim();
+                    const rowDirectIconUrl =
+                      row.question?.project_icon_url ??
+                      row.question?.icon_url ??
+                      row.task?.project_icon_url ??
+                      row.task?.icon_url ??
+                      null;
                     const metaParts = isCurrentTurn
                       ? [row.project, pillCopy.currentTurn]
                       : [row.project, ...(isRftRow ? [pillCopy.readyForTestLabel] : []), ...(row.severity && row.severity !== "Normal" ? [row.severity] : [])];
@@ -1000,18 +1035,17 @@ export function InfinityPill(props: Props) {
                           <View className="size-6 shrink-0 items-center justify-center rounded-full border border-emerald-500">
                             <ProviderIcon provider={activeProvider} size={13} />
                           </View>
-                        ) : isAdrRow ? (
-                          adrProjIconUrl ? (
-                            <Image
-                              source={{ uri: adrProjIconUrl }}
-                              style={{ width: 16, height: 16, borderRadius: 3 }}
-                              accessibilityElementsHidden
+                        ) : isProjectIconRow ? (
+                          rowProjectKey ? (
+                            <RowProjectAvatar
+                              projectKey={rowProjectKey}
+                              directIconUrl={rowDirectIconUrl}
+                              iconSources={mergedIconSources}
+                              canonicalProjectGroupIndex={canonicalProjectGroupIndex}
+                              resolveMobileIconUrl={resolveMobileIconUrl}
+                              dark={dark}
                             />
                           ) : null
-                        ) : isRftRow ? (
-                          <View className="w-4 shrink-0 items-center justify-center">
-                            <ReadyForTestIcon size={13} />
-                          </View>
                         ) : (
                           <View className="w-2.5 shrink-0 items-center justify-center">
                             {isUnread && <RowStatusDot color={accentColor(row.tab)} />}

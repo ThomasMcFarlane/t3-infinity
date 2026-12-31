@@ -35,7 +35,7 @@ test("Android InfinityPill classifies sign_off into ready_for_test and keeps bot
   assert.match(src, /filterStrings\.emptyQuestionsFiltered/);
   assert.match(src, /filterStrings\.emptyApprovalsFiltered/);
   assert.match(src, /filterStrings\.clearProjectFilterButton/);
-  assert.match(src, /current\.tab === "ready_for_test" \? \(\s*<ReadyForTestIcon size=\{13\} \/>/);
+  assert.match(src, /current\.tab === "ready_for_test" \|\| current\.tab === "input" \|\| current\.tab === "approval" \|\| current\.tab === "adr"\s*\?\s*\(\s*<SymbolIcon tab=\{current\.tab\} \/>/);
 });
 
 test("Android pillI18n provides en-GB and th labels for tabReadyForTest", () => {

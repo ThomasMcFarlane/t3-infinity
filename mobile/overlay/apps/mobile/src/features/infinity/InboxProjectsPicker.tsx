@@ -73,7 +73,7 @@ function MatchedT3ProjectAvatar({
   candidates,
   fallback,
 }: {
-  project: InboxProjectCatalogItem;
+  project: Pick<InboxProjectCatalogItem, "displayKey" | "iconUrl">;
   candidates: ReadonlyArray<EnvironmentProject>;
   fallback: ReactNode;
 }) {
@@ -129,12 +129,12 @@ function MatchedT3ProjectAvatar({
   return <>{fallback}</>;
 }
 
-function ProjectAvatar({
+export function ProjectAvatar({
   project,
   envProjects,
   dark,
 }: {
-  project: InboxProjectCatalogItem;
+  project: Pick<InboxProjectCatalogItem, "displayKey" | "iconUrl">;
   envProjects: ReadonlyArray<EnvironmentProject>;
   dark: boolean;
 }) {
