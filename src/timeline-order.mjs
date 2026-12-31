@@ -279,6 +279,7 @@ function isCompactionBoundary(entry) {
 function getMarkerOnlyJevLines(entry) {
   if (!isAssistantMessage(entry)) return null;
   const msg = entry.message;
+  if (msg?.streaming === true) return null;
   if (Array.isArray(msg?.attachments) && msg.attachments.length > 0) return null;
   const text = msg?.text;
   if (typeof text !== "string" || text.length === 0) return null;

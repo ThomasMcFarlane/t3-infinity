@@ -450,3 +450,67 @@ test("collapseJevDroppedEntries ignores indented code and messages with attachme
   const collapsed = collapseJevDroppedEntries(entries);
   assert.equal(collapsed, entries);
 });
+
+test("collapseJevDroppedEntries does not fold streaming assistant messages on incremental updates (mo-qthgpc)", () => {
+  const base = Date.parse("2026-12-31T09:00:00.000Z");
+  const u1 = makeMsg({ id: "u1", role: "user", createdAt: base, runId: "r1", text: "Go" });
+  const a1 = makeMsg({ id: "a1", role: "assistant", createdAt: base + 1000, runId: "r1", text: "[jev dropped Read: a]" });
+  const a2StreamingMarker = makeMsg({
+    id: "a2",
+    role: "assistant",
+    createdAt: base + 2000,
+    runId: "r1",
+    text: "[jev dropped Read: b]",
+    extra: {
+      message: {
+        id: "a2",
+        role: "assistant",
+        text: "[jev dropped Read: b]",
+        createdAt: base + 2000,
+        runId: "r1",
+        streaming: true,
+      },
+    },
+  });
+
+  // Step 1: Streaming message currently containing only a marker stays separate (not folded).
+  const step1 = normalizeTimelineEntries([u1, a1, a2StreamingMarker]);
+  assert.deepEqual(ids(step1), ["u1", "a1", "a2"]);
+  assert.equal(step1[1].message.text, "[jev dropped Read: a]");
+  assert.equal(step1[2].message.streaming, true);
+
+  // Step 2: Incremental update appends prose to the still-streaming message; prose remains visible.
+  const a2StreamingProse = {
+    ...a2StreamingMarker,
+    message: {
+      ...a2StreamingMarker.message,
+      text: "[jev dropped Read: b]\nHere is the live prose reply.",
+    },
+  };
+  const step2 = normalizeTimelineEntries([...step1.slice(0, 2), a2StreamingProse]);
+  assert.deepEqual(ids(step2), ["u1", "a1", "a2"]);
+  assert.equal(step2[2].message.text, "[jev dropped Read: b]\nHere is the live prose reply.");
+
+  // Step 3: Once a marker-only message finishes streaming (streaming: false), it folds cleanly.
+  const a3CompletedMarker = makeMsg({
+    id: "a3",
+    role: "assistant",
+    createdAt: base + 3000,
+    runId: "r1",
+    text: "[jev dropped Read: c]",
+    extra: {
+      message: {
+        id: "a3",
+        role: "assistant",
+        text: "[jev dropped Read: c]",
+        createdAt: base + 3000,
+        runId: "r1",
+        streaming: false,
+      },
+    },
+  });
+  const step3 = normalizeTimelineEntries([...step2, a3CompletedMarker]);
+  assert.deepEqual(ids(step3), ["u1", "a1", "a2"]);
+  assert.equal(step3[1].message.text, "[jev dropped Read: a]\n[jev dropped Read: c]");
+  assert.equal(step3[1].__t3JevFoldedKey, "[jev dropped Read: a]\n[jev dropped Read: c]");
+});
