@@ -42,15 +42,17 @@ test("mo-vwbcks: mobile pillI18n provides en-GB and th zoom control strings", ()
   }
 });
 
-test("mo-vwbcks: Android ZoomableLightboxImage uses native react-native-gesture-handler gestures", () => {
+test("mo-vwbcks: Android ZoomableLightboxImage uses native react-native-gesture-handler gestures and LightboxGalleryPager", () => {
   const src = readFileSync(join(infinityDir, "ZoomableLightboxImage.tsx"), "utf8");
   assert.match(src, /from "expo-image"/);
   assert.match(src, /from "react-native-gesture-handler"/);
   assert.match(src, /from "\.\/lightbox-zoom\.mjs"/);
-  // B3: module-level controller avoids useEffectEvent and React refs inside gesture builders.
+  // B3: module-level controllers avoid useEffectEvent and React refs inside gesture builders.
   assert.doesNotMatch(src, /useEffectEvent/);
   assert.doesNotMatch(src, /useRef/);
   assert.match(src, /function createZoomableGestureController\(/);
+  assert.match(src, /function createGalleryPagerController\(/);
+  assert.match(src, /export function LightboxGalleryPager\(/);
   assert.match(src, /useLayoutEffect\(\(\) => \{\s*controller\.sync\(/);
   assert.match(src, /Gesture\.Pinch\(\)/);
   assert.match(src, /Gesture\.Pan\(\)/);
@@ -59,9 +61,10 @@ test("mo-vwbcks: Android ZoomableLightboxImage uses native react-native-gesture-
   assert.match(src, /\.maxDistance\(LIGHTBOX_DOUBLE_TAP_DISTANCE\)/);
   assert.match(src, /\.minPointers\(1\)/);
   assert.match(src, /\.maxPointers\(1\)/);
+  assert.match(src, /\.activeOffsetX\(\[-12, 12\]\)/);
+  assert.match(src, /\.failOffsetY\(\[-20, 20\]\)/);
   assert.match(src, /\.enabled\(active && zoomed\)/);
   assert.match(src, /\.runOnJS\(true\)/);
-  assert.match(src, /\.blocksExternalGesture\(scrollGesture\)/);
   assert.match(src, /Gesture\.Simultaneous\(/);
   assert.match(src, /<GestureDetector gesture=\{gesture\}>/);
   assert.match(src, /collapsable=\{false\}/);
@@ -69,11 +72,22 @@ test("mo-vwbcks: Android ZoomableLightboxImage uses native react-native-gesture-
   assert.match(src, /clampPanOffset\(/);
   assert.match(src, /toggleZoomAtPoint\(/);
   assert.match(src, /LIGHTBOX_DOUBLE_TAP_MS/);
-  // B4: SVG fallback via expo-image.
-  assert.match(src, /export function isSvgImageUri\(/);
+  // B2: no RNGH ScrollView native handler stealing horizontal two-finger pinches.
+  assert.doesNotMatch(src, /Gesture\.Native\(\)/);
+  assert.doesNotMatch(src, /blocksExternalGesture/);
+  assert.match(src, /Math\.abs\(idx - safeIndex\) <= 1/);
+  // B4: SVG / mimeType / Image.getSize failure / RN Image onError fallback via expo-image.
+  assert.match(src, /export function isSvgImageUri\(uri: string, mimeType\?: string\)/);
   assert.match(src, /<ExpoImage\b/);
-  // S1: crisp zoom on RN Image.
-  assert.match(src, /resizeMethod="none"/);
+  assert.match(src, /Image\.getSize\(/);
+  assert.match(src, /handleRnImageError/);
+  assert.match(src, /setFallbackUri\(uri\)/);
+  assert.match(src, /onError=\{handleRnImageError\}/);
+  // S1: 100 MB decoded bitmap cap on resizeMethod="none".
+  assert.match(src, /MAX_DECODED_BITMAP_BYTES = 100 \* 1024 \* 1024/);
+  assert.match(src, /naturalSize\.width \* naturalSize\.height \* 4 <= MAX_DECODED_BITMAP_BYTES/);
+  assert.match(src, /const resizeMethod = fitsBitmapCap \? "none" : "resize"/);
+  assert.match(src, /resizeMethod=\{resizeMethod\}/);
   // S5: loading spinner and error fallback resetting on uri change.
   assert.match(src, /<ActivityIndicator\b/);
   assert.match(src, /onLoadStart=\{handleLoadStart\}/);
@@ -82,28 +96,28 @@ test("mo-vwbcks: Android ZoomableLightboxImage uses native react-native-gesture-
   assert.doesNotMatch(src, /PanResponder/);
 });
 
-test("mo-vwbcks: Android QuestionMedia wraps Modal in GestureHandlerRootView and uses ZoomableLightboxImage", () => {
+test("mo-vwbcks: Android QuestionMedia wraps Modal in GestureHandlerRootView and uses ZoomableLightboxImage + LightboxGalleryPager", () => {
   const src = readFileSync(join(infinityDir, "QuestionMedia.tsx"), "utf8");
   // B1: useMemo must be imported in React import.
   assert.match(src, /import \{[^}]*\buseMemo\b[^}]*\} from "react";/);
   assert.match(src, /from "\.\/lightbox-zoom\.mjs"/);
-  assert.match(src, /ScrollView as GestureHandlerScrollView/);
-  assert.match(src, /GestureDetector/);
   assert.match(src, /GestureHandlerRootView/);
-  assert.match(src, /import \{ ZoomableLightboxImage, isSvgImageUri \} from "\.\/ZoomableLightboxImage";/);
+  assert.match(src, /import \{ LightboxGalleryPager, ZoomableLightboxImage, isSvgImageUri \} from "\.\/ZoomableLightboxImage";/);
   assert.match(src, /<GestureHandlerRootView style=\{\{ flex: 1 \}\}>/);
+  assert.match(src, /<LightboxGalleryPager/);
   assert.match(src, /<ZoomableLightboxImage/);
   assert.doesNotMatch(src, /PanResponder/);
   assert.doesNotMatch(src, /useLightboxPan/);
   assert.doesNotMatch(src, /handleStageTap/);
-  // B2: single-image skips ScrollView; multi-image coordinates RNGH ScrollView.
-  assert.match(src, /scrollEnabled=\{hasMultiple && !zoomed\}/);
-  assert.match(src, /scrollGesture=\{scrollGesture\}/);
-  assert.match(src, /Gesture\.Native\(\)/);
-  // S2: slide virtualisation.
-  assert.match(src, /Math\.abs\(idx - safeIndex\) <= 1/);
-  // S4: resize realignment and zoom clamp.
-  assert.match(src, /lastScrolledWidthRef/);
+  // B2: single-image skips pager; multi-image uses shared LightboxGalleryPager without RNGH ScrollView.
+  assert.doesNotMatch(src, /GestureHandlerScrollView/);
+  assert.doesNotMatch(src, /Gesture\.Native\(\)/);
+  assert.doesNotMatch(src, /scrollGesture=/);
+  assert.match(src, /enabled=\{hasMultiple && !zoomed\}/);
+  // Pure setZoom updater (no ref mutation inside state updater).
+  const setZoomBlock = src.match(/setZoom\(\(cur\) => \{[\s\S]*?\}\);/);
+  assert.ok(setZoomBlock, "QuestionMedia.tsx must clamp zoom on resize");
+  assert.doesNotMatch(setZoomBlock[0], /zoomRef\.current\s*=/);
   assert.match(src, /clampPanOffset\(/);
   assert.match(src, /pillCopy\.galleryZoomOut/);
   assert.match(src, /pillCopy\.galleryZoomReset/);
@@ -116,21 +130,25 @@ test("mo-vwbcks: Android QuestionMedia wraps Modal in GestureHandlerRootView and
   assert.match(src, /if \(page !== safeIndex\) resetZoom\(\);/);
 });
 
-test("mo-vwbcks: Android upstream FilePreviewModal patch replaces ImageViewing with GestureHandlerRootView and ZoomableLightboxImage", () => {
+test("mo-vwbcks: Android upstream FilePreviewModal patch replaces ImageViewing with GestureHandlerRootView, LightboxGalleryPager, and ZoomableLightboxImage", () => {
   const patch = readFileSync(join(repoRoot, "mobile/patches/19-android-lightbox-zoom.patch"), "utf8");
   assert.match(patch, /diff --git a\/apps\/mobile\/src\/components\/ui\/FilePreviewModal\.android\.tsx/);
-  assert.match(patch, /\+  GestureHandlerRootView,/);
-  assert.match(patch, /\+  ScrollView,/);
-  assert.match(patch, /\+\} from "react-native-gesture-handler";/);
+  assert.match(patch, /\+import \{ GestureHandlerRootView \} from "react-native-gesture-handler";/);
+  assert.match(patch, /\+  LightboxGalleryPager,/);
   assert.match(patch, /\+  ZoomableLightboxImage,/);
   assert.match(patch, /\+  isSvgImageUri,/);
   assert.match(patch, /\+\} from "\.\.\/\.\.\/features\/infinity\/ZoomableLightboxImage";/);
   assert.match(patch, /\+      <GestureHandlerRootView style=\{\{ flex: 1 \}\}>/);
-  assert.match(patch, /\+                            <ZoomableLightboxImage/);
-  assert.match(patch, /\+                  scrollEnabled=\{hasMultiple && !zoomed\}/);
-  assert.match(patch, /scrollGesture=\{scrollGesture\}/);
-  assert.match(patch, /Math\.abs\(idx - safeIndex\) <= 1/);
-  assert.match(patch, /lastScrolledWidthRef/);
+  assert.match(patch, /\+              <LightboxGalleryPager/);
+  assert.match(patch, /\+                        <ZoomableLightboxImage/);
+  assert.match(patch, /\+                enabled=\{hasMultiple && !zoomed\}/);
+  assert.doesNotMatch(patch, /Gesture\.Native\(\)/);
+  assert.doesNotMatch(patch, /scrollGesture/);
+  assert.doesNotMatch(patch, /lastScrolledWidthRef/);
+  // Pure setZoom updater (no ref mutation inside state updater).
+  const setZoomBlock = patch.match(/\+    setZoom\(\(cur\) => \{[\s\S]*?\+    \}\);/);
+  assert.ok(setZoomBlock, "patch must clamp zoom on resize");
+  assert.doesNotMatch(setZoomBlock[0], /zoomRef\.current\s*=/);
   assert.match(patch, /clampPanOffset\(/);
   assert.match(patch, /isSvg=\{isSvgImageUri\(uri\)\}/);
   assert.match(patch, /Zoom out/);

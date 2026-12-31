@@ -1,6 +1,6 @@
 import { File, Paths } from "expo-file-system";
 import { VideoView, useVideoPlayer } from "expo-video";
-import { type ComponentRef, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Image,
   Modal,
@@ -11,12 +11,7 @@ import {
   View,
   useWindowDimensions,
 } from "react-native";
-import {
-  Gesture,
-  GestureDetector,
-  GestureHandlerRootView,
-  ScrollView as GestureHandlerScrollView,
-} from "react-native-gesture-handler";
+import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { AppText } from "../../components/ui/AppText";
 import { uuidv4 } from "../../lib/uuid";
@@ -31,7 +26,7 @@ import {
   zoomAtPoint,
   type LightboxZoomState,
 } from "./lightbox-zoom.mjs";
-import { ZoomableLightboxImage, isSvgImageUri } from "./ZoomableLightboxImage";
+import { LightboxGalleryPager, ZoomableLightboxImage, isSvgImageUri } from "./ZoomableLightboxImage";
 import {
   collectAuthorizedMediaEntries,
   collectOrderedPromptMediaItems,
@@ -286,8 +281,6 @@ export function ImageGalleryLightbox({
   );
   const bottomInset = insets.bottom;
   const { width, height } = useWindowDimensions();
-  const scrollRef = useRef<ComponentRef<typeof GestureHandlerScrollView> | null>(null);
-  const [scrollGesture] = useState(() => Gesture.Native());
   const resolvedInitialKey = initialKey ?? initialUrl ?? "";
   const [activeKey, setActiveKey] = useState(resolvedInitialKey);
   const [fallbackIndex, setFallbackIndex] = useState(() => {
@@ -300,8 +293,6 @@ export function ImageGalleryLightbox({
     : Math.max(0, Math.min(items.length - 1, fallbackIndex));
   const current = items[safeIndex];
   const hasMultiple = items.length > 1;
-  const lastScrolledIndexRef = useRef<number>(-1);
-  const lastScrolledWidthRef = useRef<number>(-1);
   const [zoom, setZoom] = useState<LightboxZoomState>(() => createInitialZoomState());
   const zoomRef = useRef<LightboxZoomState>(zoom);
 
@@ -318,9 +309,7 @@ export function ImageGalleryLightbox({
       if (!isZoomed(cur.scale)) return cur;
       const clamped = clampPanOffset(cur.offsetX, cur.offsetY, cur.scale, stageWidth, stageHeight);
       if (clamped.offsetX === cur.offsetX && clamped.offsetY === cur.offsetY) return cur;
-      const next = { scale: cur.scale, offsetX: clamped.offsetX, offsetY: clamped.offsetY };
-      zoomRef.current = next;
-      return next;
+      return { scale: cur.scale, offsetX: clamped.offsetX, offsetY: clamped.offsetY };
     });
   }, [stageWidth, stageHeight]);
 
@@ -352,6 +341,17 @@ export function ImageGalleryLightbox({
     [applyZoom, stageWidth, stageHeight],
   );
 
+  const selectIndex = useCallback(
+    (page: number) => {
+      if (page < 0 || page >= items.length) return;
+      if (page !== safeIndex) resetZoom();
+      const targetItem = items[page];
+      if (targetItem) setActiveKey(getLightboxItemKey(targetItem));
+      setFallbackIndex(page);
+    },
+    [items, safeIndex, resetZoom],
+  );
+
   const goTo = useCallback(
     (nextIdx: number) => {
       const wrapped = (nextIdx + items.length) % items.length;
@@ -359,23 +359,9 @@ export function ImageGalleryLightbox({
       resetZoom();
       if (targetItem) setActiveKey(getLightboxItemKey(targetItem));
       setFallbackIndex(wrapped);
-      lastScrolledIndexRef.current = wrapped;
-      lastScrolledWidthRef.current = width;
-      scrollRef.current?.scrollTo({ x: wrapped * width, animated: true });
     },
-    [items, width, resetZoom],
+    [items, resetZoom],
   );
-
-  useEffect(() => {
-    if (!hasMultiple || width <= 0) return;
-    if (lastScrolledIndexRef.current === safeIndex && lastScrolledWidthRef.current === width) return;
-    lastScrolledIndexRef.current = safeIndex;
-    lastScrolledWidthRef.current = width;
-    const timer = setTimeout(() => {
-      scrollRef.current?.scrollTo({ x: safeIndex * width, animated: false });
-    }, 0);
-    return () => clearTimeout(timer);
-  }, [hasMultiple, safeIndex, items.length, width]);
 
   if (!current) return null;
 
@@ -462,63 +448,46 @@ export function ImageGalleryLightbox({
 
         <View className="min-w-0 flex-1 items-center justify-center overflow-hidden">
           {hasMultiple ? (
-            <GestureDetector gesture={scrollGesture}>
-              <GestureHandlerScrollView
-                ref={scrollRef}
-                horizontal
-                pagingEnabled
-                scrollEnabled={hasMultiple && !zoomed}
-                showsHorizontalScrollIndicator={false}
-                onMomentumScrollEnd={(event) => {
-                  if (width <= 0) return;
-                  const page = Math.round(event.nativeEvent.contentOffset.x / width);
-                  if (Number.isFinite(page) && page >= 0 && page < items.length) {
-                    const targetItem = items[page];
-                    if (page !== safeIndex) resetZoom();
-                    if (targetItem) setActiveKey(getLightboxItemKey(targetItem));
-                    setFallbackIndex(page);
-                    lastScrolledIndexRef.current = page;
-                    lastScrolledWidthRef.current = width;
-                  }
-                }}
-                style={{ width }}
-              >
-                {items.map((item, idx) => {
-                  const isActiveSlide = idx === safeIndex;
-                  const shouldRenderImage = Math.abs(idx - safeIndex) <= 1;
-                  return (
-                    <View
-                      key={`${getLightboxItemKey(item)}-${idx}`}
-                      style={{ width, height: stageHeight }}
-                      className="items-center justify-center overflow-hidden px-3"
-                    >
-                      {item.uri ? (
-                        shouldRenderImage ? (
-                          <ZoomableLightboxImage
-                            uri={item.uri}
-                            accessibilityLabel={item.alt || item.label || pillCopy.galleryLabel}
-                            width={stageWidth}
-                            height={stageHeight}
-                            zoom={isActiveSlide ? zoom : createInitialZoomState()}
-                            active={isActiveSlide}
-                            isSvg={isSvgImageUri(item.uri)}
-                            errorLabel={pillCopy.galleryUnavailable}
-                            scrollGesture={scrollGesture}
-                            onZoomChange={applyZoom}
-                          />
-                        ) : (
-                          <View style={{ width: stageWidth, height: stageHeight }} />
-                        )
-                      ) : (
-                        <AppText className="text-sm text-white/70">
-                          {item.uri === null ? pillCopy.galleryUnavailable : pillCopy.galleryLoading}
-                        </AppText>
-                      )}
-                    </View>
-                  );
-                })}
-              </GestureHandlerScrollView>
-            </GestureDetector>
+            <LightboxGalleryPager
+              count={items.length}
+              activeIndex={safeIndex}
+              width={width}
+              height={stageHeight}
+              enabled={hasMultiple && !zoomed}
+              onIndexChange={selectIndex}
+              keyExtractor={(idx) => {
+                const item = items[idx];
+                return item ? `${getLightboxItemKey(item)}-${idx}` : String(idx);
+              }}
+              renderSlide={(idx, isActiveSlide) => {
+                const item = items[idx];
+                if (!item) return null;
+                return (
+                  <View
+                    style={{ width, height: stageHeight }}
+                    className="items-center justify-center overflow-hidden px-3"
+                  >
+                    {item.uri ? (
+                      <ZoomableLightboxImage
+                        uri={item.uri}
+                        accessibilityLabel={item.alt || item.label || pillCopy.galleryLabel}
+                        width={stageWidth}
+                        height={stageHeight}
+                        zoom={isActiveSlide ? zoom : createInitialZoomState()}
+                        active={isActiveSlide}
+                        isSvg={isSvgImageUri(item.uri)}
+                        errorLabel={pillCopy.galleryUnavailable}
+                        onZoomChange={applyZoom}
+                      />
+                    ) : (
+                      <AppText className="text-sm text-white/70">
+                        {item.uri === null ? pillCopy.galleryUnavailable : pillCopy.galleryLoading}
+                      </AppText>
+                    )}
+                  </View>
+                );
+              }}
+            />
           ) : (
             <View
               style={{ width, height: stageHeight }}
