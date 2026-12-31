@@ -1,17 +1,24 @@
+import { isStopHookEvent } from "./stop-hook-event.mjs";
+
 // Never decode text or search arbitrary tool input for a schema marker.
 const forbidden = new Set(["__proto__", "prototype", "constructor"]);
 const unsafeSchemes = new Set(["javascript", "vbscript", "data", "file", "blob"]);
-const eventKinds = new Set(["momento.question.answered", "momento.bridge", "t3.relay", "system.event"]);
+const eventKinds = new Set(["momento.question.answered", "momento.bridge", "t3.relay", "system.event", "stop_hook.blocked"]);
 
 function plain(value) {
   return value !== null && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype;
 }
 
-function safeText(text) {
-  if (text.includes("<") || text.includes(">")) return false;
+function noControlChars(text) {
   for (const char of text) {
     if (char < " " && char !== "\n" && char !== "\r" && char !== "\t") return false;
   }
+  return true;
+}
+
+function safeText(text) {
+  if (text.includes("<") || text.includes(">")) return false;
+  if (!noControlChars(text)) return false;
   const colon = text.indexOf(":");
   if (colon < 0) return true;
   const scheme = text.slice(0, colon).trim().toLowerCase()
@@ -66,6 +73,18 @@ export function validateCardEnvelope(value) {
 
 export function validateEventEnvelope(value) {
   try {
+    if (isStopHookEvent(value)) {
+      const event = copyData(value, new WeakSet(), noControlChars);
+      if (Object.hasOwn(event, "source") && event.source !== null && !plain(event.source)) return null;
+      if (Object.hasOwn(event, "payload") && event.payload !== null && !plain(event.payload)) return null;
+      if (Object.hasOwn(event, "fields") && event.fields !== null && !plain(event.fields)) return null;
+      if (Object.hasOwn(event, "attachments")) {
+        if (!Array.isArray(event.attachments) || !event.attachments.every(plain)) return null;
+        // Attachments must pass strict URL/text safety checks.
+        copyData(event.attachments, new WeakSet(), safeText);
+      }
+      return event;
+    }
     const event = copyData(value, new WeakSet());
     const sourceKeys = ["threadId", "environmentId", "projectId"];
     if (!matches(event, ["schema", "kind", "badge", "eventType", "summary", "fields", "source"], ["answers", "attachments"])

@@ -423,6 +423,7 @@ export function collectNeedsAttentionIds(attentionEntries, threadLookup, project
 
 function markerFromEnvelope(row, envelope, projectLookup) {
   const { source, summary } = envelope;
+  if (!source || !source.environmentId || !source.projectId) return null;
   const project = projectLookup.find(source);
   const projectKey = projectKeyForProject(project);
   return normaliseTimelineMarker({
