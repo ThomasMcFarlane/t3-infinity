@@ -5102,7 +5102,7 @@ export function VoiceTranscriptPopover({
         const readPosStyleSig = (el) => {
           const st = el?.style;
           if (!st) return null;
-          return `${st.bottom ?? ""}|${st.top ?? ""}|${st.height ?? ""}|${st.width ?? ""}|${st.display ?? ""}|${st.visibility ?? ""}`;
+          return `${st.left ?? ""}|${st.bottom ?? ""}|${st.top ?? ""}|${st.height ?? ""}|${st.width ?? ""}|${st.display ?? ""}|${st.visibility ?? ""}`;
         };
         const observeOverlayItems = () => {
           if (typeof layerEl.querySelectorAll !== "function") return;
@@ -5470,7 +5470,7 @@ function HostedInsetVoiceDock({
       const readPosStyleSig = (el) => {
         const st = el?.style;
         if (!st) return null;
-        return `${st.bottom ?? ""}|${st.top ?? ""}|${st.height ?? ""}|${st.width ?? ""}|${st.display ?? ""}|${st.visibility ?? ""}`;
+        return `${st.left ?? ""}|${st.bottom ?? ""}|${st.top ?? ""}|${st.height ?? ""}|${st.width ?? ""}|${st.display ?? ""}|${st.visibility ?? ""}`;
       };
       const observeOverlayItems = () => {
         if (typeof layerEl.querySelectorAll !== "function") return;

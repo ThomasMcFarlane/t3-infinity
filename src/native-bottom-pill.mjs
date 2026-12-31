@@ -13094,7 +13094,10 @@ export function NativeBottomPill({
           }
         } else if (kind === "expiry") {
           const rawExpiry = el.getAttribute("data-t3-live-expires");
-          const nextExpiry = rawExpiry ? formatExpiryCountdown(rawExpiry, now) : null;
+          const expiryInput = rawExpiry && /^-?\d+(?:\.\d+)?$/.test(rawExpiry) ? Number(rawExpiry) : rawExpiry;
+          const nextExpiry = expiryInput !== null && expiryInput !== undefined && expiryInput !== ""
+            ? formatExpiryCountdown(expiryInput, now)
+            : null;
           if (nextExpiry) {
             if (nextExpiry.label && el.textContent !== nextExpiry.label) {
               el.textContent = nextExpiry.label;
@@ -17042,7 +17045,9 @@ export function NativeBottomPill({
                                   ...(!expiry.expired && expiryRaw !== null && expiryRaw !== undefined && expiryRaw !== ""
                                     ? {
                                       "data-t3-live-clock": "expiry",
-                                      "data-t3-live-expires": String(expiryRaw),
+                                      "data-t3-live-expires": typeof expiryRaw === "number" && Number.isFinite(expiryRaw) && Math.abs(expiryRaw) <= 8_640_000_000_000_000
+                                        ? new Date(expiryRaw).toISOString()
+                                        : String(expiryRaw),
                                     }
                                     : {}),
                                   children: expiry.label,

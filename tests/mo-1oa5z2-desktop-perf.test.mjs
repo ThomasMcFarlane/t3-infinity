@@ -543,3 +543,302 @@ test("mo-1oa5z2: startTranscriptCardObserver ignores composer-stack, voice-dock,
 
   stop();
 });
+
+test("mo-1oa5z2: HostedInsetVoiceDock re-measures when only overlay item style.left changes", () => {
+  const jsx = (type, props, key) => ({ type, props: props ?? {}, key });
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+
+  const rafQueue = [];
+  const mutationObservers = [];
+  let overlayLeft = 20;
+  let overlayRectReads = 0;
+
+  try {
+    globalThis.window = {
+      requestAnimationFrame(cb) { rafQueue.push(cb); return rafQueue.length; },
+      cancelAnimationFrame() {},
+      addEventListener() {},
+      removeEventListener() {},
+      ResizeObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      MutationObserver: class {
+        constructor(cb) { this.cb = cb; this.observed = []; mutationObservers.push(this); }
+        observe(target, opts) { this.observed.push({ target, opts }); }
+        disconnect() {}
+      },
+    };
+    globalThis.document = { documentElement: {} };
+
+    const overlayItem = {
+      nodeType: 1,
+      tagName: "DIV",
+      style: {
+        left: "20px",
+        bottom: "10px",
+        top: "400px",
+        height: "48px",
+        width: "560px",
+        display: "block",
+        visibility: "visible",
+      },
+      getAttribute(k) { return k === "data-visible" ? "true" : null; },
+      getBoundingClientRect() {
+        overlayRectReads += 1;
+        return {
+          left: overlayLeft,
+          top: 400,
+          width: 560,
+          height: 48,
+          right: overlayLeft + 560,
+          bottom: 448,
+        };
+      },
+    };
+    const layerEl = {
+      nodeType: 1,
+      tagName: "DIV",
+      contains() { return false; },
+      closest() { return null; },
+      querySelectorAll(sel) { return sel === ".t3-warm-embed-item" ? [overlayItem] : []; },
+      getBoundingClientRect() {
+        return { left: 0, top: 0, width: 800, height: 500, right: 800, bottom: 500 };
+      },
+    };
+
+    const warmEmbedRegistry = createWarmEmbedHostRegistry();
+    const embedStateCache = createEmbedWidgetStateCache();
+    warmEmbedRegistry.syncPanes([{ paneId: "root", chatKeys: ["hq0:t-1"] }]);
+    warmEmbedRegistry.registerSlot("root", {
+      chatKey: "hq0:t-1",
+      context: { chatKey: "hq0:t-1", threadId: "t-1", environmentId: "hq0", scope: "thread", theme: "dark" },
+      widgets: [],
+      placeholders: new Map(),
+      insetVoiceDock: {
+        active: true,
+        voiceSlotRect: { left: 20, top: 8, width: 140, height: 32 },
+        dockWidth: 136,
+        transcriptOpen: false,
+      },
+    });
+    const runtimeConfigStore = { subscribe: () => () => {}, getSnapshot: () => [] };
+    const themeStore = { subscribe: () => () => {}, getSnapshot: () => "dark" };
+    const legacyPillStore = { subscribe: () => () => {}, getSnapshot: () => true };
+
+    const layerHost = makeHookHost();
+    const dockHost = makeHookHost();
+
+    layerHost.reset();
+    const layerTree = WarmComposerEmbedLayer({
+      React: layerHost.React,
+      jsx,
+      paneId: "root",
+      chatKey: "hq0:t-1",
+      paneVisible: true,
+      modalOpen: false,
+      warmEmbedRegistry,
+      runtimeConfigStore,
+      themeStore,
+      embedStateCache,
+      legacyPillStore,
+    });
+    const dockNode = layerTree.props.children.find((c) => c?.key === "hosted-inset-voice-dock");
+    assert.ok(dockNode, "WarmComposerEmbedLayer must render HostedInsetVoiceDock when insetVoiceDock.active is true");
+    dockNode.props.layerRef.current = layerEl;
+
+    const renderDock = () => {
+      dockHost.reset();
+      const tree = dockNode.type({ ...dockNode.props, React: dockHost.React, jsx });
+      dockHost.flushEffects();
+      return tree;
+    };
+
+    renderDock();
+    const initialReads = overlayRectReads;
+    const dockMo = mutationObservers.find((mo) => mo.observed.some((o) => o.target === overlayItem));
+    assert.ok(dockMo, "HostedInsetVoiceDock must observe overlayItem style mutations");
+
+    // Change ONLY style.left while keeping bottom/top/height/width/display/visibility identical.
+    overlayLeft = 120;
+    overlayItem.style.left = "120px";
+    dockMo.cb([{ type: "attributes", attributeName: "style", target: overlayItem }]);
+
+    while (rafQueue.length > 0) {
+      const cb = rafQueue.shift();
+      cb();
+    }
+
+    assert.ok(
+      overlayRectReads > initialReads,
+      "changing only style.left on overlay item must trigger re-measure in HostedInsetVoiceDock",
+    );
+
+    const updatedTree = renderDock();
+    assert.equal(
+      updatedTree?.props?.style?.left,
+      "140px",
+      "HostedInsetVoiceDock style.left must shift by +100px (120px overlay + 20px slot offset)",
+    );
+
+    dockHost.cleanupAll();
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+  }
+});
+
+test("mo-1oa5z2: numeric approval expiry keeps 'Expires in ...' label across 1s+ leaf clock ticks", (t) => {
+  const jsx = (type, props, key) => ({ type, props: props ?? {}, key });
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const baseNow = 1_700_000_000_000;
+  const expiresAtMs = baseNow + 5 * 60_000;
+  t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: baseNow });
+
+  const makeExpiryLeaf = (attrVal, initialText) => {
+    const classSet = new Set();
+    return {
+      attrs: {
+        "data-t3-live-clock": "expiry",
+        "data-t3-live-expires": attrVal,
+      },
+      textContent: initialText,
+      classList: {
+        toggle(cls, force) {
+          if (force) classSet.add(cls);
+          else classSet.delete(cls);
+        },
+        contains(cls) { return classSet.has(cls); },
+      },
+      getAttribute(k) { return this.attrs[k] ?? null; },
+    };
+  };
+
+  try {
+    globalThis.document = {
+      hidden: false,
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    globalThis.window = {
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      setInterval: globalThis.setInterval.bind(globalThis),
+      clearInterval: globalThis.clearInterval.bind(globalThis),
+      addEventListener() {},
+      removeEventListener() {},
+      location: { origin: "https://t3.local" },
+    };
+
+    const renderedLeafRef = { node: null };
+    const rawNumericLeaf = makeExpiryLeaf(String(expiresAtMs), "Expires in 5m");
+    const fakeShell = {
+      querySelectorAll(sel) {
+        if (sel !== "[data-t3-live-clock]") return [];
+        return renderedLeafRef.node ? [renderedLeafRef.node, rawNumericLeaf] : [rawNumericLeaf];
+      },
+      querySelector() { return null; },
+    };
+
+    const host = makeHookHost();
+    const findNodes = (node, acc = {}) => {
+      if (!node || typeof node !== "object") return acc;
+      if (node.props?.className?.includes?.("ast-shell") && node.props?.ref) {
+        acc.shellRef = node.props.ref;
+      }
+      if (node.props?.["data-t3-live-clock"] === "expiry") {
+        acc.expiryNode = node;
+      }
+      if (
+        node.props?.["data-t3-pill-approval-row"] === "momento:mo-exp01"
+        && typeof node.props?.onClick === "function"
+      ) {
+        acc.approvalRow = node;
+      }
+      const ch = node.props?.children;
+      if (Array.isArray(ch)) {
+        for (const c of ch) findNodes(c, acc);
+      } else if (ch && typeof ch === "object") {
+        findNodes(ch, acc);
+      }
+      return acc;
+    };
+    const renderPill = () => {
+      host.reset();
+      const tree = NativeBottomPill({
+        React: host.React,
+        jsx,
+        widgetId: "momento-expiry-test",
+        momentoOrigin: "https://momento.local",
+        initialExpanded: true,
+        initialTab: "approval",
+        initialQuestions: [{
+          id: "mo-exp01",
+          status: "open",
+          thread_key: "hq0:t-exp",
+          title: "Approve action",
+          approval: {
+            title: "Approve action",
+            action: "ssh",
+            expires_at: expiresAtMs,
+          },
+          created_at: new Date(baseNow - 60_000).toISOString(),
+          prompts: [{
+            id: "p1",
+            question: "Approve SSH?",
+            options: [{ id: "allow", label: "Allow" }],
+          }],
+        }],
+        context: {
+          chatKey: "hq0:t-exp",
+          threadId: "t-exp",
+          threadTitle: "Expiry thread",
+          projectKey: "t3-infinity",
+        },
+        isVisible: true,
+        disableLiveUpdates: false,
+      });
+
+      const found = findNodes(tree);
+      if (found.expiryNode) {
+        renderedLeafRef.node = makeExpiryLeaf(
+          found.expiryNode.props["data-t3-live-expires"],
+          found.expiryNode.props.children,
+        );
+      }
+      if (found.shellRef) found.shellRef.current = fakeShell;
+      host.flushEffects();
+      return found;
+    };
+
+    let found = renderPill();
+    if (!found.expiryNode && found.approvalRow) {
+      found.approvalRow.props.onClick({ preventDefault() {}, stopPropagation() {} });
+      found = renderPill();
+    }
+    host.resetSetStateCalls();
+
+    t.mock.timers.tick(2_000);
+
+    assert.equal(
+      rawNumericLeaf.textContent,
+      "Expires in 4m 58s",
+      "raw numeric epoch string in data-t3-live-expires must count down to 'Expires in 4m 58s'",
+    );
+    assert.notEqual(rawNumericLeaf.textContent, "No expiry");
+    assert.ok(found.expiryNode, "NativeBottomPill must render the approval expiry clock node");
+    assert.ok(
+      Number.isFinite(Date.parse(found.expiryNode.props["data-t3-live-expires"])),
+      "rendered data-t3-live-expires for numeric expiry must be stored as a parseable ISO string",
+    );
+    assert.equal(renderedLeafRef.node.textContent, "Expires in 4m 58s");
+    assert.notEqual(renderedLeafRef.node.textContent, "No expiry");
+
+    host.cleanupAll();
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+  }
+});
