@@ -1,8 +1,8 @@
 diff --git a/apps/mobile/src/components/ui/FilePreviewModal.android.tsx b/apps/mobile/src/components/ui/FilePreviewModal.android.tsx
-index 9b6c2ba..76271ce 100644
+index 9b6c2ba..f927211 100644
 --- a/apps/mobile/src/components/ui/FilePreviewModal.android.tsx
 +++ b/apps/mobile/src/components/ui/FilePreviewModal.android.tsx
-@@ -2,11 +2,23 @@ import { T, useGT } from "gt-react-native";
+@@ -2,11 +2,32 @@ import { T, useGT } from "gt-react-native";
  
  import { Button } from "./Button";
  import * as Dialog from "./Dialog";
@@ -10,14 +10,23 @@ index 9b6c2ba..76271ce 100644
 -import { Modal, View } from "react-native";
 -import ImageViewing from "react-native-image-viewing";
 +import { createContext, useCallback, useContext, useEffect, useEffectEvent, useRef, useState, type ComponentRef, type ComponentType } from "react";
-+import { Modal, Platform, Pressable, ScrollView, StatusBar, View, useWindowDimensions } from "react-native";
-+import { GestureHandlerRootView } from "react-native-gesture-handler";
++import { Modal, Platform, Pressable, StatusBar, View, useWindowDimensions } from "react-native";
++import {
++  Gesture,
++  GestureDetector,
++  GestureHandlerRootView,
++  ScrollView,
++} from "react-native-gesture-handler";
  import { useSafeAreaInsets } from "react-native-safe-area-context";
  
-+import { ZoomableLightboxImage } from "../../features/infinity/ZoomableLightboxImage";
++import {
++  ZoomableLightboxImage,
++  isSvgImageUri,
++} from "../../features/infinity/ZoomableLightboxImage";
 +import {
 +  LIGHTBOX_ZOOM_MAX,
 +  LIGHTBOX_ZOOM_MIN,
++  clampPanOffset,
 +  createInitialZoomState,
 +  formatZoomPercent,
 +  isZoomed,
@@ -29,7 +38,7 @@ index 9b6c2ba..76271ce 100644
  import { openAttachmentInViewer } from "../../lib/attachmentDownload";
  import { nativeSvgPreviewUri } from "../../lib/svgDataUrl";
  import { useRefreshAssetUrl } from "../../state/assets";
-@@ -205,26 +217,210 @@ function ImagePreviewPageHeader(header: { readonly imageIndex: number }) {
+@@ -205,26 +226,267 @@ function ImagePreviewPageHeader(header: { readonly imageIndex: number }) {
    );
  }
  
@@ -55,7 +64,9 @@ index 9b6c2ba..76271ce 100644
 +  const bottomInset = insets.bottom;
 +  const { width, height } = useWindowDimensions();
 +  const scrollRef = useRef<ComponentRef<typeof ScrollView> | null>(null);
++  const [scrollGesture] = useState(() => Gesture.Native());
 +  const images = props.source.images;
++  const hasMultiple = images.length > 1;
 +  const [activeIndex, setActiveIndex] = useState(() =>
 +    Math.max(0, Math.min(images.length - 1, props.source.selectedIndex)),
 +  );
@@ -63,6 +74,7 @@ index 9b6c2ba..76271ce 100644
 +  const [zoom, setZoom] = useState<LightboxZoomState>(() => createInitialZoomState());
 +  const zoomRef = useRef<LightboxZoomState>(zoom);
 +  const lastScrolledIndexRef = useRef(-1);
++  const lastScrolledWidthRef = useRef(-1);
 +
 +  useEffect(() => {
 +    zoomRef.current = zoom;
@@ -71,6 +83,17 @@ index 9b6c2ba..76271ce 100644
 +  const stageHeight = Math.max(200, height - topInset - bottomInset - 120);
 +  const stageWidth = Math.max(100, width - 16);
 +  const zoomed = isZoomed(zoom.scale);
++
++  useEffect(() => {
++    setZoom((cur) => {
++      if (!isZoomed(cur.scale)) return cur;
++      const clamped = clampPanOffset(cur.offsetX, cur.offsetY, cur.scale, stageWidth, stageHeight);
++      if (clamped.offsetX === cur.offsetX && clamped.offsetY === cur.offsetY) return cur;
++      const next = { scale: cur.scale, offsetX: clamped.offsetX, offsetY: clamped.offsetY };
++      zoomRef.current = next;
++      return next;
++    });
++  }, [stageWidth, stageHeight]);
 +
 +  const applyZoom = useCallback((next: LightboxZoomState) => {
 +    zoomRef.current = next;
@@ -101,14 +124,15 @@ index 9b6c2ba..76271ce 100644
 +  );
 +
 +  useEffect(() => {
-+    if (images.length <= 1 || width <= 0) return;
-+    if (lastScrolledIndexRef.current === safeIndex) return;
++    if (!hasMultiple || width <= 0) return;
++    if (lastScrolledIndexRef.current === safeIndex && lastScrolledWidthRef.current === width) return;
 +    lastScrolledIndexRef.current = safeIndex;
++    lastScrolledWidthRef.current = width;
 +    const timer = setTimeout(() => {
 +      scrollRef.current?.scrollTo({ x: safeIndex * width, animated: false });
 +    }, 0);
 +    return () => clearTimeout(timer);
-+  }, [images.length, safeIndex, width]);
++  }, [hasMultiple, safeIndex, width]);
 +
 +  const Header = props.HeaderComponent;
 +
@@ -150,40 +174,82 @@ index 9b6c2ba..76271ce 100644
 +            </View>
 +          )}
 +          <View className="min-w-0 flex-1 items-center justify-center overflow-hidden">
-+            <ScrollView
-+              ref={scrollRef}
-+              horizontal
-+              pagingEnabled
-+              scrollEnabled={!zoomed}
-+              showsHorizontalScrollIndicator={false}
-+              onMomentumScrollEnd={(event) => {
-+                if (width <= 0) return;
-+                const page = Math.round(event.nativeEvent.contentOffset.x / width);
-+                if (Number.isFinite(page) && page >= 0 && page < images.length) {
-+                  if (page !== safeIndex) resetZoom();
-+                  setActiveIndex(page);
-+                  lastScrolledIndexRef.current = page;
-+                }
-+              }}
-+              style={{ width }}
-+            >
-+              {images.map((item, idx) => {
-+                const uri = item.uri ? nativeSvgPreviewUri(item.uri) : null;
-+                const isActiveSlide = idx === safeIndex;
++            {hasMultiple ? (
++              <GestureDetector gesture={scrollGesture}>
++                <ScrollView
++                  ref={scrollRef}
++                  horizontal
++                  pagingEnabled
++                  scrollEnabled={hasMultiple && !zoomed}
++                  showsHorizontalScrollIndicator={false}
++                  onMomentumScrollEnd={(event) => {
++                    if (width <= 0) return;
++                    const page = Math.round(event.nativeEvent.contentOffset.x / width);
++                    if (Number.isFinite(page) && page >= 0 && page < images.length) {
++                      if (page !== safeIndex) resetZoom();
++                      setActiveIndex(page);
++                      lastScrolledIndexRef.current = page;
++                      lastScrolledWidthRef.current = width;
++                    }
++                  }}
++                  style={{ width }}
++                >
++                  {images.map((item, idx) => {
++                    const uri = item.uri ? nativeSvgPreviewUri(item.uri) : null;
++                    const isActiveSlide = idx === safeIndex;
++                    const shouldRenderImage = Math.abs(idx - safeIndex) <= 1;
++                    return (
++                      <View
++                        key={item.uri ?? `pending:${idx}`}
++                        style={{ width, height: stageHeight }}
++                        className="items-center justify-center overflow-hidden px-2"
++                      >
++                        {uri ? (
++                          shouldRenderImage ? (
++                            <ZoomableLightboxImage
++                              uri={uri}
++                              accessibilityLabel={item.name ?? gt`Image`}
++                              width={stageWidth}
++                              height={stageHeight}
++                              zoom={isActiveSlide ? zoom : createInitialZoomState()}
++                              active={isActiveSlide}
++                              isSvg={isSvgImageUri(uri)}
++                              errorLabel={gt`Image unavailable`}
++                              scrollGesture={scrollGesture}
++                              onZoomChange={applyZoom}
++                            />
++                          ) : (
++                            <View style={{ width: stageWidth, height: stageHeight }} />
++                          )
++                        ) : (
++                          <Text className="text-sm text-white/70">
++                            <T>Loading image…</T>
++                          </Text>
++                        )}
++                      </View>
++                    );
++                  })}
++                </ScrollView>
++              </GestureDetector>
++            ) : (
++              (() => {
++                const single = images[0];
++                const uri = single?.uri ? nativeSvgPreviewUri(single.uri) : null;
 +                return (
 +                  <View
-+                    key={item.uri ?? `pending:${idx}`}
 +                    style={{ width, height: stageHeight }}
 +                    className="items-center justify-center overflow-hidden px-2"
 +                  >
 +                    {uri ? (
 +                      <ZoomableLightboxImage
 +                        uri={uri}
-+                        accessibilityLabel={item.name ?? gt`Image`}
++                        accessibilityLabel={single?.name ?? gt`Image`}
 +                        width={stageWidth}
 +                        height={stageHeight}
-+                        zoom={isActiveSlide ? zoom : createInitialZoomState()}
-+                        active={isActiveSlide}
++                        zoom={zoom}
++                        active
++                        isSvg={isSvgImageUri(uri)}
++                        errorLabel={gt`Image unavailable`}
 +                        onZoomChange={applyZoom}
 +                      />
 +                    ) : (
@@ -193,8 +259,8 @@ index 9b6c2ba..76271ce 100644
 +                    )}
 +                  </View>
 +                );
-+              })}
-+            </ScrollView>
++              })()
++            )}
 +          </View>
 +          <View className="flex-row items-center justify-center gap-2 border-t border-white/15 bg-black/80 px-4 py-2.5">
 +            {images.length > 1 ? (
@@ -254,7 +320,7 @@ index 9b6c2ba..76271ce 100644
          HeaderComponent={ImagePreviewHeader}
        />
      </ImagePreviewContext>
-@@ -246,15 +442,7 @@ function AndroidFilePreview(props: FilePreviewViewerProps) {
+@@ -246,15 +508,7 @@ function AndroidFilePreview(props: FilePreviewViewerProps) {
          onAttachFile={props.onAttachFile}
        />
      );
@@ -272,10 +338,10 @@ index 9b6c2ba..76271ce 100644
  
  /** Shows images, PDFs and documents full screen. */
 diff --git a/apps/mobile/src/components/ui/FilePreviewSession.test.tsx b/apps/mobile/src/components/ui/FilePreviewSession.test.tsx
-index 5a2da78..9bd6dab 100644
+index 5a2da78..2534c2d 100644
 --- a/apps/mobile/src/components/ui/FilePreviewSession.test.tsx
 +++ b/apps/mobile/src/components/ui/FilePreviewSession.test.tsx
-@@ -90,35 +90,38 @@ vi.mock("expo", () => ({ requireNativeModule: vi.fn() }));
+@@ -90,36 +90,42 @@ vi.mock("expo", () => ({ requireNativeModule: vi.fn() }));
  vi.mock("expo-clipboard", () => ({ setStringAsync: vi.fn() }));
  vi.mock("expo-haptics", () => ({ notificationAsync: vi.fn() }));
  vi.mock("react-native", () => ({
@@ -286,20 +352,6 @@ index 5a2da78..9bd6dab 100644
 +  },
    Platform: { OS: "android", Version: 35 },
 +  Pressable: ({ children }: { children: ReactNode }) => children,
-+  ScrollView: ({ children }: { children: ReactNode }) => {
-+    const slides = Array.isArray(children) ? children : children ? [children] : [];
-+    const images: { uri?: string }[] = [];
-+    let selectedIndex = -1;
-+    for (const slide of slides) {
-+      const child = slide?.props?.children;
-+      if (child?.props && "uri" in child.props) {
-+        if (child.props.active) selectedIndex = images.length;
-+        images.push({ uri: child.props.uri });
-+      }
-+    }
-+    harness.previews.push({ kind: "image", images, selectedIndex });
-+    return children;
-+  },
 +  StatusBar: { currentHeight: 0 },
    View: ({ children }: { children: ReactNode }) => children,
 +  useWindowDimensions: () => ({ width: 390, height: 844 }),
@@ -328,15 +380,32 @@ index 5a2da78..9bd6dab 100644
 -        ))}
 -      </>
 -    );
--  },
 +vi.mock("react-native-gesture-handler", () => ({
++  Gesture: { Native: () => ({}) },
++  GestureDetector: ({ children }: { children: ReactNode }) => children,
 +  GestureHandlerRootView: ({ children }: { children: ReactNode }) => children,
-+}));
++  ScrollView: ({ children }: { children: ReactNode }) => {
++    const slides = Array.isArray(children) ? children : children ? [children] : [];
++    const images: { uri?: string }[] = [];
++    let selectedIndex = -1;
++    for (const slide of slides) {
++      const child = slide?.props?.children;
++      if (child?.props && "uri" in child.props) {
++        if (child.props.active) selectedIndex = images.length;
++        images.push({ uri: child.props.uri });
++      }
++    }
++    harness.previews.push({ kind: "image", images, selectedIndex });
++    return children;
+   },
+ }));
 +vi.mock("react-native-safe-area-context", () => ({
 +  useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }),
 +}));
 +vi.mock("../../features/infinity/ZoomableLightboxImage", () => ({
 +  ZoomableLightboxImage: () => null,
- }));
++  isSvgImageUri: () => false,
++}));
  
  import { FilePreviewModal as AndroidFilePreviewModal } from "./FilePreviewModal.android";
+ import type { FilePreviewItem, FilePreviewViewerProps } from "./FilePreviewModal.types";

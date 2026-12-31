@@ -1,7 +1,9 @@
-import { useEffect, useEffectEvent, useMemo, useRef } from "react";
-import { Image, View } from "react-native";
+import { Image as ExpoImage } from "expo-image";
+import { useLayoutEffect, useMemo, useState } from "react";
+import { ActivityIndicator, Image, Text, View } from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import {
+  LIGHTBOX_DOUBLE_TAP_DISTANCE,
   LIGHTBOX_DOUBLE_TAP_MS,
   clampPanOffset,
   isZoomed,
@@ -25,75 +27,58 @@ type PanAnchor = {
   startOffsetY: number;
 };
 
-export type ZoomableLightboxImageProps = {
-  readonly uri: string;
-  readonly accessibilityLabel: string;
-  readonly width: number;
-  readonly height: number;
-  readonly zoom: LightboxZoomState;
-  readonly active: boolean;
-  readonly onZoomChange: (next: LightboxZoomState) => void;
+export type LightboxScrollGesture = ReturnType<typeof Gesture.Native>;
+
+type ControllerInput = {
+  zoom: LightboxZoomState;
+  width: number;
+  height: number;
+  active: boolean;
+  onZoomChange: (next: LightboxZoomState) => void;
 };
 
+type LoadStatus = "loading" | "loaded" | "error";
+
+export function isSvgImageUri(uri: string): boolean {
+  const lower = uri.toLowerCase();
+  if (lower.startsWith("data:image/svg+xml")) return true;
+  const pathOnly = lower.split(/[?#]/, 1)[0] ?? "";
+  return pathOnly.endsWith(".svg");
+}
+
 /**
- * Full-screen lightbox image powered by native react-native-gesture-handler.
- * Must be rendered inside a <GestureHandlerRootView> (including inside <Modal> on Android).
- *
- * - Pinch: always enabled when active (1x..5x), focal-point zoom via shared zoomAtPoint.
- * - Pan: enabled only when zoomed (1 finger), clamped via shared clampPanOffset so at 1x
- *   horizontal swipes pass straight through to the gallery ScrollView.
- * - Double-tap: toggles 1x <-> 2.5x at tap coordinates via shared toggleZoomAtPoint.
+ * Module-level gesture controller matching MobileSplitWorkspace.tsx:
+ * keeps mutable touch/zoom state outside React refs so React Compiler and
+ * react-doctor (rules-of-hooks / react-hooks-js/refs) stay clean while
+ * gesture callbacks always read the latest committed state and props.
  */
-export function ZoomableLightboxImage({
-  uri,
-  accessibilityLabel,
-  width,
-  height,
-  zoom,
-  active,
-  onZoomChange,
-}: ZoomableLightboxImageProps) {
-  const zoomed = isZoomed(zoom.scale);
-  const pinchRef = useRef<PinchAnchor | null>(null);
-  const panRef = useRef<PanAnchor | null>(null);
-  const latestZoomRef = useRef<LightboxZoomState>(zoom);
+function createZoomableGestureController(initial: ControllerInput) {
+  let state: ControllerInput = initial;
+  let pinchAnchor: PinchAnchor | null = null;
+  let panAnchor: PanAnchor | null = null;
 
-  useEffect(() => {
-    latestZoomRef.current = zoom;
-  }, [zoom]);
+  const applyZoom = (next: LightboxZoomState) => {
+    state = { ...state, zoom: next };
+    state.onZoomChange(next);
+  };
 
-  const getZoom = useEffectEvent(() => latestZoomRef.current);
-  const getDims = useEffectEvent(() => ({ width, height }));
-  const applyZoom = useEffectEvent((next: LightboxZoomState) => {
-    latestZoomRef.current = next;
-    onZoomChange(next);
-  });
-
-  const gesture = useMemo(() => {
-    // oxlint-disable-next-line react/capitalized-calls -- Gesture.Pinch is a gesture factory, not a React component.
-    const pinch = Gesture.Pinch()
-      .enabled(active)
-      .runOnJS(true)
-      .onStart((event) => {
-        const cur = getZoom();
-        pinchRef.current = {
-          startScale: cur.scale,
-          startOffsetX: cur.offsetX,
-          startOffsetY: cur.offsetY,
-          startFocalX: event.focalX,
-          startFocalY: event.focalY,
-          startEventScale: event.scale || 1,
-          pointers: event.numberOfPointers,
-        };
-      })
-      .onUpdate((event) => {
-        const anchor = pinchRef.current;
-        if (!anchor) return;
-        const dims = getDims();
-        if (event.numberOfPointers !== anchor.pointers) {
-          // A lifted or added finger jumps the focal point; re-anchor cleanly.
-          const cur = getZoom();
-          pinchRef.current = {
+  return {
+    sync(next: ControllerInput) {
+      state = next;
+    },
+    buildGesture(
+      active: boolean,
+      zoomed: boolean,
+      scrollGesture?: LightboxScrollGesture,
+    ) {
+      // oxlint-disable-next-line react/capitalized-calls -- Gesture.Pinch is a gesture factory, not a React component.
+      let pinch = Gesture.Pinch()
+        .enabled(active)
+        .runOnJS(true)
+        .onStart((event) => {
+          if (!state.active) return;
+          const cur = state.zoom;
+          pinchAnchor = {
             startScale: cur.scale,
             startOffsetX: cur.offsetX,
             startOffsetY: cur.offsetY,
@@ -102,90 +87,187 @@ export function ZoomableLightboxImage({
             startEventScale: event.scale || 1,
             pointers: event.numberOfPointers,
           };
-          return;
-        }
-        const scaleRatio = (event.scale || 1) / (anchor.startEventScale || 1);
-        const nextScale = anchor.startScale * scaleRatio;
-        const focalX = event.focalX - dims.width / 2;
-        const focalY = event.focalY - dims.height / 2;
-        const baseState: LightboxZoomState = {
-          scale: anchor.startScale,
-          offsetX: anchor.startOffsetX + (event.focalX - anchor.startFocalX),
-          offsetY: anchor.startOffsetY + (event.focalY - anchor.startFocalY),
-        };
-        applyZoom(
-          zoomAtPoint(baseState, nextScale, {
-            focalX,
-            focalY,
-            viewportWidth: dims.width,
-            viewportHeight: dims.height,
-          }),
-        );
-      })
-      .onFinalize(() => {
-        pinchRef.current = null;
-      });
-
-    // oxlint-disable-next-line react/capitalized-calls -- Gesture.Pan is a gesture factory, not a React component.
-    const pan = Gesture.Pan()
-      .enabled(active && zoomed)
-      .minPointers(1)
-      .maxPointers(1)
-      .minDistance(4)
-      .runOnJS(true)
-      .onStart(() => {
-        const cur = getZoom();
-        panRef.current = {
-          startOffsetX: cur.offsetX,
-          startOffsetY: cur.offsetY,
-        };
-      })
-      .onUpdate((event) => {
-        const anchor = panRef.current;
-        if (!anchor || pinchRef.current) return;
-        const cur = getZoom();
-        if (!isZoomed(cur.scale)) return;
-        const dims = getDims();
-        const clamped = clampPanOffset(
-          anchor.startOffsetX + event.translationX,
-          anchor.startOffsetY + event.translationY,
-          cur.scale,
-          dims.width,
-          dims.height,
-        );
-        applyZoom({
-          scale: cur.scale,
-          offsetX: clamped.offsetX,
-          offsetY: clamped.offsetY,
+        })
+        .onUpdate((event) => {
+          if (!state.active || !pinchAnchor) return;
+          if (event.numberOfPointers !== pinchAnchor.pointers) {
+            // A lifted or added finger jumps the focal point; re-anchor cleanly.
+            const cur = state.zoom;
+            pinchAnchor = {
+              startScale: cur.scale,
+              startOffsetX: cur.offsetX,
+              startOffsetY: cur.offsetY,
+              startFocalX: event.focalX,
+              startFocalY: event.focalY,
+              startEventScale: event.scale || 1,
+              pointers: event.numberOfPointers,
+            };
+            return;
+          }
+          const scaleRatio = (event.scale || 1) / (pinchAnchor.startEventScale || 1);
+          const nextScale = pinchAnchor.startScale * scaleRatio;
+          const focalX = event.focalX - state.width / 2;
+          const focalY = event.focalY - state.height / 2;
+          const baseState: LightboxZoomState = {
+            scale: pinchAnchor.startScale,
+            offsetX: pinchAnchor.startOffsetX + (event.focalX - pinchAnchor.startFocalX),
+            offsetY: pinchAnchor.startOffsetY + (event.focalY - pinchAnchor.startFocalY),
+          };
+          applyZoom(
+            zoomAtPoint(baseState, nextScale, {
+              focalX,
+              focalY,
+              viewportWidth: state.width,
+              viewportHeight: state.height,
+            }),
+          );
+        })
+        .onFinalize(() => {
+          pinchAnchor = null;
         });
-      })
-      .onFinalize(() => {
-        panRef.current = null;
-      });
 
-    // oxlint-disable-next-line react/capitalized-calls -- Gesture.Tap is a gesture factory, not a React component.
-    const doubleTap = Gesture.Tap()
-      .enabled(active)
-      .numberOfTaps(2)
-      .maxDuration(LIGHTBOX_DOUBLE_TAP_MS)
-      .runOnJS(true)
-      .onEnd((event, success) => {
-        if (!success) return;
-        const dims = getDims();
-        const focalX = event.x - dims.width / 2;
-        const focalY = event.y - dims.height / 2;
-        applyZoom(
-          toggleZoomAtPoint(getZoom(), {
-            focalX,
-            focalY,
-            viewportWidth: dims.width,
-            viewportHeight: dims.height,
-          }),
-        );
-      });
+      // oxlint-disable-next-line react/capitalized-calls -- Gesture.Pan is a gesture factory, not a React component.
+      let pan = Gesture.Pan()
+        .enabled(active && zoomed)
+        .minPointers(1)
+        .maxPointers(1)
+        .minDistance(4)
+        .runOnJS(true)
+        .onStart(() => {
+          if (!state.active) return;
+          const cur = state.zoom;
+          panAnchor = {
+            startOffsetX: cur.offsetX,
+            startOffsetY: cur.offsetY,
+          };
+        })
+        .onUpdate((event) => {
+          if (!state.active || !panAnchor || pinchAnchor) return;
+          const cur = state.zoom;
+          if (!isZoomed(cur.scale)) return;
+          const clamped = clampPanOffset(
+            panAnchor.startOffsetX + event.translationX,
+            panAnchor.startOffsetY + event.translationY,
+            cur.scale,
+            state.width,
+            state.height,
+          );
+          applyZoom({
+            scale: cur.scale,
+            offsetX: clamped.offsetX,
+            offsetY: clamped.offsetY,
+          });
+        })
+        .onFinalize(() => {
+          panAnchor = null;
+        });
 
-    return Gesture.Simultaneous(doubleTap, Gesture.Simultaneous(pinch, pan));
-  }, [active, zoomed]);
+      if (scrollGesture) {
+        pinch = pinch.blocksExternalGesture(scrollGesture);
+        pan = pan.blocksExternalGesture(scrollGesture);
+      }
+
+      // oxlint-disable-next-line react/capitalized-calls -- Gesture.Tap is a gesture factory, not a React component.
+      const doubleTap = Gesture.Tap()
+        .enabled(active)
+        .numberOfTaps(2)
+        .maxDuration(LIGHTBOX_DOUBLE_TAP_MS)
+        .maxDistance(LIGHTBOX_DOUBLE_TAP_DISTANCE)
+        .runOnJS(true)
+        .onEnd((event, success) => {
+          if (!success || !state.active) return;
+          const focalX = event.x - state.width / 2;
+          const focalY = event.y - state.height / 2;
+          applyZoom(
+            toggleZoomAtPoint(state.zoom, {
+              focalX,
+              focalY,
+              viewportWidth: state.width,
+              viewportHeight: state.height,
+            }),
+          );
+        });
+
+      return Gesture.Simultaneous(doubleTap, Gesture.Simultaneous(pinch, pan));
+    },
+  };
+}
+
+export type ZoomableLightboxImageProps = {
+  readonly uri: string;
+  readonly accessibilityLabel: string;
+  readonly width: number;
+  readonly height: number;
+  readonly zoom: LightboxZoomState;
+  readonly active: boolean;
+  readonly isSvg?: boolean;
+  readonly errorLabel?: string;
+  readonly scrollGesture?: LightboxScrollGesture;
+  readonly onZoomChange: (next: LightboxZoomState) => void;
+};
+
+/**
+ * Full-screen lightbox image powered by native react-native-gesture-handler.
+ * Must be rendered inside a <GestureHandlerRootView> (including inside <Modal> on Android).
+ *
+ * - Pinch: always enabled when active (1x..5x), focal-point zoom via shared zoomAtPoint.
+ *   Blocks the surrounding RNGH ScrollView (when present) so horizontal/diagonal pinches win.
+ * - Pan: enabled only when zoomed (1 finger), clamped via shared clampPanOffset so at 1x
+ *   horizontal swipes pass straight through to the gallery ScrollView.
+ * - Double-tap: toggles 1x <-> 2.5x at tap coordinates via shared toggleZoomAtPoint.
+ * - SVG URIs render through expo-image so vector previews do not go blank on Android.
+ */
+export function ZoomableLightboxImage({
+  uri,
+  accessibilityLabel,
+  width,
+  height,
+  zoom,
+  active,
+  isSvg,
+  errorLabel,
+  scrollGesture,
+  onZoomChange,
+}: ZoomableLightboxImageProps) {
+  const zoomed = isZoomed(zoom.scale);
+  const useExpoImage = Boolean(isSvg) || isSvgImageUri(uri);
+  const [loadState, setLoadState] = useState<{ uri: string; status: LoadStatus }>({
+    uri,
+    status: "loading",
+  });
+  const status: LoadStatus = loadState.uri === uri ? loadState.status : "loading";
+
+  const [controller] = useState(() =>
+    createZoomableGestureController({ zoom, width, height, active, onZoomChange }),
+  );
+  useLayoutEffect(() => {
+    controller.sync({ zoom, width, height, active, onZoomChange });
+  });
+
+  const gesture = useMemo(
+    () => controller.buildGesture(active, zoomed, scrollGesture),
+    [controller, active, zoomed, scrollGesture],
+  );
+
+  const imageTransform = active
+    ? [
+        { translateX: zoom.offsetX },
+        { translateY: zoom.offsetY },
+        { scale: zoom.scale },
+      ]
+    : undefined;
+
+  const handleLoadStart = () => {
+    setLoadState({ uri, status: "loading" });
+  };
+  const handleLoadEnd = () => {
+    setLoadState((prev) =>
+      prev.uri === uri && prev.status === "error" ? prev : { uri, status: "loaded" },
+    );
+  };
+  const handleError = () => {
+    setLoadState({ uri, status: "error" });
+  };
 
   return (
     <GestureDetector gesture={gesture}>
@@ -202,21 +284,63 @@ export function ZoomableLightboxImage({
           overflow: "hidden",
         }}
       >
-        <Image
-          resizeMode="contain"
-          source={{ uri }}
-          style={{
-            width,
-            height,
-            transform: active
-              ? [
-                  { translateX: zoom.offsetX },
-                  { translateY: zoom.offsetY },
-                  { scale: zoom.scale },
-                ]
-              : undefined,
-          }}
-        />
+        {useExpoImage ? (
+          <ExpoImage
+            contentFit="contain"
+            source={{ uri }}
+            onLoadStart={handleLoadStart}
+            onLoadEnd={handleLoadEnd}
+            onError={handleError}
+            style={{
+              width,
+              height,
+              transform: imageTransform,
+            }}
+          />
+        ) : (
+          <Image
+            resizeMode="contain"
+            resizeMethod="none"
+            source={{ uri }}
+            onLoadStart={handleLoadStart}
+            onLoadEnd={handleLoadEnd}
+            onError={handleError}
+            style={{
+              width,
+              height,
+              transform: imageTransform,
+            }}
+          />
+        )}
+        {status === "loading" && (
+          <View
+            pointerEvents="none"
+            style={{
+              position: "absolute",
+              inset: 0,
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <ActivityIndicator size="small" color="#FFFFFF" />
+          </View>
+        )}
+        {status === "error" && (
+          <View
+            pointerEvents="none"
+            style={{
+              position: "absolute",
+              inset: 0,
+              alignItems: "center",
+              justifyContent: "center",
+              paddingHorizontal: 24,
+            }}
+          >
+            <Text style={{ color: "rgba(255,255,255,0.75)", fontSize: 14, textAlign: "center" }}>
+              {errorLabel ?? "Image unavailable"}
+            </Text>
+          </View>
+        )}
       </View>
     </GestureDetector>
   );
