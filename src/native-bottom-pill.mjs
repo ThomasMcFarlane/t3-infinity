@@ -9980,6 +9980,7 @@ export function doesTaskMatchThread(task, { threadId = null, chatKey = null, env
 }
 
 export const MAX_RESOLVED_ICON_DATA_URIS = 512;
+export const MAX_RESOLVED_ICON_STATE_BYTES = 32 * 1024 * 1024;
 export const MAX_ICON_FETCH_ATTEMPTED = 512;
 
 export function updateResolvedIconDataUris(
@@ -9988,19 +9989,38 @@ export function updateResolvedIconDataUris(
   dataUri,
   attemptedSet = null,
   maxEntries = MAX_RESOLVED_ICON_DATA_URIS,
+  maxTotalBytes = MAX_RESOLVED_ICON_STATE_BYTES,
 ) {
   if (prev[url] === dataUri) return prev;
+  const entryBytes = typeof dataUri === "string" ? dataUri.length * 2 : 0;
+  if (entryBytes > maxTotalBytes) return prev;
   const next = { ...prev, [url]: dataUri };
   const keys = Object.keys(next);
-  if (keys.length > maxEntries) {
-    const cutoff = keys.length - maxEntries;
+  let totalBytes = 0;
+  for (const k of keys) {
+    const val = next[k];
+    if (typeof val === "string") totalBytes += val.length * 2;
+  }
+  let dropCount = 0;
+  while (
+    (keys.length - dropCount > maxEntries || totalBytes > maxTotalBytes)
+    && keys.length - dropCount > 1
+  ) {
+    const evictedKey = keys[dropCount];
+    if (evictedKey === url) break;
+    const evictedVal = next[evictedKey];
+    if (typeof evictedVal === "string") totalBytes -= evictedVal.length * 2;
     if (attemptedSet && typeof attemptedSet.delete === "function") {
-      for (let i = 0; i < cutoff; i += 1) {
-        attemptedSet.delete(keys[i]);
-      }
+      attemptedSet.delete(evictedKey);
     }
+    dropCount += 1;
+  }
+  if (dropCount > 0) {
     const trimmed = {};
-    for (const k of keys.slice(cutoff)) trimmed[k] = next[k];
+    for (let i = dropCount; i < keys.length; i += 1) {
+      const k = keys[i];
+      trimmed[k] = next[k];
+    }
     return trimmed;
   }
   return next;
@@ -15273,7 +15293,9 @@ export function NativeBottomPill({
     if (!Array.isArray(inboxProjectCatalog) || inboxProjectCatalog.length === 0) return "";
     const keys = new Set();
     for (const item of inboxProjectCatalog) {
-      const k = typeof item?.displayKey === "string" ? item.displayKey.trim() : "";
+      const k = typeof item?.displayKey === "string" && item.displayKey.trim()
+        ? item.displayKey.trim()
+        : (typeof item?.canonicalKey === "string" ? item.canonicalKey.trim() : "");
       if (k) keys.add(k);
     }
     if (keys.size === 0) return "";

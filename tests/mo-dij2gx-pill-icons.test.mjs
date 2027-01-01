@@ -218,15 +218,17 @@ test("mo-dij2gx: setBoundedFaviconEntry protects protectedKey from eviction", ()
   assert.equal(map.has("other-3"), true);
 });
 
-test("mo-dij2gx: normalizeAdrSummary preserves optional project_icon_url and icon_url", () => {
+test("mo-dij2gx: normalizeAdrSummary preserves optional project_key, project_icon_url, and icon_url", () => {
   const withIcons = normalizeAdrSummary({
     id: "adr-1",
     project: "DynacomSolutions/SoiRush",
+    project_key: " DynacomSolutions/SoiRush ",
     title: "Test ADR",
     status: "proposed",
     project_icon_url: " /api/v1/projects/DynacomSolutions/SoiRush/icon ",
     icon_url: " https://example.test/icon.png ",
   });
+  assert.equal(withIcons.project_key, "DynacomSolutions/SoiRush");
   assert.equal(withIcons.project_icon_url, "/api/v1/projects/DynacomSolutions/SoiRush/icon");
   assert.equal(withIcons.icon_url, "https://example.test/icon.png");
 
@@ -236,8 +238,23 @@ test("mo-dij2gx: normalizeAdrSummary preserves optional project_icon_url and ico
     title: "No icons",
     status: "proposed",
   });
+  assert.equal("project_key" in withoutIcons, false);
   assert.equal("project_icon_url" in withoutIcons, false);
   assert.equal("icon_url" in withoutIcons, false);
+});
+
+test("mo-dij2gx: updateResolvedIconDataUris enforces total byte cap and evicts oldest keys", () => {
+  const attempted = new Set(["/api/1", "/api/2", "/api/3"]);
+  let cache = {};
+  const chunk = "A".repeat(40); // 80 bytes in UTF-16
+  cache = updateResolvedIconDataUris(cache, "/api/1", chunk, attempted, 512, 160);
+  cache = updateResolvedIconDataUris(cache, "/api/2", chunk, attempted, 512, 160);
+  assert.deepEqual(Object.keys(cache), ["/api/1", "/api/2"]);
+  cache = updateResolvedIconDataUris(cache, "/api/3", chunk, attempted, 512, 160);
+  assert.deepEqual(Object.keys(cache), ["/api/2", "/api/3"]);
+  assert.equal(attempted.has("/api/1"), false);
+  assert.equal(attempted.has("/api/2"), true);
+  assert.equal(attempted.has("/api/3"), true);
 });
 
 function createMiniReactHarness() {

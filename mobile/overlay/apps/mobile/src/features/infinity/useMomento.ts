@@ -75,6 +75,7 @@ export { makeFeedScopeKey };
 
 const ICON_FETCH_CONCURRENCY = 4;
 const MAX_ICON_CACHE_ENTRIES = 512;
+const MAX_ICON_CACHE_BYTES = 16 * 1024 * 1024;
 const MAX_ICON_ATTEMPTED_ENTRIES = 512;
 
 export function isMomentoApiIconUrl(url: unknown, baseOrigin: string = origin): boolean {
@@ -489,17 +490,32 @@ export function useMomento({
       completedUrls.add(url);
       setResolvedIconDataUris((prev) => {
         if (prev[url] === dataUri) return prev;
+        const entryBytes = typeof dataUri === "string" ? dataUri.length * 2 : 0;
+        if (entryBytes > MAX_ICON_CACHE_BYTES) return prev;
         const next: Record<string, string | null> = { ...prev, [url]: dataUri };
         const keys = Object.keys(next);
-        if (keys.length > MAX_ICON_CACHE_ENTRIES) {
-          const cutoff = keys.length - MAX_ICON_CACHE_ENTRIES;
-          for (let i = 0; i < cutoff; i += 1) {
-            const evicted = keys[i];
-            if (evicted !== undefined) fetchedIconAttemptedRef.current.delete(evicted);
-          }
+        let totalBytes = 0;
+        for (const k of keys) {
+          const val = next[k];
+          if (typeof val === "string") totalBytes += val.length * 2;
+        }
+        let dropCount = 0;
+        while (
+          (keys.length - dropCount > MAX_ICON_CACHE_ENTRIES || totalBytes > MAX_ICON_CACHE_BYTES)
+          && keys.length - dropCount > 1
+        ) {
+          const evicted = keys[dropCount];
+          if (evicted === undefined || evicted === url) break;
+          const evictedVal = next[evicted];
+          if (typeof evictedVal === "string") totalBytes -= evictedVal.length * 2;
+          fetchedIconAttemptedRef.current.delete(evicted);
+          dropCount += 1;
+        }
+        if (dropCount > 0) {
           const trimmed: Record<string, string | null> = {};
-          for (const k of keys.slice(cutoff)) {
-            trimmed[k] = next[k] ?? null;
+          for (let i = dropCount; i < keys.length; i += 1) {
+            const k = keys[i];
+            if (k !== undefined) trimmed[k] = next[k] ?? null;
           }
           return trimmed;
         }

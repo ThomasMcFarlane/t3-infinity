@@ -5467,6 +5467,9 @@ export function normalizeAdrSummary(raw) {
   return {
     id,
     project: typeof raw.project === "string" && raw.project.trim() ? raw.project.trim() : "",
+    ...(typeof raw.project_key === "string" && raw.project_key.trim()
+      ? { project_key: raw.project_key.trim() }
+      : {}),
     ...(typeof raw.project_icon_url === "string" && raw.project_icon_url.trim()
       ? { project_icon_url: raw.project_icon_url.trim() }
       : {}),
