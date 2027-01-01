@@ -2694,11 +2694,13 @@
 
 .t3-native-bottom-pill .mo-ap-meta-val-text {
   min-width: 0;
+  align-self: baseline;
   overflow-wrap: anywhere;
 }
 
 .t3-native-bottom-pill .mo-ap-lineage-crumbs {
   min-width: 0;
+  align-self: baseline;
   overflow-wrap: anywhere;
 }
 

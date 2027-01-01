@@ -558,6 +558,16 @@ test("mo-k8xv4j feedback moq-dmswpuz2: strip redundant Thread lineage line from 
     stripRedundantThreadLineageLines("- **Thread lineage:** Root -> Leaf\nKeep me"),
     "Keep me",
   );
+  // R1 fix: when no structured ancestors exist, preserve multi-hop text-only Thread lineage
+  // while still stripping redundant single-thread lines.
+  assert.equal(
+    stripRedundantThreadLineageLines(raw, { hasStructuredAncestors: false }),
+    raw,
+  );
+  assert.equal(
+    stripRedundantThreadLineageLines("Summary\nThread lineage: Leaf Only\nKeep", { hasStructuredAncestors: false }),
+    "Summary\nKeep",
+  );
 });
 
 test("mo-k8xv4j feedback moq-dmswpuz2: Desktop pill renders single Thread lineage row with slash breadcrumbs and project icons on Project and Thread lineage rows", () => {

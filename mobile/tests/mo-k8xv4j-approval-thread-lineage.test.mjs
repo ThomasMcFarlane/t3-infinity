@@ -164,6 +164,34 @@ test("mo-k8xv4j mobile feedback moq-dmswpuz2: strips duplicate summary lineage l
     "must not emit duplicate Thread row when Thread lineage is shown",
   );
   assert.equal(stripRedundantThreadLineageLines("Thread lineage: a -> b\nkeep"), "keep");
+  assert.equal(
+    stripRedundantThreadLineageLines("Thread lineage: a -> b\nkeep", { hasStructuredAncestors: false }),
+    "Thread lineage: a -> b\nkeep",
+  );
+  assert.equal(
+    stripRedundantThreadLineageLines("Thread lineage: single-thread\nkeep", { hasStructuredAncestors: false }),
+    "keep",
+  );
+
+  // R1 fix: agent-written text-only multi-hop lineage is preserved when no structured ancestors exist
+  const textOnlyCard = parseApprovalCard(
+    {
+      id: "moq-r1-text-only-lineage",
+      approval: {
+        action: "host_ssh",
+        summary: "Allow SSH to hq0\nThread lineage: Root -> Parent -> Leaf",
+        subject: {
+          project: "t3-infinity",
+          thread: "hq0:leaf",
+          thread_title: "Leaf Only",
+        },
+      },
+    },
+    null,
+    resolveApprovalThreadLineage,
+  );
+  assert.equal(textOnlyCard.lineageNodes.length, 1);
+  assert.match(textOnlyCard.summary, /Thread lineage: Root -> Parent -> Leaf/);
 
   const lineageIdx = questionDetailSrc.indexOf('testID="approval-thread-lineage"');
   const projectRowIdx = questionDetailSrc.indexOf('testID="approval-project-row"');

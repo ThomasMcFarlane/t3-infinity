@@ -6672,10 +6672,18 @@ export function resolveApprovalMetadata(question, context = {}) {
   };
 }
 
-export function stripRedundantThreadLineageLines(text) {
+export function stripRedundantThreadLineageLines(text, options = null) {
   if (typeof text !== "string" || !text) return text;
+  const hasStructuredAncestors = options ? Boolean(options.hasStructuredAncestors) : true;
   const lines = text.split(/\r?\n/);
-  const kept = lines.filter((line) => !/^\s*(?:[-*]\s+)?(?:\*\*)?thread\s+lineage(?:\*\*)?\s*:/i.test(line));
+  const kept = lines.filter((line) => {
+    const match = line.match(/^\s*(?:[-*]\s+)?(?:\*\*)?thread\s+lineage(?:\*\*)?\s*:\s*(.*)$/i);
+    if (!match) return true;
+    if (hasStructuredAncestors) return false;
+    const value = (match[1] ?? "").trim();
+    const isMultiHop = /\s(?:>|→|›|»|\/)\s|->/.test(value);
+    return isMultiHop;
+  });
   if (kept.length === lines.length) return text;
   return kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
@@ -18236,7 +18244,9 @@ export function NativeBottomPill({
                   : EMPTY_LIST;
                 const rawSummaryText = q.approval?.summary || q.context || "";
                 const summaryText = (resolvedMeta.lineage.length > 0 || resolvedMeta.thread)
-                  ? stripRedundantThreadLineageLines(rawSummaryText)
+                  ? stripRedundantThreadLineageLines(rawSummaryText, {
+                    hasStructuredAncestors: resolvedMeta.lineage.length > 0,
+                  })
                   : rawSummaryText;
                 const approvalReasonText = typeof q.approval?.reason === "string" && q.approval.reason.trim()
                   ? q.approval.reason.trim()

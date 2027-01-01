@@ -1654,7 +1654,7 @@ function Editor({
               ) : null}
               {parsedApproval.lineageNodes.length > 0 ? (
                 <View className="min-w-0 flex-row items-start gap-2">
-                  <Text className="w-24 shrink-0 text-xs font-t3-medium text-foreground-muted">
+                  <Text className="w-24 shrink-0 pt-0.5 text-xs font-t3-medium text-foreground-muted">
                     {pillCopy.threadLineage}
                   </Text>
                   <View className="min-w-0 flex-1 flex-row items-start gap-1.5">

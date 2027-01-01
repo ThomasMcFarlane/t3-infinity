@@ -26,12 +26,21 @@ export type ParsedApprovalCard = {
   promptText: string;
 };
 
-export function stripRedundantThreadLineageLines(text: string): string {
+export function stripRedundantThreadLineageLines(
+  text: string,
+  options?: { hasStructuredAncestors?: boolean },
+): string {
   if (!text) return text;
+  const hasStructuredAncestors = options?.hasStructuredAncestors ?? true;
   const lines = text.split(/\r?\n/);
-  const kept = lines.filter(
-    (line) => !/^\s*(?:[-*]\s+)?(?:\*\*)?thread\s+lineage(?:\*\*)?\s*:/i.test(line),
-  );
+  const kept = lines.filter((line) => {
+    const match = line.match(/^\s*(?:[-*]\s+)?(?:\*\*)?thread\s+lineage(?:\*\*)?\s*:\s*(.*)$/i);
+    if (!match) return true;
+    if (hasStructuredAncestors) return false;
+    const value = (match[1] ?? "").trim();
+    const isMultiHop = /\s(?:>|→|›|»|\/)\s|->/.test(value);
+    return isMultiHop;
+  });
   if (kept.length === lines.length) return text;
   return kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
@@ -532,9 +541,10 @@ export function parseApprovalCard(
     "";
 
   const threadTitle = asNonEmptyString(subject?.thread_title);
+  const hasStructuredAncestors = lineageNodes.length > 1;
   const summary =
     lineageNodes.length > 0 || threadTitle
-      ? stripRedundantThreadLineageLines(rawSummary)
+      ? stripRedundantThreadLineageLines(rawSummary, { hasStructuredAncestors })
       : rawSummary;
 
   const reason = asNonEmptyString(structured?.reason) ?? "";
