@@ -726,6 +726,19 @@ export function parseThreadRef(raw, defaultEnv = null) {
   const decoded = decodeLinkThreadSegment(trimmed) || trimmed;
 
   if (decoded.includes("://")) {
+    if (/^(?:t3-thread:|https?:\/\/)/i.test(decoded)) {
+      const scopedLink = parseScopedThreadId(decoded);
+      if (scopedLink?.threadId) {
+        if (scopedLink.envId) {
+          return {
+            env: scopedLink.envId,
+            bare: scopedLink.threadId,
+            full: `${scopedLink.envId}:${scopedLink.threadId}`,
+          };
+        }
+        return parseThreadRef(scopedLink.threadId, cleanDefaultEnv);
+      }
+    }
     const linkExtracted = extractThreadIdFromLink(decoded);
     if (
       linkExtracted
@@ -749,7 +762,7 @@ export function parseThreadRef(raw, defaultEnv = null) {
   if (colonIdx > 0 && colonIdx < decoded.length - 1 && !hasNonEnvThreadPrefix(decoded)) {
     const env = decoded.slice(0, colonIdx).trim();
     const bare = decoded.slice(colonIdx + 1).trim();
-    // Custom multi-colon logical thread_keys (e.g. "borderbreak:signoff:consolidated-20270101")
+    // Custom multi-colon logical thread_keys (e.g. "project:signoff:consolidated-20270101")
     // are not envId:threadId pairs unless the threadId part starts with a known T3 prefix.
     if (env && bare && !env.includes("/") && (!bare.includes(":") || SCOPED_MULTI_COLON_THREAD_PREFIX_RE.test(bare))) {
       return { env, bare, full: `${env}:${bare}` };
@@ -1577,7 +1590,7 @@ export function parseScopedThreadId(raw) {
   if (colonIdx > 0 && colonIdx < trimmed.length - 1) {
     const envId = trimmed.slice(0, colonIdx).trim();
     const threadId = trimmed.slice(colonIdx + 1).trim();
-    // Custom multi-colon logical thread_keys (e.g. "borderbreak:signoff:consolidated-20270101")
+    // Custom multi-colon logical thread_keys (e.g. "project:signoff:consolidated-20270101")
     // are not envId:threadId pairs unless the threadId part starts with a known T3 prefix.
     if (envId && threadId && (!threadId.includes(":") || SCOPED_MULTI_COLON_THREAD_PREFIX_RE.test(threadId))) {
       return { envId, threadId };

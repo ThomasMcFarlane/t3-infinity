@@ -199,3 +199,65 @@ test("mo-zokfnr: genuine cross-environment conflicts remain rejected across Desk
   assert.equal(resolveThreadRowAttention(mobileIndex, "env-a", "mcp:launch:deadbeef").kind, "none");
   assert.equal(resolveThreadRowAttention(mobileIndex, "env-b", "mcp:launch:deadbeef").kind, "none");
 });
+
+test("mo-zokfnr R1 Blocker 1: v2/HTTPS thread links with colon-containing threadIds preserve env and reject cross-env conflicts", () => {
+  assert.deepEqual(parseThreadRef("t3-thread://v2/env-b/foo:bar"), {
+    env: "env-b",
+    bare: "foo:bar",
+    full: "env-b:foo:bar",
+  });
+  assert.deepEqual(parseThreadRef("https://t3.dynacom.dev/t3/env-b/foo:bar"), {
+    env: "env-b",
+    bare: "foo:bar",
+    full: "env-b:foo:bar",
+  });
+
+  const crossEnvColonLink = {
+    id: "moq-r1-colon-link-conflict",
+    kind: "sign_off",
+    status: "open",
+    project: "OrgAlpha/ProjectAlpha",
+    title: "Cross-env conflict with colon threadId in v2 link",
+    environment_id: "env-a",
+    thread_link: "t3-thread://v2/env-b/foo:bar",
+    prompts: [{ id: "p-1", prompt: "Verify", options: [{ id: "ok", label: "OK" }] }],
+  };
+  assert.deepEqual(
+    [...extractQuestionDeclaredEnvs(crossEnvColonLink)].sort(),
+    ["env-a", "env-b"],
+  );
+  assert.equal(hasConflictingQuestionEnvs(crossEnvColonLink), true);
+  assert.deepEqual(filterQuestionsByScope([crossEnvColonLink], { scope: "inbox" }), []);
+  assert.deepEqual(buildQuestionAttentionItems([crossEnvColonLink]), []);
+});
+
+test("mo-zokfnr R1 Should-Fix 2: custom multi-colon chat_key or host_context.chat_key with v2 thread_link badges the canonical thread on Desktop and Android", () => {
+  const envUuid = "11111111-2222-4333-8444-555555555555";
+  const threadId = "mcp:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const chatKey = `${envUuid}:${threadId}`;
+  const customChatKeyQuestion = {
+    id: "moq-r1-custom-chat-key",
+    kind: "sign_off",
+    status: "open",
+    project: "OrgAlpha/ProjectAlpha",
+    title: "Custom chat_key sign-off",
+    chat_key: "alpha:signoff:consolidated-20270101",
+    host_context: { chat_key: "alpha:signoff:consolidated-20270101" },
+    thread_link: `t3-thread://v2/${envUuid}/${threadId}`,
+    prompts: [{ id: "p-1", prompt: "Verify", options: [{ id: "ok", label: "OK" }] }],
+  };
+
+  assert.equal(hasConflictingQuestionEnvs(customChatKeyQuestion), false);
+  const desktopAttention = buildQuestionAttentionItems([customChatKeyQuestion]);
+  assert.equal(desktopAttention.length, 1);
+  assert.equal(desktopAttention[0].chatKey, chatKey);
+
+  const mobileIndex = buildThreadAttentionIndex(
+    [customChatKeyQuestion],
+    mobileDeps,
+    [{ environmentId: envUuid, id: threadId, title: "ProjectAlpha Orchestrator", projectName: "OrgAlpha/ProjectAlpha" }],
+  );
+  const mobileRow = resolveThreadRowAttention(mobileIndex, envUuid, threadId);
+  assert.equal(mobileRow.kind, "ready_for_test");
+  assert.equal(mobileRow.totalReadyForTest, 1);
+});

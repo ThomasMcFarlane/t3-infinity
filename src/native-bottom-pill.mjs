@@ -7762,20 +7762,33 @@ function resolveQuestionAttentionThreadTarget(question) {
   // question.thread_key) for sidebar badges when present; otherwise align with the exact
   // worker resolved by resolveApprovalPrimaryThreadIdentity (so subject bare-id + v2 link
   // and relative delegated links badge the same worker the approval card opens).
+  const isCustomMultiColonKey = (val) =>
+    typeof val === "string"
+    && val.includes(":")
+    && !parseScopedThreadId(val)?.envId
+    && !/^(?:mcp|thread|node|subagent|session|t3|draft):/i.test(val);
+
   let chatKey = null;
   if (hasExplicitTopLevelThread) {
-    chatKey = hostChatKey ?? topChatKey ?? null;
+    const candidateChatKey = hostChatKey ?? topChatKey ?? null;
+    if (
+      candidateChatKey
+      && (!isCustomMultiColonKey(candidateChatKey) || !(parsedHref?.envId && parsedHref?.threadId))
+    ) {
+      chatKey = candidateChatKey;
+    }
     if (!chatKey && parsedRawThreadKey?.envId && parsedRawThreadKey?.threadId) {
       chatKey = `${parsedRawThreadKey.envId}:${parsedRawThreadKey.threadId}`;
     }
     if (!chatKey && !parsedRawThreadKey?.envId && parsedHref?.envId && parsedHref?.threadId) {
-      // When top-level thread_key is a custom logical key (e.g. "borderbreak:signoff:...")
+      // When top-level thread_key / chat_key is a custom logical key (e.g. "project:signoff:...")
       // or matches the thread_link's threadId, prefer the canonical scoped thread from
       // thread_link so sidebar badges attach to the real T3 thread instead of "<env>:<custom_key>".
       const rawKeyIsSameOrCustom =
         !parsedRawThreadKey?.threadId
         || parsedRawThreadKey.threadId === parsedHref.threadId
-        || (typeof rawThreadKey === "string" && rawThreadKey.includes(":") && !/^(?:mcp|thread|node|subagent|session|t3|draft):/i.test(rawThreadKey));
+        || isCustomMultiColonKey(rawThreadKey)
+        || isCustomMultiColonKey(candidateChatKey);
       if (rawKeyIsSameOrCustom) {
         chatKey = `${parsedHref.envId}:${parsedHref.threadId}`;
       }

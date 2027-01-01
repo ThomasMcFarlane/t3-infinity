@@ -491,7 +491,7 @@ export function parseChatKey(key) {
   // Bare T3 thread IDs (e.g. "mcp:launch:<hex>", "thread:delegated-task:...")
   // contain colons and must never be split into environmentId="mcp"/"thread".
   if (BARE_THREAD_ID_PREFIXES.has(environmentId.toLowerCase())) return null;
-  // Custom multi-colon logical keys (e.g. "borderbreak:signoff:consolidated-20270101")
+  // Custom multi-colon logical keys (e.g. "project:signoff:consolidated-20270101")
   // are not envId:threadId chatKeys unless the threadId part starts with a known T3 prefix.
   if (threadId.includes(":") && !SCOPED_MULTI_COLON_THREAD_PREFIX_RE.test(threadId)) return null;
   return { environmentId, threadId, chatKey: `${environmentId}:${threadId}` };
