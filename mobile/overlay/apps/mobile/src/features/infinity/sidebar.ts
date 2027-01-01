@@ -282,13 +282,29 @@ export function attentionRank(a?: Attention): number {
   if (a?.readyForTest) return 4;
   return 5;
 }
+export function compareAttention(a?: Attention, b?: Attention): number {
+  const rankDiff = attentionRank(a) - attentionRank(b);
+  if (rankDiff !== 0) return rankDiff;
+  if (Boolean(a?.approval) !== Boolean(b?.approval)) return a?.approval ? -1 : 1;
+  if (Boolean(a?.input) !== Boolean(b?.input)) return a?.input ? -1 : 1;
+  if (Boolean(a?.adr) !== Boolean(b?.adr)) return a?.adr ? -1 : 1;
+  if (Boolean(a?.readyForTest) !== Boolean(b?.readyForTest)) return a?.readyForTest ? -1 : 1;
+  return 0;
+}
 export function needsInput(a: Attention) {
   return !!(a.approval || a.input || a.adr || a.readyForTest);
 }
 
 // A bare ID is safe only when it identifies a single connected environment.
 // Follow delegated work back to the visible parent, including cross-machine links.
-type QuestionRef = { env: string | null; bare: string; approval: boolean };
+export type QuestionRef = {
+  env: string | null;
+  bare: string;
+  approval?: boolean;
+  input?: boolean;
+  adr?: boolean;
+  readyForTest?: boolean;
+};
 export function attentionIndex(threads: Map<string, Thread>, questions: QuestionRef[]) {
   const alerts = new Map<string, Attention>();
   const unique = new Map<string, string | null>();
@@ -322,9 +338,14 @@ export function attentionIndex(threads: Map<string, Thread>, questions: Question
     const flags = attentionFor(thread);
     if (needsInput(flags)) merge(key, flags);
   }
-  for (const { env, bare, approval } of questions) {
-    const key = env ? env + ":" + bare : unique.get(bare);
-    if (key) merge(key, { approval, input: !approval, question: true });
+  for (const ref of questions) {
+    const key = ref.env ? ref.env + ":" + ref.bare : unique.get(ref.bare);
+    if (!key) continue;
+    const approval = Boolean(ref.approval);
+    const adr = Boolean(ref.adr);
+    const readyForTest = Boolean(ref.readyForTest);
+    const input = ref.input !== undefined ? Boolean(ref.input) : (!approval && !adr && !readyForTest);
+    merge(key, { approval, input, adr, readyForTest, question: true });
   }
   for (const key of queue) {
     const thread = threads.get(key)!;
@@ -580,7 +601,12 @@ export function createStatusObserver() {
   };
 }
 
-function sortRows(section: Section, settings: SectionSettings, times: StatusTimes) {
+function sortRows(
+  section: Section,
+  settings: SectionSettings,
+  times: StatusTimes,
+  attention: Map<string, Attention>,
+) {
   const pin = rank(settings.pins ?? []);
   const manual = rank(settings.order ?? []);
   section.rows.sort(({ item: a }, { item: b }) => {
@@ -590,8 +616,13 @@ function sortRows(section: Section, settings: SectionSettings, times: StatusTime
       y = keyOf(right);
     const priority = pin(x) - pin(y) || Number(b.pinned) - Number(a.pinned);
     if (priority) return priority;
+    if (a.pinned && b.pinned) return section.mode === "custom" ? manual(x) - manual(y) : 0;
+    const attnCmp = compareAttention(
+      attentionFor(left, attention.get(x)),
+      attentionFor(right, attention.get(y)),
+    );
+    if (attnCmp !== 0) return attnCmp;
     if (section.mode === "custom") return manual(x) - manual(y);
-    if (a.pinned && b.pinned) return 0;
     const tie = () => x.localeCompare(y);
     if (section.mode === "alphabetical") {
       const leftTitle = settings.hideOrchestratorSuffix
@@ -750,7 +781,7 @@ export function organise(
   for (const s of ordered) {
     s.count = s.key === "settled" ? effectiveSettledCount : s.rows.length;
     const settings = prefs.sections[s.key] ?? {};
-    sortRows(s, settings, times);
+    sortRows(s, settings, times, attention);
     rows.push(s);
     for (const row of s.rows) {
       const key = keyOf(row.item.thread);

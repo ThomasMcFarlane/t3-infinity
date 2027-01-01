@@ -2708,6 +2708,13 @@ export function applySectionSortMode(
 
   if (effectiveMode === "alphabetical") {
     decorated.sort((a, b) => {
+      const aHasAttn = getSidebarAttentionRank(a.attentionFlags) < 5 || (pendingKeys ? pendingKeys.has(a.key) : false);
+      const bHasAttn = getSidebarAttentionRank(b.attentionFlags) < 5 || (pendingKeys ? pendingKeys.has(b.key) : false);
+      if (aHasAttn !== bHasAttn) return aHasAttn ? -1 : 1;
+      if (aHasAttn) {
+        const attnCmp = compareAttentionFlags(a.attentionFlags, b.attentionFlags);
+        if (attnCmp !== 0) return attnCmp;
+      }
       const cmp = a.title.localeCompare(b.title, undefined, { sensitivity: "base" });
       return cmp !== 0 ? cmp : a.key.localeCompare(b.key);
     });
@@ -4035,6 +4042,7 @@ export function partitionSidebarThreads({
   isSnoozed = () => false,
   pendingKeys = new Set(),
   openQuestionKeys = null,
+  attentionKeys = null,
   customGroups = { groups: [], assignments: {} },
   sectionOrder = null,
   pinnedGroups = null,
@@ -4670,6 +4678,7 @@ export function partitionSidebarThreads({
         pinnedThreads,
         threadOrder,
         pendingKeys: rawPendingSet,
+        attentionKeys,
         hideOrchestratorSuffix: shouldHideOrchestratorSuffix(secId, hideOrchestratorSuffix),
         getKey: (e) => e.key,
         getThread: (e) => e.thread,
@@ -4682,6 +4691,7 @@ export function partitionSidebarThreads({
     pinnedThreads,
     threadOrder,
     pendingKeys: placedPendingKeys,
+    attentionKeys,
     hideOrchestratorSuffix: shouldHideOrchestratorSuffix("snoozed", hideOrchestratorSuffix),
     getKey,
   });
@@ -4690,6 +4700,7 @@ export function partitionSidebarThreads({
     pinnedThreads,
     threadOrder,
     pendingKeys: placedPendingKeys,
+    attentionKeys,
     hideOrchestratorSuffix: shouldHideOrchestratorSuffix("settled", hideOrchestratorSuffix),
     getKey,
   });
@@ -5277,7 +5288,20 @@ export function partitionSidebarThreads({
         }
       }
       if (pendingEntries.length > 0) {
-        customGroupThreads.set(groupId, [...pendingEntries, ...nonPendingEntries]);
+        if (pendingEntries.length > 1) {
+          const indexedPending = pendingEntries.map((entry, index) => ({
+            entry,
+            index,
+            flags: getThreadAttentionFlags(entry.thread, entry.key, attentionKeys),
+          }));
+          indexedPending.sort((a, b) => {
+            const cmp = compareAttentionFlags(a.flags, b.flags);
+            return cmp !== 0 ? cmp : a.index - b.index;
+          });
+          customGroupThreads.set(groupId, [...indexedPending.map((p) => p.entry), ...nonPendingEntries]);
+        } else {
+          customGroupThreads.set(groupId, [...pendingEntries, ...nonPendingEntries]);
+        }
       }
     }
   }
@@ -5289,6 +5313,7 @@ export function partitionSidebarThreads({
       pinnedThreads,
       threadOrder,
       pendingKeys: placedPendingKeys,
+      attentionKeys,
       hideOrchestratorSuffix: shouldHideOrchestratorSuffix("orchestrators", hideOrchestratorSuffix),
       getKey: (g) => g.key,
       getThread: (g) => g.thread,
@@ -5315,6 +5340,7 @@ export function partitionSidebarThreads({
       pinnedThreads,
       threadOrder,
       pendingKeys: placedPendingKeys,
+      attentionKeys,
       hideOrchestratorSuffix: shouldHideOrchestratorSuffix("everything", hideOrchestratorSuffix),
       getKey,
     },
@@ -5331,6 +5357,7 @@ export function partitionSidebarThreads({
       pinnedThreads,
       threadOrder,
       pendingKeys: placedPendingKeys,
+      attentionKeys,
       hideOrchestratorSuffix: shouldHideOrchestratorSuffix("working", hideOrchestratorSuffix),
       getKey,
     },

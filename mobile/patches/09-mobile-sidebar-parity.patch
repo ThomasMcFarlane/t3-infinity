@@ -312,16 +312,19 @@ index e96cd8a..54ebf6e 100644
    /** The group holds the selected thread, which brightens its connector. */
    readonly groupActive?: boolean;
    readonly thread: EnvironmentThreadShell;
-+  readonly attentionStatus?: "approval" | "input" | undefined;
++  readonly attentionStatus?: "approval" | "input" | "adr" | "ready_for_test" | undefined;
    readonly variant: ThreadListVariant;
    readonly hasQueuedMessages?: boolean;
    readonly snoozed?: boolean;
-@@ -1632,7 +1633,7 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
+@@ -1632,7 +1633,10 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
        : rowAppearance.swipeContainerStyle;
  
    const rawStatus = resolveThreadListStatus(thread);
 -  const status = resolveThreadListRowStatus(thread);
-+  const status = props.attentionStatus ?? resolveThreadListRowStatus(thread);
++  const status =
++    props.attentionStatus === "approval" || props.attentionStatus === "input"
++      ? props.attentionStatus
++      : resolveThreadListRowStatus(thread);
    const isUnread = status === "ready" && threadHasUnseenCompletion(thread);
    const showsWoke = status === "ready" && props.wokeAt !== null;
    const liveSyncing = useAtomValue(staleThreadRowEnvironmentIdsAtom, (ids) =>

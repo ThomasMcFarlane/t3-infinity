@@ -481,3 +481,110 @@ test("mo-z8x8s9: Android routes SSH approval cards strictly to approval badge, n
   assert.equal(mixedMap.get("hq0:t3-orch")?.totalApproval, 4);
   assert.equal(mixedMap.get("hq0:t3-orch")?.totalInput, 3);
 });
+
+test("mo-18klbe R2 Blocker 3, 4, 6 & Should-Fix 3: Android sidebar organise, 4-bucket attentionIndex, dedup, and cross-org guard", async () => {
+  const sidebar = await import("../overlay/apps/mobile/src/features/infinity/sidebar.ts");
+  const now = Date.parse("2026-03-15T00:00:00Z");
+  const t = (id, extra = {}) => ({
+    environmentId: "h",
+    projectId: "p",
+    id,
+    title: id,
+    createdAt: "2026-02-01T00:00:00Z",
+    updatedAt: "2026-02-01T00:00:00Z",
+    ...extra,
+  });
+
+  // (a) organise() sorts Yellow > Blue > Purple > Green in status, custom, alphabetical, and updated_at modes
+  const ths = [
+    t("idle", { title: "Alpha idle", updatedAt: "2026-03-10T00:00:00Z" }),
+    t("rft", { title: "Beta rft", updatedAt: "2026-03-09T00:00:00Z" }),
+    t("adr", { title: "Gamma adr", updatedAt: "2026-03-08T00:00:00Z" }),
+    t("input", { title: "Delta input", updatedAt: "2026-03-07T00:00:00Z" }),
+    t("appr", { title: "Zeta appr", updatedAt: "2026-03-01T00:00:00Z" }),
+  ];
+  const map = new Map(ths.map((x) => [sidebar.keyOf(x), x]));
+  const at = sidebar.attentionIndex(map, [
+    { env: "h", bare: "rft", approval: false, input: false, readyForTest: true },
+    { env: "h", bare: "adr", approval: false, input: false, adr: true },
+    { env: "h", bare: "input", approval: false, input: true },
+    { env: "h", bare: "appr", approval: true, input: false },
+  ]);
+  assert.equal(at.get("h:rft")?.readyForTest, true);
+  assert.equal(at.get("h:rft")?.input, false);
+  assert.equal(at.get("h:adr")?.adr, true);
+  assert.equal(at.get("h:adr")?.input, false);
+  assert.equal(sidebar.attentionStatus(at.get("h:rft")), "ready_for_test");
+  assert.equal(sidebar.attentionStatus(at.get("h:adr")), "adr");
+
+  for (const mode of ["status", "custom", "alphabetical", "updated_at"]) {
+    const prefs = { ...sidebar.defaults(), mode };
+    const r = sidebar.organise(
+      ths.map((x) => ({ type: "list-thread", key: sidebar.keyOf(x), item: { thread: x, pinned: false } })),
+      map,
+      prefs,
+      sidebar.groupsFor(prefs, ths),
+      at,
+      null,
+      null,
+      0,
+    );
+    const ids = r.rows.filter((x) => x.item).map((x) => x.item.thread.id);
+    assert.deepEqual(ids, ["appr", "input", "adr", "rft", "idle"], `Android organise mode=${mode}`);
+  }
+
+  // (b) No double-count when parent appears in both lineage and shell parent
+  const ap = (subjectExtra = {}, project) => ({
+    id: "a1",
+    status: "open",
+    ...(project ? { project } : {}),
+    thread_key: "h:child",
+    approval: {
+      action: "pod_raise",
+      source: "agent-resource-broker",
+      subject: { thread: "h:child", ...subjectExtra },
+    },
+  });
+  const lin = { parentThreadId: "orch", relationshipToParent: "subagent" };
+  const dedupMap = buildThreadAttentionMap(
+    [ap({ lineage: ["h:orch", "h:child"] })],
+    [t("orch"), t("child", { lineage: lin })],
+    deps,
+    now,
+  );
+  assert.equal(dedupMap.get("h:orch")?.totalApproval, 1, "parent in both lineage and shell parent must not double-count");
+  assert.equal(dedupMap.get("h:child")?.totalApproval, 1);
+
+  // (c) Settled parent in lineage is skipped
+  const settledMap = buildThreadAttentionMap(
+    [ap({ lineage: ["h:orch", "h:child"] })],
+    [t("orch", { settledAt: "2026-01-01", settledOverride: "settled" }), t("child")],
+    deps,
+    now,
+  );
+  assert.equal(settledMap.has("h:orch"), false, "settled parent in lineage must not receive approval badge");
+
+  // (d) Cross-org thread in lineage is blocked
+  const crossOrgMap = buildThreadAttentionMap(
+    [ap({ lineage: ["h:other", "h:child"] }, "DynacomSolutions/HoardDB")],
+    [t("other", { projectName: "OrgB/secret" }), t("child")],
+    deps,
+    now,
+  );
+  assert.equal(crossOrgMap.has("h:other"), false, "unrelated OrgB thread in lineage must not receive HoardDB approval");
+
+  // (e) No orchestrator -> does not fall back to unrelated non-orchestrator thread
+  const noOrchMap = buildThreadAttentionMap(
+    [{
+      id: "a2",
+      status: "open",
+      project: "DynacomSolutions/HoardDB",
+      thread_key: "h:ephemeral-pod",
+      approval: { action: "pod_raise", source: "agent-resource-broker", subject: { thread: "h:ephemeral-pod" } },
+    }],
+    [t("random", { title: "Fix typo", projectName: "DynacomSolutions/HoardDB" })],
+    deps,
+    now,
+  );
+  assert.equal(noOrchMap.has("h:random"), false, "must not fall back to unrelated non-orchestrator thread");
+});

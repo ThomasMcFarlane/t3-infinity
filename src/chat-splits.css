@@ -1119,9 +1119,7 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
   line-height: 0 !important;
 }
 .t3-orchestrator-child .group\/sidebar-status-slot > :first-child svg,
-.t3-orchestrator-child [data-t3-native-status-slot="true"] > :first-child svg,
-.t3-orchestrator-child .t3-attention-icons svg,
-.t3-attention-icons svg {
+.t3-orchestrator-child [data-t3-native-status-slot="true"] > :first-child svg {
   display: block;
   width: 14px;
   height: 14px;
@@ -1155,9 +1153,12 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
 .t3-attention-icon + .t3-attention-icon {
   margin-left: -6px;
 }
-.t3-attention-icon svg {
+.t3-attention-icon svg,
+.t3-orchestrator-child .t3-attention-icons .t3-attention-icon svg {
+  display: block;
   width: 11px;
   height: 11px;
+  flex-shrink: 0;
 }
 .t3-attention-icon-ready_for_test {
   z-index: 1;

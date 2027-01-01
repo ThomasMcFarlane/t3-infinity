@@ -376,7 +376,7 @@ test("mo-5423ni: Desktop bottom pill renders 4 separate buckets (icon + count on
 
 test("mo-5423ni: selectDefaultPillTab includes adrCount and respects unfiltered counts", () => {
   assert.equal(selectDefaultPillTab({ readyForTestCount: 0, questionCount: 0, approvalCount: 0, adrCount: 2 }), "adr");
-  assert.equal(selectDefaultPillTab({ readyForTestCount: 1, questionCount: 0, approvalCount: 0, adrCount: 2 }), "ready_for_test");
+  assert.equal(selectDefaultPillTab({ readyForTestCount: 1, questionCount: 0, approvalCount: 0, adrCount: 2 }), "adr");
   assert.equal(selectDefaultPillTab({ readyForTestCount: 1, questionCount: 0, approvalCount: 1, adrCount: 2 }), "approval");
 });
 

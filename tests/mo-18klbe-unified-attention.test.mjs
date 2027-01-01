@@ -2,17 +2,19 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { createTrialPendingAtom } from "../src/pending-requests.js";
+import { createTrialPendingAtom, hasOpenPendingQuestion } from "../src/pending-requests.js";
 import { WIDGET_PROTOCOL, createWidgetAttentionStore } from "../src/widget-attention.mjs";
 import {
   PILL_TABS,
   buildAdrAttentionItems,
   buildQuestionAttentionItems,
+  selectDefaultPillTab,
 } from "../src/native-bottom-pill.mjs";
 import {
   applySectionSortMode,
   classifySidebarAttention,
   getSidebarAttentionRank,
+  partitionSidebarThreads,
   renderSidebarAttentionIcons,
   sidebarRequestKeys,
 } from "../src/sidebar-sections.js";
@@ -231,4 +233,222 @@ test("mo-18klbe: proposed ADRs and ready_for_test questions populate separate si
   const keys = sidebarRequestKeys(f.read(), keyOf);
   assert.ok(keys.readyForTest.has("hq0:orch-1"));
   assert.ok(keys.adr.has("hq0:orch-1"));
+});
+
+test("mo-18klbe R2 Blocker 1 & 2: partitionSidebarThreads and alphabetical mode float Yellow > Blue > Purple > Green", () => {
+  const th = (id, title, extra = {}) => ({
+    environmentId: "h",
+    id,
+    title,
+    projectId: "p-" + id,
+    createdAt: 1,
+    updatedAt: 1,
+    ...extra,
+  });
+  const threads = [
+    th("idle-a", "Alpha idle", { updatedAt: 950 }),
+    th("rft", "Beta rft", { updatedAt: 900 }),
+    th("adr", "Gamma adr", { updatedAt: 850 }),
+    th("input", "Delta input", { updatedAt: 800 }),
+    th("appr", "Zeta appr", { updatedAt: 100 }),
+    th("idle-b", "Epsilon idle", { updatedAt: 50 }),
+  ];
+  const attentionKeys = {
+    approval: new Set(["h:appr"]),
+    input: new Set(["h:input"]),
+    adr: new Set(["h:adr"]),
+    readyForTest: new Set(["h:rft"]),
+  };
+  const pendingKeys = new Set(["h:appr", "h:input", "h:adr", "h:rft"]);
+  const assignments = Object.fromEntries(threads.map((t) => [`h:${t.id}`, "g"]));
+
+  for (const mode of ["custom", "status", "alphabetical"]) {
+    const r = partitionSidebarThreads({
+      active: threads,
+      allThreads: threads,
+      connectedEnvironmentIds: ["h"],
+      pendingKeys,
+      attentionKeys,
+      customGroups: { groups: [{ id: "g", name: "Orchestrators", expanded: true }], assignments },
+      sectionOrder: ["custom:g", "pending", "orchestrators", "working", "everything"],
+      pinnedSections: [],
+      sectionSortModes: { "custom:g": mode },
+      pinnedThreads: {},
+      threadOrder: {},
+      getKey: (t) => `${t.environmentId}:${t.id}`,
+    });
+    const order = (r.customGroupThreads.get("g") ?? []).map((e) => e.key);
+    assert.deepEqual(
+      order.slice(0, 4),
+      ["h:appr", "h:input", "h:adr", "h:rft"],
+      `custom group above Pending in mode=${mode} must order Yellow > Blue > Purple > Green`,
+    );
+    if (mode === "alphabetical") {
+      assert.deepEqual(order.slice(4), ["h:idle-a", "h:idle-b"]);
+    }
+  }
+
+  // keepPendingInGroup also ranks floated items by bucket importance.
+  const keepPendingResult = partitionSidebarThreads({
+    active: threads,
+    allThreads: threads,
+    connectedEnvironmentIds: ["h"],
+    pendingKeys,
+    attentionKeys,
+    customGroups: {
+      groups: [{ id: "g", name: "Team", expanded: true, keepPendingInGroup: true }],
+      assignments,
+    },
+    sectionOrder: ["pending", "custom:g", "orchestrators", "working", "everything"],
+    pinnedSections: [],
+    sectionSortModes: { "custom:g": "custom" },
+    pinnedThreads: {},
+    threadOrder: {},
+    getKey: (t) => `${t.environmentId}:${t.id}`,
+  });
+  assert.deepEqual(
+    (keepPendingResult.customGroupThreads.get("g") ?? []).slice(0, 4).map((e) => e.key),
+    ["h:appr", "h:input", "h:adr", "h:rft"],
+  );
+});
+
+test("mo-18klbe R2 Blocker 5: hasOpenPendingQuestion blocks settle for sign_off (widget_ready_for_test) and proposed ADR (widget_adr)", (t) => {
+  const orch = {
+    environmentId: "h",
+    id: "orch",
+    title: "HoardDB Orchestrator",
+    projectId: "ph",
+    projectName: "DynacomSolutions/HoardDB",
+    updatedAt: 1000,
+  };
+  const f = createPendingFixture(t, [orch], ["h"]);
+
+  f.send("momento-questions", buildQuestionAttentionItems([{
+    id: "q-rft",
+    status: "open",
+    kind: "sign_off",
+    title: "Ready for test: verify fix",
+    thread_key: "h:orch",
+    prompts: [{ id: "p", question: "ok?" }],
+  }]));
+  const rftRequests = f.read();
+  assert.deepEqual(rftRequests.map((x) => x.kind), ["widget_ready_for_test"]);
+  assert.equal(hasOpenPendingQuestion("h:orch"), true, "settle guard must block when open sign_off exists");
+
+  f.send("momento-questions", []);
+  f.send("momento-adrs", buildAdrAttentionItems([{
+    id: "adr-1",
+    status: "proposed",
+    title: "Proposed ADR",
+    thread_key: "h:orch",
+  }]));
+  const adrRequests = f.read();
+  assert.deepEqual(adrRequests.map((x) => x.kind), ["widget_adr"]);
+  assert.equal(hasOpenPendingQuestion("h:orch"), true, "settle guard must block when proposed ADR exists");
+});
+
+test("mo-18klbe R2 Blocker 6: nearest ancestor, no cross-org leakage, no unrelated fallback, unique bare-name mapping", (t) => {
+  const q = (project, extra = {}) => ({
+    id: "a1",
+    status: "open",
+    title: "Raise",
+    project,
+    thread_key: "h:agent-run-8444a4dcef",
+    approval: {
+      action: "pod_raise",
+      source: "agent-resource-broker",
+      subject: { thread: "h:agent-run-8444a4dcef", ...extra },
+    },
+  });
+  const orch = {
+    environmentId: "h",
+    id: "orch",
+    title: "HoardDB Orchestrator",
+    projectId: "ph",
+    projectName: "DynacomSolutions/HoardDB",
+    updatedAt: 1000,
+  };
+
+  // (a) Bare project name with no lineage maps to unique live HoardDB orchestrator
+  {
+    const f = createPendingFixture(t, [orch], ["h"]);
+    f.send("momento-questions", buildQuestionAttentionItems([q("HoardDB")]));
+    const keys = sidebarRequestKeys(f.read(), keyOf);
+    assert.deepEqual([...keys.approval], ["h:orch"]);
+  }
+
+  // (b) Ambiguous bare project name across two orgs does not leak to either
+  {
+    const orgBOrch = {
+      environmentId: "h",
+      id: "orch-b",
+      title: "HoardDB Orchestrator",
+      projectId: "pb",
+      projectName: "OrgB/HoardDB",
+      updatedAt: 900,
+    };
+    const f = createPendingFixture(t, [orch, orgBOrch], ["h"]);
+    f.send("momento-questions", buildQuestionAttentionItems([q("HoardDB")]));
+    const keys = sidebarRequestKeys(f.read(), keyOf);
+    assert.deepEqual([...keys.approval], []);
+  }
+
+  // (c) No orchestrator: never fall through to an unrelated live thread
+  {
+    const random = {
+      environmentId: "h",
+      id: "random",
+      title: "Fix typo",
+      projectId: "ph",
+      projectName: "DynacomSolutions/HoardDB",
+      updatedAt: 5,
+    };
+    const f = createPendingFixture(t, [random], ["h"]);
+    f.send("momento-questions", buildQuestionAttentionItems([q("DynacomSolutions/HoardDB")]));
+    const keys = sidebarRequestKeys(f.read(), keyOf);
+    assert.deepEqual([...keys.approval], []);
+  }
+
+  // (d) Lineage naming an unrelated OrgB thread never leaks to OrgB
+  {
+    const other = {
+      environmentId: "h",
+      id: "other",
+      title: "OrgB Orchestrator",
+      projectId: "pb",
+      projectName: "OrgB/secret",
+      updatedAt: 5,
+    };
+    const f = createPendingFixture(t, [orch, other], ["h"]);
+    f.send("momento-questions", buildQuestionAttentionItems([
+      q("DynacomSolutions/HoardDB", { lineage: ["h:other", "h:orch"] }),
+    ]));
+    const keys = sidebarRequestKeys(f.read(), keyOf);
+    assert.deepEqual([...keys.approval], ["h:orch"]);
+  }
+
+  // (e) Root-first lineage [Inbox, orch, child] picks nearest live ancestor (orch), not Inbox
+  {
+    const inbox = {
+      environmentId: "h",
+      id: "inbox",
+      title: "Inbox",
+      projectId: "px",
+      projectName: "DynacomSolutions/inbox",
+      updatedAt: 5,
+    };
+    const f = createPendingFixture(t, [orch, inbox], ["h"]);
+    f.send("momento-questions", buildQuestionAttentionItems([
+      q("HoardDB", { lineage: ["h:inbox", "h:orch", "h:agent-run-8444a4dcef"] }),
+    ]));
+    const keys = sidebarRequestKeys(f.read(), keyOf);
+    assert.deepEqual([...keys.approval], ["h:orch"]);
+  }
+});
+
+test("mo-18klbe R2 Should-Fix 5: selectDefaultPillTab aligns with Android precedence (approval -> input -> adr -> ready_for_test)", () => {
+  assert.equal(selectDefaultPillTab({ approvalCount: 1, questionCount: 2, adrCount: 3, readyForTestCount: 4 }), "approval");
+  assert.equal(selectDefaultPillTab({ approvalCount: 0, questionCount: 2, adrCount: 3, readyForTestCount: 4 }), "input");
+  assert.equal(selectDefaultPillTab({ approvalCount: 0, questionCount: 0, adrCount: 3, readyForTestCount: 4 }), "adr");
+  assert.equal(selectDefaultPillTab({ approvalCount: 0, questionCount: 0, adrCount: 0, readyForTestCount: 4 }), "ready_for_test");
 });

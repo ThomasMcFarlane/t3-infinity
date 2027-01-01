@@ -8504,15 +8504,15 @@ export function selectDefaultPillTab({
     return currentTab;
   }
   if (approvalCount > 0) return "approval";
-  if (readyForTestCount > 0) return "ready_for_test";
   if (questionCount > 0) return "input";
   if (adrCount > 0) return "adr";
+  if (readyForTestCount > 0) return "ready_for_test";
   if (effectiveActiveCount > 0) return "own";
   if (waitingCount > 0) return "waiting";
   if (unfilteredCounts.approval > 0) return "approval";
-  if (unfilteredCounts.ready_for_test > 0) return "ready_for_test";
   if (unfilteredCounts.input > 0) return "input";
   if (unfilteredCounts.adr > 0) return "adr";
+  if (unfilteredCounts.ready_for_test > 0) return "ready_for_test";
   return currentTab ?? "input";
 }
 
@@ -11668,9 +11668,7 @@ export function NativeBottomPill({
 
     const adrsPromise = typeof client.listAdrs === "function"
       ? client.listAdrs(
-        scope === "inbox"
-          ? { status: "proposed", limit: 100 }
-          : (projectKey ? { project: projectKey, status: "proposed", limit: 100 } : { status: "proposed", limit: 100 }),
+        { status: "proposed", limit: 100 },
         readSignal,
       ).then((res) => {
         if (readSignal.aborted || !isMountedRef.current

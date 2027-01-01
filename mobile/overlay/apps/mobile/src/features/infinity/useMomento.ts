@@ -151,7 +151,7 @@ const rowAttentionDeps = {
 };
 
 const getQuestionsSnapshot = () => inbox.getSnapshot().questions;
-const getAdrsSnapshot = () => inbox.getSnapshot().adrs;
+const getAdrsSnapshot = () => inbox.getAdrs();
 
 export function useMomentoQuestions() {
   return useSyncExternalStore(inbox.subscribe, getQuestionsSnapshot);
@@ -159,7 +159,7 @@ export function useMomentoQuestions() {
 
 export function useMomentoThreadAttentionMap(threads: ReadonlyArray<ThreadAttentionCandidate>) {
   const questions = useMomentoQuestions();
-  const adrs = useSyncExternalStore(inbox.subscribe, getAdrsSnapshot);
+  const adrs = useSyncExternalStore(inbox.subscribeAdrs, getAdrsSnapshot);
   return useMemo(
     () => buildThreadAttentionMap(questions, threads, rowAttentionDeps, Date.now(), adrs),
     [questions, adrs, threads],

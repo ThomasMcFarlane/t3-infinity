@@ -16,6 +16,7 @@ import {
   extractQuestionDeclaredEnvs,
   extractQuestionThreadCandidates,
   isApprovalQuestion,
+  isReadyForTestQuestion,
   parseThreadRef,
 } from "./momento-api-client.mjs";
 import {
@@ -120,7 +121,7 @@ export function useSidebarList(
   const locale = useSyncExternalStore(subscribeSidebarLocale, readSidebarLocale);
   const strings = useMemo(() => getMobileSidebarStrings(locale), [locale]);
   const [menu, open] = useState<Menu | null>(null);
-  const { questions } = useMomento({});
+  const { questions, adrs } = useMomento({});
   const { threads, now, selectedThreadKey, searchQuery } = options;
   const [observe] = useState(createStatusObserver);
   const shells = useThreadShells();
@@ -144,17 +145,32 @@ export function useSidebarList(
       if (environments.size > 1) continue;
       const [env] = environments;
       const approval = isApprovalQuestion(q);
+      const readyForTest = !approval && isReadyForTestQuestion(q);
+      const input = !approval && !readyForTest;
       for (const candidate of extractQuestionThreadCandidates(q)) {
         const ref = parseThreadRef(candidate, env);
         if (!ref || (env && ref.env && env !== ref.env)) continue;
-        refs.push({ ...ref, approval });
+        refs.push({ ...ref, approval, input, readyForTest });
+      }
+    }
+    for (const adr of adrs ?? []) {
+      if (!adr || typeof adr !== "object") continue;
+      const adrStatus = String(adr.status ?? "").toLowerCase();
+      if (adrStatus && adrStatus !== "proposed" && adrStatus !== "open") continue;
+      const environments = extractQuestionDeclaredEnvs(adr as never);
+      if (environments.size > 1) continue;
+      const [env] = environments;
+      for (const candidate of extractQuestionThreadCandidates(adr as never)) {
+        const ref = parseThreadRef(candidate, env);
+        if (!ref || (env && ref.env && env !== ref.env)) continue;
+        refs.push({ ...ref, approval: false, input: false, adr: true, readyForTest: false });
       }
     }
     // Navigation omits delegated shells. Resolve questions before restricting rows to navigation.
     const all = new Map(shells.map((thread) => [keyOf(thread), thread]));
     for (const [key, thread] of byKey) if (!all.has(key)) all.set(key, thread);
     return attentionIndex(all, refs);
-  }, [shells, byKey, questions, now]);
+  }, [shells, byKey, questions, adrs, now]);
   const view = prefs.view ?? (options.projectFolders ? "native" : "groups");
   const searching = !!searchQuery.trim();
   const totalHidden = hiddenCount(prefs);

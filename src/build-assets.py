@@ -119,7 +119,7 @@ def main(argv=None):
         function trialOpenQuestionThreadKeys(requests) {
           return new Set(
             requests
-              .filter(item => !item?.synthetic && !String(item?.id ?? "").startsWith("shell-pending:") && (item?.kind === "widget_attention" || item?.kind === "widget_approval" || item?.kind === "question"))
+              .filter(item => !item?.synthetic && !String(item?.id ?? "").startsWith("shell-pending:") && (item?.kind === "widget_attention" || item?.kind === "widget_approval" || item?.kind === "widget_adr" || item?.kind === "widget_ready_for_test" || item?.kind === "question"))
               .map(({ ref }) => lc(Nd(ref.environmentId, ref.threadId))),
           );
         }
@@ -127,7 +127,7 @@ def main(argv=None):
           if (!Array.isArray(children) || children.length === 0) return [];
           return children.flatMap(c => [c.key, ...trialVisibleChildKeys(c.visibleChildren)]);
         }
-        function trialPartitionSidebar(sections, allThreads, projects, environmentIds, now, pendingKeys, openQuestionKeys, trialSections, routeKey, draftKeys) {
+        function trialPartitionSidebar(sections, allThreads, projects, environmentIds, now, pendingKeys, openQuestionKeys, attentionKeys, trialSections, routeKey, draftKeys) {
           return partitionSidebarThreads({
             pinned: sections.pinned,
             active: sections.active,
@@ -140,6 +140,7 @@ def main(argv=None):
             isSnoozed: thread => Ph(thread, { now }),
             pendingKeys,
             openQuestionKeys,
+            attentionKeys,
             customGroups: trialSections.customGroups,
             sectionOrder: trialSections.order,
             pinnedGroups: trialSections.pinnedGroups,
@@ -169,10 +170,11 @@ def main(argv=None):
             '''trialRouteKey=e.trialRouteThreadKey??l,
             trialPendingKeys=(0,Z.useMemo)(()=>trialPendingThreadKeys(trialPendingRequests),[trialPendingRequests]),
             trialOpenQuestionKeys=(0,Z.useMemo)(()=>trialOpenQuestionThreadKeys(trialPendingRequests),[trialPendingRequests]),
+            trialAttentionKeys=(0,Z.useMemo)(()=>sidebarRequestKeys(trialPendingRequests,ref=>lc(Nd(ref.environmentId,ref.threadId))),[trialPendingRequests]),
             trialHoverVersion=getSidebarHoverVersion(),
             {orchestratorGroupsByKey:trialOrchestratorGroupsByKey,customGroupThreads:trialCustomGroupThreads,pinned:M,active:N,working:P,snoozed:F,settled:I,inboxThread:trialInboxThread,inboxKey:trialInboxKey,pendingKeys:trialPlacedPendingKeys,renderedThreadKeys:trialRenderedThreadKeys}=(0,Z.useMemo)(()=>trialPartitionSidebar({
               pinned:j.pinnedThreads,active:j.activeThreads,working:j.workingThreads,snoozed:j.snoozedThreads,settled:j.settledThreads,
-            },trialAllThreads,trialProjects,a,j.snoozeNow,trialPendingKeys,trialOpenQuestionKeys,trialSections,trialRouteKey,trialDraftKeys),[j.pinnedThreads,j.activeThreads,j.workingThreads,j.snoozedThreads,j.settledThreads,trialAllThreads,trialProjects,a,j.snoozeNow,trialPendingKeys,trialOpenQuestionKeys,trialSections,trialRouteKey,trialDraftKeys,trialHoverVersion]),
+            },trialAllThreads,trialProjects,a,j.snoozeNow,trialPendingKeys,trialOpenQuestionKeys,trialAttentionKeys,trialSections,trialRouteKey,trialDraftKeys),[j.pinnedThreads,j.activeThreads,j.workingThreads,j.snoozedThreads,j.settledThreads,trialAllThreads,trialProjects,a,j.snoozeNow,trialPendingKeys,trialOpenQuestionKeys,trialAttentionKeys,trialSections,trialRouteKey,trialDraftKeys,trialHoverVersion]),
             trialActiveKey=resolveActiveHighlightKey(e.trialRouteThreadKey,l,{inboxKey:trialInboxKey,pendingKeys:trialPlacedPendingKeys,renderedThreadKeys:trialRenderedThreadKeys}),
             trialExpandOrch=thread=>{const grp=trialOrchestratorGroupsByKey.get(RX(thread));return grp?[thread,...grp.visibleChildren.map(c=>c.thread)]:[thread];},
             trialCustomVisible=trialSections.customGroups.groups.flatMap(g=>{const entries=trialCustomGroupThreads.get(g.id)??[];return getVisibleCustomGroupEntries(entries,g,{routeKey:trialRouteKey,orchestratorGroupsByKey:trialOrchestratorGroupsByKey,pendingKeys:trialPendingKeys,draftKeys:trialDraftKeys}).flatMap(({thread})=>trialExpandOrch(thread));}),
@@ -272,7 +274,7 @@ def main(argv=None):
             'return t[339]!==e.section||t[340]!==Vt||t[341]!==gr||t[342]!==yr||t[343]!==xr||t[344]!==Vr||t[345]!==O?(Ur=(0,Q.jsx)(`li`,{"data-thread-item":O,"data-sidebar-section":hr,...Vt,...gr,className:yr,style:xr,children:Vr}),t[339]=e.section,t[340]=Vt,t[341]=gr,t[342]=yr,t[343]=xr,t[344]=Vr,t[345]=O,t[346]=Ur):Ur=t[346],Ur',
             'return (0,Q.jsx)(`li`,{"data-thread-item":O,"data-sidebar-section":hr,id:e.trialSearchOptionId,role:e.trialSearchOptionId?`option`:void 0,"aria-selected":e.trialSearchOptionId?Boolean(e.trialSearchHighlighted):void 0,"data-t3-search-highlighted":e.trialSearchHighlighted?`true`:void 0,"data-t3-attention-kind":e.trialNeedsApproval&&e.trialNeedsInput?`both`:e.trialNeedsApproval?`approval`:e.trialNeedsInput?`input`:void 0,"data-t3-icon-only-status":e.trialRowIcon===null?`true`:void 0,...Vt,...gr,className:yr,style:xr,children:Vr})',
         )
-        replace_once('t=(t,n,r)=>{let i=lc(Nd(t.environmentId,t.id)),a=n===`active`', 'trialBaseRow=(t,n,r,inTrialShelf=false,trialLayout=void 0,trialHideSuffix=false,trialSuppressSubagentPending=false,trialForceNeedsInput=false,trialForceNeedsApproval=false)=>{let i=lc(Nd(t.environmentId,t.id)),a=n===`active`')
+        replace_once('t=(t,n,r)=>{let i=lc(Nd(t.environmentId,t.id)),a=n===`active`', 'trialBaseRow=(t,n,r,inTrialShelf=false,trialLayout=void 0,trialHideSuffix=false,trialSuppressSubagentPending=false,trialForceNeedsInput=false,trialForceNeedsApproval=false,trialForceNeedsAdr=false,trialForceNeedsReadyForTest=false)=>{let i=lc(Nd(t.environmentId,t.id)),a=n===`active`')
         replace_once('isActive:nn===i,revealRef:nn===i?pn:void 0,isRouteThread:Vt===i,', 'isActive:trialActiveKey===i,revealRef:trialActiveKey===i?pn:void 0,isRouteThread:Vt===i,')
         replace_once('routeThreadKey:nn,', 'routeThreadKey:trialActiveKey,')
         # The thread context menu looks the thread up in the visible list (tr). Pending,
@@ -292,8 +294,8 @@ def main(argv=None):
                      'trialSuppressSubagentPending:Boolean(trialSuppressSubagentPending),'
                      'trialNeedsApproval:Boolean(trialForceNeedsApproval)||shouldShowNeedsInputIndicator(i,trialPendingApprovalKeys,{inTrialShelf}),'
                      'trialNeedsInput:Boolean(trialForceNeedsInput)||shouldShowNeedsInputIndicator(i,trialPendingInputKeys,{inTrialShelf}),'
-                     'trialNeedsAdr:shouldShowNeedsInputIndicator(i,trialPendingAdrKeys,{inTrialShelf}),'
-                     'trialNeedsReadyForTest:shouldShowNeedsInputIndicator(i,trialPendingRftKeys,{inTrialShelf}),'
+                     'trialNeedsAdr:Boolean(trialForceNeedsAdr)||shouldShowNeedsInputIndicator(i,trialPendingAdrKeys,{inTrialShelf}),'
+                     'trialNeedsReadyForTest:Boolean(trialForceNeedsReadyForTest)||shouldShowNeedsInputIndicator(i,trialPendingRftKeys,{inTrialShelf}),'
                      'trialSearchOptionId:trialSearchActive&&!isNestedChildShelf(inTrialShelf)&&trialSearchNav.keyToIndex.has(i)?GX(trialSearchNav.keyToIndex.get(i)):void 0,'
                      'trialSearchHighlighted:trialSearchActive&&!isNestedChildShelf(inTrialShelf)&&trialSearchNav.keyToIndex.get(i)===yi,')
         replace_once('onThreadClick:ea,onThreadActivate:Ii,onStartRename:Ji,',
@@ -321,11 +323,13 @@ def main(argv=None):
             'const suppressParentPending=Boolean(trialSuppressSubagentPending||(!inTrialShelf&&isOrchestratorThread(thread)&&shouldSuppressSubagentPending(grp,trialAllPendingKeys)));'
             'const forceTopLevelNeedsInput=Boolean(isSectionTopLevelInputOnly(effSec,trialSections.sectionInputLevels)&&grp?.hasPendingDescendant&&!shouldSuppressSubagentPending(grp,trialPendingInputKeys)&&hasDescendantKey(grp,trialPendingInputKeys));'
             'const forceTopLevelNeedsApproval=Boolean(isSectionTopLevelInputOnly(effSec,trialSections.sectionInputLevels)&&grp?.hasPendingDescendant&&!shouldSuppressSubagentPending(grp,trialPendingApprovalKeys)&&hasDescendantKey(grp,trialPendingApprovalKeys));'
-            'let el=trialBaseRow(thread,n,r,inTrialShelf,effectiveLayout,hideSuffix,suppressParentPending,forceTopLevelNeedsInput,forceTopLevelNeedsApproval);'
+            'const forceTopLevelNeedsAdr=Boolean(isSectionTopLevelInputOnly(effSec,trialSections.sectionInputLevels)&&grp?.hasPendingDescendant&&!shouldSuppressSubagentPending(grp,trialPendingAdrKeys)&&hasDescendantKey(grp,trialPendingAdrKeys));'
+            'const forceTopLevelNeedsRft=Boolean(isSectionTopLevelInputOnly(effSec,trialSections.sectionInputLevels)&&grp?.hasPendingDescendant&&!shouldSuppressSubagentPending(grp,trialPendingRftKeys)&&hasDescendantKey(grp,trialPendingRftKeys));'
+            'let el=trialBaseRow(thread,n,r,inTrialShelf,effectiveLayout,hideSuffix,suppressParentPending,forceTopLevelNeedsInput,forceTopLevelNeedsApproval,forceTopLevelNeedsAdr,forceTopLevelNeedsRft);'
             'if(!isOrchestratorThread(thread))return el;'
             'if(hideSuffix)el=applyOrchestratorDisplayTitle(Z,el,thread,true);'
             'if(inTrialShelf)return el;'
-            'const parent=orchestratorParentRow(Q.jsx,key,el,{expanded:Boolean(grp?.expanded),childCount:grp?.children.length??0,originalTitle:thread.title,sectionId:effSec,compact:rowCompact,isActive:Boolean(grp?.isActive),hasActiveDescendant:Boolean(grp?.hasActiveDescendant),hasApproval:Boolean(forceTopLevelNeedsApproval||trialPendingApprovalKeys.has(key)),hasInput:Boolean(forceTopLevelNeedsInput||trialPendingInputKeys.has(key))});'
+            'const parent=orchestratorParentRow(Q.jsx,key,el,{expanded:Boolean(grp?.expanded),childCount:grp?.children.length??0,originalTitle:thread.title,sectionId:effSec,compact:rowCompact,isActive:Boolean(grp?.isActive),hasActiveDescendant:Boolean(grp?.hasActiveDescendant),hasApproval:Boolean(forceTopLevelNeedsApproval||trialPendingApprovalKeys.has(key)),hasInput:Boolean(forceTopLevelNeedsInput||trialPendingInputKeys.has(key)),hasAdr:Boolean(forceTopLevelNeedsAdr||trialPendingAdrKeys.has(key)),hasReadyForTest:Boolean(forceTopLevelNeedsRft||trialPendingRftKeys.has(key))});'
             'const tree=renderOrchestratorTree(Q.jsx,key,grp,(child,pKey)=>trialBaseRow(child.thread,child.section,undefined,"orch-child:"+pKey,nestedChildCardLayout,hideSuffix,shouldSuppressSubagentPending(child,trialAllPendingKeys)),{compact:rowCompact,pendingKeys:trialAllPendingKeys,approvalKeys:trialPendingApprovalKeys,inputKeys:trialPendingInputKeys});'
             'if(!tree)return parent;'
             'return [parent,tree];'
@@ -663,7 +667,7 @@ def main(argv=None):
     function trialOpenQuestionThreadKeys(requests) {
       return new Set(
         requests
-          .filter(item => !item?.synthetic && !String(item?.id ?? "").startsWith("shell-pending:") && (item?.kind === "widget_attention" || item?.kind === "widget_approval" || item?.kind === "question"))
+          .filter(item => !item?.synthetic && !String(item?.id ?? "").startsWith("shell-pending:") && (item?.kind === "widget_attention" || item?.kind === "widget_approval" || item?.kind === "widget_adr" || item?.kind === "widget_ready_for_test" || item?.kind === "question"))
           .map(({ ref }) => Hn(C(ref.environmentId, ref.threadId))),
       );
     }
@@ -671,7 +675,7 @@ def main(argv=None):
       if (!Array.isArray(children) || children.length === 0) return [];
       return children.flatMap(c => [c.key, ...trialVisibleChildKeys(c.visibleChildren)]);
     }
-    function trialPartitionSidebar(sections, allThreads, projects, environmentIds, now, pendingKeys, openQuestionKeys, trialSections, routeKey, draftKeys) {
+    function trialPartitionSidebar(sections, allThreads, projects, environmentIds, now, pendingKeys, openQuestionKeys, attentionKeys, trialSections, routeKey, draftKeys) {
       return partitionSidebarThreads({
         pinned: sections.pinned,
         active: sections.active,
@@ -684,6 +688,7 @@ def main(argv=None):
         isSnoozed: thread => qc(thread, { now }),
         pendingKeys,
         openQuestionKeys,
+        attentionKeys,
         customGroups: trialSections.customGroups,
         sectionOrder: trialSections.order,
         pinnedGroups: trialSections.pinnedGroups,
@@ -713,10 +718,11 @@ def main(argv=None):
             '''trialRouteKey=e.trialRouteThreadKey??l,
             trialPendingKeys=(0,Z.useMemo)(()=>trialPendingThreadKeys(trialPendingRequests),[trialPendingRequests]),
             trialOpenQuestionKeys=(0,Z.useMemo)(()=>trialOpenQuestionThreadKeys(trialPendingRequests),[trialPendingRequests]),
+            trialAttentionKeys=(0,Z.useMemo)(()=>sidebarRequestKeys(trialPendingRequests,ref=>Hn(C(ref.environmentId,ref.threadId))),[trialPendingRequests]),
             trialHoverVersion=getSidebarHoverVersion(),
             {orchestratorGroupsByKey:trialOrchestratorGroupsByKey,customGroupThreads:trialCustomGroupThreads,pinned:M,active:N,working:P,snoozed:F,settled:I,inboxThread:trialInboxThread,inboxKey:trialInboxKey,pendingKeys:trialPlacedPendingKeys,renderedThreadKeys:trialRenderedThreadKeys}=(0,Z.useMemo)(()=>trialPartitionSidebar({
               pinned:j.pinnedThreads,active:j.activeThreads,working:j.workingThreads,snoozed:j.snoozedThreads,settled:j.settledThreads,
-            },trialAllThreads,trialProjects,a,j.snoozeNow,trialPendingKeys,trialOpenQuestionKeys,trialSections,trialRouteKey,trialDraftKeys),[j.pinnedThreads,j.activeThreads,j.workingThreads,j.snoozedThreads,j.settledThreads,trialAllThreads,trialProjects,a,j.snoozeNow,trialPendingKeys,trialOpenQuestionKeys,trialSections,trialRouteKey,trialDraftKeys,trialHoverVersion]),
+            },trialAllThreads,trialProjects,a,j.snoozeNow,trialPendingKeys,trialOpenQuestionKeys,trialAttentionKeys,trialSections,trialRouteKey,trialDraftKeys),[j.pinnedThreads,j.activeThreads,j.workingThreads,j.snoozedThreads,j.settledThreads,trialAllThreads,trialProjects,a,j.snoozeNow,trialPendingKeys,trialOpenQuestionKeys,trialAttentionKeys,trialSections,trialRouteKey,trialDraftKeys,trialHoverVersion]),
             trialActiveKey=resolveActiveHighlightKey(e.trialRouteThreadKey,l,{inboxKey:trialInboxKey,pendingKeys:trialPlacedPendingKeys,renderedThreadKeys:trialRenderedThreadKeys}),
             trialExpandOrch=thread=>{const grp=trialOrchestratorGroupsByKey.get($Z(thread));return grp?[thread,...grp.visibleChildren.map(c=>c.thread)]:[thread];},
             trialCustomVisible=trialSections.customGroups.groups.flatMap(g=>{const entries=trialCustomGroupThreads.get(g.id)??[];return getVisibleCustomGroupEntries(entries,g,{routeKey:trialRouteKey,orchestratorGroupsByKey:trialOrchestratorGroupsByKey,pendingKeys:trialPendingKeys,draftKeys:trialDraftKeys}).flatMap(({thread})=>trialExpandOrch(thread));}),
@@ -809,7 +815,7 @@ def main(argv=None):
             'return t[356]!==e.section||t[357]!==Ut||t[358]!==Er||t[359]!==kr||t[360]!==jr||t[361]!==Qr||t[362]!==O?($r=(0,Q.jsx)(`li`,{"data-thread-item":O,"data-sidebar-section":Tr,...Ut,...Er,className:kr,style:jr,children:Qr}),t[356]=e.section,t[357]=Ut,t[358]=Er,t[359]=kr,t[360]=jr,t[361]=Qr,t[362]=O,t[363]=$r):$r=t[363],$r',
             'return (0,Q.jsx)(`li`,{"data-thread-item":O,"data-sidebar-section":Tr,id:e.trialSearchOptionId,role:e.trialSearchOptionId?`option`:void 0,"aria-selected":e.trialSearchOptionId?Boolean(e.trialSearchHighlighted):void 0,"data-t3-search-highlighted":e.trialSearchHighlighted?`true`:void 0,"data-t3-attention-kind":e.trialNeedsApproval&&e.trialNeedsInput?`both`:e.trialNeedsApproval?`approval`:e.trialNeedsInput?`input`:void 0,"data-t3-icon-only-status":e.trialRowIcon===null?`true`:void 0,...Ut,...Er,className:kr,style:jr,children:Qr})',
         )
-        replace_once('t=(t,n,r)=>{let i=Hn(C(t.environmentId,t.id)),a=n===`active`', 'trialBaseRow=(t,n,r,inTrialShelf=false,trialLayout=void 0,trialHideSuffix=false,trialSuppressSubagentPending=false,trialForceNeedsInput=false,trialForceNeedsApproval=false)=>{let i=Hn(C(t.environmentId,t.id)),a=n===`active`')
+        replace_once('t=(t,n,r)=>{let i=Hn(C(t.environmentId,t.id)),a=n===`active`', 'trialBaseRow=(t,n,r,inTrialShelf=false,trialLayout=void 0,trialHideSuffix=false,trialSuppressSubagentPending=false,trialForceNeedsInput=false,trialForceNeedsApproval=false,trialForceNeedsAdr=false,trialForceNeedsReadyForTest=false)=>{let i=Hn(C(t.environmentId,t.id)),a=n===`active`')
         replace_once('isActive:ln===i,revealRef:ln===i?Sn:void 0,isRouteThread:Ht===i,', 'isActive:trialActiveKey===i,revealRef:trialActiveKey===i?Sn:void 0,isRouteThread:Ht===i,')
         replace_once('let l=Vi.current.get(s)??fr.find(e=>$Z(e)===s);if(!l)return;',
                      'let l=Vi.current.get(s)??fr.find(e=>$Z(e)===s)??an.find(e=>$Z(e)===s)??trialAllThreads.find(e=>$Z(e)===s);if(!l)return;')
@@ -823,8 +829,8 @@ def main(argv=None):
                      'trialSuppressSubagentPending:Boolean(trialSuppressSubagentPending),'
                      'trialNeedsApproval:Boolean(trialForceNeedsApproval)||shouldShowNeedsInputIndicator(i,trialPendingApprovalKeys,{inTrialShelf}),'
                      'trialNeedsInput:Boolean(trialForceNeedsInput)||shouldShowNeedsInputIndicator(i,trialPendingInputKeys,{inTrialShelf}),'
-                     'trialNeedsAdr:shouldShowNeedsInputIndicator(i,trialPendingAdrKeys,{inTrialShelf}),'
-                     'trialNeedsReadyForTest:shouldShowNeedsInputIndicator(i,trialPendingRftKeys,{inTrialShelf}),'
+                     'trialNeedsAdr:Boolean(trialForceNeedsAdr)||shouldShowNeedsInputIndicator(i,trialPendingAdrKeys,{inTrialShelf}),'
+                     'trialNeedsReadyForTest:Boolean(trialForceNeedsReadyForTest)||shouldShowNeedsInputIndicator(i,trialPendingRftKeys,{inTrialShelf}),'
                      'trialSearchOptionId:trialSearchActive&&!isNestedChildShelf(inTrialShelf)&&trialSearchNav.keyToIndex.has(i)?nZ(trialSearchNav.keyToIndex.get(i)):void 0,'
                      'trialSearchHighlighted:trialSearchActive&&!isNestedChildShelf(inTrialShelf)&&trialSearchNav.keyToIndex.get(i)===Ni(),')
         replace_once('onThreadClick:ya,onThreadActivate:ta,onStartRename:pa,',
@@ -852,11 +858,13 @@ def main(argv=None):
             'const suppressParentPending=Boolean(trialSuppressSubagentPending||(!inTrialShelf&&isOrchestratorThread(thread)&&shouldSuppressSubagentPending(grp,trialAllPendingKeys)));'
             'const forceTopLevelNeedsInput=Boolean(isSectionTopLevelInputOnly(effSec,trialSections.sectionInputLevels)&&grp?.hasPendingDescendant&&!shouldSuppressSubagentPending(grp,trialPendingInputKeys)&&hasDescendantKey(grp,trialPendingInputKeys));'
             'const forceTopLevelNeedsApproval=Boolean(isSectionTopLevelInputOnly(effSec,trialSections.sectionInputLevels)&&grp?.hasPendingDescendant&&!shouldSuppressSubagentPending(grp,trialPendingApprovalKeys)&&hasDescendantKey(grp,trialPendingApprovalKeys));'
-            'let el=trialBaseRow(thread,n,r,inTrialShelf,effectiveLayout,hideSuffix,suppressParentPending,forceTopLevelNeedsInput,forceTopLevelNeedsApproval);'
+            'const forceTopLevelNeedsAdr=Boolean(isSectionTopLevelInputOnly(effSec,trialSections.sectionInputLevels)&&grp?.hasPendingDescendant&&!shouldSuppressSubagentPending(grp,trialPendingAdrKeys)&&hasDescendantKey(grp,trialPendingAdrKeys));'
+            'const forceTopLevelNeedsRft=Boolean(isSectionTopLevelInputOnly(effSec,trialSections.sectionInputLevels)&&grp?.hasPendingDescendant&&!shouldSuppressSubagentPending(grp,trialPendingRftKeys)&&hasDescendantKey(grp,trialPendingRftKeys));'
+            'let el=trialBaseRow(thread,n,r,inTrialShelf,effectiveLayout,hideSuffix,suppressParentPending,forceTopLevelNeedsInput,forceTopLevelNeedsApproval,forceTopLevelNeedsAdr,forceTopLevelNeedsRft);'
             'if(!isOrchestratorThread(thread))return el;'
             'if(hideSuffix)el=applyOrchestratorDisplayTitle(Z,el,thread,true);'
             'if(inTrialShelf)return el;'
-            'const parent=orchestratorParentRow(Q.jsx,key,el,{expanded:Boolean(grp?.expanded),childCount:grp?.children.length??0,originalTitle:thread.title,sectionId:effSec,compact:rowCompact,isActive:Boolean(grp?.isActive),hasActiveDescendant:Boolean(grp?.hasActiveDescendant),hasApproval:Boolean(forceTopLevelNeedsApproval||trialPendingApprovalKeys.has(key)),hasInput:Boolean(forceTopLevelNeedsInput||trialPendingInputKeys.has(key))});'
+            'const parent=orchestratorParentRow(Q.jsx,key,el,{expanded:Boolean(grp?.expanded),childCount:grp?.children.length??0,originalTitle:thread.title,sectionId:effSec,compact:rowCompact,isActive:Boolean(grp?.isActive),hasActiveDescendant:Boolean(grp?.hasActiveDescendant),hasApproval:Boolean(forceTopLevelNeedsApproval||trialPendingApprovalKeys.has(key)),hasInput:Boolean(forceTopLevelNeedsInput||trialPendingInputKeys.has(key)),hasAdr:Boolean(forceTopLevelNeedsAdr||trialPendingAdrKeys.has(key)),hasReadyForTest:Boolean(forceTopLevelNeedsRft||trialPendingRftKeys.has(key))});'
             'const tree=renderOrchestratorTree(Q.jsx,key,grp,(child,pKey)=>trialBaseRow(child.thread,child.section,undefined,"orch-child:"+pKey,nestedChildCardLayout,hideSuffix,shouldSuppressSubagentPending(child,trialAllPendingKeys)),{compact:rowCompact,pendingKeys:trialAllPendingKeys,approvalKeys:trialPendingApprovalKeys,inputKeys:trialPendingInputKeys});'
             'if(!tree)return parent;'
             'return [parent,tree];'
