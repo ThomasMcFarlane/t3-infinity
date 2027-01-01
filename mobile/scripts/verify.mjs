@@ -119,11 +119,16 @@ assert.match(
   readFileSync(join(out, "packages/client-runtime/src/work-log/presentation.ts"), "utf8"),
   /function resolveProviderErrorDetail\(/,
 );
+assert.match(source("src/features/infinity/ZoomableLightboxImage.tsx"), /\busePinchGesture\b/);
+assert.match(source("src/features/infinity/ZoomableLightboxImage.tsx"), /\buseAnimatedStyle\b/);
+assert.doesNotMatch(source("src/features/infinity/ZoomableLightboxImage.tsx"), /Gesture\.Pinch\(/);
 assert.match(source("src/features/infinity/QuestionMedia.tsx"), /<GestureHandlerRootView/);
 assert.match(source("src/features/infinity/QuestionMedia.tsx"), /<ZoomableLightboxImage/);
 assert.doesNotMatch(source("src/features/infinity/QuestionMedia.tsx"), /PanResponder/);
+assert.doesNotMatch(source("src/features/infinity/QuestionMedia.tsx"), /galleryZoomIn|galleryZoomOut/);
 assert.match(source("src/components/ui/FilePreviewModal.android.tsx"), /<GestureHandlerRootView/);
 assert.match(source("src/components/ui/FilePreviewModal.android.tsx"), /<ZoomableLightboxImage/);
 assert.doesNotMatch(source("src/components/ui/FilePreviewModal.android.tsx"), /react-native-image-viewing/);
+assert.doesNotMatch(source("src/components/ui/FilePreviewModal.android.tsx"), /Zoom in|Zoom out/);
 
 console.log("Verified Android and iOS identity, native screens and shared Momento payloads");
