@@ -1,0 +1,276 @@
+diff --git a/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3WorkspaceNavigationModule.kt b/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3WorkspaceNavigationModule.kt
+index bc7779e..4ed9b48 100644
+--- a/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3WorkspaceNavigationModule.kt
++++ b/apps/mobile/modules/t3-native-controls/android/src/main/java/expo/modules/t3nativecontrols/T3WorkspaceNavigationModule.kt
+@@ -94,6 +94,12 @@ class T3WorkspaceNavigationModule : Module() {
+       Prop("newEnabled") { view: T3WorkspaceNavigationView, value: Boolean ->
+         view.newEnabled = value
+       }
++      Prop("showSidebarToggle") { view: T3WorkspaceNavigationView, value: Boolean ->
++        view.showSidebarToggle = value
++      }
++      Prop("primarySidebarVisible") { view: T3WorkspaceNavigationView, value: Boolean ->
++        view.primarySidebarVisible = value
++      }
+       Prop("safeAreaTop") { view: T3WorkspaceNavigationView, value: Float ->
+         view.safeAreaTop = value
+       }
+@@ -121,7 +127,7 @@ class T3WorkspaceNavigationModule : Module() {
+       Prop("actionContentColor") { view: T3WorkspaceNavigationView, value: Int ->
+         view.actionContentColor = value
+       }
+-      Events("onTabSelected", "onNewThread", "onOverlayChange")
++      Events("onTabSelected", "onNewThread", "onToggleSidebar", "onOverlayChange")
+     }
+   }
+ }
+@@ -136,6 +142,7 @@ class T3WorkspaceNavigationView(
+ 
+   private val onTabSelected by EventDispatcher()
+   private val onNewThread by EventDispatcher()
++  private val onToggleSidebar by EventDispatcher()
+   private val onOverlayChange by EventDispatcher()
+   var tabs by mutableStateOf(listOf("threads", "pullRequests", "issues", "usage", "settings"))
+   var tabTitles by mutableStateOf(emptyMap<String, String>())
+@@ -147,6 +154,8 @@ class T3WorkspaceNavigationView(
+   var dark by mutableStateOf(false)
+   var textScale by mutableStateOf(1f)
+   var newEnabled by mutableStateOf(false)
++  var showSidebarToggle by mutableStateOf(false)
++  var primarySidebarVisible by mutableStateOf(true)
+   var safeAreaTop by mutableStateOf(0f)
+   var safeAreaBottom by mutableStateOf(0f)
+   var headerHeight by mutableStateOf(56f)
+@@ -344,6 +353,23 @@ class T3WorkspaceNavigationView(
+             )
+           }
+         }
++        if (showSidebarToggle) {
++          IconButton(
++            onClick = { onToggleSidebar(emptyMap<String, Any>()) },
++            modifier = Modifier
++              .padding(start = RAIL_INSET, top = 4.dp)
++              .semantics {
++                contentDescription =
++                  if (primarySidebarVisible) "Collapse sidebar" else "Open sidebar"
++              },
++          ) {
++            Icon(
++              painterResource(R.drawable.t3_menu),
++              contentDescription = null,
++              tint = Color(unselectedColor),
++            )
++          }
++        }
+         newThreadButton(fraction) {
+           expanded = false
+           onNewThread(emptyMap<String, Any>())
+diff --git a/apps/mobile/src/components/ui/AppBar.android.tsx b/apps/mobile/src/components/ui/AppBar.android.tsx
+index 942e62a..a465ddc 100644
+--- a/apps/mobile/src/components/ui/AppBar.android.tsx
++++ b/apps/mobile/src/components/ui/AppBar.android.tsx
+@@ -8,6 +8,7 @@ import { RoutedFormSheetContext } from "./RoutedFormSheetContext";
+ import { NativeStackScreenOptions } from "../../native/StackHeader";
+ import { useSidebarToggle } from "../../features/layout/useSidebarToggle";
+ import { useAdaptiveWorkspaceLayout } from "../../features/layout/adaptive-workspace-context";
++import { PaneHeaderControlsContext } from "../../features/infinity/paneVisits";
+ import { InspectorCloseContext } from "../../features/layout/inspector-bar-store";
+ import { useAppearancePreferences } from "../../features/settings/appearance/AppearancePreferencesProvider";
+ import { AndroidHeaderIconButton, AndroidScreenHeader } from "./AndroidScreenHeader.android";
+@@ -89,6 +90,7 @@ function AppBarView(props: AppBarProps & { readonly searchState?: SearchState })
+   const { themeVariables } = useAppearancePreferences();
+   const inWorkspace = useHasWorkspaceAppBar();
+   const sidebarToggle = useSidebarToggle();
++  const paneHeaderControls = use(PaneHeaderControlsContext);
+   const closeInspector = use(InspectorCloseContext);
+   // A bottom sheet owns the pull at its top, so refresh needs a button there.
+   const inBottomSheet = use(BottomSheetContext);
+@@ -238,9 +240,10 @@ function AppBarView(props: AppBarProps & { readonly searchState?: SearchState })
+             onPress={props.onClose}
+           />
+         ) : undefined) ??
++        paneHeaderControls?.dragHandle ??
+         props.leading ??
+         // Only a real button: any leading content takes the bar's navigation slot.
+-        (sidebarToggle && !props.sheet ? (
++        (sidebarToggle && !props.sheet && !paneHeaderControls ? (
+           <AndroidHeaderIconButton
+             accessibilityLabel={sidebarToggle.accessibilityLabel}
+             icon={sidebarToggle.icon}
+@@ -263,11 +266,22 @@ function AppBarView(props: AppBarProps & { readonly searchState?: SearchState })
+           : actions
+       }
+       trailing={
+-        menuView?.length || props.trailing || props.confirm || closeInspector ? (
++        menuView?.length ||
++        props.trailing ||
++        props.confirm ||
++        closeInspector ||
++        paneHeaderControls ? (
+           <>
+             {menuView}
+             {props.trailing}
+             {confirmButton}
++            {paneHeaderControls ? (
++              <AndroidHeaderIconButton
++                accessibilityLabel={gt`Close pane`}
++                icon="xmark"
++                onPress={paneHeaderControls.onClose}
++              />
++            ) : null}
+             {closeInspector ? (
+               <AndroidHeaderIconButton
+                 accessibilityLabel={gt`Close inspector`}
+diff --git a/apps/mobile/src/components/ui/AppBar.tsx b/apps/mobile/src/components/ui/AppBar.tsx
+index d82f59e..8e8716c 100644
+--- a/apps/mobile/src/components/ui/AppBar.tsx
++++ b/apps/mobile/src/components/ui/AppBar.tsx
+@@ -19,6 +19,7 @@ import { useDeviceType } from "../../native/native-layout-metrics";
+ import { isDuoDevice } from "../../lib/device-type";
+ import { useAdaptiveWorkspaceLayout } from "../../features/layout/AdaptiveWorkspaceLayout";
+ import { useSidebarToggle } from "../../features/layout/useSidebarToggle";
++import { PaneHeaderControlsContext } from "../../features/infinity/paneVisits";
+ import { InspectorCloseContext } from "../../features/layout/inspector-bar-store";
+ import {
+   createNativeMailSearchToolbarItem,
+@@ -74,6 +75,7 @@ export function AppBar(props: AppBarProps) {
+   const headerId = useId();
+   const { layout } = useAdaptiveWorkspaceLayout();
+   const sidebarToggle = useSidebarToggle();
++  const paneHeaderControls = use(PaneHeaderControlsContext);
+   const closeInspector = use(InspectorCloseContext);
+   const setOptions = useScreenOptionsWriter();
+   const ownsInspectorBar = closeInspector !== null && !props.embedded && !props.sheet;
+@@ -265,7 +267,7 @@ export function AppBar(props: AppBarProps) {
+             onPress={props.onClose}
+           />
+         </Toolbar>
+-      ) : rootBack || splitBack || sidebarToggle ? (
++      ) : rootBack || splitBack || paneHeaderControls || sidebarToggle ? (
+         <Toolbar placement="left">
+           {rootBack ? (
+             <ScreenHeaderButton
+@@ -276,7 +278,10 @@ export function AppBar(props: AppBarProps) {
+             />
+           ) : null}
+           {splitBack ? <ScreenHeaderButton {...splitBack} /> : null}
+-          {sidebarToggle ? (
++          {paneHeaderControls ? (
++            <Toolbar.Custom>{paneHeaderControls.dragHandle}</Toolbar.Custom>
++          ) : null}
++          {sidebarToggle && !paneHeaderControls ? (
+             <ScreenHeaderButton
+               axisBehavior={usesNativeWorkspaceColumns ? "horizontalOnly" : undefined}
+               accessibilityLabel={sidebarToggle.accessibilityLabel}
+@@ -291,7 +296,8 @@ export function AppBar(props: AppBarProps) {
+       visibleMenus.length ||
+       props.trailing ||
+       props.confirm ||
+-      closeInspector ? (
++      closeInspector ||
++      paneHeaderControls ? (
+         <Toolbar placement="right">
+           {actions.map(({ loading, ...action }) =>
+             loading ? (
+@@ -336,6 +342,14 @@ export function AppBar(props: AppBarProps) {
+               onPress={props.confirm.onPress}
+             />
+           ) : null}
++          {paneHeaderControls ? (
++            <ScreenHeaderButton
++              accessibilityLabel={gt`Close pane`}
++              icon="xmark"
++              onPress={paneHeaderControls.onClose}
++              separateBackground
++            />
++          ) : null}
+           {closeInspector ? (
+             <ScreenHeaderButton
+               accessibilityLabel={gt`Close inspector`}
+diff --git a/apps/mobile/src/features/layout/useSidebarToggle.ts b/apps/mobile/src/features/layout/useSidebarToggle.ts
+index ba779e1..95fde03 100644
+--- a/apps/mobile/src/features/layout/useSidebarToggle.ts
++++ b/apps/mobile/src/features/layout/useSidebarToggle.ts
+@@ -7,18 +7,13 @@ import { useAdaptiveWorkspaceLayout, useWorkspacePaneState } from "./adaptive-wo
+ export function useSidebarToggle() {
+   const gt = useGT();
+   const role = usePaneRole();
+-  const { layout, togglePrimarySidebar } = useAdaptiveWorkspaceLayout();
++  const { togglePrimarySidebar } = useAdaptiveWorkspaceLayout();
+   const { panes, sidebarToggleable } = useWorkspacePaneState();
+-  if (role !== "content" || !sidebarToggleable) return null;
+-  const maximizes = panes.primarySidebarVisible && layout.variant !== "medium";
++  if (role !== "content" || !sidebarToggleable || panes.primarySidebarVisible) return null;
+   return {
+     visible: panes.primarySidebarVisible,
+-    accessibilityLabel: panes.primarySidebarVisible
+-      ? maximizes
+-        ? gt`Maximize content`
+-        : gt`Hide sidebar`
+-      : gt`Show sidebar`,
+-    icon: maximizes ? "arrow.up.left.and.arrow.down.right" : "sidebar.left",
++    accessibilityLabel: gt`Show sidebar`,
++    icon: "sidebar.left",
+     onPress: togglePrimarySidebar,
+   } as const;
+ }
+diff --git a/apps/mobile/src/features/layout/workspace/AndroidWorkspaceNavigation.android.tsx b/apps/mobile/src/features/layout/workspace/AndroidWorkspaceNavigation.android.tsx
+index 0792cd3..0a441a6 100644
+--- a/apps/mobile/src/features/layout/workspace/AndroidWorkspaceNavigation.android.tsx
++++ b/apps/mobile/src/features/layout/workspace/AndroidWorkspaceNavigation.android.tsx
+@@ -27,7 +27,7 @@ import {
+ } from "./android-workspace-tabs";
+ import { useAppearancePreferences } from "../../settings/appearance/AppearancePreferencesProvider";
+ import { useSoftKeyboardShowing } from "../../keyboard/useSoftKeyboardShowing";
+-import { useAdaptiveWorkspaceLayout } from "../adaptive-workspace-context";
++import { useAdaptiveWorkspaceLayout, useWorkspacePaneState } from "../adaptive-workspace-context";
+ import { useAndroidWorkspaceRoot } from "./AndroidWorkspaceTabsProvider";
+ import { useNavigationTabOrder, useHiddenNavigationTabs } from "./navigation-tabs";
+ import { useWorkspaceTabs } from "./WorkspaceTabsContext";
+@@ -51,6 +51,8 @@ interface NativeNavigationProps extends ViewProps {
+   readonly dark: boolean;
+   readonly textScale: number;
+   readonly newEnabled: boolean;
++  readonly showSidebarToggle: boolean;
++  readonly primarySidebarVisible: boolean;
+   readonly safeAreaTop: number;
+   readonly safeAreaBottom: number;
+   readonly headerHeight: number;
+@@ -64,6 +66,7 @@ interface NativeNavigationProps extends ViewProps {
+     event: NativeSyntheticEvent<{ readonly tab: AndroidWorkspaceNavigationTab }>,
+   ) => void;
+   readonly onNewThread: () => void;
++  readonly onToggleSidebar: () => void;
+   readonly onOverlayChange: (event: NativeSyntheticEvent<{ readonly overlay: boolean }>) => void;
+ }
+ 
+@@ -101,7 +104,8 @@ export function AndroidWorkspaceNavigation(props: {
+   const toolbar = useToolbarLayout();
+   const connectionState = useWorkspaceConnectionState();
+   const keyboardVisible = useSoftKeyboardShowing();
+-  const { layout } = useAdaptiveWorkspaceLayout();
++  const { layout, togglePrimarySidebar } = useAdaptiveWorkspaceLayout();
++  const { panes, sidebarToggleable } = useWorkspacePaneState();
+   const { themeAppearance, themeVariables: colors } = useAppearancePreferences();
+   const { scale, fabSize } = useAndroidControlSizing();
+   const window = useWindowDimensions();
+@@ -145,6 +149,8 @@ export function AndroidWorkspaceNavigation(props: {
+         dark={themeAppearance === "dark"}
+         textScale={scale}
+         newEnabled={connectionState.hasConnections}
++        showSidebarToggle={rail && sidebarToggleable}
++        primarySidebarVisible={panes.primarySidebarVisible}
+         safeAreaTop={toolbar.paddingTop}
+         safeAreaBottom={insets.bottom}
+         headerHeight={toolbar.height}
+@@ -182,6 +188,10 @@ export function AndroidWorkspaceNavigation(props: {
+           Keyboard.dismiss();
+           props.onNewThread();
+         }}
++        onToggleSidebar={() => {
++          Keyboard.dismiss();
++          togglePrimarySidebar();
++        }}
+         onOverlayChange={(event) => props.onOverlayChange?.(event.nativeEvent.overlay)}
+         style={
+           rail

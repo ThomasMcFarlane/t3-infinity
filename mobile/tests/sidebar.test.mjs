@@ -679,19 +679,26 @@ test("organise excludes pinned Inbox from Settled section count (mo-3qf8br)", ()
   assert.equal(onlyInboxResult.ordered.some((s) => s.key === "settled"), false);
 });
 
-test("SidebarDragHandle snapshots dragged thread on grant, cancels on unmount, uses 6dp threshold and enlarged touch target (B2/S1/S3/S5)", () => {
+test("SidebarDragRow enables whole-row long-press drag, removes right-side icons, snapshots thread and cancels on unmount", () => {
   const source = readFileSync(
     new URL("../overlay/apps/mobile/src/features/infinity/SidebarControls.tsx", import.meta.url),
     "utf8",
   );
-  assert.match(source, /onPanResponderGrant: \(\) => \{\s*draggedThread = \{/);
+  assert.doesNotMatch(source, /function SidebarDragHandle/);
+  assert.match(source, /function SidebarDragRow/);
+  assert.match(source, /onStartShouldSetPanResponderCapture/);
+  assert.match(source, /onMoveShouldSetPanResponderCapture/);
+  assert.match(source, /onPanResponderGrant: \(\) => \{\s*clearTimer\(\);\s*if \(!dragArmedRef\.current\) return;\s*draggedThread = \{/);
   assert.match(source, /owningDrag = true;/);
   assert.match(source, /pan\.cancelIfOwning\(\);/);
   assert.match(source, /isDragThresholdMet\(g\.dx, g\.dy\)/);
-  assert.match(source, /hitSlop=\{\{ top: 6, bottom: 6, left: 6, right: 6 \}\}/);
-  assert.match(source, /h-10 w-9/);
-  assert.match(source, /splitCopy\.dragHandleLabel\(thread\.title\)/);
   assert.match(source, /splitCopy\.edges\[edge\]/);
+  const threadToolsBlock = source.slice(
+    source.indexOf("export function ThreadTools"),
+    source.indexOf("export function SidebarBar"),
+  );
+  assert.doesNotMatch(threadToolsBlock, /icon="•••"/);
+  assert.doesNotMatch(threadToolsBlock, /SidebarDragHandle/);
   assert.match(
     source,
     /const \{ prefs, open, byKey, groups, owners, ordered, view, strings, hiddenCount \} = sidebar;/,

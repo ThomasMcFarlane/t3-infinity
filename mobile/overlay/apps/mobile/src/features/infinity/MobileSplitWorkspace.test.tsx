@@ -9,7 +9,7 @@ import {
   openThreadInSplit,
 } from "./mobileSplitBridge";
 import { MobileSplitWorkspace } from "./MobileSplitWorkspace";
-import { PaneBackActionContext } from "./paneVisits";
+import { PaneBackActionContext, PaneHeaderControlsContext } from "./paneVisits";
 import type { Edge, Thread } from "./splitTree";
 
 vi.mock("react-native", () => ({
@@ -67,8 +67,17 @@ const second = threads[1]!;
 function Editor({ id }: { id: string }) {
   const [dirty, setDirty] = useState(false);
   const onBack = use(PaneBackActionContext);
+  const headerControls = use(PaneHeaderControlsContext);
   return (
     <div>
+      {headerControls && (
+        <header data-testid={`pane-header-${id}`}>
+          {headerControls.dragHandle}
+          <button aria-label={`Close pane ${id}`} onClick={headerControls.onClose}>
+            ×
+          </button>
+        </header>
+      )}
       {onBack && (
         <button aria-label={`Pane back ${id}`} onClick={onBack}>
           Back
@@ -151,8 +160,12 @@ it.each([
     const order = ["Left", "Top"].includes(label) ? ["b", "a"] : ["a", "b"];
     expect(feeds()).toEqual(order);
     expect(container.querySelector('[aria-label="Resize panes"]')).not.toBeNull();
-    expect(container.querySelector('[aria-label="Close pane"]')).not.toBeNull();
+    expect(container.querySelector('[aria-label="Close pane a"]')).not.toBeNull();
+    expect(container.querySelector('[aria-label="Close pane b"]')).not.toBeNull();
     expect(container.querySelector('[aria-label="Drag thread to a pane edge"]')).not.toBeNull();
+    // No extra black bar / duplicate Select button wrapper above the thread header.
+    expect(container.querySelector('[aria-label="Select First"]')).toBeNull();
+    expect(container.querySelector('[aria-label="Select Second"]')).toBeNull();
 
     const feed = (id: string) =>
       container.querySelector<HTMLTextAreaElement>(`textarea[aria-label="${id}"]`)!;
@@ -166,7 +179,6 @@ it.each([
     });
     expect(focused.dataset.dirty).toBe("true");
     focused.scrollTop = 64;
-    press("Select First");
     expect(container.querySelector('textarea[aria-label="b"]')).toBe(before);
 
     // Fold to compact: keeps tree state and drafts, shows only active pane with zero split chrome.
@@ -189,11 +201,12 @@ it.each([
     expect([before.value, before.scrollTop]).toEqual(["inactive draft", 31]);
     expect(feeds()).toEqual(order);
 
-    // Closing back to 1 pane removes pane header bar and resize handle cleanly.
-    press("Close pane");
+    // Closing back to 1 pane removes pane header controls and resize handle cleanly.
+    press(`Close pane ${order[0]}`);
     expect(feeds()).toEqual(order.slice(1));
     expect(container.querySelector('[aria-label="Resize panes"]')).toBeNull();
-    expect(container.querySelector('[aria-label="Close pane"]')).toBeNull();
+    expect(container.querySelector('[aria-label="Close pane a"]')).toBeNull();
+    expect(container.querySelector('[aria-label="Close pane b"]')).toBeNull();
     expect(container.querySelector('[aria-label="Drag thread to a pane edge"]')).toBeNull();
   },
 );

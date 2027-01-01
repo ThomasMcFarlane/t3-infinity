@@ -4,11 +4,17 @@ import {
   type ThreadVisitTrackerOptions,
 } from "@t3tools/client-runtime/state/thread-visits";
 import * as Atom from "effect/reactivity/Atom";
-import { createContext, use, useLayoutEffect, useState } from "react";
+import { createContext, use, useLayoutEffect, useState, type ReactNode } from "react";
+
+export type PaneHeaderControls = {
+  readonly dragHandle: ReactNode;
+  readonly onClose: () => void;
+};
 
 export const PaneVisibleContext = createContext<boolean | null>(null);
 export const PaneBottomGapContext = createContext<number>(0);
 export const PaneBackActionContext = createContext<(() => void) | null>(null);
+export const PaneHeaderControlsContext = createContext<PaneHeaderControls | null>(null);
 
 export function createPaneVisits(options: ThreadVisitTrackerOptions) {
   const shared = createThreadVisitTracker(options);

@@ -5,7 +5,7 @@ import type {
 } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
-import { useEffect, useLayoutEffect, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
   Alert,
   KeyboardAvoidingView,
@@ -193,16 +193,36 @@ export function SectionHeader({ sidebar, section }: { sidebar: Sidebar; section:
   );
 }
 
-function SidebarDragHandle({ thread, locale }: { thread: Thread; locale: string }) {
-  const splitCopy = getSplitCopy(locale);
+function SidebarDragRow({
+  thread,
+  splitActive,
+  children,
+}: {
+  thread: Thread;
+  splitActive: boolean;
+  children: ReactNode;
+}) {
+  const dragArmedRef = useRef(false);
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const startPointRef = useRef<{ x: number; y: number } | null>(null);
   const [pan] = useState(() => {
     let latestThread = thread;
+    let latestSplitActive = splitActive;
     let owningDrag = false;
     let draggedThread: { thread: { environmentId: string; threadId: string }; title: string } = {
       thread: { environmentId: thread.environmentId, threadId: thread.id },
       title: thread.title,
     };
+    const clearTimer = () => {
+      if (longPressTimerRef.current) {
+        clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+    };
     const cancelIfOwning = () => {
+      clearTimer();
+      dragArmedRef.current = false;
+      startPointRef.current = null;
       if (!owningDrag) return;
       owningDrag = false;
       dispatchSidebarThreadDrag({
@@ -214,10 +234,37 @@ function SidebarDragHandle({ thread, locale }: { thread: Thread; locale: string 
       });
     };
     const responder = PanResponder.create({
-      onStartShouldSetPanResponder: () => true,
-      onPanResponderTerminationRequest: () => false,
-      onShouldBlockNativeResponder: () => true,
+      onStartShouldSetPanResponder: () => false,
+      onStartShouldSetPanResponderCapture: (evt) => {
+        if (!latestSplitActive) return false;
+        clearTimer();
+        dragArmedRef.current = false;
+        startPointRef.current = { x: evt.nativeEvent.pageX, y: evt.nativeEvent.pageY };
+        longPressTimerRef.current = setTimeout(() => {
+          dragArmedRef.current = true;
+          draggedThread = {
+            thread: { environmentId: latestThread.environmentId, threadId: latestThread.id },
+            title: latestThread.title,
+          };
+        }, 280);
+        return false;
+      },
+      onMoveShouldSetPanResponderCapture: (_evt, g) => {
+        if (!latestSplitActive) return false;
+        if (!dragArmedRef.current) {
+          if (Math.hypot(g.dx, g.dy) > 10) {
+            clearTimer();
+            startPointRef.current = null;
+          }
+          return false;
+        }
+        return isDragThresholdMet(g.dx, g.dy);
+      },
+      onPanResponderTerminationRequest: () => !owningDrag,
+      onShouldBlockNativeResponder: () => owningDrag,
       onPanResponderGrant: () => {
+        clearTimer();
+        if (!dragArmedRef.current) return;
         draggedThread = {
           thread: { environmentId: latestThread.environmentId, threadId: latestThread.id },
           title: latestThread.title,
@@ -235,6 +282,9 @@ function SidebarDragHandle({ thread, locale }: { thread: Thread; locale: string 
         });
       },
       onPanResponderRelease: (_, g) => {
+        clearTimer();
+        dragArmedRef.current = false;
+        startPointRef.current = null;
         if (!owningDrag) return;
         owningDrag = false;
         dispatchSidebarThreadDrag({
@@ -250,13 +300,14 @@ function SidebarDragHandle({ thread, locale }: { thread: Thread; locale: string 
     return {
       responder,
       cancelIfOwning,
-      update(next: Thread) {
-        latestThread = next;
+      update(nextThread: Thread, nextSplitActive: boolean) {
+        latestThread = nextThread;
+        latestSplitActive = nextSplitActive;
       },
     };
   });
   useLayoutEffect(() => {
-    pan.update(thread);
+    pan.update(thread, splitActive);
   });
   useEffect(
     () => () => {
@@ -265,14 +316,8 @@ function SidebarDragHandle({ thread, locale }: { thread: Thread; locale: string 
     [pan],
   );
   return (
-    <View
-      {...pan.responder.panHandlers}
-      accessibilityRole="button"
-      accessibilityLabel={splitCopy.dragHandleLabel(thread.title)}
-      hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
-      className="h-10 w-9 shrink-0 items-center justify-center"
-    >
-      <Text className="text-base text-foreground-muted">⠿</Text>
+    <View {...(splitActive ? pan.responder.panHandlers : undefined)} className="min-w-0 flex-1">
+      {children}
     </View>
   );
 }
@@ -322,9 +367,11 @@ export function ThreadTools({
   const pinned = section && sidebar.prefs.sections[section.key]?.pins?.includes(key);
   return (
     <View className="min-w-0 flex-row items-center overflow-hidden">
-      <View className="min-w-0 flex-1">{children}</View>
-      <View className="shrink-0 items-center pr-1">
-        <View className="flex-row items-center gap-1">
+      <SidebarDragRow thread={thread} splitActive={splitActive}>
+        {children}
+      </SidebarDragRow>
+      {(flags?.input && flags.approval) || pinned ? (
+        <View className="shrink-0 flex-row items-center gap-1 pr-2">
           {flags?.input && flags.approval ? (
             <View accessible accessibilityLabel={sidebar.strings.needsInput}>
               <SymbolIcon tab="input" />
@@ -332,15 +379,7 @@ export function ThreadTools({
           ) : null}
           {pinned ? <Text accessibilityLabel={sidebar.strings.pinnedBadge}>↑</Text> : null}
         </View>
-        <View className="flex-row items-center">
-          {splitActive ? <SidebarDragHandle thread={thread} locale={sidebar.locale} /> : null}
-          <Action
-            label={sidebar.strings.organiseThread(thread.title)}
-            icon="•••"
-            press={() => sidebar.open({ kind: "thread", thread })}
-          />
-        </View>
-      </View>
+      ) : null}
     </View>
   );
 }

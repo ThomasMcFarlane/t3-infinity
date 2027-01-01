@@ -201,7 +201,8 @@ function setup(width: number) {
   act(() => {
     expect(openThreadInSplit({ environmentId: "local", threadId: "B" }, "right")).toBe(true);
   });
-  expect((container.firstElementChild as HTMLElement)?.dataset.paddingTop).toBe("24");
+  // No double top safe-area inset applied by SplitThreadRoute (headers handle their own insets).
+  expect((container.firstElementChild as HTMLElement)?.dataset.paddingTop).toBe("0");
   return {
     container,
     press,

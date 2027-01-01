@@ -9,7 +9,6 @@ import {
 } from "react";
 import {
   PanResponder,
-  Pressable,
   StyleSheet,
   Text,
   useWindowDimensions,
@@ -22,7 +21,12 @@ import {
   nextDragState,
   registerSplitWorkspace,
 } from "./mobileSplitBridge";
-import { PaneBackActionContext, PaneBottomGapContext, PaneVisibleContext } from "./paneVisits";
+import {
+  PaneBackActionContext,
+  PaneBottomGapContext,
+  PaneHeaderControlsContext,
+  PaneVisibleContext,
+} from "./paneVisits";
 import {
   canFitTree,
   close,
@@ -129,29 +133,6 @@ function Separator({
   );
 }
 
-function Control({
-  label,
-  text,
-  color,
-  press,
-}: {
-  label: string;
-  text: string;
-  color: string;
-  press: () => void;
-}) {
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      onPress={press}
-      style={[styles.control, styles.centre]}
-    >
-      <Text style={{ color, fontSize: 20 }}>{text}</Text>
-    </Pressable>
-  );
-}
-
 type Drag = (source: Thread, x: number, y: number, release: boolean) => void;
 
 function Handle({
@@ -238,6 +219,7 @@ export function MobileSplitWorkspace({
     ? { panes, dividers }
     : layoutTree(state.current, { left: 0, top: 0, ...size });
   const titles = new Map(choices.map((t) => [keyOf(t), t.title]));
+  void titles;
   const multi = panes.length > 1;
   const cancel = () => setDragging(null);
   function commit(next: Tree, selected: Thread) {
@@ -337,8 +319,25 @@ export function MobileSplitWorkspace({
         const visiblePane = expanded ? fits || selected : selected;
         const edge =
           dragging?.drop && same(dragging.drop.target, thread) ? dragging.drop.edge : null;
-        const title = titles.get(keyOf(thread)) ?? "Thread";
         const bottomGap = paneBottomGap(windowHeight, originState.y, box, expanded, fits);
+        const headerControls =
+          expanded && multi
+            ? {
+                dragHandle: (
+                  <Handle
+                    thread={thread}
+                    color={colors.text}
+                    onStart={measureOrigin}
+                    drag={drag}
+                    cancel={cancel}
+                  />
+                ),
+                onClose: () => {
+                  const next = close(tree, thread);
+                  commit(next, selected ? threads(next)[0]! : active);
+                },
+              }
+            : null;
         return (
           <View
             key={keyOf(thread)}
@@ -349,59 +348,22 @@ export function MobileSplitWorkspace({
               styles.absolute,
               expanded && fits ? box : StyleSheet.absoluteFill,
               !visiblePane && styles.hiddenPane,
-              { backgroundColor: colors.background },
+              {
+                backgroundColor: colors.background,
+                ...(expanded && multi ? { borderWidth: StyleSheet.hairlineWidth, borderColor: colors.border } : null),
+              },
             ]}
           >
-            {expanded && multi && (
-              <View
-                style={[
-                  styles.row,
-                  {
-                    backgroundColor: colors.card,
-                    borderBottomWidth: 2,
-                    borderColor: selected ? colors.primary : colors.border,
-                  },
-                ]}
-              >
-                <Handle
-                  thread={thread}
-                  color={colors.text}
-                  onStart={measureOrigin}
-                  drag={drag}
-                  cancel={cancel}
-                />
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityState={{ selected }}
-                  accessibilityLabel={`Select ${title}`}
-                  onPress={() => {
-                    if (!selected) onSelect(thread);
-                  }}
-                  style={[styles.flex, styles.row]}
-                >
-                  <Text numberOfLines={1} style={[styles.title, { color: colors.text }]}>
-                    {title}
-                  </Text>
-                </Pressable>
-                <Control
-                  label="Close pane"
-                  text="×"
-                  color={colors.text}
-                  press={() => {
-                    const next = close(tree, thread);
-                    commit(next, selected ? threads(next)[0]! : active);
-                  }}
-                />
-              </View>
-            )}
             <View style={styles.flex} onTouchStart={() => !selected && onSelect(thread)}>
               <PaneVisibleContext value={visiblePane}>
                 <PaneBottomGapContext value={bottomGap}>
                   <PaneBackActionContext value={onBack ?? null}>
-                    {renderThread(thread, multi, (target) => {
-                      // Accessibility actions can fire without a preceding touch to focus this pane.
-                      commit(navigate(tree, thread, target), target);
-                    })}
+                    <PaneHeaderControlsContext value={headerControls}>
+                      {renderThread(thread, multi, (target) => {
+                        // Accessibility actions can fire without a preceding touch to focus this pane.
+                        commit(navigate(tree, thread, target), target);
+                      })}
+                    </PaneHeaderControlsContext>
                   </PaneBackActionContext>
                 </PaneBottomGapContext>
               </PaneVisibleContext>
@@ -413,13 +375,13 @@ export function MobileSplitWorkspace({
                   styles.absolute,
                   styles[edge],
                   styles.centre,
-                  { borderWidth: 2, borderColor: colors.primary },
+                  { borderWidth: 1, borderColor: colors.border },
                 ]}
               >
                 <View
                   style={[
                     StyleSheet.absoluteFill,
-                    { backgroundColor: colors.primary, opacity: 0.18 },
+                    { backgroundColor: colors.text, opacity: 0.1 },
                   ]}
                 />
                 <Text
@@ -438,7 +400,7 @@ export function MobileSplitWorkspace({
           <Separator
             key={line.path.join("/")}
             line={line}
-            color={colors.primary}
+            color={colors.border}
             onResize={(ratio) =>
               setState((s) => ({ ...s, tree: resize(s.tree, line.path, ratio) }))
             }

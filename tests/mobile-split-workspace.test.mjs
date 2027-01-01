@@ -347,3 +347,74 @@ test("getSplitCopy provides en-GB and Thai translations for split actions (S5)",
   assert.match(workspaceSource, /\{splitCopy\.edges\[edge\]\}/);
   assert.doesNotMatch(workspaceSource, /SPLIT_EDGE_ACTIONS/);
 });
+
+test("split pane header removes extra black bar, double top inset, blue highlights and sidebar row icons (mo-ycyxz0)", () => {
+  const workspaceSource = readFileSync(
+    new URL(
+      "../mobile/overlay/apps/mobile/src/features/infinity/MobileSplitWorkspace.tsx",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const routeSource = readFileSync(
+    new URL(
+      "../mobile/overlay/apps/mobile/src/features/infinity/SplitThreadRoute.tsx",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const sidebarSource = readFileSync(
+    new URL(
+      "../mobile/overlay/apps/mobile/src/features/infinity/SidebarControls.tsx",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const patchSource = readFileSync(
+    new URL(
+      "../mobile/patches/20-mobile-split-header-sidebar-ux.patch",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const menuPatchSource = readFileSync(
+    new URL(
+      "../mobile/patches/19-mobile-sidebar-split-menu.patch",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+
+  // No extra black bar / duplicate title + close cross wrapper or blue highlights.
+  assert.doesNotMatch(workspaceSource, /Select \$\{title\}/);
+  assert.doesNotMatch(workspaceSource, /colors\.primary/);
+  assert.match(workspaceSource, /PaneHeaderControlsContext/);
+
+  // No double top safe-area inset applied by SplitThreadRoute.
+  assert.match(routeSource, /paddingTop:\s*0/);
+  assert.doesNotMatch(routeSource, /insets\.top/);
+
+  // Sidebar thread rows remove right-side drag handle and triple-dots buttons, use whole-row drag.
+  assert.doesNotMatch(sidebarSource, /function SidebarDragHandle/);
+  assert.match(sidebarSource, /function SidebarDragRow/);
+  const threadToolsBlock = sidebarSource.slice(
+    sidebarSource.indexOf("export function ThreadTools"),
+    sidebarSource.indexOf("export function SidebarBar"),
+  );
+  assert.doesNotMatch(threadToolsBlock, /icon="•••"/);
+  assert.doesNotMatch(threadToolsBlock, /SidebarDragHandle/);
+  assert.match(threadToolsBlock, /<SidebarDragRow/);
+
+  // Split actions live inside the existing long-press context menu.
+  assert.match(menuPatchSource, /split:left/);
+  assert.match(menuPatchSource, /split:right/);
+  assert.match(menuPatchSource, /split:top/);
+  assert.match(menuPatchSource, /split:bottom/);
+
+  // Main thread header places drag handle on left, close button on right, and sidebar toggle in rail above new thread.
+  assert.match(patchSource, /paneHeaderControls\?\.dragHandle/);
+  assert.match(patchSource, /accessibilityLabel=\{gt`Close pane`\}/);
+  assert.match(patchSource, /panes\.primarySidebarVisible\) return null/);
+  assert.match(patchSource, /showSidebarToggle=\{rail && sidebarToggleable\}/);
+  assert.match(patchSource, /if \(showSidebarToggle\)/);
+});
