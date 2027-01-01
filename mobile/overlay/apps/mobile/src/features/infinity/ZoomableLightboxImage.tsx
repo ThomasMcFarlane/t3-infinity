@@ -235,7 +235,8 @@ export function LightboxGalleryPager({
   keyExtractor,
 }: LightboxGalleryPagerProps) {
   const safeIndex = Math.max(0, Math.min(Math.max(0, count - 1), activeIndex));
-  const trackX = useSharedValue(-safeIndex * width);
+  const [retainedIndex, setRetainedIndex] = useState(safeIndex);
+  const trackIndex = useSharedValue(safeIndex);
   const countShared = useSharedValue(count);
   const activeIndexShared = useSharedValue(safeIndex);
   const widthShared = useSharedValue(width);
@@ -246,33 +247,36 @@ export function LightboxGalleryPager({
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mirrors pager geometry and bounds into UI-thread SharedValues
   useEffect(() => {
     const indexChangedExternally = activeIndexShared.value !== safeIndex;
-    const widthChanged = widthShared.value !== width;
     countShared.set(count);
     activeIndexShared.set(safeIndex);
     widthShared.set(width);
     enabledShared.set(enabled);
-    if (indexChangedExternally || widthChanged) {
-      cancelAnimation(trackX);
-      trackX.set(-safeIndex * width);
+    if (indexChangedExternally) {
+      cancelAnimation(trackIndex);
+      trackIndex.set(safeIndex);
+    }
+    if (retainedIndex !== safeIndex) {
+      setRetainedIndex(safeIndex);
     }
   }, [
     count,
     safeIndex,
     width,
     enabled,
+    retainedIndex,
     countShared,
     activeIndexShared,
     widthShared,
     enabledShared,
-    trackX,
+    trackIndex,
   ]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels the pager snap animation on unmount
   useLayoutEffect(
     () => () => {
-      cancelAnimation(trackX);
+      cancelAnimation(trackIndex);
     },
-    [trackX],
+    [trackIndex],
   );
 
   const pagerEnabled = useDerivedValue(() => {
@@ -288,16 +292,17 @@ export function LightboxGalleryPager({
     failOffsetY: [-20, 20],
     onActivate: () => {
       "worklet";
-      cancelAnimation(trackX);
+      cancelAnimation(trackIndex);
     },
     onUpdate: (event) => {
       "worklet";
       if (!pagerEnabled.value) return;
+      const pageWidth = widthShared.value > 0 ? widthShared.value : 1;
       const rawX = event.translationX;
       const atStart = activeIndexShared.value <= 0 && rawX > 0;
       const atEnd = activeIndexShared.value >= countShared.value - 1 && rawX < 0;
-      const offset = atStart || atEnd ? rawX * PAGER_EDGE_RESISTANCE : rawX;
-      trackX.set(-activeIndexShared.value * widthShared.value + offset);
+      const offsetPx = atStart || atEnd ? rawX * PAGER_EDGE_RESISTANCE : rawX;
+      trackIndex.set(activeIndexShared.value - offsetPx / pageWidth);
     },
     onDeactivate: (event) => {
       "worklet";
@@ -311,30 +316,27 @@ export function LightboxGalleryPager({
       );
       if (!event.canceled && nextIndex !== activeIndexShared.value) {
         activeIndexShared.set(nextIndex);
-        trackX.set(withTiming(-nextIndex * widthShared.value, PAGER_SNAP_TIMING));
+        trackIndex.set(withTiming(nextIndex, PAGER_SNAP_TIMING));
         runOnJS(onIndexChange)(nextIndex);
       } else {
-        trackX.set(
-          withTiming(-activeIndexShared.value * widthShared.value, PAGER_SNAP_TIMING),
-        );
+        trackIndex.set(withTiming(activeIndexShared.value, PAGER_SNAP_TIMING));
       }
     },
     onFinalize: () => {
       "worklet";
-      const targetX = -activeIndexShared.value * widthShared.value;
-      if (trackX.value !== targetX) {
-        trackX.set(withTiming(targetX, PAGER_SNAP_TIMING));
+      if (trackIndex.value !== activeIndexShared.value) {
+        trackIndex.set(withTiming(activeIndexShared.value, PAGER_SNAP_TIMING));
       }
     },
   });
 
   const trackStyle = useAnimatedStyle(() => ({
-    transform: [{ translateX: trackX.value }],
+    transform: [{ translateX: `${-trackIndex.value * 100}%` }],
   }));
 
   const visibleIndices: number[] = [];
   for (let idx = 0; idx < count; idx += 1) {
-    if (Math.abs(idx - safeIndex) <= 1) {
+    if (Math.abs(idx - safeIndex) <= 1 || idx === retainedIndex) {
       visibleIndices.push(idx);
     }
   }
@@ -368,7 +370,7 @@ export function LightboxGalleryPager({
                   style={{
                     position: "absolute",
                     top: 0,
-                    left: idx * width,
+                    left: `${idx * 100}%`,
                     width,
                     height,
                     alignItems: "center",
