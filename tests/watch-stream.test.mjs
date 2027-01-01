@@ -56,6 +56,33 @@ test("mo-wf36ih: existing pressure skips writes and drain cancels the deadline",
   assert.equal(response.listenerCount("drain"), 0);
 });
 
+test("mo-hivpoc: configureSocket enables TCP_NODELAY and TCP keepalive on watch socket", () => {
+  const request = new EventEmitter();
+  request.setTimeout = () => {};
+  const socket = new EventEmitter();
+  let noDelayArg = null;
+  let keepAliveArgs = null;
+  let timeoutArg = null;
+  socket.setTimeout = (ms) => { timeoutArg = ms; };
+  socket.setNoDelay = (enabled) => { noDelayArg = enabled; };
+  socket.setKeepAlive = (enabled, delay) => { keepAliveArgs = [enabled, delay]; };
+
+  const response = new Writable({
+    write(_chunk, _encoding, callback) { callback(); },
+  });
+  response.setTimeout = () => {};
+  response.socket = socket;
+
+  const watches = new WatchHub();
+  subscribeWatch(watches, request, response);
+  assert.equal(timeoutArg, 0);
+  assert.equal(noDelayArg, true);
+  assert.deepEqual(keepAliveArgs, [true, heartbeatMs]);
+
+  const [watch] = watches;
+  watch.close();
+});
+
 test("mo-wf36ih: a disconnect cancels the pending drain deadline", (t) => {
   const { response, watches } = blockedWatch(t);
   response.emit("close");

@@ -1275,12 +1275,22 @@ export function createReloadGuard({
     }
   }
 
+  function syncPendingFlag() {
+    if (!windowImpl || typeof windowImpl !== "object") return;
+    try {
+      windowImpl.__t3ReloadGuardPending = Boolean(pendingReload && !pendingReload.dismissed);
+    } catch {
+      // Ignore read-only window shims.
+    }
+  }
+
   function hideBanner() {
     clearIdleTimer();
     stopPolling();
     if (pendingReload) {
       pendingReload.dismissed = true;
     }
+    syncPendingFlag();
     removeBanner();
   }
 
@@ -1380,6 +1390,7 @@ export function createReloadGuard({
     clearIdleTimer();
     stopPolling();
     pendingReload = null;
+    syncPendingFlag();
     removeBanner();
     grantBeforeUnloadBypass(executeReloadBypassMs);
     try {
@@ -1534,6 +1545,7 @@ export function createReloadGuard({
     }
     clearIdleTimer();
     stopPolling();
+    syncPendingFlag();
     removeBanner();
     notifyBannerDismiss({ reason: dismissedReason, version: dismissedVer });
   }
@@ -1592,6 +1604,7 @@ export function createReloadGuard({
       version: effectiveVersion,
       dismissed: false,
     };
+    syncPendingFlag();
     clearIdleTimer();
     renderBanner();
     ensurePolling();
@@ -1667,6 +1680,7 @@ export function createReloadGuard({
           clearIdleTimer();
           stopPolling();
           pendingReload = null;
+          syncPendingFlag();
           removeBanner();
           notifyBannerDismiss({ reason: clearedReason, version: clearedVersion, cleared: true });
           cleared = true;
@@ -1811,11 +1825,11 @@ export function createReloadGuard({
     }
     if (windowImpl?.addEventListener) {
       windowImpl.addEventListener("keydown", onBypassShortcutKeyDown, true);
-      windowImpl.addEventListener("beforeunload", handleBeforeUnload);
+      windowImpl.addEventListener("beforeunload", handleBeforeUnload, true);
       windowImpl.addEventListener("online", checkAfterRecovery);
       cleanups.push(() => {
         windowImpl.removeEventListener?.("keydown", onBypassShortcutKeyDown, true);
-        windowImpl.removeEventListener?.("beforeunload", handleBeforeUnload);
+        windowImpl.removeEventListener?.("beforeunload", handleBeforeUnload, true);
         windowImpl.removeEventListener?.("online", checkAfterRecovery);
       });
     }
@@ -1835,6 +1849,7 @@ export function createReloadGuard({
     dismissListeners.clear();
     pendingDeferredErrors.clear();
     pendingReload = null;
+    syncPendingFlag();
     removeBanner();
     for (const cleanup of cleanups) {
       try {
