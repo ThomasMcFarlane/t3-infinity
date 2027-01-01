@@ -88,8 +88,21 @@ function parseTextWithLinks(text: string): InlineNode[] {
 const INLINE_TOKEN_SOURCE =
   "(`[^`\\n]+`|\\*\\*[^*\\n](?:[\\s\\S]*?[^*\\n])?\\*\\*|__[^_\\n](?:[\\s\\S]*?[^_\\n])?__|~~[^~\\n]+~~|(?<!\\*)\\*[^*\\n]+?\\*(?!\\*)|(?<![\\w])_[^_\\n]+?_(?![\\w]))";
 
+const INLINE_MARKDOWN_CACHE_LIMIT = 512;
+const inlineMarkdownCache = new Map<string, InlineNode[]>();
+const BLOCK_MARKDOWN_CACHE_LIMIT = 256;
+const blockMarkdownCache = new Map<string, MarkdownBlock[]>();
+
 export function parseInlineMarkdown(source: string, depth = 0): InlineNode[] {
   if (!source) return [];
+  if (depth === 0) {
+    const cached = inlineMarkdownCache.get(source);
+    if (cached) {
+      inlineMarkdownCache.delete(source);
+      inlineMarkdownCache.set(source, cached);
+      return cached;
+    }
+  }
   if (depth > 6) return parseTextWithLinks(source);
   const out: InlineNode[] = [];
   // First protect links (including [label](url) with underscores/asterisks inside URLs).
@@ -131,6 +144,13 @@ export function parseInlineMarkdown(source: string, depth = 0): InlineNode[] {
     if (last < text.length) {
       out.push({ type: "text", text: text.slice(last) });
     }
+  }
+  if (depth === 0) {
+    if (inlineMarkdownCache.size >= INLINE_MARKDOWN_CACHE_LIMIT) {
+      const oldest = inlineMarkdownCache.keys().next().value;
+      if (oldest !== undefined) inlineMarkdownCache.delete(oldest);
+    }
+    inlineMarkdownCache.set(source, out);
   }
   return out;
 }
@@ -311,6 +331,12 @@ function isBlockBoundary(lines: string[], idx: number): boolean {
 export function parseMarkdownBlocks(source: string): MarkdownBlock[] {
   const normalized = typeof source === "string" ? source.replace(/\r\n?/g, "\n") : "";
   if (!normalized.trim()) return [];
+  const cached = blockMarkdownCache.get(normalized);
+  if (cached) {
+    blockMarkdownCache.delete(normalized);
+    blockMarkdownCache.set(normalized, cached);
+    return cached;
+  }
   const lines =
     !normalized.includes("\n") && !normalized.includes("```") && /\\n(?:\d+[.)]|[-*])\s/.test(normalized)
       ? normalized.split("\\n")
@@ -474,5 +500,10 @@ export function parseMarkdownBlocks(source: string): MarkdownBlock[] {
     });
   }
 
+  if (blockMarkdownCache.size >= BLOCK_MARKDOWN_CACHE_LIMIT) {
+    const oldest = blockMarkdownCache.keys().next().value;
+    if (oldest !== undefined) blockMarkdownCache.delete(oldest);
+  }
+  blockMarkdownCache.set(normalized, blocks);
   return blocks;
 }

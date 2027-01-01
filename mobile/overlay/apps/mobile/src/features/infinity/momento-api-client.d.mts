@@ -659,3 +659,4 @@ export function resolveApprovalThreadLineage(
   question: Question | Record<string, unknown> | null | undefined,
   threadLookup?: ApprovalThreadLookup | null,
 ): ApprovalThreadLineageNode[];
+export function deepEqualJson(a: unknown, b: unknown, depth?: number): boolean;

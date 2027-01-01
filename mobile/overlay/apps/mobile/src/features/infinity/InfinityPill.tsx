@@ -1,11 +1,14 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/models";
 import {
+  FlatList,
   Keyboard,
+  Platform,
   Pressable,
   ScrollView,
   View,
   useWindowDimensions,
+  type ListRenderItemInfo,
   type ViewInstance,
 } from "react-native";
 import Storage from "expo-sqlite/kv-store";
@@ -125,6 +128,8 @@ type Item = Row & {
 };
 const seenKey = "infinity.attention.seen";
 const seenStore = createSeenStore(Storage, seenKey);
+const EMPTY_ITEMS: Item[] = [];
+const EMPTY_SELECTED_PROJECTS: string[] = [];
 
 function CompactChip({
   label,
@@ -423,7 +428,7 @@ export function InfinityPill(props: Props) {
   const widgetScope = deriveWidgetScope({ scope: props.scope, threadTitle: props.threadTitle });
   const isInboxPill = isInboxFilterScope(widgetScope);
   const filterStrings = getInboxFilterStrings(filterLocale);
-  const activeSelectedProjects = isInboxPill ? selectedProjects : [];
+  const activeSelectedProjects = isInboxPill ? selectedProjects : EMPTY_SELECTED_PROJECTS;
   const hasActiveProjectFilter = isInboxPill && activeSelectedProjects.length > 0;
   const project =
     resolveProjectKey({ ...props, scope: widgetScope }) ?? "";
@@ -526,8 +531,11 @@ export function InfinityPill(props: Props) {
     feed?.waitingTasks,
     feed?.activeTasks,
   ]);
-  const unfilteredCounts = { own: 0, waiting: 0, ready_for_test: 0, input: 0, approval: 0, adr: 0 };
-  for (const row of rows) unfilteredCounts[row.tab]++;
+  const unfilteredCounts = useMemo(() => {
+    const unfilteredCounts = { own: 0, waiting: 0, ready_for_test: 0, input: 0, approval: 0, adr: 0 };
+    for (const row of rows) unfilteredCounts[row.tab]++;
+    return unfilteredCounts;
+  }, [rows]);
   const trustedIconOrigins = useMemo(
     () => (props.allowedIconOrigins?.length ? props.allowedIconOrigins : [MOMENTO_ORIGIN]),
     [props.allowedIconOrigins],
@@ -561,59 +569,68 @@ export function InfinityPill(props: Props) {
     ],
     [props.projectIcons, hookProjectIcons],
   );
-  const projectCatalog = isInboxPill
-    ? buildInboxProjectCatalog(
-        rows
-          .filter((row) => row.tab === "ready_for_test" || row.tab === "input" || row.tab === "approval" || row.tab === "adr")
-          .map((row) => ({
-            projectKey: row.project || null,
-            iconUrl:
-              row.question?.project_icon_url ??
-              row.question?.icon_url ??
-              row.task?.project_icon_url ??
-              row.task?.icon_url ??
-              null,
-            tab: row.tab,
-          })),
-        {
-          selectedKeys: activeSelectedProjects,
-          iconSources: mergedIconSources,
-          sanitizeIconUrl: resolveMobileIconUrl,
-        },
-      )
-    : [];
-  const filteredCatalog = isInboxPill
-    ? filterInboxProjectsByQuery(projectCatalog, projectSearchQuery)
-    : [];
-  const matchesDeepLinkRow = (
-    row: Item,
-    target: { readonly questionId: string; readonly approvalId?: string | null } | null,
-  ): boolean => {
-    if (!target) return false;
-    if (row.id === `question:${target.questionId}`) return true;
-    if (target.approvalId) {
-      return (
-        row.id === `approval:${target.approvalId}` ||
-        row.id === `host:${target.approvalId}` ||
-        row.id === `question:${target.approvalId}`
-      );
-    }
-    return false;
-  };
-  const displayRows = hasActiveProjectFilter
-    ? rows.filter((row) => {
-        if (row.tab !== "ready_for_test" && row.tab !== "input" && row.tab !== "approval" && row.tab !== "adr") return true;
-        if (
-          matchesDeepLinkRow(row, pendingTarget) ||
-          (drawer?.selected ? matchesDeepLinkRow(row, pinnedDeepLinkTarget) : false)
-        ) {
-          return true;
-        }
-        return matchesSelectedProjects(row.project || null, activeSelectedProjects);
-      })
-    : rows;
-  const counts = { own: 0, waiting: 0, ready_for_test: 0, input: 0, approval: 0, adr: 0 };
-  for (const row of displayRows) counts[row.tab]++;
+  const projectCatalog = useMemo(
+    () =>
+      isInboxPill
+        ? buildInboxProjectCatalog(
+            rows
+              .filter((row) => row.tab === "ready_for_test" || row.tab === "input" || row.tab === "approval" || row.tab === "adr")
+              .map((row) => ({
+                projectKey: row.project || null,
+                iconUrl:
+                  row.question?.project_icon_url ??
+                  row.question?.icon_url ??
+                  row.task?.project_icon_url ??
+                  row.task?.icon_url ??
+                  null,
+                tab: row.tab,
+              })),
+            {
+              selectedKeys: activeSelectedProjects,
+              iconSources: mergedIconSources,
+              sanitizeIconUrl: resolveMobileIconUrl,
+            },
+          )
+        : [],
+    [isInboxPill, rows, activeSelectedProjects, mergedIconSources, resolveMobileIconUrl],
+  );
+  const filteredCatalog = useMemo(
+    () => (isInboxPill ? filterInboxProjectsByQuery(projectCatalog, projectSearchQuery) : []),
+    [isInboxPill, projectCatalog, projectSearchQuery],
+  );
+  const displayRows = useMemo(() => {
+    if (!hasActiveProjectFilter) return rows;
+    const matchesDeepLinkRow = (
+      row: Item,
+      target: { readonly questionId: string; readonly approvalId?: string | null } | null,
+    ): boolean => {
+      if (!target) return false;
+      if (row.id === `question:${target.questionId}`) return true;
+      if (target.approvalId) {
+        return (
+          row.id === `approval:${target.approvalId}` ||
+          row.id === `host:${target.approvalId}` ||
+          row.id === `question:${target.approvalId}`
+        );
+      }
+      return false;
+    };
+    return rows.filter((row) => {
+      if (row.tab !== "ready_for_test" && row.tab !== "input" && row.tab !== "approval" && row.tab !== "adr") return true;
+      if (
+        matchesDeepLinkRow(row, pendingTarget) ||
+        (drawer?.selected ? matchesDeepLinkRow(row, pinnedDeepLinkTarget) : false)
+      ) {
+        return true;
+      }
+      return matchesSelectedProjects(row.project || null, activeSelectedProjects);
+    });
+  }, [hasActiveProjectFilter, rows, pendingTarget, drawer, pinnedDeepLinkTarget, activeSelectedProjects]);
+  const counts = useMemo(() => {
+    const next = { own: 0, waiting: 0, ready_for_test: 0, input: 0, approval: 0, adr: 0 };
+    for (const row of displayRows) next[row.tab]++;
+    return next;
+  }, [displayRows]);
   const anchored = focused && anchor?.windowWidth === width && anchor.windowHeight === height;
   const rawReconciled = anchored ? reconcile(drawer, displayRows) : null;
   const preserveFilteredEmptyDrawer = Boolean(
@@ -694,14 +711,14 @@ export function InfinityPill(props: Props) {
       }
     };
   }, []);
-  const clearClosing = () => {
+  const clearClosing = useCallback(() => {
     if (closeTimerRef.current) {
       clearTimeout(closeTimerRef.current);
       closeTimerRef.current = null;
     }
     setClosingDrawer(null);
     setClosingStage(null);
-  };
+  }, []);
   useEffect(() => {
     if (!focused || !pendingTarget) return;
     if (isPendingTargetExpired(pendingTarget.expiresAt)) {
@@ -778,30 +795,47 @@ export function InfinityPill(props: Props) {
       cancelled = true;
       if (frameId !== null) cancelAnimationFrame(frameId);
     };
-  }, [focused, pendingTarget, rows, overlay, width, height, threadKey]);
-  if (!rows.length && !paused && !voiceDock) return null;
-  const visible = current ? displayRows.filter((row) => row.tab === current.tab) : [];
-  const selected = visible.find((row) => row.id === current?.selected);
-  const selectedIndex = selected ? visible.findIndex((row) => row.id === selected.id) : -1;
+  }, [focused, pendingTarget, rows, overlay, width, height, threadKey, clearClosing]);
+  const visible = useMemo(
+    () => (current ? displayRows.filter((row) => row.tab === current.tab) : EMPTY_ITEMS),
+    [current, displayRows],
+  );
+  const selected = useMemo(
+    () => (current?.selected ? visible.find((row) => row.id === current.selected) : undefined),
+    [visible, current?.selected],
+  );
+  const selectedIndex = useMemo(
+    () => (selected ? visible.findIndex((row) => row.id === selected.id) : -1),
+    [visible, selected],
+  );
   const showInboxFilterHeader = Boolean(
     isInboxPill && current && !selected && (current.tab === "ready_for_test" || current.tab === "input" || current.tab === "approval" || current.tab === "adr"),
   );
-  const toggleInboxProject = (canonicalKey: string) => {
+  const activePillLocale = showInboxFilterHeader ? filterLocale : formattingLocale;
+  const pillCopy = useMemo(() => getPillCopy(activePillLocale), [activePillLocale]);
+  const approvalMeta = useMemo(
+    () =>
+      selected?.question && isApprovalQuestion(selected.question)
+        ? parseApprovalCard(selected.question, threadShells, resolveApprovalThreadLineage)
+        : null,
+    [selected?.question, threadShells],
+  );
+  const toggleInboxProject = useCallback((canonicalKey: string) => {
     setSelectedProjects((prev) => {
       const next = toggleSelectedProjectKey(prev, canonicalKey);
       writePersistedInboxProjectFilter(Storage, next);
       return next;
     });
-  };
-  const clearInboxProjects = () => {
+  }, []);
+  const clearInboxProjects = useCallback(() => {
     setSelectedProjects([]);
     writePersistedInboxProjectFilter(Storage, []);
-  };
-  const selectInboxLocale = (nextLocale: "en-GB" | "th") => {
+  }, []);
+  const selectInboxLocale = useCallback((nextLocale: "en-GB" | "th") => {
     const resolved = resolveInboxFilterLocale(nextLocale);
     setSidebarLocale(resolved);
-  };
-  const close = () => {
+  }, []);
+  const close = useCallback(() => {
     setShowReason(false);
     setShowProjectPicker(false);
     setProjectSearchQuery("");
@@ -835,7 +869,7 @@ export function InfinityPill(props: Props) {
         setClosingStage(null);
       }, PILL_STAGE_DURATION_MS);
     }, PILL_STAGE_DURATION_MS);
-  };
+  }, [activeDrawer, clearClosing, reduceMotionPref]);
   const back = () => {
     if (!activeDrawer) {
       clearClosing();
@@ -850,39 +884,115 @@ export function InfinityPill(props: Props) {
     setPinnedDeepLinkTarget(null);
     setDrawer({ tab: activeDrawer.tab });
   };
-  function withAnchor(openOverlay: () => void) {
-    if (overlay) return openOverlay();
-    root.current?.measureInWindow((left, top, measuredWidth, measuredHeight) => {
-      if (!measuredWidth || !measuredHeight) return;
-      setAnchor({
-        left,
-        width: measuredWidth,
-        bottom: top + measuredHeight,
-        barHeight: measuredHeight,
-        windowWidth: width,
-        windowHeight: height,
+  const withAnchor = useCallback(
+    (openOverlay: () => void) => {
+      if (overlay) return openOverlay();
+      root.current?.measureInWindow((left, top, measuredWidth, measuredHeight) => {
+        if (!measuredWidth || !measuredHeight) return;
+        setAnchor({
+          left,
+          width: measuredWidth,
+          bottom: top + measuredHeight,
+          barHeight: measuredHeight,
+          windowWidth: width,
+          windowHeight: height,
+        });
+        openOverlay();
       });
-      openOverlay();
-    });
-  }
-  function show(next: Drawer) {
-    setShowReason(false);
-    if (!next) return close();
-    clearClosing();
-    setLinkedAdrId(null);
-    setPinnedDeepLinkTarget(null);
-    if (activeDrawer) Keyboard.dismiss();
-    withAnchor(() => setDrawer(next));
-  }
-  const navigate: Props["onOpenThread"] = (params) => {
-    close();
-    props.onOpenThread(params);
-  };
+    },
+    [overlay, width, height],
+  );
+  const show = useCallback(
+    (next: Drawer) => {
+      setShowReason(false);
+      if (!next) return close();
+      clearClosing();
+      setLinkedAdrId(null);
+      setPinnedDeepLinkTarget(null);
+      if (activeDrawer) Keyboard.dismiss();
+      withAnchor(() => setDrawer(next));
+    },
+    [activeDrawer, clearClosing, close, withAnchor],
+  );
+  const onOpenThreadProp = props.onOpenThread;
+  const navigate = useCallback<Props["onOpenThread"]>(
+    (params) => {
+      close();
+      onOpenThreadProp(params);
+    },
+    [close, onOpenThreadProp],
+  );
+  const hideReason = useCallback(() => setShowReason(false), []);
+  const defaultTab = selectDefaultTab(
+    hasActiveProjectFilter ? unfilteredCounts : counts,
+    activeDrawer?.tab,
+  );
+  const handleTogglePillBar = useCallback(() => {
+    if (!defaultTab) return;
+    show(activeDrawer ? null : { tab: defaultTab });
+  }, [activeDrawer, defaultTab, show]);
+  const mutedColor = colors["--color-foreground-muted"];
+  const accentColor = useCallback(
+    (tab: Tab) =>
+      tab === "own"
+        ? (dark ? "#39c678" : "#168042")
+        : tab === "ready_for_test"
+          ? (dark ? "#4ade80" : "#15803d")
+          : tab === "input"
+            ? (dark ? "#7ba7ff" : "#2563eb")
+            : tab === "approval"
+              ? (dark ? "#fbbf24" : "#a16207")
+              : tab === "adr"
+                ? (dark ? "#a78bfa" : "#7c3aed")
+                : mutedColor,
+    [dark, mutedColor],
+  );
+  const listKeyExtractor = useCallback((row: Item) => row.id, []);
+  const renderListRow = useCallback(
+    ({ item: row, index: idx }: ListRenderItemInfo<Item>) => {
+      const isOwnLive = row.tab === "own";
+      const isProjectIconRow =
+        row.tab === "ready_for_test" || row.tab === "input" || row.tab === "approval" || row.tab === "adr";
+      const isRftRow = Boolean(row.question && isReadyForTestQuestion(row.question));
+      const isCurrentTurn = row.id.startsWith("run:");
+      const isUnread = !isOwnLive && seen[row.id] !== row.revision;
+      return (
+        <PillListRow
+          row={row}
+          isOwnLive={isOwnLive}
+          isProjectIconRow={isProjectIconRow}
+          isRftRow={isRftRow}
+          isCurrentTurn={isCurrentTurn}
+          isUnread={isUnread}
+          showDivider={idx < visible.length - 1}
+          accentColor={accentColor(row.tab)}
+          activeProvider={activeProvider}
+          currentTurnLabel={pillCopy.currentTurn}
+          readyForTestLabel={pillCopy.readyForTestLabel}
+          iconSources={mergedIconSources}
+          canonicalProjectGroupIndex={canonicalProjectGroupIndex}
+          resolveMobileIconUrl={resolveMobileIconUrl}
+          dark={dark}
+          onOpen={open}
+        />
+      );
+    },
+    [
+      seen,
+      visible.length,
+      accentColor,
+      activeProvider,
+      pillCopy.currentTurn,
+      pillCopy.readyForTestLabel,
+      mergedIconSources,
+      canonicalProjectGroupIndex,
+      resolveMobileIconUrl,
+      dark,
+      open,
+    ],
+  );
+  if (!rows.length && !paused && !voiceDock) return null;
   const task = selected?.task;
-  const approvalMeta =
-    selected?.question && isApprovalQuestion(selected.question)
-      ? parseApprovalCard(selected.question, threadShells, resolveApprovalThreadLineage)
-      : null;
   const link =
     task?.leaseThreadLink ??
     task?.thread_link ??
@@ -899,13 +1009,6 @@ export function InfinityPill(props: Props) {
             : (task?.thread_key ?? selected?.question?.host_context?.chat_key ?? selected?.question?.thread_key),
           task?.environment_id ?? selected?.question?.environment_id ?? props.environmentId,
         );
-  const hideReason = () => setShowReason(false);
-  const defaultTab = selectDefaultTab(
-    hasActiveProjectFilter ? unfilteredCounts : counts,
-    activeDrawer?.tab,
-  );
-  const activePillLocale = showInboxFilterHeader ? filterLocale : formattingLocale;
-  const pillCopy = getPillCopy(activePillLocale);
   const tabTitle = (tab: Tab) =>
     tab === "own"
       ? pillCopy.tabRunning
@@ -928,11 +1031,7 @@ export function InfinityPill(props: Props) {
       counts={unfilteredCounts}
       expanded={Boolean(activeDrawer)}
       joined={Boolean(current && closingStage !== "closing-x")}
-      toggle={
-        defaultTab
-          ? () => show(activeDrawer ? null : { tab: defaultTab })
-          : undefined
-      }
+      toggle={defaultTab ? handleTogglePillBar : undefined}
       voiceDock={voiceDock}
       pauseVisible={pauseVisible}
       current={activeDrawer?.tab}
@@ -944,19 +1043,6 @@ export function InfinityPill(props: Props) {
       onPause={paused ? () => withAnchor(() => setShowReason(!pauseVisible)) : undefined}
     />
   );
-  const mutedColor = colors["--color-foreground-muted"];
-  const accentColor = (tab: Tab) =>
-    tab === "own"
-      ? (dark ? "#39c678" : "#168042")
-      : tab === "ready_for_test"
-        ? (dark ? "#4ade80" : "#15803d")
-        : tab === "input"
-          ? (dark ? "#7ba7ff" : "#2563eb")
-          : tab === "approval"
-            ? (dark ? "#fbbf24" : "#a16207")
-            : tab === "adr"
-              ? (dark ? "#a78bfa" : "#7c3aed")
-              : mutedColor;
   return (
     <View
       pointerEvents="box-none"
@@ -1083,171 +1169,155 @@ export function InfinityPill(props: Props) {
                   onClose={() => setShowProjectPicker(false)}
                 />
               )}
-              <ScrollView
-                key={selected?.id ?? current.tab}
-                keyboardShouldPersistTaps="handled"
-                contentContainerStyle={{ gap: 2, paddingTop: 4, paddingBottom: selected ? 12 : 0 }}
-                style={{ flexGrow: 0, flexShrink: 1, minWidth: 0 }}
-              >
-                {selected ? (
-                  <View className="min-w-0 gap-2 px-1 py-1">
-                    <View className="min-w-0 flex-row flex-wrap items-center gap-x-2 gap-y-0.5">
-                      <Text numberOfLines={1} className="min-w-0 shrink text-xs text-foreground-muted">
-                        {[selected.project, selected.severity].filter(Boolean).join(" · ")}
+              {!selected && visible.length > 0 ? (
+                <FlatList
+                  data={visible}
+                  keyExtractor={listKeyExtractor}
+                  renderItem={renderListRow}
+                  initialNumToRender={12}
+                  maxToRenderPerBatch={10}
+                  windowSize={5}
+                  removeClippedSubviews={Platform.OS === "android"}
+                  keyboardShouldPersistTaps="handled"
+                  contentContainerStyle={{ gap: 2, paddingTop: 4, paddingBottom: 0 }}
+                  style={{ flexGrow: 0, flexShrink: 1, minWidth: 0 }}
+                />
+              ) : (
+                <ScrollView
+                  keyboardShouldPersistTaps="handled"
+                  contentContainerStyle={{ gap: 2, paddingTop: 4, paddingBottom: selected ? 12 : 0 }}
+                  style={{ flexGrow: 0, flexShrink: 1, minWidth: 0 }}
+                >
+                  {selected ? (
+                    <View className="min-w-0 gap-2 px-1 py-1">
+                      <View className="min-w-0 flex-row flex-wrap items-center gap-x-2 gap-y-0.5">
+                        <Text numberOfLines={1} className="min-w-0 shrink text-xs text-foreground-muted">
+                          {[selected.project, selected.severity].filter(Boolean).join(" · ")}
+                        </Text>
+                        {selected.question && <Asked at={selected.question.created_at} exact />}
+                      </View>
+                      <Text selectable className="min-w-0 font-t3-bold text-base text-foreground">
+                        {approvalMeta ? approvalMeta.title : selected.title}
                       </Text>
-                      {selected.question && <Asked at={selected.question.created_at} exact />}
-                    </View>
-                    <Text selectable className="min-w-0 font-t3-bold text-base text-foreground">
-                      {approvalMeta ? approvalMeta.title : selected.title}
-                    </Text>
-                    {selected.adr ? (
-                      <AdrDetail
-                        key={linkedAdrId ?? selected.adr.id}
-                        adr={
-                          linkedAdrId && linkedAdrId !== selected.adr.id
-                            ? {
-                                id: linkedAdrId,
-                                project: "",
-                                issue_id: null,
-                                issue_ids: [],
-                                adr_number: null,
-                                title: linkedAdrId,
-                                status: "proposed",
-                                revision: 0,
-                                summary: "",
-                                source: null,
-                                implementation_status: "not_started",
-                                implementation_progress: null,
-                                implementation_notes: "",
-                                supersedes: [],
-                                superseded_by: null,
-                                conflicts_with: [],
-                                inline_comments_count: 0,
-                                created_at: null,
-                                updated_at: null,
-                              }
-                            : selected.adr
-                        }
-                        onSelectAdr={(adrId) => {
-                          const cleanId = typeof adrId === "string" ? adrId.trim() : "";
-                          if (!cleanId) return;
-                          const target = rows.find((r) => r.adr?.id === cleanId);
-                          if (target) {
-                            setLinkedAdrId(null);
-                            open(target);
-                          } else {
-                            setLinkedAdrId(cleanId);
+                      {selected.adr ? (
+                        <AdrDetail
+                          key={linkedAdrId ?? selected.adr.id}
+                          adr={
+                            linkedAdrId && linkedAdrId !== selected.adr.id
+                              ? {
+                                  id: linkedAdrId,
+                                  project: "",
+                                  issue_id: null,
+                                  issue_ids: [],
+                                  adr_number: null,
+                                  title: linkedAdrId,
+                                  status: "proposed",
+                                  revision: 0,
+                                  summary: "",
+                                  source: null,
+                                  implementation_status: "not_started",
+                                  implementation_progress: null,
+                                  implementation_notes: "",
+                                  supersedes: [],
+                                  superseded_by: null,
+                                  conflicts_with: [],
+                                  inline_comments_count: 0,
+                                  created_at: null,
+                                  updated_at: null,
+                                }
+                              : selected.adr
                           }
-                        }}
-                        onDone={() => {
-                          setLinkedAdrId(null);
-                          setDrawer({ tab: "adr" });
-                          void refreshAdrs();
-                        }}
-                      />
-                    ) : selected.detail}
-                    {task && (
-                      <Text selectable className="min-w-0 text-sm text-foreground-muted">
-                        {[task.status, task.activityLabel, task.description]
-                          .filter(Boolean)
-                          .join("\n")}
+                          onSelectAdr={(adrId) => {
+                            const cleanId = typeof adrId === "string" ? adrId.trim() : "";
+                            if (!cleanId) return;
+                            const target = rows.find((r) => r.adr?.id === cleanId);
+                            if (target) {
+                              setLinkedAdrId(null);
+                              open(target);
+                            } else {
+                              setLinkedAdrId(cleanId);
+                            }
+                          }}
+                          onDone={() => {
+                            setLinkedAdrId(null);
+                            setDrawer({ tab: "adr" });
+                            void refreshAdrs();
+                          }}
+                        />
+                      ) : selected.detail}
+                      {task && (
+                        <Text selectable className="min-w-0 text-sm text-foreground-muted">
+                          {[task.status, task.activityLabel, task.description]
+                            .filter(Boolean)
+                            .join("\n")}
+                        </Text>
+                      )}
+                      {selected.question && (
+                        <QuestionDetail
+                          question={selected.question}
+                          threadLookup={threadShells}
+                          projectLabel={selected.project.trim() || approvalMeta?.projectLabel || null}
+                          projectIcon={
+                            (selected.project.trim() || approvalMeta?.projectLabel) ? (
+                              <RowProjectAvatar
+                                projectKey={selected.project.trim() || approvalMeta?.projectLabel || ""}
+                                directIconUrl={
+                                  selected.question?.project_icon_url ??
+                                  selected.question?.icon_url ??
+                                  null
+                                }
+                                iconSources={mergedIconSources}
+                                canonicalProjectGroupIndex={canonicalProjectGroupIndex}
+                                resolveMobileIconUrl={resolveMobileIconUrl}
+                                dark={dark}
+                                size={14}
+                              />
+                            ) : null
+                          }
+                          onOpenThread={(params) => {
+                            setPinnedDeepLinkTarget(null);
+                            setDrawer(null);
+                            props.onOpenThread(params);
+                          }}
+                          onResolved={() => {
+                            resolve(selected.question!.id);
+                            setPinnedDeepLinkTarget(null);
+                            setDrawer((prev) =>
+                              prev?.selected === selected.id ? { tab: prev.tab } : prev,
+                            );
+                          }}
+                        />
+                      )}
+                      {ref?.env && (
+                        <Choice
+                          label={pillCopy.openThread}
+                          onPress={() => {
+                            setPinnedDeepLinkTarget(null);
+                            setDrawer(null);
+                            props.onOpenThread({ environmentId: ref.env!, threadId: ref.bare });
+                          }}
+                        />
+                      )}
+                    </View>
+                  ) : hasActiveProjectFilter && (current.tab === "ready_for_test" || current.tab === "input" || current.tab === "approval" || current.tab === "adr") ? (
+                    <View className="min-w-0 items-center gap-2 px-3 py-4">
+                      <Text className="text-center text-xs text-foreground-muted">
+                        {current.tab === "ready_for_test"
+                          ? filterStrings.emptyReadyForTestFiltered
+                          : current.tab === "input"
+                            ? filterStrings.emptyQuestionsFiltered
+                            : current.tab === "adr"
+                              ? filterStrings.emptyAdrsFiltered
+                              : filterStrings.emptyApprovalsFiltered}
                       </Text>
-                    )}
-                    {selected.question && (
-                      <QuestionDetail
-                        question={selected.question}
-                        threadLookup={threadShells}
-                        projectLabel={selected.project.trim() || approvalMeta?.projectLabel || null}
-                        projectIcon={
-                          (selected.project.trim() || approvalMeta?.projectLabel) ? (
-                            <RowProjectAvatar
-                              projectKey={selected.project.trim() || approvalMeta?.projectLabel || ""}
-                              directIconUrl={
-                                selected.question?.project_icon_url ??
-                                selected.question?.icon_url ??
-                                null
-                              }
-                              iconSources={mergedIconSources}
-                              canonicalProjectGroupIndex={canonicalProjectGroupIndex}
-                              resolveMobileIconUrl={resolveMobileIconUrl}
-                              dark={dark}
-                              size={14}
-                            />
-                          ) : null
-                        }
-                        onOpenThread={(params) => {
-                          setPinnedDeepLinkTarget(null);
-                          setDrawer(null);
-                          props.onOpenThread(params);
-                        }}
-                        onResolved={() => {
-                          resolve(selected.question!.id);
-                          setPinnedDeepLinkTarget(null);
-                          setDrawer((prev) =>
-                            prev?.selected === selected.id ? { tab: prev.tab } : prev,
-                          );
-                        }}
-                      />
-                    )}
-                    {ref?.env && (
                       <Choice
-                        label={pillCopy.openThread}
-                        onPress={() => {
-                          setPinnedDeepLinkTarget(null);
-                          setDrawer(null);
-                          props.onOpenThread({ environmentId: ref.env!, threadId: ref.bare });
-                        }}
+                        label={filterStrings.clearProjectFilterButton}
+                        onPress={clearInboxProjects}
                       />
-                    )}
-                  </View>
-                ) : visible.length ? (
-                  visible.map((row, idx) => {
-                    const isOwnLive = row.tab === "own";
-                    const isProjectIconRow =
-                      row.tab === "ready_for_test" || row.tab === "input" || row.tab === "approval" || row.tab === "adr";
-                    const isRftRow = Boolean(row.question && isReadyForTestQuestion(row.question));
-                    const isCurrentTurn = row.id.startsWith("run:");
-                    const isUnread = !isOwnLive && seen[row.id] !== row.revision;
-                    return (
-                      <PillListRow
-                        key={row.id}
-                        row={row}
-                        isOwnLive={isOwnLive}
-                        isProjectIconRow={isProjectIconRow}
-                        isRftRow={isRftRow}
-                        isCurrentTurn={isCurrentTurn}
-                        isUnread={isUnread}
-                        showDivider={idx < visible.length - 1}
-                        accentColor={accentColor(row.tab)}
-                        activeProvider={activeProvider}
-                        currentTurnLabel={pillCopy.currentTurn}
-                        readyForTestLabel={pillCopy.readyForTestLabel}
-                        iconSources={mergedIconSources}
-                        canonicalProjectGroupIndex={canonicalProjectGroupIndex}
-                        resolveMobileIconUrl={resolveMobileIconUrl}
-                        dark={dark}
-                        onOpen={open}
-                      />
-                    );
-                  })
-                ) : hasActiveProjectFilter && (current.tab === "ready_for_test" || current.tab === "input" || current.tab === "approval" || current.tab === "adr") ? (
-                  <View className="min-w-0 items-center gap-2 px-3 py-4">
-                    <Text className="text-center text-xs text-foreground-muted">
-                      {current.tab === "ready_for_test"
-                        ? filterStrings.emptyReadyForTestFiltered
-                        : current.tab === "input"
-                          ? filterStrings.emptyQuestionsFiltered
-                          : current.tab === "adr"
-                            ? filterStrings.emptyAdrsFiltered
-                            : filterStrings.emptyApprovalsFiltered}
-                    </Text>
-                    <Choice
-                      label={filterStrings.clearProjectFilterButton}
-                      onPress={clearInboxProjects}
-                    />
-                  </View>
-                ) : null}
-              </ScrollView>
+                    </View>
+                  ) : null}
+                </ScrollView>
+              )}
             </ThreadLink.Provider>
           )}
         </PillOverlay>

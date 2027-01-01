@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Alert,
   KeyboardAvoidingView,
@@ -327,13 +327,43 @@ function ResourceTrackSlider({
 
 export { expired };
 
-function ExpiryBadge({
+function parseExpiryTimestampMs(expiresAt: string | number | null | undefined): number | null {
+  if (expiresAt === null || expiresAt === undefined) return null;
+  const ms = typeof expiresAt === "number" ? expiresAt : Date.parse(String(expiresAt));
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function useExpiryNow(expiresAt: string | number | null | undefined): number {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const expiryMs = parseExpiryTimestampMs(expiresAt);
+    if (expiryMs === null) return;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    const schedule = () => {
+      const current = Date.now();
+      const remaining = expiryMs - current;
+      if (remaining <= 0) return;
+      // Tick every second only in the final minute; otherwise tick every 15s (or right at the 60s threshold).
+      const delay = remaining <= 60_000 ? 1000 : Math.min(15_000, remaining - 60_000);
+      timerId = setTimeout(() => {
+        setNow(Date.now());
+        schedule();
+      }, Math.max(250, delay));
+    };
+    schedule();
+    return () => {
+      if (timerId !== null) clearTimeout(timerId);
+    };
+  }, [expiresAt]);
+  return now;
+}
+
+const ExpiryBadge = memo(function ExpiryBadge({
   expiresAt,
-  now,
 }: {
   expiresAt: string | number | null;
-  now: number;
 }) {
+  const now = useExpiryNow(expiresAt);
   const info = formatExpiryCountdown(expiresAt, now);
   if (!info) return null;
   const toneClass = info.expired
@@ -348,9 +378,30 @@ function ExpiryBadge({
       </Text>
     </View>
   );
-}
+});
 
-function PromptEditor({
+const SecretIntakeExpiryText = memo(function SecretIntakeExpiryText({
+  expiresAt,
+}: {
+  expiresAt: string | number | null | undefined;
+}) {
+  const now = useExpiryNow(expiresAt);
+  const info = formatExpiryCountdown(expiresAt, now);
+  if (!info) return null;
+  return (
+    <Text
+      className={`shrink text-[11px] ${
+        info.expired ? "text-danger" : "text-foreground-muted"
+      }`}
+    >
+      {info.label}
+    </Text>
+  );
+});
+
+const EMPTY_DRAFT: Draft = { selectedOptionIds: [], freeText: "" };
+
+const PromptEditor = memo(function PromptEditor({
   prompt,
   draft,
   locale,
@@ -431,38 +482,50 @@ function PromptEditor({
       return { ...prev, [entryKey]: item };
     });
   }, []);
-  const optionImageEntries = collectOptionImagePreviewEntries(prompt, client.origin);
-  const optionImageKeys = new Set(
-    optionImageEntries.map((entry) => entry.canonicalKey).filter(Boolean),
+  const optionImageEntries = useMemo(
+    () => collectOptionImagePreviewEntries(prompt, client.origin),
+    [prompt],
   );
-  const optionImageMetaByOptionIndex = new Map<number, { meta: ImageMeta; index: number }>();
-  optionImageEntries.forEach((entry, idx) => {
-    const itemKey = `${entry.optionIndex}:${entry.optionId}`;
-    optionImageMetaByOptionIndex.set(entry.optionIndex, {
-      meta: {
-        itemKey,
-        url: entry.url,
-        label: entry.label,
-        caption: entry.caption,
-        alt: entry.alt,
-      },
-      index: idx,
-    });
-  });
-  const readyOptionLightboxItems = optionImageEntries
-    .map((entry) => {
+  const optionImageKeys = useMemo(
+    () => new Set(optionImageEntries.map((entry) => entry.canonicalKey).filter(Boolean)),
+    [optionImageEntries],
+  );
+  const optionImageMetaByOptionIndex = useMemo(() => {
+    const map = new Map<number, { meta: ImageMeta; index: number }>();
+    optionImageEntries.forEach((entry, idx) => {
       const itemKey = `${entry.optionIndex}:${entry.optionId}`;
-      return resolvedOptionImages[itemKey] ?? {
-        itemKey,
-        url: entry.url,
-        label: entry.label,
-        caption: entry.caption,
-        alt: entry.alt,
-        uri: undefined,
-        retry: () => {},
-      };
-    })
-    .filter((item) => Boolean(item.uri));
+      map.set(entry.optionIndex, {
+        meta: {
+          itemKey,
+          url: entry.url,
+          label: entry.label,
+          caption: entry.caption,
+          alt: entry.alt,
+        },
+        index: idx,
+      });
+    });
+    return map;
+  }, [optionImageEntries]);
+  const readyOptionLightboxItems = useMemo(
+    () =>
+      optionImageEntries
+        .map((entry) => {
+          const itemKey = `${entry.optionIndex}:${entry.optionId}`;
+          return resolvedOptionImages[itemKey] ?? {
+            itemKey,
+            url: entry.url,
+            label: entry.label,
+            caption: entry.caption,
+            alt: entry.alt,
+            uri: undefined,
+            retry: () => {},
+          };
+        })
+        .filter((item) => Boolean(item.uri)),
+    [optionImageEntries, resolvedOptionImages],
+  );
+  const handleCloseOptionLightbox = useCallback(() => setOptionLightboxKey(null), []);
   const headerText =
     prompt.header && prompt.header.trim() && prompt.header.trim() !== prompt.prompt?.trim()
       ? prompt.header.trim()
@@ -757,12 +820,12 @@ function PromptEditor({
           items={readyOptionLightboxItems}
           initialKey={optionLightboxKey}
           pillCopy={pillCopy}
-          onClose={() => setOptionLightboxKey(null)}
+          onClose={handleCloseOptionLightbox}
         />
       )}
     </View>
   );
-}
+});
 
 type PickedSecretFileResult =
   | { kind: "canceled" }
@@ -903,14 +966,76 @@ async function runAttachmentUpload({
 const approvalReasonDraftKeyPrefix = "infinity.approvalReasonDraft.v1:";
 const approvalReasonDraftMaxAgeMs = 7 * 24 * 60 * 60 * 1000;
 const approvalReasonDraftMaxEntries = 100;
+const approvalReasonDraftStorageDebounceMs = 250;
 const approvalReasonDrafts = new Map<string, string>();
 const approvalReasonDraftTimestamps = new Map<string, number>();
 const approvalReasonUnsyncedClears = new Set<string>();
 const approvalReasonSaveSeq = new Map<string, number>();
+const approvalReasonStorageTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const approvalReasonPendingStorageWrites = new Map<string, string>();
+const approvalReasonPersistedIds = new Set<string>();
+let approvalReasonStorageScanPromise: Promise<void> | null = null;
+let approvalReasonStorageScanned = false;
+let lastPrunedApprovalOpenIdsSig = "";
 const approvalReasonConfirmed = new Map<
   string,
   { text: string; staleServerText: string; confirmedAtMs: number }
 >();
+
+function persistApprovalReasonAsync(questionId: string, text: string): void {
+  const key = approvalReasonDraftKeyPrefix + questionId;
+  approvalReasonPersistedIds.add(questionId);
+  try {
+    const asyncStorage = Storage as typeof Storage & {
+      setItem?: (k: string, v: string) => Promise<void>;
+    };
+    if (typeof asyncStorage.setItem === "function") {
+      void asyncStorage.setItem(key, text).catch(() => {});
+    } else {
+      Storage.setItemSync(key, text);
+    }
+  } catch {
+    // Ignore storage write errors; in-memory cache still preserves the draft.
+  }
+}
+
+function removeApprovalReasonAsync(questionId: string): void {
+  const key = approvalReasonDraftKeyPrefix + questionId;
+  approvalReasonPersistedIds.delete(questionId);
+  try {
+    const asyncStorage = Storage as typeof Storage & {
+      removeItem?: (k: string) => Promise<void>;
+    };
+    if (typeof asyncStorage.removeItem === "function") {
+      void asyncStorage.removeItem(key).catch(() => {});
+    } else {
+      Storage.removeItemSync(key);
+    }
+  } catch {
+    // Ignore storage cleanup errors.
+  }
+}
+
+function cancelApprovalReasonStorageTimer(questionId: string): void {
+  const existing = approvalReasonStorageTimers.get(questionId);
+  if (existing !== undefined) {
+    clearTimeout(existing);
+    approvalReasonStorageTimers.delete(questionId);
+  }
+  approvalReasonPendingStorageWrites.delete(questionId);
+}
+
+function flushApprovalReasonDraftStorage(questionId: string): void {
+  const existing = approvalReasonStorageTimers.get(questionId);
+  if (existing !== undefined) {
+    clearTimeout(existing);
+    approvalReasonStorageTimers.delete(questionId);
+  }
+  const pendingText = approvalReasonPendingStorageWrites.get(questionId);
+  if (pendingText === undefined) return;
+  approvalReasonPendingStorageWrites.delete(questionId);
+  persistApprovalReasonAsync(questionId, pendingText);
+}
 
 function parseServerDraftTimestampMs(question: Question): number {
   const q = question as unknown as Record<string, unknown>;
@@ -980,6 +1105,7 @@ function writeApprovalReasonDraft(questionId: string, text: string, canSync = fa
   const nowMs = Date.now();
   approvalReasonSaveSeq.set(questionId, (approvalReasonSaveSeq.get(questionId) ?? 0) + 1);
   if (!text.trim()) {
+    cancelApprovalReasonStorageTimer(questionId);
     approvalReasonConfirmed.delete(questionId);
     approvalReasonDrafts.set(questionId, "");
     approvalReasonDraftTimestamps.set(questionId, nowMs);
@@ -988,30 +1114,38 @@ function writeApprovalReasonDraft(questionId: string, text: string, canSync = fa
     } else {
       approvalReasonUnsyncedClears.delete(questionId);
     }
-    try {
-      Storage.removeItemSync(approvalReasonDraftKeyPrefix + questionId);
-    } catch {
-      // Ignore storage cleanup errors.
-    }
+    removeApprovalReasonAsync(questionId);
     return;
   }
   approvalReasonUnsyncedClears.delete(questionId);
   approvalReasonConfirmed.delete(questionId);
   approvalReasonDrafts.set(questionId, text);
   approvalReasonDraftTimestamps.set(questionId, nowMs);
-  try {
-    Storage.setItemSync(approvalReasonDraftKeyPrefix + questionId, text);
-  } catch {
-    // Ignore storage write errors; in-memory cache still preserves the draft.
-  }
+  // Debounce async SQLite writes so rapid keystrokes never block the JS thread.
+  approvalReasonPendingStorageWrites.set(questionId, text);
+  const prevTimer = approvalReasonStorageTimers.get(questionId);
+  if (prevTimer !== undefined) clearTimeout(prevTimer);
+  approvalReasonStorageTimers.set(
+    questionId,
+    setTimeout(() => {
+      approvalReasonStorageTimers.delete(questionId);
+      const latest = approvalReasonPendingStorageWrites.get(questionId);
+      approvalReasonPendingStorageWrites.delete(questionId);
+      if (latest !== undefined && latest.trim()) {
+        persistApprovalReasonAsync(questionId, latest);
+      }
+    }, approvalReasonDraftStorageDebounceMs),
+  );
 }
 
 export function clearApprovalReasonDraft(questionId: string): void {
+  cancelApprovalReasonStorageTimer(questionId);
   approvalReasonSaveSeq.set(questionId, (approvalReasonSaveSeq.get(questionId) ?? 0) + 1);
   approvalReasonDrafts.delete(questionId);
   approvalReasonDraftTimestamps.delete(questionId);
   approvalReasonUnsyncedClears.delete(questionId);
   approvalReasonConfirmed.delete(questionId);
+  approvalReasonPersistedIds.delete(questionId);
   try {
     Storage.removeItemSync(approvalReasonDraftKeyPrefix + questionId);
   } catch {
@@ -1028,6 +1162,20 @@ export function pruneApprovalReasonDrafts(
   }: { nowMs?: number; maxAgeMs?: number; maxEntries?: number } = {},
 ): void {
   const active = activeQuestionIds instanceof Set ? activeQuestionIds : new Set(activeQuestionIds);
+  const openIdsSig = [...active].sort().join("\u001f");
+  const hasInMemoryEntries =
+    approvalReasonDrafts.size > 0
+    || approvalReasonUnsyncedClears.size > 0
+    || approvalReasonConfirmed.size > 0
+    || approvalReasonPersistedIds.size > 0;
+  if (
+    approvalReasonStorageScanned
+    && openIdsSig === lastPrunedApprovalOpenIdsSig
+    && !hasInMemoryEntries
+  ) {
+    return;
+  }
+  lastPrunedApprovalOpenIdsSig = openIdsSig;
   for (const id of [...approvalReasonDrafts.keys()]) {
     const ts = approvalReasonDraftTimestamps.get(id) ?? 0;
     const expiredByTtl = maxAgeMs > 0 && ts > 0 && nowMs - ts > maxAgeMs;
@@ -1045,20 +1193,40 @@ export function pruneApprovalReasonDrafts(
       approvalReasonConfirmed.delete(id);
     }
   }
-  try {
-    const storageWithKeys = Storage as typeof Storage & { getAllKeysSync?: () => string[] };
-    if (typeof storageWithKeys.getAllKeysSync === "function") {
-      const keys = storageWithKeys.getAllKeysSync();
-      for (const key of keys) {
-        if (typeof key !== "string" || !key.startsWith(approvalReasonDraftKeyPrefix)) continue;
-        const id = key.slice(approvalReasonDraftKeyPrefix.length);
-        if (!id || !active.has(id)) {
-          Storage.removeItemSync(key);
-        }
-      }
+  for (const id of [...approvalReasonPersistedIds]) {
+    if (!active.has(id)) {
+      removeApprovalReasonAsync(id);
     }
-  } catch {
-    // Ignore storage enumeration errors.
+  }
+  if (!approvalReasonStorageScanned && !approvalReasonStorageScanPromise) {
+    const storageWithAsyncKeys = Storage as typeof Storage & {
+      getAllKeys?: () => Promise<string[]>;
+    };
+    if (typeof storageWithAsyncKeys.getAllKeys === "function") {
+      const snapshotActive = new Set(active);
+      approvalReasonStorageScanPromise = storageWithAsyncKeys
+        .getAllKeys()
+        .then((keys) => {
+          approvalReasonStorageScanned = true;
+          for (const key of keys) {
+            if (typeof key !== "string" || !key.startsWith(approvalReasonDraftKeyPrefix)) continue;
+            const id = key.slice(approvalReasonDraftKeyPrefix.length);
+            if (!id || !snapshotActive.has(id)) {
+              removeApprovalReasonAsync(id);
+            } else {
+              approvalReasonPersistedIds.add(id);
+            }
+          }
+        })
+        .catch(() => {
+          approvalReasonStorageScanned = true;
+        })
+        .finally(() => {
+          approvalReasonStorageScanPromise = null;
+        });
+    } else {
+      approvalReasonStorageScanned = true;
+    }
   }
   if (maxEntries >= 0 && approvalReasonDrafts.size > maxEntries) {
     const sorted = [...approvalReasonDrafts.keys()].sort(
@@ -1156,6 +1324,10 @@ function Editor({
   const [drafts, setDrafts] = useState<Drafts>(
     () => edited.get(q.id) ?? hydrateDraftsFromQuestion(q),
   );
+  const draftsRef = useRef<Drafts>(drafts);
+  useEffect(() => {
+    draftsRef.current = drafts;
+  }, [drafts]);
   const [stepIndex, setStepIndex] = useState(0);
   const [showTechDetails, setShowTechDetails] = useState(false);
   const pending = useRef<Record<string, unknown>>({});
@@ -1179,6 +1351,7 @@ function Editor({
     const questionId = q.id;
     return () => {
       mountedRef.current = false;
+      flushApprovalReasonDraftStorage(questionId);
       for (const controller of controllers.values()) {
         controller.abort();
       }
@@ -1193,7 +1366,9 @@ function Editor({
   }, [q.id]);
   const commitFiles = useCallback(
     (updater: (prev: QuestionAttachmentItem[]) => QuestionAttachmentItem[]) => {
-      const next = updater(filesRef.current);
+      const prev = filesRef.current;
+      const next = updater(prev);
+      if (next === prev) return prev;
       filesRef.current = next;
       uploads.set(q.id, next);
       if (mountedRef.current) setFiles(next);
@@ -1202,17 +1377,17 @@ function Editor({
     [q.id],
   );
   const uploadSingleAttachment = useCallback(
-    (item: QuestionAttachmentItem) => {
+    (item: QuestionAttachmentItem): Promise<void> => {
       if (!item.assetUri) {
         commitFiles((prev) => markAttachmentError(prev, item.localId, "Attachment file is unavailable."));
-        return;
+        return Promise.resolve();
       }
       removedAttachmentIdsRef.current.delete(item.localId);
       const controller = new AbortController();
       uploadControllersRef.current.get(item.localId)?.abort();
       uploadControllersRef.current.set(item.localId, controller);
       commitFiles((prev) => markAttachmentUploading(prev, item.localId));
-      void runAttachmentUpload({
+      return runAttachmentUpload({
         questionId: q.id,
         item,
         controller,
@@ -1234,9 +1409,17 @@ function Editor({
       const pending = createPendingAttachmentItems(picked.assets);
       if (!pending.length) return;
       commitFiles((prev) => [...prev, ...pending]);
-      for (const item of pending) {
-        void uploadSingleAttachment(item);
-      }
+      // Limit concurrent uploads so picking multiple files does not saturate the JS bridge or network.
+      const queue = [...pending];
+      const concurrency = Math.min(2, queue.length);
+      const workers = Array.from({ length: concurrency }, async () => {
+        while (queue.length > 0 && mountedRef.current) {
+          const nextItem = queue.shift();
+          if (!nextItem || removedAttachmentIdsRef.current.has(nextItem.localId)) continue;
+          await uploadSingleAttachment(nextItem);
+        }
+      });
+      void Promise.all(workers);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not select attachments.");
     }
@@ -1283,11 +1466,12 @@ function Editor({
     },
     [commitFiles, q.id],
   );
-  const attachmentGate = getAttachmentSubmitGate(files);
+  const attachmentGate = useMemo(() => getAttachmentSubmitGate(files), [files]);
   const approval = isApprovalQuestion(q);
-  const parsedApproval = approval
-    ? parseApprovalCard(q, threadLookup, resolveApprovalThreadLineage)
-    : null;
+  const parsedApproval = useMemo(
+    () => (approval ? parseApprovalCard(q, threadLookup, resolveApprovalThreadLineage) : null),
+    [approval, q, threadLookup],
+  );
   const openLineageNode = useCallback(
     (node: ApprovalThreadLineageNode) => {
       if (node.link && /^t3-thread:\/\//i.test(node.link)) {
@@ -1310,20 +1494,30 @@ function Editor({
     },
     [onOpenThread],
   );
-  const labels = resolveApprovalOptions(q);
-  const controls = resolveEffectiveApprovalControls(q);
+  const labels = useMemo(() => resolveApprovalOptions(q), [q]);
+  const controls = useMemo(() => resolveEffectiveApprovalControls(q), [q]);
   const effectiveExpiresAt = parsedApproval?.expiresAt ?? null;
-  const [now, setNow] = useState(Date.now);
+  const secretIntakeSpec = useMemo(() => extractSecretIntakeControl(q), [q]);
+  const [expiryNow, setExpiryNow] = useState(Date.now);
   useEffect(() => {
-    if (!approval || effectiveExpiresAt === null) return;
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [approval, effectiveExpiresAt]);
+    if (!approval) return;
+    const nowMs = Date.now();
+    const candidates = [
+      parseExpiryTimestampMs(q.expires_at),
+      parseExpiryTimestampMs(effectiveExpiresAt),
+      parseExpiryTimestampMs(secretIntakeSpec?.expires_at),
+    ].filter((ms): ms is number => ms !== null && ms > nowMs);
+    if (candidates.length === 0) return;
+    const nextBoundaryMs = Math.min(...candidates);
+    const delayMs = Math.min(2_147_483_000, Math.max(50, nextBoundaryMs - nowMs + 50));
+    const timerId = setTimeout(() => setExpiryNow(Date.now()), delayMs);
+    return () => clearTimeout(timerId);
+  }, [approval, q.expires_at, effectiveExpiresAt, secretIntakeSpec?.expires_at, expiryNow]);
   const isExpired =
-    expired(q, now) || Boolean(formatExpiryCountdown(effectiveExpiresAt, now)?.expired);
+    expired(q, expiryNow) || Boolean(formatExpiryCountdown(effectiveExpiresAt, expiryNow)?.expired);
   const formattingLocale = useFormattingLocale();
   const uiLocale = resolveGrantScopeLocale(formattingLocale);
-  const pillCopy = getPillCopy(uiLocale);
+  const pillCopy = useMemo(() => getPillCopy(uiLocale), [uiLocale]);
   const spec = resolveDurationControlSpec(
     controls?.find((c) => c?.type === "duration_select"),
   );
@@ -1341,14 +1535,11 @@ function Editor({
   const grantScopeSpec = resolveGrantScopeControlSpec(
     controls?.find((c) => c?.type === "grant_scope_select"),
   );
-  const secretIntakeSpec = extractSecretIntakeControl(q);
-  const secretCopy = getSecretIntakeCopy(uiLocale);
+  const secretCopy = useMemo(() => getSecretIntakeCopy(uiLocale), [uiLocale]);
   const decidedSecretReceiptId = getRecordedSecretReceiptId(q);
-  const secretIntakeExpiry = secretIntakeSpec
-    ? formatExpiryCountdown(secretIntakeSpec.expires_at, now)
-    : null;
   const isSecretIntakeExpiredNow = secretIntakeSpec
-    ? (isSecretIntakeExpired(secretIntakeSpec.expires_at, now) || Boolean(secretIntakeExpiry?.expired))
+    ? (isSecretIntakeExpired(secretIntakeSpec.expires_at, expiryNow)
+      || Boolean(formatExpiryCountdown(secretIntakeSpec.expires_at, expiryNow)?.expired))
     : false;
   // Ephemeral secret_intake state — NEVER persisted to AsyncStorage, drafts, or Momento.
   const [secretValue, setSecretValue] = useState("");
@@ -1760,8 +1951,44 @@ function Editor({
   }
 
   const isRft = !approval && isReadyForTestQuestion(q);
-  const effectivePrompts = !approval ? groupReadyForTestPrompts(q) : [];
-  const pagination = !approval ? getPromptPaginationState(effectivePrompts, stepIndex, drafts) : null;
+  const effectivePrompts = useMemo(
+    () => (!approval ? groupReadyForTestPrompts(q) : []),
+    [approval, q],
+  );
+  const pagination = useMemo(
+    () => (!approval ? getPromptPaginationState(effectivePrompts, stepIndex, drafts) : null),
+    [approval, effectivePrompts, stepIndex, drafts],
+  );
+  const currentPrompt = pagination?.currentPrompt ?? null;
+  const contextExcludeImageKeys = useMemo(
+    () =>
+      currentPrompt
+        ? collectOptionImagePreviewCanonicalKeys(currentPrompt, client.origin)
+        : null,
+    [currentPrompt],
+  );
+  const handlePromptUpdate = useCallback(
+    (next: Draft) => {
+      if (!currentPrompt) return;
+      const changed = { ...draftsRef.current, [currentPrompt.id]: next };
+      draftsRef.current = changed;
+      edited.set(q.id, changed);
+      setDrafts(changed);
+      pending.current[currentPrompt.id] = buildPromptDraftPayload(currentPrompt, next);
+      clearTimeout(timer.current);
+      timer.current = setTimeout(flush, DEFAULT_DRAFT_SAVE_DEBOUNCE_MS);
+    },
+    [currentPrompt, flush, q.id],
+  );
+  const handlePickFilesPress = useCallback(() => {
+    void handlePickAttachments();
+  }, [handlePickAttachments]);
+  const handleRemoveAttachmentPress = useCallback(
+    (localId: string) => {
+      void handleRemoveAttachment(localId);
+    },
+    [handleRemoveAttachment],
+  );
 
   return (
     <View className="min-w-0 gap-2.5" pointerEvents={busy ? "none" : "auto"}>
@@ -1784,7 +2011,7 @@ function Editor({
                 </Text>
               </View>
             )}
-            <ExpiryBadge expiresAt={effectiveExpiresAt} now={now} />
+            <ExpiryBadge expiresAt={effectiveExpiresAt} />
           </View>
 
           {!!parsedApproval.summary && (
@@ -2313,6 +2540,7 @@ function Editor({
             multiline
             placeholder="Reason (optional)"
             value={reason}
+            onBlur={() => flushApprovalReasonDraftStorage(q.id)}
             onChangeText={(nextReason) => {
               const canSync = canSyncApprovalReasonDraftToServer(q);
               reasonRef.current = nextReason;
@@ -2393,14 +2621,8 @@ function Editor({
                 <Text className="min-w-0 shrink text-[12px] font-t3-semibold text-foreground">
                   {secretIntakeSpec.label}
                 </Text>
-                {secretIntakeExpiry && (
-                  <Text
-                    className={`shrink text-[11px] ${
-                      isSecretIntakeExpiredNow ? "text-danger" : "text-foreground-muted"
-                    }`}
-                  >
-                    {secretIntakeExpiry.label}
-                  </Text>
+                {secretIntakeSpec.expires_at != null && (
+                  <SecretIntakeExpiryText expiresAt={secretIntakeSpec.expires_at} />
                 )}
               </View>
               <View className="min-w-0 flex-row flex-wrap gap-x-3 gap-y-1">
@@ -2604,11 +2826,7 @@ function Editor({
           )}
           {q.context && (
             <QuestionText
-              excludeImageKeys={
-                pagination?.currentPrompt
-                  ? collectOptionImagePreviewCanonicalKeys(pagination.currentPrompt, client.origin)
-                  : null
-              }
+              excludeImageKeys={contextExcludeImageKeys}
               allowedOrigin={client.origin}
             >
               {q.context}
@@ -2664,18 +2882,10 @@ function Editor({
               <QuestionMedia question={q} index={pagination.index} locale={uiLocale} />
               <PromptEditor
                 prompt={pagination.currentPrompt}
-                draft={drafts[pagination.currentPrompt.id] ?? { selectedOptionIds: [], freeText: "" }}
+                draft={drafts[pagination.currentPrompt.id] ?? EMPTY_DRAFT}
                 pillCopy={pillCopy}
                 locale={uiLocale}
-                update={(next) => {
-                  const prompt = pagination.currentPrompt!;
-                  const changed = { ...drafts, [prompt.id]: next };
-                  edited.set(q.id, changed);
-                  setDrafts(changed);
-                  pending.current[prompt.id] = buildPromptDraftPayload(prompt, next);
-                  clearTimeout(timer.current);
-                  timer.current = setTimeout(flush, DEFAULT_DRAFT_SAVE_DEBOUNCE_MS);
-                }}
+                update={handlePromptUpdate}
               />
             </View>
           )}
@@ -2684,9 +2894,9 @@ function Editor({
             uploadingCount={attachmentGate.uploadingCount}
             readyCount={attachmentGate.readyCount}
             disabled={busy}
-            onPickFiles={() => void handlePickAttachments()}
+            onPickFiles={handlePickFilesPress}
             onRetry={handleRetryAttachment}
-            onRemove={(localId) => void handleRemoveAttachment(localId)}
+            onRemove={handleRemoveAttachmentPress}
           />
           {!attachmentGate.canSubmit && attachmentGate.reason && (
             <Text

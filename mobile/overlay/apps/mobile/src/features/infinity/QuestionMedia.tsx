@@ -1,6 +1,6 @@
 import { File, Paths } from "expo-file-system";
 import { VideoView, useVideoPlayer } from "expo-video";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import {
   Image,
   Modal,
@@ -50,16 +50,81 @@ function Clip({ uri }: { uri: string }) {
   );
 }
 
+const MAX_CACHED_ATTACHMENT_FILES = 24;
+const cachedAttachmentFiles = new Map<string, { file: File; uri: string }>();
+
+function getCachedAttachmentUri(cacheKey: string): string | null {
+  const entry = cachedAttachmentFiles.get(cacheKey);
+  if (!entry) return null;
+  if (!entry.file.exists) {
+    cachedAttachmentFiles.delete(cacheKey);
+    return null;
+  }
+  // Touch LRU order.
+  cachedAttachmentFiles.delete(cacheKey);
+  cachedAttachmentFiles.set(cacheKey, entry);
+  return entry.uri;
+}
+
+function storeCachedAttachmentFile(cacheKey: string, file: File): string {
+  const existing = cachedAttachmentFiles.get(cacheKey);
+  if (existing && existing.file !== file) {
+    try {
+      if (existing.file.exists) existing.file.delete();
+    } catch {
+      // Best-effort cleanup of replaced cache entry.
+    }
+    cachedAttachmentFiles.delete(cacheKey);
+  }
+  cachedAttachmentFiles.set(cacheKey, { file, uri: file.uri });
+  while (cachedAttachmentFiles.size > MAX_CACHED_ATTACHMENT_FILES) {
+    const oldestKey = cachedAttachmentFiles.keys().next().value;
+    if (oldestKey === undefined) break;
+    const evicted = cachedAttachmentFiles.get(oldestKey);
+    cachedAttachmentFiles.delete(oldestKey);
+    try {
+      if (evicted?.file.exists) evicted.file.delete();
+    } catch {
+      // Best-effort cleanup of evicted cache file.
+    }
+  }
+  return file.uri;
+}
+
 export function useCachedAttachmentUri(url: string, kind: Media["kind"], retryKey: number) {
   const isDirectDataImage = kind === "image" && /^data:image\//i.test(url);
-  const [uri, setUri] = useState<string | null | undefined>(isDirectDataImage ? url : undefined);
+  const cacheKey = `${kind}:${url}`;
+  const [uri, setUri] = useState<string | null | undefined>(() => {
+    if (isDirectDataImage) return url;
+    if (retryKey === 0) {
+      const cached = getCachedAttachmentUri(cacheKey);
+      if (cached) return cached;
+    }
+    return undefined;
+  });
   useEffect(() => {
     if (isDirectDataImage) {
       setUri(url);
       return;
     }
+    if (retryKey === 0) {
+      const cached = getCachedAttachmentUri(cacheKey);
+      if (cached) {
+        setUri(cached);
+        return;
+      }
+    } else {
+      const stale = cachedAttachmentFiles.get(cacheKey);
+      if (stale) {
+        cachedAttachmentFiles.delete(cacheKey);
+        try {
+          if (stale.file.exists) stale.file.delete();
+        } catch {
+          // Best-effort cleanup on retry.
+        }
+      }
+    }
     const controller = new AbortController();
-    let file: File | undefined;
     const reader = new FileReader();
     const fail = () => {
       if (!controller.signal.aborted) setUri(null);
@@ -75,9 +140,10 @@ export function useCachedAttachmentUri(url: string, kind: Media["kind"], retryKe
           if (controller.signal.aborted || !(reader.result instanceof ArrayBuffer)) return fail();
           try {
             const subtype = blob.type.split("/")[1] || "bin";
-            file = new File(Paths.cache, uuidv4() + "." + subtype);
+            const file = new File(Paths.cache, uuidv4() + "." + subtype);
             file.write(new Uint8Array(reader.result));
-            setUri(file.uri);
+            const storedUri = storeCachedAttachmentFile(cacheKey, file);
+            setUri(storedUri);
           } catch {
             fail();
           }
@@ -88,9 +154,8 @@ export function useCachedAttachmentUri(url: string, kind: Media["kind"], retryKe
     return () => {
       controller.abort();
       reader.abort();
-      if (file?.exists) file.delete();
     };
-  }, [isDirectDataImage, kind, url, retryKey]);
+  }, [cacheKey, isDirectDataImage, kind, url, retryKey]);
   return uri;
 }
 
@@ -126,7 +191,7 @@ function Attachment({
   return <Clip uri={uri} />;
 }
 
-function ImageGalleryItem({
+const ImageGalleryItem = memo(function ImageGalleryItem({
   meta,
   index,
   total,
@@ -218,6 +283,8 @@ function ImageGalleryItem({
     >
       <Image
         resizeMode={isStrip ? "cover" : "contain"}
+        resizeMethod={isStrip ? "resize" : "auto"}
+        fadeDuration={0}
         source={{ uri }}
         onLoad={
           isStrip
@@ -245,7 +312,7 @@ function ImageGalleryItem({
       )}
     </Pressable>
   );
-}
+});
 
 function getLightboxItemKey(item: ResolvedImageItem): string {
   return item.itemKey ?? item.url;
@@ -483,7 +550,7 @@ export function ImageGalleryLightbox({
   );
 }
 
-export function OptionImagePreviewThumb({
+const OptionImagePreviewThumbInner = memo(function OptionImagePreviewThumbInner({
   meta,
   index,
   total,
@@ -553,6 +620,8 @@ export function OptionImagePreviewThumb({
     >
       <Image
         resizeMode="cover"
+        resizeMethod="resize"
+        fadeDuration={0}
         source={{ uri }}
         style={{ width: "100%", aspectRatio: 16 / 10, maxHeight: 160 }}
       />
@@ -563,9 +632,20 @@ export function OptionImagePreviewThumb({
       )}
     </Pressable>
   );
+});
+
+export function OptionImagePreviewThumb(props: {
+  meta: ImageMeta;
+  index: number;
+  total: number;
+  pillCopy: ReturnType<typeof getPillCopy>;
+  onRegisterResolved: (url: string, item: ResolvedImageItem) => void;
+  onOpenLightbox: (url: string) => void;
+}) {
+  return <OptionImagePreviewThumbInner {...props} />;
 }
 
-export function QuestionMedia({
+export const QuestionMedia = memo(function QuestionMedia({
   question,
   index,
   locale,
@@ -576,7 +656,7 @@ export function QuestionMedia({
   locale?: string | null;
   dedupOptionPreviews?: boolean;
 }) {
-  const pillCopy = getPillCopy(locale);
+  const pillCopy = useMemo(() => getPillCopy(locale), [locale]);
   const [resolvedMap, setResolvedMap] = useState<Record<string, ResolvedImageItem>>({});
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
 
@@ -597,10 +677,14 @@ export function QuestionMedia({
     });
   }, []);
 
-  const orderedItems = collectOrderedPromptMediaItems(question, client.origin, {
-    promptIndex: index,
-    dedupOptionPreviews,
-  });
+  const orderedItems = useMemo(
+    () =>
+      collectOrderedPromptMediaItems(question, client.origin, {
+        promptIndex: index,
+        dedupOptionPreviews,
+      }),
+    [question, index, dedupOptionPreviews],
+  );
   const prompt = question.prompts?.[index];
 
   const imageMetas = useMemo<ImageMeta[]>(() => {
@@ -614,24 +698,38 @@ export function QuestionMedia({
       }));
   }, [orderedItems]);
 
-  const videoEntries = orderedItems.filter((entry) => entry.kind === "video" && !entry.url.toLowerCase().startsWith("data:"));
+  const videoEntries = useMemo(
+    () => orderedItems.filter((entry) => entry.kind === "video" && !entry.url.toLowerCase().startsWith("data:")),
+    [orderedItems],
+  );
 
-  const audioItems = Array.isArray(prompt?.media)
-    ? prompt.media
-        .map((item, mediaIdx) => ({
-          key: `aud-${prompt.id ?? index}-${mediaIdx}`,
-          audio: extractPromptAudioMedia(item, client.origin),
-        }))
-        .filter((entry): entry is { key: string; audio: NonNullable<typeof entry.audio> } => Boolean(entry.audio))
-    : [];
+  const audioItems = useMemo(
+    () =>
+      Array.isArray(prompt?.media)
+        ? prompt.media
+            .map((item, mediaIdx) => ({
+              key: `aud-${prompt.id ?? index}-${mediaIdx}`,
+              audio: extractPromptAudioMedia(item, client.origin),
+            }))
+            .filter((entry): entry is { key: string; audio: NonNullable<typeof entry.audio> } => Boolean(entry.audio))
+        : [],
+    [prompt, index],
+  );
+
+  const readyLightboxItems = useMemo(
+    () =>
+      imageMetas
+        .map((m) => resolvedMap[m.url] ?? { ...m, uri: undefined, retry: () => {} })
+        .filter((it) => Boolean(it.uri)),
+    [imageMetas, resolvedMap],
+  );
+
+  const handleCloseLightbox = useCallback(() => setLightboxUrl(null), []);
 
   if (!imageMetas.length && !videoEntries.length && !audioItems.length) return null;
 
   const isStrip = imageMetas.length > 1;
   const firstImage = imageMetas[0];
-  const readyLightboxItems = imageMetas
-    .map((m) => resolvedMap[m.url] ?? { ...m, uri: undefined, retry: () => {} })
-    .filter((it) => Boolean(it.uri));
 
   return (
     <View className="min-w-0 gap-2">
@@ -696,9 +794,9 @@ export function QuestionMedia({
           items={readyLightboxItems}
           initialUrl={lightboxUrl}
           pillCopy={pillCopy}
-          onClose={() => setLightboxUrl(null)}
+          onClose={handleCloseLightbox}
         />
       )}
     </View>
   );
-}
+});

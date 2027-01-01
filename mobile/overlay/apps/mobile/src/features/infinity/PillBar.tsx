@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { memo, useEffect, useState, type ReactNode } from "react";
 import { Pressable, StyleSheet, View } from "react-native";
 import Animated, {
   Easing,
@@ -350,7 +350,7 @@ function activeSegmentStyle(tab: Tab, dark: boolean, neutralHighlight: string) {
   };
 }
 
-export function PillBar({
+export const PillBar = memo(function PillBar({
   counts,
   current,
   select,
@@ -502,4 +502,4 @@ export function PillBar({
       )}
     </View>
   );
-}
+});

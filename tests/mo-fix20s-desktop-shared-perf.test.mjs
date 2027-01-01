@@ -1,0 +1,176 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  createMomentoApiClient,
+  deepEqualJson,
+} from "../src/momento-api-client.mjs";
+import { renderQuestionMarkdown } from "../src/native-bottom-pill.mjs";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+test("mo-fix20s: deepEqualJson compares nested JSON structures accurately without serialization", () => {
+  assert.equal(deepEqualJson({ a: 1, b: [2, { c: "x" }] }, { a: 1, b: [2, { c: "x" }] }), true);
+  assert.equal(deepEqualJson({ a: 1, b: [2, { c: "x" }] }, { a: 1, b: [2, { c: "y" }] }), false);
+  assert.equal(deepEqualJson({ a: 1 }, { a: 1, b: undefined }), false);
+  assert.equal(deepEqualJson([1, 2], { 0: 1, 1: 2 }), false);
+  assert.equal(deepEqualJson(NaN, NaN), true);
+  assert.equal(deepEqualJson(null, {}), false);
+});
+
+test("mo-fix20s: uploadQuestionAttachment throttles high-frequency XHR progress bursts while keeping 0%, jumps, and 100%", async () => {
+  const OrigXHR = globalThis.XMLHttpRequest;
+  const progressEmissions = [];
+  class BurstXHR {
+    constructor() {
+      this.upload = {};
+      this.status = 200;
+      this.responseText = JSON.stringify({ id: "att-1", filename: "shot.png" });
+    }
+    open() {}
+    setRequestHeader() {}
+    abort() {}
+    send() {
+      queueMicrotask(() => {
+        for (let i = 0; i <= 200; i += 1) {
+          this.upload.onprogress?.({ lengthComputable: true, loaded: i * 1024, total: 200 * 1024 });
+        }
+        this.onload?.();
+      });
+    }
+  }
+  globalThis.XMLHttpRequest = BurstXHR;
+  try {
+    const client = createMomentoApiClient({
+      origin: "https://momento.example.test",
+      fetchImpl: async () => new Response("{}", { status: 200 }),
+      tokenExchangeImpl: async () => ({
+        token: "tok-test",
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+      }),
+    });
+    const blob = new Blob([new Uint8Array(128)], { type: "image/png" });
+    await client.uploadQuestionAttachment("moq-1", blob, "shot.png", undefined, {
+      onProgress: (p) => progressEmissions.push(p.percent),
+    });
+  } finally {
+    globalThis.XMLHttpRequest = OrigXHR;
+  }
+
+  assert.equal(progressEmissions[0], 0, "must emit initial 0% progress");
+  assert.equal(progressEmissions.at(-1), 100, "must emit final 100% progress");
+  assert.ok(
+    progressEmissions.length <= 20,
+    `expected <=20 throttled progress ticks for 200 raw events, got ${progressEmissions.length}`,
+  );
+});
+
+test("mo-fix20s: loadPinnedFeedData caches project links, parallelizes reads, and reuses scoped feed on reuseInbox", async () => {
+  const counts = { projects: 0, issues: 0, links: 0, status: 0 };
+  const fakeFetch = async (url) => {
+    const u = String(url);
+    if (/\/api\/v1\/projects\/[^/]+\/links/.test(u)) {
+      counts.links += 1;
+      return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (/\/api\/v1\/projects\/[^/]+\//.test(u) || u.includes("/status")) {
+      counts.status += 1;
+      return new Response(
+        JSON.stringify({ workers: [], leases: [], active_leases: [] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (u.includes("/api/v1/projects")) {
+      counts.projects += 1;
+      return new Response(
+        JSON.stringify({ items: [{ key: "ThomasMcFarlane/t3-infinity", name: "t3-infinity" }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (u.includes("/api/v1/issues")) {
+      counts.issues += 1;
+      return new Response(
+        JSON.stringify({ items: [{ id: "mo-1", title: "Perf", status: "in_progress", project: "ThomasMcFarlane/t3-infinity" }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+  };
+
+  const client = createMomentoApiClient({
+    origin: "https://momento.example.test",
+    fetchImpl: fakeFetch,
+    tokenExchangeImpl: async () => ({
+      token: "tok-test",
+      expiresAt: new Date(Date.now() + 600_000).toISOString(),
+    }),
+  });
+
+  // Cold read
+  const first = await client.loadPinnedFeedData({
+    scope: "project",
+    projectKey: "ThomasMcFarlane/t3-infinity",
+    reuseInbox: false,
+  });
+  assert.equal(counts.links, 1);
+
+  // 4 reuseInbox refreshes should hit scopedFeedCache (zero extra issue/link/status calls).
+  for (let i = 0; i < 4; i += 1) {
+    const cached = await client.loadPinnedFeedData({
+      scope: "project",
+      projectKey: "ThomasMcFarlane/t3-infinity",
+      reuseInbox: true,
+    });
+    assert.equal(cached.project, first.project);
+  }
+  assert.equal(counts.links, 1, "project links must be cached across refreshes");
+  assert.equal(counts.issues, 1, "reuseInbox must reuse cached scoped feed");
+  assert.equal(counts.status, 1, "reuseInbox must reuse cached status");
+
+  // Explicit fresh refresh still reuses 60s project-links cache.
+  await client.loadPinnedFeedData({
+    scope: "project",
+    projectKey: "ThomasMcFarlane/t3-infinity",
+    reuseInbox: false,
+  });
+  assert.equal(counts.links, 1, "fresh refresh within 60s TTL must reuse project-links cache");
+  assert.equal(counts.issues, 2, "fresh refresh must re-fetch issues");
+});
+
+test("mo-fix20s: renderQuestionMarkdown caches rendered trees per jsx factory", () => {
+  let calls = 0;
+  const fakeJsx = (type, props, key) => {
+    calls += 1;
+    return { type, props, key };
+  };
+  const md = "## Heading\n- **Bold** item with `code` and [link](t3-thread://v2/hq0/t-1)";
+  const first = renderQuestionMarkdown(fakeJsx, md, { inline: false }, "ctx");
+  const afterFirst = calls;
+  assert.ok(afterFirst > 0);
+
+  for (let i = 0; i < 25; i += 1) {
+    const next = renderQuestionMarkdown(fakeJsx, md, { inline: false }, "ctx");
+    assert.equal(next, first, "repeated identical markdown render must return cached element");
+  }
+  assert.equal(calls, afterFirst, "cached markdown renders must perform zero new jsx allocations");
+});
+
+test("mo-fix20s: desktop native-bottom-pill splits ResizeObserver from typing, deduplicates quiet polls, caches drafts, and applies CSS containment", () => {
+  const pillSrc = fs.readFileSync(path.join(root, "src/native-bottom-pill.mjs"), "utf8");
+  const cssSrc = fs.readFileSync(path.join(root, "src/native-bottom-pill.css"), "utf8");
+
+  assert.match(pillSrc, /const MARKDOWN_RENDER_CACHE_MAX = 256;/);
+  assert.match(pillSrc, /const localApprovalReasonCacheByStorage = new WeakMap\(\);/);
+  assert.match(pillSrc, /lastPrunedApprovalIdsSigRef/);
+  assert.match(pillSrc, /\[effectiveExpanded, expandedInputId, activeStep\]\);/);
+  assert.match(pillSrc, /requestLiveRefresh\(ac\.signal, \{ adrsOnly: true \}\);\s*return true;/);
+  assert.match(pillSrc, /requestLiveRefresh\(ac\.signal, \{ questionsOnly: true \}\);\s*return true;/);
+  assert.match(pillSrc, /deepEqualJson\(rawQuestionsRef\.current, filteredQuestions\)/);
+  assert.match(pillSrc, /const MAX_CONCURRENT_ATTACHMENT_UPLOADS = 2;/);
+
+  assert.match(cssSrc, /\.ast-list\s*\{[^}]*contain:\s*layout style;/);
+  assert.match(cssSrc, /\.ast-row\s*\{[^}]*contain:\s*layout style;/);
+});

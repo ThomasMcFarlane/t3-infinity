@@ -159,28 +159,6 @@ const rowAttentionDeps = {
   parseT3ThreadHref,
 };
 
-function areAdrSummariesEqual(a: ReadonlyArray<AdrSummary>, b: ReadonlyArray<AdrSummary>): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const aa = a[i];
-    const ab = b[i];
-    if (aa === ab) continue;
-    if (!aa || !ab) return false;
-    if (
-      aa.id !== ab.id ||
-      aa.status !== ab.status ||
-      aa.revision !== ab.revision ||
-      aa.updated_at !== ab.updated_at ||
-      aa.title !== ab.title
-    ) {
-      return false;
-    }
-    if (JSON.stringify(aa) !== JSON.stringify(ab)) return false;
-  }
-  return true;
-}
-
 const getQuestionsSnapshot = () => inbox.getSnapshot().questions;
 const getAdrsSnapshot = () => inbox.getAdrs();
 
@@ -547,34 +525,8 @@ export function useMomento({
     }
     return map;
   }, [rawProjectIcons, resolvedIconDataUris]);
-  const [rawAdrs, setRawAdrs] = useState<AdrSummary[]>([]);
-  const fetchAdrs = useCallback(async (signal?: AbortSignal) => {
-    try {
-      const res = await client.listAdrs(
-        derivedScope === "inbox"
-          ? { status: "proposed", limit: 100 }
-          : (resolvedProjectKey ? { project: resolvedProjectKey, status: "proposed", limit: 100 } : { status: "proposed", limit: 100 }),
-        signal,
-      );
-      if (signal?.aborted) return;
-      const nextAdrs = Array.isArray(res?.adrs) ? res.adrs : [];
-      setRawAdrs((prev) => (areAdrSummariesEqual(prev, nextAdrs) ? prev : nextAdrs));
-    } catch {
-      // Graceful fallback: missing/failing /api/v1/adrs must never pause Momento sync.
-    }
-  }, [derivedScope, resolvedProjectKey]);
-  useEffect(() => {
-    if (!focused) return;
-    const ac = new AbortController();
-    void fetchAdrs(ac.signal);
-    const unsubscribeAdr = inbox.subscribeAdrRefresh(() => void fetchAdrs(ac.signal));
-    const timer = setInterval(() => void fetchAdrs(ac.signal), 30_000);
-    return () => {
-      ac.abort();
-      unsubscribeAdr();
-      clearInterval(timer);
-    };
-  }, [focused, fetchAdrs]);
+  const rawAdrs = useSyncExternalStore(inbox.subscribeAdrs, getAdrsSnapshot);
+  const refreshAdrs = inbox.refreshAdrs;
   const adrs = useMemo(
     () =>
       filterAdrsByScope(
@@ -590,6 +542,6 @@ export function useMomento({
   const refresh = inbox.retry;
   const resolve = inbox.resolve;
   return useMemo(() => {
-    return { ...snapshot, questions, adrs, refreshAdrs: fetchAdrs, feed, focused, refresh, resolve, projectIcons };
-  }, [snapshot, questions, adrs, fetchAdrs, feed, focused, refresh, resolve, projectIcons]);
+    return { ...snapshot, questions, adrs, refreshAdrs, feed, focused, refresh, resolve, projectIcons };
+  }, [snapshot, questions, adrs, refreshAdrs, feed, focused, refresh, resolve, projectIcons]);
 }

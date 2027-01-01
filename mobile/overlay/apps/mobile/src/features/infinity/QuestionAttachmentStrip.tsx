@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { Image, Pressable, View } from "react-native";
 import { Path, Polyline, Rect, Svg } from "react-native-svg";
 import { AppText as Text } from "../../components/ui/AppText";
@@ -65,7 +66,7 @@ function ImagePlaceholderIcon({ color = "#9ca3af" }: { color?: string }) {
   );
 }
 
-function AttachmentChip({
+const AttachmentChip = memo(function AttachmentChip({
   item,
   disabled,
   onRetry,
@@ -114,6 +115,8 @@ function AttachmentChip({
               source={{ uri: item.previewUri as string }}
               style={{ width: 36, height: 36 }}
               resizeMode="cover"
+              resizeMethod="resize"
+              fadeDuration={0}
             />
             {isUploading && (
               <View
@@ -216,9 +219,9 @@ function AttachmentChip({
       )}
     </View>
   );
-}
+});
 
-export function AttachmentStrip({
+export const AttachmentStrip = memo(function AttachmentStrip({
   items,
   uploadingCount,
   readyCount,
@@ -278,4 +281,4 @@ export function AttachmentStrip({
       </View>
     </View>
   );
-}
+});

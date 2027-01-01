@@ -1,4 +1,37 @@
-import type { AdrSummary, createMomentoApiClient, filterQuestionsByScope, Question } from "./momento-api-client.mjs";
+import type {
+  AdrSummary,
+  createMomentoApiClient,
+  filterQuestionsByScope,
+  Question,
+} from "./momento-api-client.mjs";
+
+function deepEqualJson(a: unknown, b: unknown, depth = 0): boolean {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (depth > 24) return false;
+  const aIsArr = Array.isArray(a);
+  if (aIsArr !== Array.isArray(b)) return false;
+  if (aIsArr) {
+    const arrA = a as unknown[];
+    const arrB = b as unknown[];
+    if (arrA.length !== arrB.length) return false;
+    for (let i = 0; i < arrA.length; i += 1) {
+      if (!deepEqualJson(arrA[i], arrB[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA);
+  const keysB = Object.keys(objB);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    const k = keysA[i]!;
+    if (!Object.prototype.hasOwnProperty.call(objB, k)) return false;
+    if (!deepEqualJson(objA[k], objB[k], depth + 1)) return false;
+  }
+  return true;
+}
 
 function isAdrRefreshEvent(evt: unknown, eventName?: string | null): boolean {
   const e = evt && typeof evt === "object" ? (evt as Record<string, unknown>) : null;
@@ -377,7 +410,7 @@ export function createInbox(
       ) {
         return false;
       }
-      if (JSON.stringify(qa) !== JSON.stringify(qb)) return false;
+      if (!deepEqualJson(qa, qb)) return false;
     }
     return true;
   }
@@ -399,7 +432,7 @@ export function createInbox(
       ) {
         return false;
       }
-      if (JSON.stringify(aa) !== JSON.stringify(ab)) return false;
+      if (!deepEqualJson(aa, ab)) return false;
     }
     return true;
   }
@@ -553,6 +586,16 @@ export function createInbox(
         if (isAdrRefreshEvent(evt, eventName)) {
           void readAdrs();
           for (const listener of adrRefreshListeners) listener();
+          return true;
+        }
+        const rawType =
+          (typeof (evt as Record<string, unknown> | null)?.kind === "string" && String((evt as Record<string, unknown>).kind).trim()) ||
+          (typeof (evt as Record<string, unknown> | null)?.type === "string" && String((evt as Record<string, unknown>).type).trim()) ||
+          (typeof eventName === "string" ? eventName.trim() : "");
+        const evtType = rawType.toLowerCase();
+        if (evtType.startsWith("question.") || evtType === "approval.expired") {
+          void readQuestions();
+          return true;
         }
       },
       onError(error) {
@@ -638,6 +681,12 @@ export function createInbox(
     },
     setFeed<TFeed = unknown>(key: string, data: TFeed, nowMs = Date.now()) {
       if (!key) return;
+      const existing = feedByKey.get(key);
+      if (existing && deepEqualJson(existing.data, data)) {
+        existing.updatedAt = nowMs;
+        touchFeedLru(key, existing);
+        return;
+      }
       const entry: FeedEntry = {
         data,
         updatedAt: nowMs,
@@ -734,6 +783,7 @@ export function createInbox(
     },
     retry: () => refresh(true),
     refresh: () => refresh(false),
+    refreshAdrs: () => refreshAdrs(),
     upsertQuestion(raw: Question | { question: Question }) {
       const candidate =
         raw && typeof raw === "object" && "question" in raw ? raw.question : raw;

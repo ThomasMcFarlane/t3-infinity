@@ -125,8 +125,9 @@ test("mo-fix20s: useMomento guards attention map against raw now-tick thrashing 
   assert.match(src, /buildThreadAttentionMap\(questions, threads, rowAttentionDeps, now, adrs\)/);
   assert.match(src, /areAttentionMapsEqual\(existing\.map, nextMap\)/);
   assert.match(src, /\[questions, adrs, threads, expiredFingerprint\]/);
-  assert.match(src, /function areAdrSummariesEqual\(/);
-  assert.match(src, /setRawAdrs\(\(prev\) => \(areAdrSummariesEqual\(prev, nextAdrs\) \? prev : nextAdrs\)\)/);
+  assert.match(src, /useSyncExternalStore\(inbox\.subscribeAdrs, getAdrsSnapshot\)/);
+  assert.doesNotMatch(src, /setInterval\(/);
+  assert.doesNotMatch(src, /JSON\.stringify\(/);
   assert.match(src, /return useMemo\(\(\) => \{\s*return \{ \.\.\.snapshot, questions, adrs/);
 
   // Behavioural check: nested approval.expires_at clears sidebar attention once expired.
@@ -284,4 +285,83 @@ test("mo-fix20s: host approvals, row badges, picker, and sidebar stabilize refer
 
   const sidebarSrc = readFeature("useSidebarList.ts");
   assert.match(sidebarSrc, /const lastProjectByKeyRef = useRef/);
+  assert.doesNotMatch(sidebarSrc, /\buseMomento\(/, "useSidebarList must not call unused useMomento()");
+});
+
+test("mo-fix20s R2: QuestionDetail removes 1s Editor interval, avoids sync SQLite writes on typing/prune, memoizes PromptEditor, and caps upload concurrency", () => {
+  const src = readFeature("QuestionDetail.tsx");
+  assert.doesNotMatch(src, /setInterval\(\(\) => setNow\(Date\.now\(\)\), 1000\)/, "Editor must not re-render whole tree every 1s");
+  assert.match(src, /const ExpiryBadge = memo\(function ExpiryBadge/);
+  assert.match(src, /const SecretIntakeExpiryText = memo\(function SecretIntakeExpiryText/);
+  assert.match(src, /const PromptEditor = memo\(function PromptEditor/);
+
+  // writeApprovalReasonDraft must debounce async SQLite writes (never Storage.setItemSync directly).
+  const writeFn = src.slice(
+    src.indexOf("function writeApprovalReasonDraft("),
+    src.indexOf("export function clearApprovalReasonDraft("),
+  );
+  assert.doesNotMatch(writeFn, /Storage\.setItemSync\(/, "writeApprovalReasonDraft must not call sync SQLite setItemSync per keystroke");
+
+  // pruneApprovalReasonDrafts must not scan all keys synchronously via getAllKeysSync.
+  const pruneFn = src.slice(
+    src.indexOf("export function pruneApprovalReasonDrafts("),
+    src.indexOf("type OpenThreadParams"),
+  );
+  assert.doesNotMatch(pruneFn, /getAllKeysSync/, "pruneApprovalReasonDrafts must not call getAllKeysSync on JS thread");
+
+  // commitFiles bails out when updater returns same reference and uploads cap concurrency at 2.
+  assert.match(src, /if \(next === prev\) return prev;/);
+  assert.match(src, /const concurrency = Math\.min\(2, queue\.length\);/);
+});
+
+test("mo-fix20s R2: InfinityPill virtualizes list via FlatList without ScrollView key remounts", () => {
+  const src = readFeature("InfinityPill.tsx");
+  assert.doesNotMatch(src, /<ScrollView\s+key=\{selected\?\.id \?\? current\.tab\}/, "ScrollView must not remount on every tab/selection change");
+  assert.match(src, /<FlatList[\s\S]*data=\{visible\}[\s\S]*renderItem=\{renderListRow\}/);
+  assert.match(src, /removeClippedSubviews=\{Platform\.OS === "android"\}/);
+});
+
+test("mo-fix20s R2: attachment strip, media cache, attachmentState, inbox, and markdown prevent churn and bitmap decode spikes", async () => {
+  const stripSrc = readFeature("QuestionAttachmentStrip.tsx");
+  assert.match(stripSrc, /const AttachmentChip = memo\(function AttachmentChip/);
+  assert.match(stripSrc, /export const AttachmentStrip = memo\(function AttachmentStrip/);
+  assert.match(stripSrc, /resizeMethod="resize"/);
+
+  const mediaSrc = readFeature("QuestionMedia.tsx");
+  assert.match(mediaSrc, /const cachedAttachmentFiles = new Map</);
+  assert.match(mediaSrc, /export const QuestionMedia = memo\(function QuestionMedia/);
+  const hookSection = mediaSrc.slice(
+    mediaSrc.indexOf("function useCachedAttachmentUri("),
+    mediaSrc.indexOf("function VideoAttachmentCard("),
+  );
+  const unmountCleanup = hookSection.slice(hookSection.lastIndexOf("return () => {"));
+  assert.doesNotMatch(unmountCleanup, /file\.delete\(\)/, "useCachedAttachmentUri must not delete cached files on unmount");
+
+  const inboxSrc = readFeature("inbox.ts");
+  assert.doesNotMatch(inboxSrc, /JSON\.stringify\(/, "inbox equality checks must use deepEqualJson, not JSON.stringify");
+  assert.match(inboxSrc, /if \(isAdrRefreshEvent\(evt, eventName\)\) \{[\s\S]*?return true;/);
+  assert.match(inboxSrc, /refreshAdrs:\s*\(\) => refreshAdrs\(\)/);
+
+  const pillBarSrc = readFeature("PillBar.tsx");
+  assert.match(pillBarSrc, /export const PillBar = memo\(function PillBar/);
+
+  const attState = await import("../overlay/apps/mobile/src/features/infinity/attachmentState.ts").catch(() => null);
+  if (attState) {
+    const items = attState.createPendingAttachmentItems([{ uri: "file:///a.png", name: "a.png", mimeType: "image/png", size: 100 }]);
+    const uploading = attState.markAttachmentUploading(items, items[0].localId);
+    const p1 = attState.markAttachmentProgress(uploading, uploading[0].localId, 42);
+    const p2 = attState.markAttachmentProgress(p1, p1[0].localId, 42);
+    assert.equal(p1, p2, "identical attachment progress percent must preserve array reference");
+  }
+
+  const md = await import("../overlay/apps/mobile/src/features/infinity/markdown.ts").catch(() => null);
+  if (md) {
+    const sample = "## Heading\n- **Bold** item with `code`";
+    const first = md.parseMarkdownBlocks(sample);
+    const second = md.parseMarkdownBlocks(sample);
+    assert.equal(first, second, "parseMarkdownBlocks must return cached AST on identical input");
+    const in1 = md.parseInlineMarkdown("Hello **world**");
+    const in2 = md.parseInlineMarkdown("Hello **world**");
+    assert.equal(in1, in2, "parseInlineMarkdown must return cached AST on identical input");
+  }
 });
