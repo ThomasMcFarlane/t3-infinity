@@ -74,8 +74,8 @@ export const subscribeMomentoAdrRefresh = inbox.subscribeAdrRefresh;
 export { makeFeedScopeKey };
 
 const ICON_FETCH_CONCURRENCY = 4;
-const MAX_ICON_CACHE_ENTRIES = 64;
-const MAX_ICON_ATTEMPTED_ENTRIES = 128;
+const MAX_ICON_CACHE_ENTRIES = 512;
+const MAX_ICON_ATTEMPTED_ENTRIES = 512;
 
 export function isMomentoApiIconUrl(url: unknown, baseOrigin: string = origin): boolean {
   if (typeof url !== "string") return false;
@@ -411,6 +411,7 @@ export function useMomento({
     hostDescendantThreadKeys,
     feedKey,
   ]);
+  const [rawAdrs, setRawAdrs] = useState<AdrSummary[]>([]);
   const rawProjectIcons = useMemo(() => {
     const map: Record<string, string> = {};
     const addIcon = (key?: string | null, url?: string | null) => {
@@ -435,8 +436,16 @@ export function useMomento({
     for (const task of feed?.waitingTasks ?? []) {
       addIcon(task?.project_key ?? task?.project, task?.project_icon_url ?? task?.icon_url);
     }
+    for (const adr of rawAdrs) {
+      const adrRecord = adr as AdrSummary & {
+        project_key?: string | null;
+        project_icon_url?: string | null;
+        icon_url?: string | null;
+      };
+      addIcon(adrRecord?.project_key ?? adrRecord?.project, adrRecord?.project_icon_url ?? adrRecord?.icon_url);
+    }
     return map;
-  }, [snapshot.questions, feed]);
+  }, [snapshot.questions, feed, rawAdrs]);
   const [resolvedIconDataUris, setResolvedIconDataUris] = useState<Record<string, string | null>>({});
   const fetchedIconAttemptedRef = useRef<Set<string>>(new Set());
   const wasPausedRef = useRef(false);
@@ -483,8 +492,13 @@ export function useMomento({
         const next: Record<string, string | null> = { ...prev, [url]: dataUri };
         const keys = Object.keys(next);
         if (keys.length > MAX_ICON_CACHE_ENTRIES) {
+          const cutoff = keys.length - MAX_ICON_CACHE_ENTRIES;
+          for (let i = 0; i < cutoff; i += 1) {
+            const evicted = keys[i];
+            if (evicted !== undefined) fetchedIconAttemptedRef.current.delete(evicted);
+          }
           const trimmed: Record<string, string | null> = {};
-          for (const k of keys.slice(keys.length - MAX_ICON_CACHE_ENTRIES)) {
+          for (const k of keys.slice(cutoff)) {
             trimmed[k] = next[k] ?? null;
           }
           return trimmed;
@@ -547,7 +561,6 @@ export function useMomento({
     }
     return map;
   }, [rawProjectIcons, resolvedIconDataUris]);
-  const [rawAdrs, setRawAdrs] = useState<AdrSummary[]>([]);
   const fetchAdrs = useCallback(async (signal?: AbortSignal) => {
     try {
       const res = await client.listAdrs(

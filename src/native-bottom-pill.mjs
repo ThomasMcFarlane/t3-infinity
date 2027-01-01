@@ -9970,6 +9970,33 @@ export function doesTaskMatchThread(task, { threadId = null, chatKey = null, env
  * from host context (`threadProjectMeta`, `threadTitles`, `projectIcons`), matching
  * `enrichHostApprovalsWithContext` so NativeBottomPill matches Momento's HostApprovalCard 1:1.
  */
+export const MAX_RESOLVED_ICON_DATA_URIS = 512;
+export const MAX_ICON_FETCH_ATTEMPTED = 512;
+
+export function updateResolvedIconDataUris(
+  prev,
+  url,
+  dataUri,
+  attemptedSet = null,
+  maxEntries = MAX_RESOLVED_ICON_DATA_URIS,
+) {
+  if (prev[url] === dataUri) return prev;
+  const next = { ...prev, [url]: dataUri };
+  const keys = Object.keys(next);
+  if (keys.length > maxEntries) {
+    const cutoff = keys.length - maxEntries;
+    if (attemptedSet && typeof attemptedSet.delete === "function") {
+      for (let i = 0; i < cutoff; i += 1) {
+        attemptedSet.delete(keys[i]);
+      }
+    }
+    const trimmed = {};
+    for (const k of keys.slice(cutoff)) trimmed[k] = next[k];
+    return trimmed;
+  }
+  return next;
+}
+
 export function enrichHostApprovalsForPill(approvals, context = {}, allowedIconOrigins = null) {
   if (!Array.isArray(approvals) || approvals.length === 0) return EMPTY_LIST;
   const threadTitles = context?.threadTitles && typeof context.threadTitles === "object" ? context.threadTitles : null;
@@ -15239,18 +15266,21 @@ export function NativeBottomPill({
     };
     collectProject(projectKey);
     collectProject(feedState.project);
-    for (const q of scopedQuestionsAll) collectProject(q?.project ?? projectKey);
+    for (const q of scopedQuestionsAll) collectProject(q?.project ?? q?.project_key ?? projectKey);
     for (const h of allEnrichedHostApprovals) collectProject(h?.projectKey);
-    for (const a of (Array.isArray(rawAdrs) ? rawAdrs : EMPTY_LIST)) collectProject(a?.project);
+    for (const a of (Array.isArray(rawAdrs) ? rawAdrs : EMPTY_LIST)) collectProject(a?.project ?? a?.project_key);
     for (const t of activeTasks) collectProject(t?.project ?? t?.project_key ?? projectKey);
     for (const t of waitingTasks) collectProject(t?.project ?? t?.project_key ?? projectKey);
+    for (const item of (Array.isArray(inboxProjectCatalog) ? inboxProjectCatalog : EMPTY_LIST)) {
+      collectProject(item?.key ?? item?.projectKey);
+    }
     if (needed.size === 0) return undefined;
 
     const ac = new AbortController();
     const startedUrls = [];
     for (const url of needed) {
       fetchedIconAttemptedRef.current.add(url);
-      while (fetchedIconAttemptedRef.current.size > 128) {
+      while (fetchedIconAttemptedRef.current.size > MAX_ICON_FETCH_ATTEMPTED) {
         const oldest = fetchedIconAttemptedRef.current.values().next().value;
         if (oldest === undefined) break;
         fetchedIconAttemptedRef.current.delete(oldest);
@@ -15261,32 +15291,17 @@ export function NativeBottomPill({
           fetchedIconAttemptedRef.current.delete(url);
           return;
         }
-        setResolvedIconDataUris((prev) => {
-          if (prev[url] === dataUri) return prev;
-          const next = { ...prev, [url]: dataUri };
-          const keys = Object.keys(next);
-          if (keys.length > 64) {
-            const trimmed = {};
-            for (const k of keys.slice(keys.length - 64)) trimmed[k] = next[k];
-            return trimmed;
-          }
-          return next;
-        });
+        setResolvedIconDataUris((prev) =>
+          updateResolvedIconDataUris(prev, url, dataUri, fetchedIconAttemptedRef.current),
+        );
       }).catch(() => {
         if (ac.signal.aborted) {
           fetchedIconAttemptedRef.current.delete(url);
           return;
         }
-        setResolvedIconDataUris((prev) => {
-          const next = { ...prev, [url]: null };
-          const keys = Object.keys(next);
-          if (keys.length > 64) {
-            const trimmed = {};
-            for (const k of keys.slice(keys.length - 64)) trimmed[k] = next[k];
-            return trimmed;
-          }
-          return next;
-        });
+        setResolvedIconDataUris((prev) =>
+          updateResolvedIconDataUris(prev, url, null, fetchedIconAttemptedRef.current),
+        );
       });
     }
     return () => {
@@ -15297,7 +15312,7 @@ export function NativeBottomPill({
         }
       }
     };
-  }, [client, projectKey, feedState.project, scopedQuestionsAll, activeTasks, waitingTasks, allEnrichedHostApprovals, rawAdrs, resolveRawProjectIconUrl, isMomentoApiIconUrl]);
+  }, [client, projectKey, feedState.project, scopedQuestionsAll, activeTasks, waitingTasks, allEnrichedHostApprovals, rawAdrs, inboxProjectCatalog, resolveRawProjectIconUrl, isMomentoApiIconUrl]);
 
   // Clear expandedInputId when the selected question resolves (never during initial load
   // while a pending direct-open target is waiting for pill data).
