@@ -10086,6 +10086,53 @@ export function doesTaskMatchThread(task, { threadId = null, chatKey = null, env
   return false;
 }
 
+export const MAX_RESOLVED_ICON_DATA_URIS = 512;
+export const MAX_RESOLVED_ICON_STATE_BYTES = 32 * 1024 * 1024;
+export const MAX_ICON_FETCH_ATTEMPTED = 512;
+
+export function updateResolvedIconDataUris(
+  prev,
+  url,
+  dataUri,
+  attemptedSet = null,
+  maxEntries = MAX_RESOLVED_ICON_DATA_URIS,
+  maxTotalBytes = MAX_RESOLVED_ICON_STATE_BYTES,
+) {
+  if (prev[url] === dataUri) return prev;
+  const entryBytes = typeof dataUri === "string" ? dataUri.length * 2 : 0;
+  if (entryBytes > maxTotalBytes) return prev;
+  const next = { ...prev, [url]: dataUri };
+  const keys = Object.keys(next);
+  let totalBytes = 0;
+  for (const k of keys) {
+    const val = next[k];
+    if (typeof val === "string") totalBytes += val.length * 2;
+  }
+  let dropCount = 0;
+  while (
+    (keys.length - dropCount > maxEntries || totalBytes > maxTotalBytes)
+    && keys.length - dropCount > 1
+  ) {
+    const evictedKey = keys[dropCount];
+    if (evictedKey === url) break;
+    const evictedVal = next[evictedKey];
+    if (typeof evictedVal === "string") totalBytes -= evictedVal.length * 2;
+    if (attemptedSet && typeof attemptedSet.delete === "function") {
+      attemptedSet.delete(evictedKey);
+    }
+    dropCount += 1;
+  }
+  if (dropCount > 0) {
+    const trimmed = {};
+    for (let i = dropCount; i < keys.length; i += 1) {
+      const k = keys[i];
+      trimmed[k] = next[k];
+    }
+    return trimmed;
+  }
+  return next;
+}
+
 /**
  * Enrich host approval items with project icon, project name, and human thread title
  * from host context (`threadProjectMeta`, `threadTitles`, `projectIcons`), matching
@@ -15424,6 +15471,21 @@ export function NativeBottomPill({
     [visibleFeedState.loaded, visibleFeedState.activeTasks, visibleFeedState.waitingTasks, scopedIssues],
   );
 
+  // Stable string signature of catalogue display keys so resolving icons does not
+  // re-trigger/abort the Momento icon fetch effect when inboxProjectCatalog rebuilds.
+  const inboxCatalogKeysSignature = useMemoHook(() => {
+    if (!Array.isArray(inboxProjectCatalog) || inboxProjectCatalog.length === 0) return "";
+    const keys = new Set();
+    for (const item of inboxProjectCatalog) {
+      const k = typeof item?.displayKey === "string" && item.displayKey.trim()
+        ? item.displayKey.trim()
+        : (typeof item?.canonicalKey === "string" ? item.canonicalKey.trim() : "");
+      if (k) keys.add(k);
+    }
+    if (keys.size === 0) return "";
+    return Array.from(keys).sort().join("\0");
+  }, [inboxProjectCatalog]);
+
   // Resolve Bearer-authenticated Momento API project icons into cached data URIs.
   useEffect(() => {
     if (!client || typeof client.fetchProjectIconDataUri !== "function") return undefined;
@@ -15437,18 +15499,23 @@ export function NativeBottomPill({
     };
     collectProject(projectKey);
     collectProject(feedState.project);
-    for (const q of scopedQuestionsAll) collectProject(q?.project ?? projectKey);
+    for (const q of scopedQuestionsAll) collectProject(q?.project ?? q?.project_key ?? projectKey);
     for (const h of allEnrichedHostApprovals) collectProject(h?.projectKey);
-    for (const a of (Array.isArray(rawAdrs) ? rawAdrs : EMPTY_LIST)) collectProject(a?.project);
+    for (const a of (Array.isArray(rawAdrs) ? rawAdrs : EMPTY_LIST)) collectProject(a?.project ?? a?.project_key);
     for (const t of activeTasks) collectProject(t?.project ?? t?.project_key ?? projectKey);
     for (const t of waitingTasks) collectProject(t?.project ?? t?.project_key ?? projectKey);
+    if (inboxCatalogKeysSignature) {
+      for (const k of inboxCatalogKeysSignature.split("\0")) {
+        collectProject(k);
+      }
+    }
     if (needed.size === 0) return undefined;
 
     const ac = new AbortController();
     const startedUrls = [];
     for (const url of needed) {
       fetchedIconAttemptedRef.current.add(url);
-      while (fetchedIconAttemptedRef.current.size > 128) {
+      while (fetchedIconAttemptedRef.current.size > MAX_ICON_FETCH_ATTEMPTED) {
         const oldest = fetchedIconAttemptedRef.current.values().next().value;
         if (oldest === undefined) break;
         fetchedIconAttemptedRef.current.delete(oldest);
@@ -15459,32 +15526,17 @@ export function NativeBottomPill({
           fetchedIconAttemptedRef.current.delete(url);
           return;
         }
-        setResolvedIconDataUris((prev) => {
-          if (prev[url] === dataUri) return prev;
-          const next = { ...prev, [url]: dataUri };
-          const keys = Object.keys(next);
-          if (keys.length > 64) {
-            const trimmed = {};
-            for (const k of keys.slice(keys.length - 64)) trimmed[k] = next[k];
-            return trimmed;
-          }
-          return next;
-        });
+        setResolvedIconDataUris((prev) =>
+          updateResolvedIconDataUris(prev, url, dataUri, fetchedIconAttemptedRef.current),
+        );
       }).catch(() => {
         if (ac.signal.aborted) {
           fetchedIconAttemptedRef.current.delete(url);
           return;
         }
-        setResolvedIconDataUris((prev) => {
-          const next = { ...prev, [url]: null };
-          const keys = Object.keys(next);
-          if (keys.length > 64) {
-            const trimmed = {};
-            for (const k of keys.slice(keys.length - 64)) trimmed[k] = next[k];
-            return trimmed;
-          }
-          return next;
-        });
+        setResolvedIconDataUris((prev) =>
+          updateResolvedIconDataUris(prev, url, null, fetchedIconAttemptedRef.current),
+        );
       });
     }
     return () => {
@@ -15495,7 +15547,7 @@ export function NativeBottomPill({
         }
       }
     };
-  }, [client, projectKey, feedState.project, scopedQuestionsAll, activeTasks, waitingTasks, allEnrichedHostApprovals, rawAdrs, resolveRawProjectIconUrl, isMomentoApiIconUrl]);
+  }, [client, projectKey, feedState.project, scopedQuestionsAll, activeTasks, waitingTasks, allEnrichedHostApprovals, rawAdrs, inboxCatalogKeysSignature, resolveRawProjectIconUrl, isMomentoApiIconUrl]);
 
   // Clear expandedInputId when the selected question resolves (never during initial load
   // while a pending direct-open target is waiting for pill data).

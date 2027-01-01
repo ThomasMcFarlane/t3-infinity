@@ -75,8 +75,9 @@ export const registerMomentoAuthCacheClearer = inbox.registerAuthCacheClearer;
 export { makeFeedScopeKey };
 
 const ICON_FETCH_CONCURRENCY = 4;
-const MAX_ICON_CACHE_ENTRIES = 64;
-const MAX_ICON_ATTEMPTED_ENTRIES = 128;
+const MAX_ICON_CACHE_ENTRIES = 512;
+const MAX_ICON_CACHE_BYTES = 16 * 1024 * 1024;
+const MAX_ICON_ATTEMPTED_ENTRIES = 512;
 
 export function isMomentoApiIconUrl(url: unknown, baseOrigin: string = origin): boolean {
   if (typeof url !== "string") return false;
@@ -390,6 +391,8 @@ export function useMomento({
     hostDescendantThreadKeys,
     feedKey,
   ]);
+  const rawAdrs = useSyncExternalStore(inbox.subscribeAdrs, getAdrsSnapshot);
+  const refreshAdrs = inbox.refreshAdrs;
   const rawProjectIcons = useMemo(() => {
     const map: Record<string, string> = {};
     const addIcon = (key?: string | null, url?: string | null) => {
@@ -414,8 +417,16 @@ export function useMomento({
     for (const task of feed?.waitingTasks ?? []) {
       addIcon(task?.project_key ?? task?.project, task?.project_icon_url ?? task?.icon_url);
     }
+    for (const adr of rawAdrs) {
+      const adrRecord = adr as AdrSummary & {
+        project_key?: string | null;
+        project_icon_url?: string | null;
+        icon_url?: string | null;
+      };
+      addIcon(adrRecord?.project_key ?? adrRecord?.project, adrRecord?.project_icon_url ?? adrRecord?.icon_url);
+    }
     return map;
-  }, [snapshot.questions, feed]);
+  }, [snapshot.questions, feed, rawAdrs]);
   const [resolvedIconDataUris, setResolvedIconDataUris] = useState<Record<string, string | null>>({});
   const fetchedIconAttemptedRef = useRef<Set<string>>(new Set());
   const wasPausedRef = useRef(false);
@@ -459,12 +470,32 @@ export function useMomento({
       completedUrls.add(url);
       setResolvedIconDataUris((prev) => {
         if (prev[url] === dataUri) return prev;
+        const entryBytes = typeof dataUri === "string" ? dataUri.length * 2 : 0;
+        if (entryBytes > MAX_ICON_CACHE_BYTES) return prev;
         const next: Record<string, string | null> = { ...prev, [url]: dataUri };
         const keys = Object.keys(next);
-        if (keys.length > MAX_ICON_CACHE_ENTRIES) {
+        let totalBytes = 0;
+        for (const k of keys) {
+          const val = next[k];
+          if (typeof val === "string") totalBytes += val.length * 2;
+        }
+        let dropCount = 0;
+        while (
+          (keys.length - dropCount > MAX_ICON_CACHE_ENTRIES || totalBytes > MAX_ICON_CACHE_BYTES)
+          && keys.length - dropCount > 1
+        ) {
+          const evicted = keys[dropCount];
+          if (evicted === undefined || evicted === url) break;
+          const evictedVal = next[evicted];
+          if (typeof evictedVal === "string") totalBytes -= evictedVal.length * 2;
+          fetchedIconAttemptedRef.current.delete(evicted);
+          dropCount += 1;
+        }
+        if (dropCount > 0) {
           const trimmed: Record<string, string | null> = {};
-          for (const k of keys.slice(keys.length - MAX_ICON_CACHE_ENTRIES)) {
-            trimmed[k] = next[k] ?? null;
+          for (let i = dropCount; i < keys.length; i += 1) {
+            const k = keys[i];
+            if (k !== undefined) trimmed[k] = next[k] ?? null;
           }
           return trimmed;
         }
@@ -526,8 +557,6 @@ export function useMomento({
     }
     return map;
   }, [rawProjectIcons, resolvedIconDataUris]);
-  const rawAdrs = useSyncExternalStore(inbox.subscribeAdrs, getAdrsSnapshot);
-  const refreshAdrs = inbox.refreshAdrs;
   const adrs = useMemo(
     () =>
       filterAdrsByScope(

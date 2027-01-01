@@ -367,8 +367,8 @@ const MAX_ICON_STRING_HASH_CACHE = 512;
 const THREAD_TITLES_CACHE = new WeakMap();
 const THREAD_PROJECT_META_CACHE = new WeakMap();
 
-export const MAX_RESOLVED_FAVICONS = 128;
-export const MAX_RESOLVED_FAVICON_BYTES = 2 * 1024 * 1024;
+export const MAX_RESOLVED_FAVICONS = 512;
+export const MAX_RESOLVED_FAVICON_BYTES = 64 * 1024 * 1024;
 export const MAX_CONCURRENT_FAVICON_SUBS = 16;
 export const FAVICON_SUBSCRIPTION_SETTLE_TIMEOUT_MS = 8_000;
 const FAVICON_NEGATIVE_TTL_MS = 5 * 60 * 1000;
@@ -543,9 +543,9 @@ function getFaviconSubscriptionCoordinator(atomRegistry) {
     if (typeof retryTimer?.unref === "function") retryTimer.unref();
   };
 
-  const notifyUrl = (key, safeUrl) => {
+  const notifyUrl = (key, safeUrl, protectedKey = null) => {
     retryItems.delete(key);
-    setBoundedFaviconEntry(resolvedUrls, key, safeUrl);
+    setBoundedFaviconEntry(resolvedUrls, key, safeUrl, { protectedKey });
     markSettled(key, Infinity, 0);
     for (const pane of panes) {
       if (pane.activeKeys.has(key)) {
@@ -652,7 +652,7 @@ function getFaviconSubscriptionCoordinator(atomRegistry) {
   };
 
   coordinator = {
-    acquire({ targets, activeKeys, faviconCache, faviconAtomFamily, hostOrigin, onUrl, settleTimeoutMs }) {
+    acquire({ targets, activeKeys, protectedKey = null, faviconCache, faviconAtomFamily, hostOrigin, onUrl, settleTimeoutMs }) {
       const pane = { activeKeys, onUrl };
       panes.add(pane);
       for (const key of activeKeys) {
@@ -664,11 +664,14 @@ function getFaviconSubscriptionCoordinator(atomRegistry) {
         if (!key) continue;
         const cachedUrl = peekCachedFaviconUrl(proj, faviconCache, hostOrigin);
         if (cachedUrl) {
-          notifyUrl(key, cachedUrl);
+          notifyUrl(key, cachedUrl, protectedKey);
           continue;
         }
         const existingResolved = resolvedUrls.get(key);
         if (existingResolved) {
+          // Refresh LRU order on cache hit so active/frequently-used icons stay resident.
+          resolvedUrls.delete(key);
+          resolvedUrls.set(key, existingResolved);
           onUrl(key, existingResolved);
           continue;
         }
@@ -766,9 +769,10 @@ function estimateIconStringBytes(value) {
   return typeof value === "string" ? value.length * 2 : 0;
 }
 
-function setBoundedFaviconEntry(map, key, value, {
+export function setBoundedFaviconEntry(map, key, value, {
   maxEntries = MAX_RESOLVED_FAVICONS,
   maxTotalBytes = MAX_RESOLVED_FAVICON_BYTES,
+  protectedKey = null,
   onEvict = null,
 } = {}) {
   if (!value) {
@@ -791,9 +795,20 @@ function setBoundedFaviconEntry(map, key, value, {
   for (const existing of map.values()) {
     totalBytes += estimateIconStringBytes(existing);
   }
+  if (protectedKey && protectedKey !== key && map.has(protectedKey)) {
+    const protectedVal = map.get(protectedKey);
+    map.delete(protectedKey);
+    map.set(protectedKey, protectedVal);
+  }
   while (map.size > maxEntries || (totalBytes > maxTotalBytes && map.size > 1)) {
-    const oldestKey = map.keys().next().value;
-    if (oldestKey === undefined || oldestKey === key) break;
+    let oldestKey;
+    for (const candidate of map.keys()) {
+      if (candidate !== key && candidate !== protectedKey) {
+        oldestKey = candidate;
+        break;
+      }
+    }
+    if (oldestKey === undefined) break;
     totalBytes -= estimateIconStringBytes(map.get(oldestKey));
     map.delete(oldestKey);
     if (typeof onEvict === "function") onEvict(oldestKey);
@@ -5694,15 +5709,20 @@ export function ComposerWidgetSlot({
 
     const recordUrl = (key, safeUrl) => {
       if (cancelled) return;
-      const changed = setBoundedFaviconEntry(resolvedFaviconsRef.current, key, safeUrl);
+      const activeKey = projectFaviconCacheKey(latestRenderDataRef.current.activeProject);
+      const changed = setBoundedFaviconEntry(resolvedFaviconsRef.current, key, safeUrl, {
+        protectedKey: activeKey || null,
+      });
       if (!changed) return;
       scheduleRevisionBump();
     };
 
+    const activeKey = projectFaviconCacheKey(currentTargets[0] === latestRenderDataRef.current.activeProject ? currentTargets[0] : null);
     const coordinator = getFaviconSubscriptionCoordinator(atomRegistry);
     const release = coordinator.acquire({
       targets: currentTargets,
       activeKeys,
+      protectedKey: activeKey || null,
       faviconCache,
       faviconAtomFamily,
       hostOrigin,

@@ -5467,6 +5467,15 @@ export function normalizeAdrSummary(raw) {
   return {
     id,
     project: typeof raw.project === "string" && raw.project.trim() ? raw.project.trim() : "",
+    ...(typeof raw.project_key === "string" && raw.project_key.trim()
+      ? { project_key: raw.project_key.trim() }
+      : {}),
+    ...(typeof raw.project_icon_url === "string" && raw.project_icon_url.trim()
+      ? { project_icon_url: raw.project_icon_url.trim() }
+      : {}),
+    ...(typeof raw.icon_url === "string" && raw.icon_url.trim()
+      ? { icon_url: raw.icon_url.trim() }
+      : {}),
     issue_id: issueId,
     issue_ids: issueIds,
     adr_number: raw.adr_number !== undefined && raw.adr_number !== null ? String(raw.adr_number).trim() : null,
@@ -6616,31 +6625,55 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     return sharedRead("projects", signal, readProjects, onEarlyError);
   }
 
+  const MAX_PROJECT_PAGES = 20;
+
   async function readProjects(signal, onEarlyError) {
-    const response = await authedFetch("/api/v1/projects", { method: "GET", signal, onEarlyError });
-    if (response.status === 401 || response.status === 403) {
-      projectDirectory = null;
-      inboxSnapshot = null;
-      lastTasks.clear();
-      watchedIssuesCache.clear();
-      projectLinksCache.clear();
-      scopedFeedCache.clear();
-    }
-    const data = await readJsonResponse(response);
-    const projects = Array.isArray(data) ? data : data?.items;
-    // An empty list confirms removal only after a complete, valid response.
     const invalid = () => Object.assign(new Error("Invalid Momento projects response."), {
       code: "invalid_projects_response",
     });
-    if (response.status !== 200 || !Array.isArray(projects)) throw invalid();
-    const valid = projects.map((project) => {
-      // Keep structural errors distinct from labels that have no REST route.
-      const key = project?.key ?? project?.slug;
-      if (typeof key !== "string" || !key.trim()) throw invalid();
-      return key.trim() === project.key ? project : { ...project, key: key.trim() };
-    }).filter(({ key }) => isOwnerRepo(key));
+    const valid = [];
+    const seenKeys = new Set();
+    const seenCursors = new Set();
+    let cursor = null;
+
+    for (let page = 0; page < MAX_PROJECT_PAGES; page += 1) {
+      const path = cursor
+        ? `/api/v1/projects?cursor=${encodeURIComponent(cursor)}`
+        : "/api/v1/projects";
+      const response = await authedFetch(path, { method: "GET", signal, onEarlyError });
+      if (response.status === 401 || response.status === 403) {
+        projectDirectory = null;
+        inboxSnapshot = null;
+        lastTasks.clear();
+        watchedIssuesCache.clear();
+        projectLinksCache.clear();
+        scopedFeedCache.clear();
+      }
+      const data = await readJsonResponse(response);
+      const projects = Array.isArray(data) ? data : data?.items;
+      // An empty list confirms removal only after a complete, valid response.
+      if (response.status !== 200 || !Array.isArray(projects)) throw invalid();
+      for (const project of projects) {
+        // Keep structural errors distinct from labels that have no REST route.
+        const rawKey = project?.key ?? project?.slug;
+        if (typeof rawKey !== "string" || !rawKey.trim()) throw invalid();
+        const trimmedKey = rawKey.trim();
+        if (!isOwnerRepo(trimmedKey)) continue;
+        const lowerKey = trimmedKey.toLowerCase();
+        if (seenKeys.has(lowerKey)) continue;
+        seenKeys.add(lowerKey);
+        valid.push(trimmedKey === project.key ? project : { ...project, key: trimmedKey });
+      }
+      const nextCursor = !Array.isArray(data) && typeof data?.next_cursor === "string"
+        ? data.next_cursor.trim()
+        : "";
+      if (!nextCursor || seenCursors.has(nextCursor)) break;
+      seenCursors.add(nextCursor);
+      cursor = nextCursor;
+    }
+
     if (!signal.aborted) {
-      projectDirectory = { projects: valid, keys: new Set(valid.map(({ key }) => key.toLowerCase())), at: now() };
+      projectDirectory = { projects: valid, keys: seenKeys, at: now() };
     }
     return valid;
   }
@@ -7213,9 +7246,9 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     return items;
   }
 
-  const MAX_ICON_DATA_URI_ENTRIES = 128;
-  const MAX_ICON_DATA_URI_TOTAL_BYTES = 2 * 1024 * 1024;
-  const MAX_SINGLE_ICON_BYTES = 128 * 1024;
+  const MAX_ICON_DATA_URI_ENTRIES = 512;
+  const MAX_ICON_DATA_URI_TOTAL_BYTES = 32 * 1024 * 1024;
+  const MAX_SINGLE_ICON_BYTES = 256 * 1024;
   const iconDataUriCache = new Map();
   let iconDataUriCacheBytes = 0;
   const iconFetchInFlight = new Map();

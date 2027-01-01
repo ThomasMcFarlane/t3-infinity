@@ -243,7 +243,9 @@ test("mo-vgzlgj: ComposerWidgetSlot batches initial favicon sync loop, coalesces
   const projects = [];
   const atomValues = new Map();
   const listeners = new Map();
-  for (let i = 0; i < 150; i += 1) {
+  const syncCount = MAX_RESOLVED_FAVICONS + 12;
+  const totalCount = syncCount + 10;
+  for (let i = 0; i < totalCount; i += 1) {
     projects.push({
       id: `proj-${i}`,
       title: `Proj ${i}`,
@@ -253,8 +255,8 @@ test("mo-vgzlgj: ComposerWidgetSlot batches initial favicon sync loop, coalesces
       repositoryIdentity: { nameWithOwner: `org/proj-${i}` },
     });
     const key = `hq0::/repos/org/proj-${i}::`;
-    // First 140 already resolved synchronously on mount; last 10 arrive asynchronously.
-    if (i < 140) {
+    // First syncCount already resolved synchronously on mount; last 10 arrive asynchronously.
+    if (i < syncCount) {
       atomValues.set(key, `data:image/png;base64,ICON${i}`);
     }
   }
@@ -270,7 +272,7 @@ test("mo-vgzlgj: ComposerWidgetSlot batches initial favicon sync loop, coalesces
   };
 
   const projectsAtom = { value: projects };
-  const threadShellsAtom = { value: [{ id: "thr-1", environmentId: "hq0", projectId: "proj-139", title: "Main" }] };
+  const threadShellsAtom = { value: [{ id: "thr-1", environmentId: "hq0", projectId: `proj-${syncCount - 1}`, title: "Main" }] };
   const runtimeConfigStore = { subscribe: () => () => {}, getSnapshot: () => [] };
   const themeStore = createThemeStore({ documentObj: null });
   const pinnedStore = createPinnedWidgetStore({ storage: null });
@@ -305,12 +307,12 @@ test("mo-vgzlgj: ComposerWidgetSlot batches initial favicon sync loop, coalesces
   // 140 synchronous favicons must trigger exactly ONE faviconRevision bump, not 140.
   assert.equal(harness.stateUpdates[favRevIdx], 1, `Expected 1 batched sync bump, got ${harness.stateUpdates[favRevIdx]}`);
   assert.equal(harness.states[favRevIdx], 1);
-  // Bounded LRU cap keeps resolvedFaviconsRef <= MAX_RESOLVED_FAVICONS (128).
+  // Bounded LRU cap keeps resolvedFaviconsRef <= MAX_RESOLVED_FAVICONS (512).
   assert.equal(harness.states[favMapIdx].current.size, MAX_RESOLVED_FAVICONS);
 
   // Rapid burst of 10 async favicon arrivals coalesces into ONE batched bump.
   const beforeAsync = harness.stateUpdates[favRevIdx];
-  for (let i = 140; i < 150; i += 1) {
+  for (let i = syncCount; i < totalCount; i += 1) {
     const key = `hq0::/repos/org/proj-${i}::`;
     listeners.get(key)?.(`data:image/png;base64,ASYNC${i}`);
   }
@@ -403,7 +405,7 @@ test("mo-vgzlgj: T3TranscriptRail batches initial immediate favicon loop into a 
 test("mo-vgzlgj: momento-api-client iconDataUriCache evicts LRU entries past cap and refuses oversized icons", async () => {
   const fetchCounts = new Map();
   const tinyPng = Buffer.from("tiny-png-payload");
-  const hugePng = Buffer.alloc(140 * 1024, 0x42);
+  const hugePng = Buffer.alloc(270 * 1024, 0x42);
 
   const client = createMomentoApiClient({
     origin: "https://momento.example.test",
@@ -421,21 +423,21 @@ test("mo-vgzlgj: momento-api-client iconDataUriCache evicts LRU entries past cap
     },
   });
 
-  // Oversized (> 128 KB) icon is rejected and not pinned in memory.
+  // Oversized (> 256 KB) icon is rejected and not pinned in memory.
   const hugeResult = await client.fetchProjectIconDataUri("/api/v1/icons/huge.png");
   assert.equal(hugeResult, null);
 
-  // Fill past 128-entry LRU cap (135 unique icons).
-  for (let i = 0; i < 135; i += 1) {
+  // Fill past 512-entry LRU cap (520 unique icons).
+  for (let i = 0; i < 520; i += 1) {
     const uri = await client.fetchProjectIconDataUri(`/api/v1/icons/p-${i}.png`);
     assert.ok(uri && uri.startsWith("data:image/png;base64,"));
   }
   assert.equal(fetchCounts.get("/api/v1/icons/p-0.png"), 1);
-  assert.equal(fetchCounts.get("/api/v1/icons/p-134.png"), 1);
+  assert.equal(fetchCounts.get("/api/v1/icons/p-519.png"), 1);
 
-  // Most recent key (p-134) is still cached -> fetch count stays 1.
-  await client.fetchProjectIconDataUri("/api/v1/icons/p-134.png");
-  assert.equal(fetchCounts.get("/api/v1/icons/p-134.png"), 1);
+  // Most recent key (p-519) is still cached -> fetch count stays 1.
+  await client.fetchProjectIconDataUri("/api/v1/icons/p-519.png");
+  assert.equal(fetchCounts.get("/api/v1/icons/p-519.png"), 1);
 
   // Oldest evicted key (p-0) must be re-fetched -> fetch count increments to 2.
   await client.fetchProjectIconDataUri("/api/v1/icons/p-0.png");
