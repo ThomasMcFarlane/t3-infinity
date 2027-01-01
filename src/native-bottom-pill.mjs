@@ -3117,7 +3117,7 @@ function isMdxImportExportLine(trimmed) {
       const endQuote = rest.indexOf(quote, 1);
       return endQuote > 1;
     }
-    // Single-line `import ... from "..."` or multi-line `import { ...` / `import type { ...`
+    // Single-line `import ... from "..."` or multi-line `import { ...` / `import type { ...` / `import Foo, { ...`
     const fromIdx = rest.indexOf(" from ");
     if (fromIdx !== -1) {
       const afterFrom = rest.slice(fromIdx + 6).trimStart();
@@ -3128,30 +3128,38 @@ function isMdxImportExportLine(trimmed) {
       return false;
     }
     if (rest.startsWith("{") || rest.startsWith("type {") || rest.startsWith("type\t{")) return true;
+    // Default + named import across multiple lines: `import Foo, {` or `import type Foo, {`
+    if (/^(?:type\s+)?[A-Za-z_$][\w$]*\s*,\s*(?:\{|\*)/.test(rest)) return true;
     return false;
   }
   if (trimmed.startsWith("export")) {
     const after = trimmed[6];
     if (after !== " " && after !== "\t") return false;
     const rest = trimmed.slice(6).trimStart();
-    const keywords = ["const ", "let ", "var ", "default ", "function ", "function(", "async function ", "class ", "type ", "interface ", "{"];
-    for (const kw of keywords) {
-      if (rest.startsWith(kw)) return true;
-    }
+    if (/^(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*(?:=|:[^=])/.test(rest)) return true;
+    if (/^(?:const|let|var)\s*[\[{]/.test(rest)) return true;
+    if (/^default\s+(?:function|class|async\s+function|async\s*\(|\(|\[|\{|[A-Za-z_$][\w$]*\s*(?:=|;|$))/.test(rest)) return true;
+    if (/^(?:async\s+)?function\s*(?:\*|\(|[A-Za-z_$][\w$]*\s*[<(])/.test(rest)) return true;
+    if (/^class\s+[A-Za-z_$][\w$]*\s*(?:extends\s+|implements\s+|\{|$)/.test(rest)) return true;
+    if (/^type\s+[A-Za-z_$][\w$]*\s*(?:<[^>]*>\s*)?=/.test(rest)) return true;
+    if (/^interface\s+[A-Za-z_$][\w$]*\s*(?:<[^>]*>\s*)?(?:extends\s+|\{)/.test(rest)) return true;
+    if (rest.startsWith("{")) return true;
     return false;
   }
   return false;
 }
 
 /**
- * Collect a full MDX import/export statement (handles multi-line `{ ... }` and `import ... from '...'`).
+ * Collect a full MDX import/export statement (handles multi-line `{}`, `[]`, `()` and `import ... from '...'`).
  */
 function consumeMdxImportExportBlock(lines, startIdx) {
   const collected = [lines[startIdx]];
   const firstTrim = lines[startIdx].trim();
   const isImport = firstTrim.startsWith("import");
   let braceDepth = 0;
-  const countBraces = (s) => {
+  let bracketDepth = 0;
+  let parenDepth = 0;
+  const countDelims = (s) => {
     let quote = "";
     for (let k = 0; k < s.length; k += 1) {
       const ch = s[k];
@@ -3166,22 +3174,22 @@ function consumeMdxImportExportBlock(lines, startIdx) {
       if (ch === "\"" || ch === "'" || ch === "`") quote = ch;
       else if (ch === "{") braceDepth += 1;
       else if (ch === "}" && braceDepth > 0) braceDepth -= 1;
+      else if (ch === "[") bracketDepth += 1;
+      else if (ch === "]" && bracketDepth > 0) bracketDepth -= 1;
+      else if (ch === "(") parenDepth += 1;
+      else if (ch === ")" && parenDepth > 0) parenDepth -= 1;
     }
   };
-  countBraces(firstTrim);
-  const needsMoreImport = (text) => {
-    if (!isImport) return false;
-    if (braceDepth > 0) return true;
-    if (!text.includes(" from ") && !/^import\s+["']/.test(text)) return true;
-    return false;
-  };
+  const totalDepth = () => braceDepth + bracketDepth + parenDepth;
+  countDelims(firstTrim);
+  const firstNeedsMoreImport = isImport && totalDepth() === 0 && !firstTrim.includes(" from ") && !/^import\s+["']/.test(firstTrim);
   let i = startIdx + 1;
-  while (i < lines.length && (braceDepth > 0 || needsMoreImport(firstTrim))) {
+  while (i < lines.length && (totalDepth() > 0 || firstNeedsMoreImport)) {
     const cur = lines[i];
     collected.push(cur);
-    countBraces(cur);
+    countDelims(cur);
     i += 1;
-    if (braceDepth === 0) {
+    if (totalDepth() === 0) {
       if (!isImport || cur.includes(" from ") || /^\s*from\s+["']/.test(cur)) break;
     }
   }
@@ -3192,9 +3200,11 @@ function consumeMdxImportExportBlock(lines, startIdx) {
  * Strict O(n) scanner for a JSX opening or self-closing tag starting at `source[startIdx] === "<"`.
  * Tracks `{...}` brace depth and quoted strings so `=>` or `>` inside expressions never closes the tag early.
  * Supports multi-line opening tags.
+ * Optional `scanState` caches `noCloseAngle` so repeated unclosed `<A ` tags never go quadratic.
  */
-function scanJsxOpenTag(source, startIdx) {
+function scanJsxOpenTag(source, startIdx, scanState = null) {
   if (source[startIdx] !== "<") return null;
+  if (scanState && startIdx >= scanState.noJsxOpenAngleFrom) return null;
   const len = source.length;
   let pos = startIdx + 1;
   if (pos >= len) return null;
@@ -3267,15 +3277,23 @@ function scanJsxOpenTag(source, startIdx) {
     }
     pos += 1;
   }
+  if (scanState && !quote && braceDepth === 0 && startIdx < scanState.noJsxOpenAngleFrom) {
+    scanState.noJsxOpenAngleFrom = startIdx;
+  }
   return null;
 }
 
 /**
  * Find the matching closing tag `</TagName>` starting from `startIdx` in `source`,
- * ignoring nested fences and tracking nested tags of the same name.
- * Strict O(n) linear scan.
+ * ignoring nested fences and inline code spans, and tracking nested tags of the same name.
+ * Optional `scanState` memoises tags with no closing tag from `startIdx` onward so unclosed
+ * `<A>` lines stay strictly O(n) total.
  */
-function findJsxCloseTag(source, tagName, startIdx) {
+function findJsxCloseTag(source, tagName, startIdx, scanState = null) {
+  if (scanState) {
+    const minUnclosed = scanState.noJsxCloseFrom.get(tagName);
+    if (minUnclosed !== undefined && startIdx >= minUnclosed) return null;
+  }
   const len = source.length;
   const openPrefix = `<${tagName}`;
   const closePrefix = `</${tagName}`;
@@ -3315,6 +3333,18 @@ function findJsxCloseTag(source, tagName, startIdx) {
         }
       }
     }
+    if (!inFence && source[pos] === "`") {
+      let tickEnd = pos;
+      while (tickEnd < len && source[tickEnd] === "`") tickEnd += 1;
+      const fence = source.slice(pos, tickEnd);
+      const closeTick = source.indexOf(fence, tickEnd);
+      if (closeTick !== -1) {
+        pos = closeTick + fence.length;
+        continue;
+      }
+      pos = tickEnd;
+      continue;
+    }
     if (!inFence && source[pos] === "<") {
       if (source.startsWith(closePrefix, pos)) {
         let cPos = pos + closePrefix.length;
@@ -3329,7 +3359,7 @@ function findJsxCloseTag(source, tagName, startIdx) {
         }
       }
       if (source.startsWith(openPrefix, pos)) {
-        const scanned = scanJsxOpenTag(source, pos);
+        const scanned = scanJsxOpenTag(source, pos, scanState);
         if (scanned && scanned.tagName === tagName) {
           if (!scanned.selfClosing) depth += 1;
           pos = scanned.endIndex;
@@ -3339,14 +3369,33 @@ function findJsxCloseTag(source, tagName, startIdx) {
     }
     pos += 1;
   }
+  if (scanState) {
+    const prev = scanState.noJsxCloseFrom.get(tagName);
+    if (prev === undefined || startIdx < prev) {
+      scanState.noJsxCloseFrom.set(tagName, startIdx);
+    }
+  }
   return null;
+}
+
+const MDX_ALWAYS_BLOCKED_TAGS = new Set(["script", "style", "iframe", "object", "embed"]);
+const MDX_LOWERCASE_ONLY_BLOCKED_TAGS = new Set(["svg", "math", "link", "meta", "form", "input", "base"]);
+
+function isBlockedHtmlTagName(rawTagName) {
+  const lower = rawTagName.toLowerCase();
+  if (MDX_ALWAYS_BLOCKED_TAGS.has(lower)) return true;
+  if (MDX_LOWERCASE_ONLY_BLOCKED_TAGS.has(lower) && rawTagName === lower) return true;
+  return false;
 }
 
 /**
  * Scan a blocked HTML tag (`<script>`, `<style>`, `<iframe>`, etc.) strictly in O(n).
+ * PascalCase MDX components like `<Link>` or `<Form>` are NOT blocked.
  * Never swallows text to EOF when an opening tag is unclosed.
+ * Optional `scanState` holds `lowerSource`, `noBlockedOpenAngleFrom`, and `noBlockedCloseFrom`
+ * so repeated blocked tags across a 64 KB document remain O(n) total.
  */
-function scanBlockedHtmlTag(source, startIdx) {
+function scanBlockedHtmlTag(source, startIdx, scanState = null) {
   if (source[startIdx] !== "<") return null;
   const len = source.length;
   let pos = startIdx + 1;
@@ -3358,13 +3407,17 @@ function scanBlockedHtmlTag(source, startIdx) {
     nameEnd += 1;
   }
   if (nameEnd === pos) return null;
-  const lowerTag = source.slice(pos, nameEnd).toLowerCase();
-  if (!MDX_BLOCKED_HTML_TAGS.has(lowerTag)) return null;
+  const rawTag = source.slice(pos, nameEnd);
+  if (!isBlockedHtmlTagName(rawTag)) return null;
+  const lowerTag = rawTag.toLowerCase();
   if (nameEnd < len) {
     const nextCh = source[nameEnd];
     if (nextCh !== " " && nextCh !== "\t" && nextCh !== "\n" && nextCh !== "\r" && nextCh !== "/" && nextCh !== ">") {
       return null;
     }
+  }
+  if (scanState && startIdx >= scanState.noBlockedOpenAngleFrom) {
+    return { tag: lowerTag, endIndex: nameEnd, closed: false, selfClosing: false };
   }
   let quote = "";
   let closeAngle = -1;
@@ -3390,13 +3443,22 @@ function scanBlockedHtmlTag(source, startIdx) {
     }
   }
   if (closeAngle === -1) {
+    if (scanState && !quote && startIdx < scanState.noBlockedOpenAngleFrom) {
+      scanState.noBlockedOpenAngleFrom = startIdx;
+    }
     return { tag: lowerTag, endIndex: nameEnd, closed: false, selfClosing: false };
   }
   if (selfClosing) {
     return { tag: lowerTag, endIndex: closeAngle + 1, closed: true, selfClosing: true };
   }
+  if (scanState) {
+    const minUnclosed = scanState.noBlockedCloseFrom.get(lowerTag);
+    if (minUnclosed !== undefined && closeAngle + 1 >= minUnclosed) {
+      return { tag: lowerTag, endIndex: closeAngle + 1, closed: false, selfClosing: false };
+    }
+  }
   // Search linearly for a matching closing tag (case-insensitive)
-  const lowerSource = source.toLowerCase();
+  const lowerSource = scanState ? scanState.lowerSource : source.toLowerCase();
   const closeNeedle = `</${lowerTag}`;
   let searchPos = closeAngle + 1;
   while (searchPos < len) {
@@ -3408,6 +3470,12 @@ function scanBlockedHtmlTag(source, startIdx) {
       return { tag: lowerTag, endIndex: cPos + 1, closed: true, selfClosing: false };
     }
     searchPos = found + closeNeedle.length;
+  }
+  if (scanState) {
+    const prev = scanState.noBlockedCloseFrom.get(lowerTag);
+    if (prev === undefined || closeAngle + 1 < prev) {
+      scanState.noBlockedCloseFrom.set(lowerTag, closeAngle + 1);
+    }
   }
   // Unclosed blocked tag: strip ONLY this opening tag token, preserve subsequent text!
   return { tag: lowerTag, endIndex: closeAngle + 1, closed: false, selfClosing: false };
@@ -3546,12 +3614,9 @@ export function isMdxDocument(content, filename = null) {
         break;
       }
       const commentStart = line.indexOf("{/*");
-      if (commentStart !== -1 && normalized.indexOf("*/}", normalized.indexOf(line)) !== -1) {
-        // Confirm closed comment exists somewhere after commentStart (linear check)
-        if (line.indexOf("*/}", commentStart + 3) !== -1) {
-          result = true;
-          break;
-        }
+      if (commentStart !== -1 && line.indexOf("*/}", commentStart + 3) !== -1) {
+        result = true;
+        break;
       }
       // Scan for PascalCase JSX tags on this line, skipping inline code and generic types like `Promise<Response>`.
       let inCode = false;
@@ -3605,10 +3670,15 @@ function renderMdxComponentBlock(jsx, {
   key,
   depth = 0,
 }) {
-  const lower = tagName.toLowerCase();
-  if (MDX_BLOCKED_HTML_TAGS.has(lower)) {
-    return null;
+  if (isBlockedHtmlTagName(tagName)) {
+    return jsx("span", {
+      className: "qm-mdx-blocked",
+      "data-t3-pill-md-chrome": "true",
+      "data-t3-mdx-blocked": tagName.toLowerCase(),
+      children: "[Blocked HTML element]",
+    }, key);
   }
+  const lower = tagName.toLowerCase();
   const effectiveCopy = copy ?? PILL_COPY_BY_LOCALE["en-GB"];
   const titleAttr = typeof attrs.title === "string" ? attrs.title.trim()
     : (typeof attrs.label === "string" ? attrs.label.trim() : "");
@@ -3740,10 +3810,17 @@ function renderMdxComponentBlock(jsx, {
  * Render an inline line that may contain inline MDX JSX tags (e.g. `<Badge label="Beta" /> Release notes`,
  * `<Badge label="A" /> <Badge label="B" />`, `<Badge>New</Badge> Release notes`, or unclosed blocked HTML tags).
  */
-function renderInlineWithMdx(jsx, text, { inlineOpts, copy, keyPrefix, depth = 0 }) {
+function renderInlineWithMdx(jsx, text, { inlineOpts, copy, keyPrefix, depth = 0, scanState = null }) {
   if (!text || (!text.includes("<"))) {
     return renderInlineMarkdown(jsx, text, { ...inlineOpts, keyPrefix });
   }
+  const activeScanState = scanState ?? {
+    lowerSource: text.toLowerCase(),
+    noBlockedOpenAngleFrom: Infinity,
+    noBlockedCloseFrom: new Map(),
+    noJsxOpenAngleFrom: Infinity,
+    noJsxCloseFrom: new Map(),
+  };
   const parts = [];
   let cursor = 0;
   let partIdx = 0;
@@ -3772,7 +3849,7 @@ function renderInlineWithMdx(jsx, text, { inlineOpts, copy, keyPrefix, depth = 0
       continue;
     }
     // Check blocked HTML tag inline (e.g. <script>...</script> or unclosed <script>)
-    const blocked = scanBlockedHtmlTag(text, i);
+    const blocked = scanBlockedHtmlTag(text, i, activeScanState);
     if (blocked) {
       flushPlain(i);
       parts.push(
@@ -3796,7 +3873,7 @@ function renderInlineWithMdx(jsx, text, { inlineOpts, copy, keyPrefix, depth = 0
         continue;
       }
     }
-    const open = scanJsxOpenTag(text, i);
+    const open = scanJsxOpenTag(text, i, activeScanState);
     if (!open) {
       i += 1;
       continue;
@@ -3817,7 +3894,7 @@ function renderInlineWithMdx(jsx, text, { inlineOpts, copy, keyPrefix, depth = 0
       cursor = i;
       continue;
     }
-    const close = findJsxCloseTag(text, open.tagName, open.endIndex);
+    const close = findJsxCloseTag(text, open.tagName, open.endIndex, activeScanState);
     if (close) {
       flushPlain(i);
       const compNode = renderMdxComponentBlock(jsx, {
@@ -3917,6 +3994,33 @@ export function renderQuestionMarkdown(jsx, text, {
   let i = 0;
   let bIdx = 0;
   const suppressedImports = [];
+  // Precompute line start offsets and shared scan memo state for strictly O(n) MDX parsing.
+  const lineOffsets = new Array(lines.length);
+  let docText = "";
+  let scanState = null;
+  if (enableMdx) {
+    let runningOffset = 0;
+    for (let li = 0; li < lines.length; li += 1) {
+      lineOffsets[li] = runningOffset;
+      runningOffset += (lines[li]?.length ?? 0) + 1;
+    }
+    docText = lines.join("\n");
+    scanState = {
+      lowerSource: docText.toLowerCase(),
+      noBlockedOpenAngleFrom: Infinity,
+      noBlockedCloseFrom: new Map(),
+      noJsxOpenAngleFrom: Infinity,
+      noJsxCloseFrom: new Map(),
+    };
+  }
+
+  const countNewlinesInRange = (str, start, end) => {
+    let count = 0;
+    for (let p = start; p < end; p += 1) {
+      if (str.charCodeAt(p) === 10) count += 1;
+    }
+    return count;
+  };
 
   const isBlockStart = (idx) => {
     const line = lines[idx] ?? "";
@@ -4034,41 +4138,28 @@ export function renderQuestionMarkdown(jsx, text, {
     }
 
     // Blocked dangerous raw HTML tags (<script>, <style>, <iframe>, <object>, <embed>, etc.)
-    // Only strips matched/closed blocks or self-closing tags; unclosed tags strip ONLY the tag token
-    // and render a visible marker while preserving all subsequent text.
+    // Only strips matched/closed blocks or self-closing tags; unclosed tags strip ONLY the tag token.
+    // Always emits a visible `[Blocked HTML element]` marker and renders ONLY the remainder of the closing line.
     if (enableMdx && trimmed.startsWith("<")) {
-      const remainingFromLine = lines.slice(i).join("\n");
+      const lineStartOffset = lineOffsets[i];
       const leadingWsLen = line.length - line.trimStart().length;
-      const blocked = scanBlockedHtmlTag(remainingFromLine, leadingWsLen);
+      const absTagStart = lineStartOffset + leadingWsLen;
+      const blocked = scanBlockedHtmlTag(docText, absTagStart, scanState);
       if (blocked) {
-        const afterText = remainingFromLine.slice(blocked.endIndex);
-        const consumedPrefix = remainingFromLine.slice(0, blocked.endIndex);
-        const consumedNewlines = consumedPrefix.split("\n").length - 1;
-        if (!blocked.closed) {
-          blocks.push(
-            jsx("div", {
-              className: "qm-mdx-blocked",
-              "data-t3-pill-md-chrome": "true",
-              "data-t3-mdx-blocked": blocked.tag,
-              children: "[Blocked HTML element]",
-            }, `${key}-blk-${bIdx++}`),
-          );
-        }
-        if (afterText.trim() && consumedNewlines === 0) {
-          blocks.push(
-            jsx("p", {
-              children: renderInlineWithMdx(jsx, afterText.trim(), {
-                inlineOpts,
-                copy: effectiveCopy,
-                keyPrefix: `${key}-bkt${bIdx}`,
-                depth: _mdxDepth,
-              }),
-            }, `${key}-p-${bIdx++}`),
-          );
-          i += 1;
-        } else if (afterText.trim() && afterText.indexOf("\n") !== -1 && !remainingFromLine.slice(0, blocked.endIndex).endsWith("\n")) {
-          const firstNl = afterText.indexOf("\n");
-          const sameLineTail = afterText.slice(0, firstNl).trim();
+        const consumedNewlines = countNewlinesInRange(docText, lineStartOffset, blocked.endIndex);
+        blocks.push(
+          jsx("div", {
+            className: "qm-mdx-blocked",
+            "data-t3-pill-md-chrome": "true",
+            "data-t3-mdx-blocked": blocked.tag,
+            children: "[Blocked HTML element]",
+          }, `${key}-blk-${bIdx++}`),
+        );
+        const endsWithNewline = blocked.endIndex > 0 && docText.charCodeAt(blocked.endIndex - 1) === 10;
+        if (!endsWithNewline) {
+          const nextNl = docText.indexOf("\n", blocked.endIndex);
+          const sameLineEnd = nextNl === -1 ? docText.length : nextNl;
+          const sameLineTail = docText.slice(blocked.endIndex, sameLineEnd).trim();
           if (sameLineTail) {
             blocks.push(
               jsx("p", {
@@ -4081,28 +4172,21 @@ export function renderQuestionMarkdown(jsx, text, {
               }, `${key}-p-${bIdx++}`),
             );
           }
-          i += consumedNewlines + 1;
-        } else {
-          i += consumedNewlines + 1;
         }
+        i += consumedNewlines + 1;
         continue;
       }
 
       // MDX JSX Component tags: multi-line opening tags, `=>` in attrs, self-closing, paired, inline trailing text
-      const openScan = scanJsxOpenTag(remainingFromLine, leadingWsLen);
+      const openScan = scanJsxOpenTag(docText, absTagStart, scanState);
       if (openScan) {
         if (openScan.selfClosing) {
-          const consumedPrefix = remainingFromLine.slice(0, openScan.endIndex);
-          const consumedNewlines = consumedPrefix.split("\n").length - 1;
-          const afterOnSameLineEnd = remainingFromLine.indexOf("\n", openScan.endIndex);
-          const tailSameLine = (afterOnSameLineEnd === -1
-            ? remainingFromLine.slice(openScan.endIndex)
-            : remainingFromLine.slice(openScan.endIndex, afterOnSameLineEnd)).trim();
+          const consumedNewlines = countNewlinesInRange(docText, lineStartOffset, openScan.endIndex);
+          const afterOnSameLineEnd = docText.indexOf("\n", openScan.endIndex);
+          const sameLineEnd = afterOnSameLineEnd === -1 ? docText.length : afterOnSameLineEnd;
+          const tailSameLine = docText.slice(openScan.endIndex, sameLineEnd).trim();
           if (tailSameLine) {
-            // Trailing text or sibling JSX on the same line: render as an inline MDX line so nothing is lost!
-            const fullLine = (afterOnSameLineEnd === -1
-              ? remainingFromLine.slice(leadingWsLen)
-              : remainingFromLine.slice(leadingWsLen, afterOnSameLineEnd)).trim();
+            const fullLine = docText.slice(absTagStart, sameLineEnd).trim();
             blocks.push(
               jsx("p", {
                 children: renderInlineWithMdx(jsx, fullLine, {
@@ -4130,22 +4214,17 @@ export function renderQuestionMarkdown(jsx, text, {
           continue;
         }
 
-        // Paired JSX component: find matching closing tag ignoring fenced code blocks
-        const closeMatch = findJsxCloseTag(remainingFromLine, openScan.tagName, openScan.endIndex);
+        // Paired JSX component: find matching closing tag ignoring fenced code blocks and inline backticks
+        const closeMatch = findJsxCloseTag(docText, openScan.tagName, openScan.endIndex, scanState);
         if (closeMatch) {
-          const afterCloseNl = remainingFromLine.indexOf("\n", closeMatch.end);
-          const tailAfterClose = (afterCloseNl === -1
-            ? remainingFromLine.slice(closeMatch.end)
-            : remainingFromLine.slice(closeMatch.end, afterCloseNl)).trim();
-          const consumedPrefix = remainingFromLine.slice(0, closeMatch.end);
-          const consumedNewlines = consumedPrefix.split("\n").length - 1;
-          const openPrefix = remainingFromLine.slice(0, openScan.endIndex);
-          const openNewlines = openPrefix.split("\n").length - 1;
+          const afterCloseNl = docText.indexOf("\n", closeMatch.end);
+          const sameLineEnd = afterCloseNl === -1 ? docText.length : afterCloseNl;
+          const tailAfterClose = docText.slice(closeMatch.end, sameLineEnd).trim();
+          const consumedNewlines = countNewlinesInRange(docText, lineStartOffset, closeMatch.end);
+          const openNewlines = countNewlinesInRange(docText, lineStartOffset, openScan.endIndex);
           const closeIsSameLine = openNewlines === consumedNewlines;
           if (closeIsSameLine && tailAfterClose) {
-            const fullLine = (afterCloseNl === -1
-              ? remainingFromLine.slice(leadingWsLen)
-              : remainingFromLine.slice(leadingWsLen, afterCloseNl)).trim();
+            const fullLine = docText.slice(absTagStart, sameLineEnd).trim();
             blocks.push(
               jsx("p", {
                 children: renderInlineWithMdx(jsx, fullLine, {
@@ -4159,7 +4238,7 @@ export function renderQuestionMarkdown(jsx, text, {
             i += consumedNewlines + 1;
             continue;
           }
-          const innerBody = remainingFromLine.slice(openScan.endIndex, closeMatch.start).trim();
+          const innerBody = docText.slice(openScan.endIndex, closeMatch.start).trim();
           const compNode = renderMdxComponentBlock(jsx, {
             tagName: openScan.tagName,
             attrs: parseMdxJsxAttributes(openScan.attrString),
@@ -18194,7 +18273,7 @@ export function NativeBottomPill({
                           className: "ast-qtitle",
                           children: renderQuestionMarkdown(jsx, activePrompt.prompt || "", {
                             inline: false,
-                            mdx: true,
+                            mdx: isMdxDocument(activePrompt.prompt || ""),
                             copy: pillCopy,
                             momentoOrigin,
                             resolveImageSrc: resolveQuestionImageSrc,

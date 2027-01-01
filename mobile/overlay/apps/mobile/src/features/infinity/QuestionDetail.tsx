@@ -488,7 +488,7 @@ function PromptEditor({
       )}
       {prompt.prompt && (
         <QuestionText
-          mdx
+          mdx={isMdxDocument(prompt.prompt)}
           locale={locale}
           className="text-sm leading-5 text-foreground"
           excludeImageKeys={optionImageKeys}

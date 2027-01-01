@@ -13,6 +13,7 @@ import {
   type AdrSummary,
 } from "./momento-api-client.mjs";
 import { getPillCopy } from "./pillI18n";
+import { isMdxDocument } from "./markdown";
 import { QuestionText } from "./QuestionText";
 import { client } from "./useMomento";
 
@@ -351,7 +352,9 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
             />
           ) : (
             <View style={{ borderWidth: 1, borderColor: mutedBorder, borderRadius: 8, padding: 8 }}>
-              <QuestionText>{editedMarkdown || active.summary || copy.mdrEmptyPreview}</QuestionText>
+              <QuestionText mdx={isMdxDocument(editedMarkdown || active.summary || "")}>
+                {editedMarkdown || active.summary || copy.mdrEmptyPreview}
+              </QuestionText>
             </View>
           )}
 

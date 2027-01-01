@@ -182,4 +182,93 @@ test("mobile QuestionDetail and pillI18n display MDX badge, Source/Preview toggl
   assert.match(qtSrc, /case "mdx_imports":/);
   assert.match(qtSrc, /case "mdx_component":/);
   assert.doesNotMatch(qtSrc, /border-l-[24]/);
+  assert.match(detailSrc, /mdx=\{isMdxDocument\(prompt\.prompt\)\}/);
+
+  const adrSrc = readFileSync(new URL("AdrDetail.tsx", INFINITY_DIR), "utf8");
+  assert.match(adrSrc, /mdx=\{isMdxDocument\(/);
+});
+
+test("R2-1: mobile text after a closed blocked tag renders once and preserves headings", () => {
+  const paragraphs = Array.from({ length: 20 }, (_, i) => `Paragraph ${i + 1}.`).join("\n\n");
+  const input = `<script>x()</script>\n\n## Next\n\n${paragraphs}`;
+  const blocks = parseMarkdownBlocks(input, { mdx: true });
+  const json = JSON.stringify(blocks);
+  assert.match(json, /"type":"mdx_blocked"/);
+  assert.equal(blocks.filter((b) => b.type === "heading").length, 1);
+  for (let i = 1; i <= 20; i += 1) {
+    const matches = json.match(new RegExp(`Paragraph ${i}\\.`, "g")) || [];
+    assert.equal(matches.length, 1, `Paragraph ${i} should render exactly once`);
+  }
+});
+
+test("R2-2: mobile PascalCase <Link>/<Form> stay components; lowercase <link>/<form> emit blocked markers", () => {
+  const linkBlocks = parseMarkdownBlocks('<Link href="https://a.com">Read the guide</Link>', { mdx: true });
+  assert.equal(linkBlocks[0]?.type, "mdx_component");
+  assert.equal(linkBlocks[0]?.tagName, "Link");
+  assert.equal(linkBlocks[0]?.href, "https://a.com/");
+
+  const formBlocks = parseMarkdownBlocks('<Form title="Survey">Fields</Form>', { mdx: true });
+  assert.equal(formBlocks[0]?.type, "mdx_component");
+  assert.equal(formBlocks[0]?.tagName, "Form");
+
+  const lowerBlocked = parseMarkdownBlocks('<link rel="stylesheet" href="x" />\n<form action="/x">bad</form>\n<script>alert(1)</script>', { mdx: true });
+  const blockedCount = lowerBlocked.filter((b) => b.type === "paragraph" && b.children.some((c) => c.type === "mdx_blocked")).length;
+  assert.equal(blockedCount, 3);
+});
+
+test("R2-3: mobile 64 KB hostile inputs finish well under 500ms in isMdxDocument and parseMarkdownBlocks", () => {
+  const TARGET = 64 * 1024;
+  const repeatTo64k = (chunk) => chunk.repeat(Math.ceil(TARGET / chunk.length)).slice(0, TARGET);
+  const cases = [
+    ["unclosed <script>", repeatTo64k("<script>\n")],
+    ["closed <script>x</script>", repeatTo64k("<script>x</script>\n")],
+    ["unclosed <A>", repeatTo64k("<A>\n")],
+    ["unclosed <A (no >)", repeatTo64k("<A \n")],
+    ["unclosed {/* x", repeatTo64k("{/* x\n")],
+  ];
+  for (const [label, input] of cases) {
+    const t0 = performance.now();
+    isMdxDocument(input);
+    const tDetect = performance.now() - t0;
+    const t1 = performance.now();
+    parseMarkdownBlocks(input, { mdx: true });
+    const tParse = performance.now() - t1;
+    assert.ok(tDetect < 500, `${label} isMdxDocument took ${tDetect.toFixed(1)}ms`);
+    assert.ok(tParse < 500, `${label} parseMarkdownBlocks took ${tParse.toFixed(1)}ms`);
+  }
+});
+
+test("R2-4, R2-5 & R2-6: English export prose, multi-line []/() exports, default+named imports, and backticked </Callout>", () => {
+  assert.equal(isMdxDocument("export default behaviour is off. Should we turn it on?"), false);
+  assert.equal(isMdxDocument("export type checks to CI before merge"), false);
+  assert.equal(isMdxDocument("export default function App() { return null; }"), true);
+
+  const mdx = [
+    "import Foo, {",
+    "  Bar,",
+    "} from './ui'",
+    "export const items = [",
+    "  'a',",
+    "  'b',",
+    "]",
+    "export const Comp = () => (",
+    "  <Badge label=\"In\" />",
+    ")",
+    "",
+    "<Callout title=\"Outer\">",
+    "Mention `</Callout>` in prose without closing early.",
+    "Still inside callout.",
+    "</Callout>",
+    "",
+    "Outside paragraph.",
+  ].join("\n");
+
+  const blocks = parseMarkdownBlocks(mdx, { mdx: true });
+  const imports = blocks.find((b) => b.type === "mdx_imports");
+  assert.ok(imports);
+  assert.equal(imports.lines.length, 3);
+  const callout = blocks.find((b) => b.type === "mdx_component" && b.tagName === "Callout");
+  assert.ok(callout);
+  assert.match(JSON.stringify(callout), /Still inside callout\./);
+  assert.match(JSON.stringify(blocks), /Outside paragraph\./);
 });

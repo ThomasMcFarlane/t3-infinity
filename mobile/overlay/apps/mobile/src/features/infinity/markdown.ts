@@ -522,16 +522,21 @@ function isMdxImportExportLine(trimmed: string): boolean {
       return false;
     }
     if (rest.startsWith("{") || rest.startsWith("type {") || rest.startsWith("type\t{")) return true;
+    if (/^(?:type\s+)?[A-Za-z_$][\w$]*\s*,\s*(?:\{|\*)/.test(rest)) return true;
     return false;
   }
   if (trimmed.startsWith("export")) {
     const after = trimmed[6];
     if (after !== " " && after !== "\t") return false;
     const rest = trimmed.slice(6).trimStart();
-    const keywords = ["const ", "let ", "var ", "default ", "function ", "function(", "async function ", "class ", "type ", "interface ", "{"];
-    for (const kw of keywords) {
-      if (rest.startsWith(kw)) return true;
-    }
+    if (/^(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*(?:=|:[^=])/.test(rest)) return true;
+    if (/^(?:const|let|var)\s*[\[{]/.test(rest)) return true;
+    if (/^default\s+(?:function|class|async\s+function|async\s*\(|\(|\[|\{|[A-Za-z_$][\w$]*\s*(?:=|;|$))/.test(rest)) return true;
+    if (/^(?:async\s+)?function\s*(?:\*|\(|[A-Za-z_$][\w$]*\s*[<(])/.test(rest)) return true;
+    if (/^class\s+[A-Za-z_$][\w$]*\s*(?:extends\s+|implements\s+|\{|$)/.test(rest)) return true;
+    if (/^type\s+[A-Za-z_$][\w$]*\s*(?:<[^>]*>\s*)?=/.test(rest)) return true;
+    if (/^interface\s+[A-Za-z_$][\w$]*\s*(?:<[^>]*>\s*)?(?:extends\s+|\{)/.test(rest)) return true;
+    if (rest.startsWith("{")) return true;
     return false;
   }
   return false;
@@ -543,7 +548,9 @@ function consumeMdxImportExportBlock(lines: string[], startIdx: number): { text:
   const firstTrim = firstLine.trim();
   const isImport = firstTrim.startsWith("import");
   let braceDepth = 0;
-  const countBraces = (s: string) => {
+  let bracketDepth = 0;
+  let parenDepth = 0;
+  const countDelims = (s: string) => {
     let quote = "";
     for (let k = 0; k < s.length; k += 1) {
       const ch = s[k];
@@ -558,21 +565,44 @@ function consumeMdxImportExportBlock(lines: string[], startIdx: number): { text:
       if (ch === '"' || ch === "'" || ch === "`") quote = ch ?? "";
       else if (ch === "{") braceDepth += 1;
       else if (ch === "}" && braceDepth > 0) braceDepth -= 1;
+      else if (ch === "[") bracketDepth += 1;
+      else if (ch === "]" && bracketDepth > 0) bracketDepth -= 1;
+      else if (ch === "(") parenDepth += 1;
+      else if (ch === ")" && parenDepth > 0) parenDepth -= 1;
     }
   };
-  countBraces(firstTrim);
-  const needsMoreImport = isImport && braceDepth === 0 && !firstTrim.includes(" from ") && !/^import\s+["']/.test(firstTrim);
+  const totalDepth = () => braceDepth + bracketDepth + parenDepth;
+  countDelims(firstTrim);
+  const needsMoreImport = isImport && totalDepth() === 0 && !firstTrim.includes(" from ") && !/^import\s+["']/.test(firstTrim);
   let i = startIdx + 1;
-  while (i < lines.length && (braceDepth > 0 || needsMoreImport)) {
+  while (i < lines.length && (totalDepth() > 0 || needsMoreImport)) {
     const cur = lines[i] ?? "";
     collected.push(cur);
-    countBraces(cur);
+    countDelims(cur);
     i += 1;
-    if (braceDepth === 0) {
+    if (totalDepth() === 0) {
       if (!isImport || cur.includes(" from ") || /^\s*from\s+["']/.test(cur)) break;
     }
   }
   return { text: collected.join("\n"), nextIdx: i };
+}
+
+type MdxScanState = {
+  lowerSource: string;
+  noBlockedOpenAngleFrom: number;
+  noBlockedCloseFrom: Map<string, number>;
+  noJsxOpenAngleFrom: number;
+  noJsxCloseFrom: Map<string, number>;
+};
+
+const MDX_ALWAYS_BLOCKED_TAGS = new Set(["script", "style", "iframe", "object", "embed"]);
+const MDX_LOWERCASE_ONLY_BLOCKED_TAGS = new Set(["svg", "math", "link", "meta", "form", "input", "base"]);
+
+function isBlockedHtmlTagName(rawTagName: string): boolean {
+  const lower = rawTagName.toLowerCase();
+  if (MDX_ALWAYS_BLOCKED_TAGS.has(lower)) return true;
+  if (MDX_LOWERCASE_ONLY_BLOCKED_TAGS.has(lower) && rawTagName === lower) return true;
+  return false;
 }
 
 type ScannedJsxTag = {
@@ -582,8 +612,9 @@ type ScannedJsxTag = {
   endIndex: number;
 };
 
-function scanJsxOpenTag(source: string, startIdx: number): ScannedJsxTag | null {
+function scanJsxOpenTag(source: string, startIdx: number, scanState: MdxScanState | null = null): ScannedJsxTag | null {
   if (source[startIdx] !== "<") return null;
+  if (scanState && startIdx >= scanState.noJsxOpenAngleFrom) return null;
   const len = source.length;
   const posStart = startIdx + 1;
   if (posStart >= len) return null;
@@ -656,6 +687,9 @@ function scanJsxOpenTag(source: string, startIdx: number): ScannedJsxTag | null 
     }
     pos += 1;
   }
+  if (scanState && !quote && braceDepth === 0 && startIdx < scanState.noJsxOpenAngleFrom) {
+    scanState.noJsxOpenAngleFrom = startIdx;
+  }
   return null;
 }
 
@@ -663,7 +697,12 @@ function findJsxCloseTag(
   source: string,
   tagName: string,
   startIdx: number,
+  scanState: MdxScanState | null = null,
 ): { start: number; end: number } | null {
+  if (scanState) {
+    const minUnclosed = scanState.noJsxCloseFrom.get(tagName);
+    if (minUnclosed !== undefined && startIdx >= minUnclosed) return null;
+  }
   const len = source.length;
   const openPrefix = `<${tagName}`;
   const closePrefix = `</${tagName}`;
@@ -703,6 +742,18 @@ function findJsxCloseTag(
         }
       }
     }
+    if (!inFence && source[pos] === "`") {
+      let tickEnd = pos;
+      while (tickEnd < len && source[tickEnd] === "`") tickEnd += 1;
+      const fence = source.slice(pos, tickEnd);
+      const closeTick = source.indexOf(fence, tickEnd);
+      if (closeTick !== -1) {
+        pos = closeTick + fence.length;
+        continue;
+      }
+      pos = tickEnd;
+      continue;
+    }
     if (!inFence && source[pos] === "<") {
       if (source.startsWith(closePrefix, pos)) {
         let cPos = pos + closePrefix.length;
@@ -715,7 +766,7 @@ function findJsxCloseTag(
         }
       }
       if (source.startsWith(openPrefix, pos)) {
-        const scanned = scanJsxOpenTag(source, pos);
+        const scanned = scanJsxOpenTag(source, pos, scanState);
         if (scanned && scanned.tagName === tagName) {
           if (!scanned.selfClosing) depth += 1;
           pos = scanned.endIndex;
@@ -725,12 +776,19 @@ function findJsxCloseTag(
     }
     pos += 1;
   }
+  if (scanState) {
+    const prev = scanState.noJsxCloseFrom.get(tagName);
+    if (prev === undefined || startIdx < prev) {
+      scanState.noJsxCloseFrom.set(tagName, startIdx);
+    }
+  }
   return null;
 }
 
 function scanBlockedHtmlTag(
   source: string,
   startIdx: number,
+  scanState: MdxScanState | null = null,
 ): { tag: string; endIndex: number; closed: boolean; selfClosing: boolean } | null {
   if (source[startIdx] !== "<") return null;
   const len = source.length;
@@ -743,13 +801,17 @@ function scanBlockedHtmlTag(
     nameEnd += 1;
   }
   if (nameEnd === pos) return null;
-  const lowerTag = source.slice(pos, nameEnd).toLowerCase();
-  if (!MDX_BLOCKED_HTML_TAGS.has(lowerTag)) return null;
+  const rawTag = source.slice(pos, nameEnd);
+  if (!isBlockedHtmlTagName(rawTag)) return null;
+  const lowerTag = rawTag.toLowerCase();
   if (nameEnd < len) {
     const nextCh = source[nameEnd];
     if (nextCh !== " " && nextCh !== "\t" && nextCh !== "\n" && nextCh !== "\r" && nextCh !== "/" && nextCh !== ">") {
       return null;
     }
+  }
+  if (scanState && startIdx >= scanState.noBlockedOpenAngleFrom) {
+    return { tag: lowerTag, endIndex: nameEnd, closed: false, selfClosing: false };
   }
   let quote = "";
   let closeAngle = -1;
@@ -775,12 +837,21 @@ function scanBlockedHtmlTag(
     }
   }
   if (closeAngle === -1) {
+    if (scanState && !quote && startIdx < scanState.noBlockedOpenAngleFrom) {
+      scanState.noBlockedOpenAngleFrom = startIdx;
+    }
     return { tag: lowerTag, endIndex: nameEnd, closed: false, selfClosing: false };
   }
   if (selfClosing) {
     return { tag: lowerTag, endIndex: closeAngle + 1, closed: true, selfClosing: true };
   }
-  const lowerSource = source.toLowerCase();
+  if (scanState) {
+    const minUnclosed = scanState.noBlockedCloseFrom.get(lowerTag);
+    if (minUnclosed !== undefined && closeAngle + 1 >= minUnclosed) {
+      return { tag: lowerTag, endIndex: closeAngle + 1, closed: false, selfClosing: false };
+    }
+  }
+  const lowerSource = scanState ? scanState.lowerSource : source.toLowerCase();
   const closeNeedle = `</${lowerTag}`;
   let searchPos = closeAngle + 1;
   while (searchPos < len) {
@@ -794,6 +865,12 @@ function scanBlockedHtmlTag(
       return { tag: lowerTag, endIndex: cPos + 1, closed: true, selfClosing: false };
     }
     searchPos = found + closeNeedle.length;
+  }
+  if (scanState) {
+    const prev = scanState.noBlockedCloseFrom.get(lowerTag);
+    if (prev === undefined || closeAngle + 1 < prev) {
+      scanState.noBlockedCloseFrom.set(lowerTag, closeAngle + 1);
+    }
   }
   return { tag: lowerTag, endIndex: closeAngle + 1, closed: false, selfClosing: false };
 }
@@ -963,6 +1040,13 @@ export function isMdxDocument(content?: string | null, filename?: string | null)
 
 function parseInlineWithMdx(source: string): InlineNode[] {
   if (!source || !source.includes("<")) return parseInlineMarkdown(source);
+  const scanState: MdxScanState = {
+    lowerSource: source.toLowerCase(),
+    noBlockedOpenAngleFrom: Number.POSITIVE_INFINITY,
+    noBlockedCloseFrom: new Map(),
+    noJsxOpenAngleFrom: Number.POSITIVE_INFINITY,
+    noJsxCloseFrom: new Map(),
+  };
   const out: InlineNode[] = [];
   let cursor = 0;
   let inCode = false;
@@ -979,7 +1063,7 @@ function parseInlineWithMdx(source: string): InlineNode[] {
       i += 1;
       continue;
     }
-    const blocked = scanBlockedHtmlTag(source, i);
+    const blocked = scanBlockedHtmlTag(source, i, scanState);
     if (blocked) {
       if (i > cursor) out.push(...parseInlineMarkdown(source.slice(cursor, i)));
       out.push({ type: "mdx_blocked", tag: blocked.tag });
@@ -999,7 +1083,7 @@ function parseInlineWithMdx(source: string): InlineNode[] {
         continue;
       }
     }
-    const open = scanJsxOpenTag(source, i);
+    const open = scanJsxOpenTag(source, i, scanState);
     if (!open) {
       i += 1;
       continue;
@@ -1023,7 +1107,7 @@ function parseInlineWithMdx(source: string): InlineNode[] {
       cursor = i;
       continue;
     }
-    const close = findJsxCloseTag(source, open.tagName, open.endIndex);
+    const close = findJsxCloseTag(source, open.tagName, open.endIndex, scanState);
     if (close) {
       if (i > cursor) out.push(...parseInlineMarkdown(source.slice(cursor, i)));
       const attrs = parseMdxJsxAttributes(open.attrString);
@@ -1096,6 +1180,33 @@ export function parseMarkdownBlocks(
   let remainingTableCells = MAX_TABLE_CELLS;
   let i = 0;
 
+  const lineOffsets: number[] = new Array(lines.length);
+  let docText = "";
+  let scanState: MdxScanState | null = null;
+  if (mdx) {
+    let runningOffset = 0;
+    for (let li = 0; li < lines.length; li += 1) {
+      lineOffsets[li] = runningOffset;
+      runningOffset += (lines[li]?.length ?? 0) + 1;
+    }
+    docText = lines.join("\n");
+    scanState = {
+      lowerSource: docText.toLowerCase(),
+      noBlockedOpenAngleFrom: Number.POSITIVE_INFINITY,
+      noBlockedCloseFrom: new Map(),
+      noJsxOpenAngleFrom: Number.POSITIVE_INFINITY,
+      noJsxCloseFrom: new Map(),
+    };
+  }
+
+  const countNewlinesInRange = (str: string, start: number, end: number): number => {
+    let count = 0;
+    for (let p = start; p < end; p += 1) {
+      if (str.charCodeAt(p) === 10) count += 1;
+    }
+    return count;
+  };
+
   while (i < lines.length) {
     const line = lines[i] ?? "";
     const trimmed = line.trim();
@@ -1112,64 +1223,52 @@ export function parseMarkdownBlocks(
     }
 
     if (mdx && trimmed.startsWith("<")) {
-      const remainingFromLine = lines.slice(i).join("\n");
+      const lineStartOffset = lineOffsets[i] ?? 0;
       const leadingWsLen = line.length - line.trimStart().length;
-      const blocked = scanBlockedHtmlTag(remainingFromLine, leadingWsLen);
+      const absTagStart = lineStartOffset + leadingWsLen;
+      const blocked = scanBlockedHtmlTag(docText, absTagStart, scanState);
       if (blocked) {
-        const afterText = remainingFromLine.slice(blocked.endIndex);
-        const consumedPrefix = remainingFromLine.slice(0, blocked.endIndex);
-        const consumedNewlines = consumedPrefix.split("\n").length - 1;
-        if (!blocked.closed) {
-          blocks.push({
-            type: "paragraph",
-            children: [{ type: "mdx_blocked", tag: blocked.tag }],
-          });
-        }
-        if (afterText.trim() && consumedNewlines === 0) {
-          blocks.push({
-            type: "paragraph",
-            children: parseInlineWithMdx(afterText.trim()),
-          });
-          i += 1;
-        } else if (afterText.trim() && !remainingFromLine.slice(0, blocked.endIndex).endsWith("\n")) {
-          const firstNl = afterText.indexOf("\n");
-          const sameLineTail = (firstNl === -1 ? afterText : afterText.slice(0, firstNl)).trim();
+        const consumedNewlines = countNewlinesInRange(docText, lineStartOffset, blocked.endIndex);
+        blocks.push({
+          type: "paragraph",
+          children: [{ type: "mdx_blocked", tag: blocked.tag }],
+        });
+        const endsWithNewline = blocked.endIndex > 0 && docText.charCodeAt(blocked.endIndex - 1) === 10;
+        if (!endsWithNewline) {
+          const nextNl = docText.indexOf("\n", blocked.endIndex);
+          const sameLineEnd = nextNl === -1 ? docText.length : nextNl;
+          const sameLineTail = docText.slice(blocked.endIndex, sameLineEnd).trim();
           if (sameLineTail) {
             blocks.push({
               type: "paragraph",
               children: parseInlineWithMdx(sameLineTail),
             });
           }
-          i += consumedNewlines + 1;
-        } else {
-          i += consumedNewlines + 1;
         }
+        i += consumedNewlines + 1;
         continue;
       }
 
-      const openScan = scanJsxOpenTag(remainingFromLine, leadingWsLen);
+      const openScan = scanJsxOpenTag(docText, absTagStart, scanState);
       if (openScan) {
         if (openScan.selfClosing) {
-          const consumedPrefix = remainingFromLine.slice(0, openScan.endIndex);
-          const consumedNewlines = consumedPrefix.split("\n").length - 1;
-          const afterOnSameLineEnd = remainingFromLine.indexOf("\n", openScan.endIndex);
-          const tailSameLine = (
-            afterOnSameLineEnd === -1
-              ? remainingFromLine.slice(openScan.endIndex)
-              : remainingFromLine.slice(openScan.endIndex, afterOnSameLineEnd)
-          ).trim();
+          const consumedNewlines = countNewlinesInRange(docText, lineStartOffset, openScan.endIndex);
+          const afterOnSameLineEnd = docText.indexOf("\n", openScan.endIndex);
+          const sameLineEnd = afterOnSameLineEnd === -1 ? docText.length : afterOnSameLineEnd;
+          const tailSameLine = docText.slice(openScan.endIndex, sameLineEnd).trim();
           if (tailSameLine) {
-            const fullLine = (
-              afterOnSameLineEnd === -1
-                ? remainingFromLine.slice(leadingWsLen)
-                : remainingFromLine.slice(leadingWsLen, afterOnSameLineEnd)
-            ).trim();
+            const fullLine = docText.slice(absTagStart, sameLineEnd).trim();
             blocks.push({ type: "paragraph", children: parseInlineWithMdx(fullLine) });
             i += consumedNewlines + 1;
             continue;
           }
           const tagName = openScan.tagName;
-          if (!MDX_BLOCKED_HTML_TAGS.has(tagName.toLowerCase())) {
+          if (isBlockedHtmlTagName(tagName)) {
+            blocks.push({
+              type: "paragraph",
+              children: [{ type: "mdx_blocked", tag: tagName.toLowerCase() }],
+            });
+          } else {
             const attrs = parseMdxJsxAttributes(openScan.attrString);
             const title =
               typeof attrs.title === "string"
@@ -1192,31 +1291,28 @@ export function parseMarkdownBlocks(
           continue;
         }
 
-        const closeMatch = findJsxCloseTag(remainingFromLine, openScan.tagName, openScan.endIndex);
+        const closeMatch = findJsxCloseTag(docText, openScan.tagName, openScan.endIndex, scanState);
         if (closeMatch) {
-          const afterCloseNl = remainingFromLine.indexOf("\n", closeMatch.end);
-          const tailAfterClose = (
-            afterCloseNl === -1
-              ? remainingFromLine.slice(closeMatch.end)
-              : remainingFromLine.slice(closeMatch.end, afterCloseNl)
-          ).trim();
-          const consumedPrefix = remainingFromLine.slice(0, closeMatch.end);
-          const consumedNewlines = consumedPrefix.split("\n").length - 1;
-          const openNewlines = remainingFromLine.slice(0, openScan.endIndex).split("\n").length - 1;
+          const afterCloseNl = docText.indexOf("\n", closeMatch.end);
+          const sameLineEnd = afterCloseNl === -1 ? docText.length : afterCloseNl;
+          const tailAfterClose = docText.slice(closeMatch.end, sameLineEnd).trim();
+          const consumedNewlines = countNewlinesInRange(docText, lineStartOffset, closeMatch.end);
+          const openNewlines = countNewlinesInRange(docText, lineStartOffset, openScan.endIndex);
           const closeIsSameLine = openNewlines === consumedNewlines;
           if (closeIsSameLine && tailAfterClose) {
-            const fullLine = (
-              afterCloseNl === -1
-                ? remainingFromLine.slice(leadingWsLen)
-                : remainingFromLine.slice(leadingWsLen, afterCloseNl)
-            ).trim();
+            const fullLine = docText.slice(absTagStart, sameLineEnd).trim();
             blocks.push({ type: "paragraph", children: parseInlineWithMdx(fullLine) });
             i += consumedNewlines + 1;
             continue;
           }
           const tagName = openScan.tagName;
-          const bodyText = remainingFromLine.slice(openScan.endIndex, closeMatch.start).trim();
-          if (!MDX_BLOCKED_HTML_TAGS.has(tagName.toLowerCase())) {
+          const bodyText = docText.slice(openScan.endIndex, closeMatch.start).trim();
+          if (isBlockedHtmlTagName(tagName)) {
+            blocks.push({
+              type: "paragraph",
+              children: [{ type: "mdx_blocked", tag: tagName.toLowerCase() }],
+            });
+          } else {
             const attrs = parseMdxJsxAttributes(openScan.attrString);
             const lowerTag = tagName.toLowerCase();
             const isBadge = lowerTag === "badge" || lowerTag === "pill" || lowerTag === "tag";

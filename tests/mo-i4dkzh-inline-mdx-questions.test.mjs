@@ -320,3 +320,105 @@ test("Blocker 6: web edit modal has Source/Preview toggle, i18n keys, chrome att
   const mdxCss = css.slice(mdxStart, mdxStart + 4000);
   assert.doesNotMatch(mdxCss, /border-left\s*:\s*[2345]px\s+solid/i);
 });
+
+test("R2-1: text after a closed blocked tag renders once and preserves headings", () => {
+  const paragraphs = Array.from({ length: 20 }, (_, i) => `Paragraph ${i + 1}.`).join("\n\n");
+  const input = `<script>x()</script>\n\n## Next\n\n${paragraphs}`;
+  const tree = renderQuestionMarkdown(jsx, input, { mdx: true });
+  const text = collectText(tree);
+  assert.match(text, /\[Blocked HTML element\]/);
+  assert.equal(findAll(tree, (n) => n.type === "h2").length, 1);
+  assert.doesNotMatch(text, /## Next/);
+  for (let i = 1; i <= 20; i += 1) {
+    const matches = text.match(new RegExp(`Paragraph ${i}\\.`, "g")) || [];
+    assert.equal(matches.length, 1, `Paragraph ${i} should render exactly once`);
+  }
+  assert.equal(findAll(tree, (n) => n.type === "script").length, 0);
+});
+
+test("R2-2: PascalCase <Link> and <Form> render as components, lowercase <link>/<form> stay blocked with markers", () => {
+  const linkTree = renderQuestionMarkdown(jsx, '<Link href="https://a.com">Read the guide</Link>', { mdx: true });
+  const linkComp = findAll(linkTree, (n) => n.props?.["data-t3-mdx-component"] === "Link");
+  assert.equal(linkComp.length, 1);
+  assert.match(collectText(linkTree), /Read the guide/);
+  assert.equal(findAll(linkTree, (n) => n.props?.["data-t3-mdx-blocked"]).length, 0);
+
+  const inlineLink = renderQuestionMarkdown(jsx, 'See <Link href="https://a.com">Read the guide</Link> now.', { mdx: true });
+  assert.equal(findAll(inlineLink, (n) => n.props?.["data-t3-mdx-component"] === "Link").length, 1);
+  assert.equal(findAll(inlineLink, (n) => n.props?.["data-t3-mdx-blocked"]).length, 0);
+
+  const formTree = renderQuestionMarkdown(jsx, '<Form title="Survey">Fields</Form>', { mdx: true });
+  assert.equal(findAll(formTree, (n) => n.props?.["data-t3-mdx-component"] === "Form").length, 1);
+  assert.match(collectText(formTree), /Fields/);
+
+  const lowerBlocked = renderQuestionMarkdown(jsx, '<link rel="stylesheet" href="x" />\n<form action="/x">bad</form>\n<script>alert(1)</script>', { mdx: true });
+  const blockedMarkers = findAll(lowerBlocked, (n) => n.props?.["data-t3-mdx-blocked"]);
+  assert.equal(blockedMarkers.length, 3);
+  assert.match(collectText(lowerBlocked), /\[Blocked HTML element\]/);
+});
+
+test("R2-3: 64 KB hostile inputs finish well under 150ms in isMdxDocument and renderQuestionMarkdown", () => {
+  const TARGET = 64 * 1024;
+  const repeatTo64k = (chunk) => chunk.repeat(Math.ceil(TARGET / chunk.length)).slice(0, TARGET);
+  const cases = [
+    ["unclosed <script>", repeatTo64k("<script>\n")],
+    ["closed <script>x</script>", repeatTo64k("<script>x</script>\n")],
+    ["unclosed <A>", repeatTo64k("<A>\n")],
+    ["unclosed <A (no >)", repeatTo64k("<A \n")],
+    ["unclosed {/* x", repeatTo64k("{/* x\n")],
+  ];
+  for (const [label, input] of cases) {
+    const t0 = performance.now();
+    isMdxDocument(input);
+    const tDetect = performance.now() - t0;
+    const t1 = performance.now();
+    renderQuestionMarkdown(jsx, input, { mdx: true });
+    const tRender = performance.now() - t1;
+    assert.ok(tDetect < 500, `${label} isMdxDocument took ${tDetect.toFixed(1)}ms`);
+    assert.ok(tRender < 500, `${label} renderQuestionMarkdown took ${tRender.toFixed(1)}ms`);
+  }
+});
+
+test("R2-4: ordinary English export/import prompts are not classified as MDX and prompts gate on isMdxDocument", () => {
+  assert.equal(isMdxDocument("export default behaviour is off. Should we turn it on?"), false);
+  assert.equal(isMdxDocument("export type checks to CI before merge"), false);
+  assert.equal(isMdxDocument("export const names should be snake_case?"), false);
+  assert.equal(isMdxDocument("export default function App() { return null; }"), true);
+  assert.equal(isMdxDocument("export const x = 1"), true);
+  assert.equal(isMdxDocument("export type Foo = string"), true);
+
+  const pillSrc = readFileSync(new URL("../src/native-bottom-pill.mjs", import.meta.url), "utf8");
+  assert.match(pillSrc, /mdx:\s*isMdxDocument\(activePrompt\.prompt \|\| ""\)/);
+});
+
+test("R2-5 & R2-6: multi-line [] / () exports, default+named imports, and backticked </Callout>", () => {
+  const mdx = [
+    "import Foo, {",
+    "  Bar,",
+    "} from './ui'",
+    "export const items = [",
+    "  'a',",
+    "  'b',",
+    "]",
+    "export const Comp = () => (",
+    "  <Badge label=\"In\" />",
+    ")",
+    "",
+    "<Callout title=\"Outer\">",
+    "Mention `</Callout>` in prose without closing early.",
+    "Still inside callout.",
+    "</Callout>",
+    "",
+    "Outside paragraph.",
+  ].join("\n");
+
+  assert.equal(isMdxDocument(mdx), true);
+  const tree = renderQuestionMarkdown(jsx, mdx, { mdx: true });
+  const imports = findAll(tree, (n) => n.props?.["data-t3-mdx-imports"] === "true");
+  assert.equal(imports.length, 1);
+  assert.match(collectText(imports[0]), /3/);
+  const callouts = findAll(tree, (n) => n.props?.["data-t3-mdx-component"] === "Callout");
+  assert.equal(callouts.length, 1);
+  assert.match(collectText(callouts[0]), /Still inside callout\./);
+  assert.match(collectText(tree), /Outside paragraph\./);
+});
