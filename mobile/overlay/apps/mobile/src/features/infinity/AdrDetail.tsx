@@ -17,7 +17,7 @@ import {
 } from "./momento-api-client.mjs";
 import { getPillCopy } from "./pillI18n";
 import { QuestionText } from "./QuestionText";
-import { client, inbox } from "./useMomento";
+import { client, subscribeMomentoAdrRefresh } from "./useMomento";
 
 function formatAdrStatus(status: string | undefined, copy: ReturnType<typeof getPillCopy>): string {
   switch (String(status ?? "").toLowerCase()) {
@@ -172,7 +172,7 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
 
   useEffect(() => {
     const ac = new AbortController();
-    const unsubscribe = inbox.subscribeAdrRefresh(() => {
+    const unsubscribe = subscribeMomentoAdrRefresh(() => {
       void fetchDetail(initialAdr.id, ac.signal, { silent: true });
     });
     return () => {

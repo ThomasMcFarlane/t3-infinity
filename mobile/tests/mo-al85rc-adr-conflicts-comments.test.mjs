@@ -39,7 +39,7 @@ test("mo-al85rc Mobile: AdrDetail renders enriched conflicts, Q&A thread, compos
   assert.match(src, /onSelectAdr\(cf\.adr_id\)/);
   assert.match(src, /submitAdrQuestionRequest/);
   assert.match(src, /client\.addAdrComment\(adrId, \{ body, kind: "question" \}\)/);
-  assert.match(src, /inbox\.subscribeAdrRefresh/);
+  assert.match(src, /subscribeMomentoAdrRefresh\(/);
   assert.match(src, /copy\.adrCommentsTitle/);
   assert.match(src, /copy\.adrAskSubmit/);
   assert.doesNotMatch(src, /borderLeftWidth\s*:\s*[34]/);

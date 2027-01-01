@@ -300,7 +300,7 @@ test("Desktop/Web pill and Mobile AdrDetail wire conflicts, Q&A, and SSE without
   assert.doesNotMatch(pillCss, /border-left\s*:\s*[34]px\s+solid/);
 
   assert.match(mobileSrc, /normalizeAdrConflicts\(active\)/);
-  assert.match(mobileSrc, /inbox\.subscribeAdrRefresh/);
+  assert.match(mobileSrc, /subscribeMomentoAdrRefresh\(/);
   assert.match(mobileSrc, /client\.addAdrComment/);
   assert.doesNotMatch(mobileSrc, /borderLeftWidth\s*:\s*[34]/);
 });
