@@ -176,7 +176,7 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
         setter((prev) =>
           prev.map((item) =>
             item.id === localId
-              ? { id, filename: meta.filename, status: "ready", progress: 100, meta }
+              ? { id, filename: meta.filename ?? asset.name ?? undefined, status: "ready", progress: 100, meta }
               : item,
           ),
         );
