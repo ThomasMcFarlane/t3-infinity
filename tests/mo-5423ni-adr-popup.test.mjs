@@ -548,7 +548,7 @@ test("mo-5423ni R1: Desktop loading gate disables decisions until body loads, hi
     assert.match(pillSrc, /void adrsPromise;\s*\[qResult, iResult\] = await Promise\.allSettled\(\[applyQuestions, feedPromise\]\);/);
     assert.match(pillSrc, /evt\?\.after\?\.adr_id/);
     assert.match(pillSrc, /const adrProjIcon = resolveProjectIconUrl\(adr\.project\);/);
-    assert.match(pillSrc, /for \(const a of \(Array\.isArray\(rawAdrs\) \? rawAdrs : EMPTY_LIST\)\) collectProject\(a\?\.project\);/);
+    assert.match(pillSrc, /for \(const a of \(Array\.isArray\(rawAdrs\) \? rawAdrs : EMPTY_LIST\)\) collectProject\(a\?\.project \?\? a\?\.project_key\);/);
     assert.match(pillSrc, /isProposed \? jsx\("div", \{\s*className: "ast-foot mo-adr-actions"/);
     assert.match(pillSrc, /adrEditSaveError:/);
     assert.match(pillSrc, /adrDecisionError:/);
