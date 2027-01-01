@@ -119,12 +119,17 @@ index 54ebf6e..deb2e4e 100644
        if (nativeEvent.event === "new-thread-on-branch") onNewThreadOnBranch(thread);
        if (nativeEvent.event === "group:new") addThreadToNewGroup(thread, m);
        if (nativeEvent.event === "group:remove") removeThreadFromGroup(thread, m);
-@@ -2363,7 +2429,7 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
-   const primaryAction = swipeButton(buttons.primary ?? buttons.secondary);
-   const secondaryAction = buttons.primary === null ? null : swipeButton(buttons.secondary);
-   const canUseMenu =
--    canOperateThread || (triageOnly && TRIAGE_MENU_ACTION_IDS.has(swipeActions.primary));
-+    canOperateThread || (triageOnly && TRIAGE_MENU_ACTION_IDS.has(swipeActions.primary)) || !selectionMode;
+@@ -2360,10 +2426,12 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
+   const swipeButton = (action: ThreadSwipeAction | null) =>
+     action ? swipeButtonProps(action, thread, isPinned, m, gt, swipeHandlers, onOpenGroupMenu) : null;
+-  const primaryAction = swipeButton(buttons.primary ?? buttons.secondary);
+-  const secondaryAction = buttons.primary === null ? null : swipeButton(buttons.secondary);
+-  const canUseMenu =
++  const canSwipe =
+     canOperateThread || (triageOnly && TRIAGE_MENU_ACTION_IDS.has(swipeActions.primary));
++  const primaryAction = canSwipe ? swipeButton(buttons.primary ?? buttons.secondary) : null;
++  const secondaryAction = !canSwipe || buttons.primary === null ? null : swipeButton(buttons.secondary);
++  const canUseMenu = canSwipe || !selectionMode;
  
    const projectIconFallbacks = props.projectIconFallbacks ?? [];
    const muteTitle =

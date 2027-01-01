@@ -724,4 +724,19 @@ test("19-mobile-sidebar-split-menu.patch places Split pane at top level with squ
   assert.match(patch, /\.\.\.organiseMenuItems,/);
   assert.match(patch, /\.\.\.splitMenuItems,/);
   assert.match(patch, /notifySidebarRowMenuOpen/);
+  // R3 blocker: read-only & triage-only rows keep long-press menu open for Organise/Split,
+  // while swipe actions stay gated on canSwipe so unusable swipes never appear.
+  assert.match(
+    patch,
+    /const canSwipe =\s*\n\s*canOperateThread \|\| \(triageOnly && TRIAGE_MENU_ACTION_IDS\.has\(swipeActions\.primary\)\);/,
+  );
+  assert.match(
+    patch,
+    /const primaryAction = canSwipe \? swipeButton\(buttons\.primary \?\? buttons\.secondary\) : null;/,
+  );
+  assert.match(
+    patch,
+    /const secondaryAction = !canSwipe \|\| buttons\.primary === null \? null : swipeButton\(buttons\.secondary\);/,
+  );
+  assert.match(patch, /const canUseMenu = canSwipe \|\| !selectionMode;/);
 });
