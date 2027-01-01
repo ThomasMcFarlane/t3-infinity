@@ -7762,16 +7762,41 @@ function resolveQuestionAttentionThreadTarget(question) {
   // question.thread_key) for sidebar badges when present; otherwise align with the exact
   // worker resolved by resolveApprovalPrimaryThreadIdentity (so subject bare-id + v2 link
   // and relative delegated links badge the same worker the approval card opens).
+  const isCustomMultiColonKey = (val) =>
+    typeof val === "string"
+    && val.includes(":")
+    && !parseScopedThreadId(val)?.envId
+    && !/^(?:mcp|thread|node|subagent|session|t3|draft):/i.test(val);
+
   let chatKey = null;
   if (hasExplicitTopLevelThread) {
-    chatKey = hostChatKey ?? topChatKey ?? null;
+    const candidateChatKey = hostChatKey ?? topChatKey ?? null;
+    if (
+      candidateChatKey
+      && (!isCustomMultiColonKey(candidateChatKey) || !(parsedHref?.envId && parsedHref?.threadId))
+    ) {
+      chatKey = candidateChatKey;
+    }
     if (!chatKey && parsedRawThreadKey?.envId && parsedRawThreadKey?.threadId) {
       chatKey = `${parsedRawThreadKey.envId}:${parsedRawThreadKey.threadId}`;
+    }
+    if (!chatKey && !parsedRawThreadKey?.envId && parsedHref?.envId && parsedHref?.threadId) {
+      // When top-level thread_key / chat_key is a custom logical key (e.g. "project:signoff:...")
+      // or matches the thread_link's threadId, prefer the canonical scoped thread from
+      // thread_link so sidebar badges attach to the real T3 thread instead of "<env>:<custom_key>".
+      const rawKeyIsSameOrCustom =
+        !parsedRawThreadKey?.threadId
+        || parsedRawThreadKey.threadId === parsedHref.threadId
+        || isCustomMultiColonKey(rawThreadKey)
+        || isCustomMultiColonKey(candidateChatKey);
+      if (rawKeyIsSameOrCustom) {
+        chatKey = `${parsedHref.envId}:${parsedHref.threadId}`;
+      }
     }
   } else if (parsedPrimary?.envId && parsedPrimary?.threadId) {
     chatKey = `${parsedPrimary.envId}:${parsedPrimary.threadId}`;
   } else if (primaryThreadId && explicitEnv) {
-    chatKey = `${explicitEnv}:${primaryThreadId}`;
+    chatKey = primaryThreadId.startsWith(`${explicitEnv}:`) ? primaryThreadId : `${explicitEnv}:${primaryThreadId}`;
   } else if (parsedHref?.envId && parsedHref?.threadId) {
     chatKey = `${parsedHref.envId}:${parsedHref.threadId}`;
   } else if (effectiveHostChatKey) {
@@ -7782,12 +7807,13 @@ function resolveQuestionAttentionThreadTarget(question) {
 
   const threadKey = hasExplicitTopLevelThread ? (topThreadKey ?? rawThreadKey) : (primaryThreadId ?? rawThreadKey ?? null);
   if (explicitEnv) {
-    if (chatKey && !parseScopedThreadId(chatKey)?.envId) {
-      chatKey = `${explicitEnv}:${chatKey}`;
+    const envPrefix = `${explicitEnv}:`;
+    if (chatKey && !chatKey.startsWith(envPrefix) && !parseScopedThreadId(chatKey)?.envId) {
+      chatKey = `${envPrefix}${chatKey}`;
     } else if (!chatKey && threadKey && !parseScopedThreadId(threadKey)?.envId) {
-      chatKey = `${explicitEnv}:${threadKey}`;
+      chatKey = threadKey.startsWith(envPrefix) ? threadKey : `${envPrefix}${threadKey}`;
     } else if (!chatKey && parsedHref?.threadId && !parsedHref?.envId) {
-      chatKey = `${explicitEnv}:${parsedHref.threadId}`;
+      chatKey = parsedHref.threadId.startsWith(envPrefix) ? parsedHref.threadId : `${envPrefix}${parsedHref.threadId}`;
     }
   }
   return {
