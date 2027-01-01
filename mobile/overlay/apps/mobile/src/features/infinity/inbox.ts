@@ -358,7 +358,59 @@ export function createInbox(
     }
   }
 
+  function readQuestionsEqual(a: Question[], b: Question[]): boolean {
+    if (a === b) return true;
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      const qa = a[i];
+      const qb = b[i];
+      if (qa === qb) continue;
+      if (!qa || !qb) return false;
+      if (
+        qa.id !== qb.id ||
+        qa.status !== qb.status ||
+        qa.updated_at !== qb.updated_at ||
+        qa.created_at !== qb.created_at ||
+        qa.expires_at !== qb.expires_at ||
+        qa.title !== qb.title
+      ) {
+        return false;
+      }
+      if (JSON.stringify(qa) !== JSON.stringify(qb)) return false;
+    }
+    return true;
+  }
+
+  function readAdrsEqual(a: AdrSummary[], b: AdrSummary[]): boolean {
+    if (a === b) return true;
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      const aa = a[i];
+      const ab = b[i];
+      if (aa === ab) continue;
+      if (!aa || !ab) return false;
+      if (
+        aa.id !== ab.id ||
+        aa.status !== ab.status ||
+        aa.revision !== ab.revision ||
+        aa.updated_at !== ab.updated_at ||
+        aa.title !== ab.title
+      ) {
+        return false;
+      }
+      if (JSON.stringify(aa) !== JSON.stringify(ab)) return false;
+    }
+    return true;
+  }
+
   function publish(next: Snapshot) {
+    if (
+      snapshot.paused === next.paused &&
+      snapshot.retrying === next.retrying &&
+      readQuestionsEqual(snapshot.questions, next.questions)
+    ) {
+      return;
+    }
     snapshot = next;
     for (const listener of listeners) listener();
   }
@@ -449,7 +501,9 @@ export function createInbox(
       try {
         const res = await client.listAdrs({ status: "proposed", limit: 100 }, signal);
         if (signal.aborted) return;
-        adrsSnapshot = Array.isArray(res?.adrs) ? res.adrs : [];
+        const nextAdrs = Array.isArray(res?.adrs) ? res.adrs : [];
+        if (readAdrsEqual(adrsSnapshot, nextAdrs)) return;
+        adrsSnapshot = nextAdrs;
         for (const listener of adrListeners) listener();
       } catch {
         // Graceful fallback: missing/failing /api/v1/adrs must never pause Momento sync.

@@ -30,7 +30,7 @@ test("mo-84q815: Android InfinityPill renders fixed-width bucket-coloured seen/u
   // Left gutter renders ONLY the fixed-width seen/unseen dot slot
   assert.match(
     src,
-    /isOwnLive \? \([\s\S]*?<ProviderIcon[\s\S]*?\) : \(\s*<View className="w-2\.5 shrink-0 items-center justify-center">\s*\{isUnread && <RowStatusDot color=\{accentColor\(row\.tab\)\} \/>\}\s*<\/View>\s*\)/,
+    /isOwnLive \? \([\s\S]*?<ProviderIcon[\s\S]*?\) : \(\s*<View className="w-2\.5 shrink-0 items-center justify-center">\s*\{isUnread && <RowStatusDot color=\{accentColor\} \/>\}\s*<\/View>\s*\)/,
   );
   // Second line renders RowProjectAvatar inline immediately to the left of the project label
   assert.match(
@@ -42,5 +42,5 @@ test("mo-84q815: Android InfinityPill renders fixed-width bucket-coloured seen/u
   assert.match(src, /const isUnread = !isOwnLive && seen\[row\.id\] !== row\.revision;/);
   assert.match(src, /Storage\.setItemSync\(seenKey, JSON\.stringify\(latest\)\);/);
   assert.match(src, /isOwnLive \|\| isUnread \? "font-t3-bold" : "font-t3-medium"/);
-  assert.match(src, /const open = \(row: Item\) => \{\s*const latest = \{ \.\.\.JSON\.parse\(Storage\.getItemSync\(seenKey\) \?\? "\{\}"\), \[row\.id\]: row\.revision \};/);
+  assert.match(src, /const open = useCallback\(\(row: Item\) => \{\s*const latest = \{ \.\.\.seenRef\.current, \[row\.id\]: row\.revision \};/);
 });
