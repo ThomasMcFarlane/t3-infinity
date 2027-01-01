@@ -131,6 +131,58 @@ export const MAX_AUDIO_CAPTION_CHARS = 500;
 export const MIN_AUDIO_DURATION_SECONDS = 1;
 export const MAX_AUDIO_DURATION_SECONDS = 86400;
 
+export const ALLOWED_MDX_MIME_TYPES = Object.freeze(new Set([
+  "text/mdx",
+  "application/mdx",
+  "text/x-mdx",
+]));
+export const ALLOWED_MARKDOWN_MIME_TYPES = Object.freeze(new Set([
+  "text/markdown",
+  "text/x-markdown",
+  "text/mdx",
+  "application/mdx",
+  "text/x-mdx",
+]));
+
+/**
+ * True when a MIME type or filename identifies an MDX document (`.mdx`, `text/mdx`, `application/mdx`, `text/x-mdx`).
+ */
+export function isMdxAttachment(item) {
+  if (!item || typeof item !== "object") return false;
+  const rawMime = typeof item.content_type === "string"
+    ? item.content_type
+    : (typeof item.mime_type === "string" ? item.mime_type : (typeof item.type === "string" ? item.type : ""));
+  const normalizedMime = normalizeMimeType(rawMime);
+  if (normalizedMime && ALLOWED_MDX_MIME_TYPES.has(normalizedMime)) return true;
+  const candidates = [item.filename, item.name, item.url];
+  for (const candidate of candidates) {
+    if (typeof candidate !== "string") continue;
+    const clean = candidate.split("?")[0].split("#")[0].trim().toLowerCase();
+    if (clean.endsWith(".mdx")) return true;
+  }
+  return false;
+}
+
+/**
+ * True when a MIME type or filename identifies a Markdown or MDX document.
+ */
+export function isMarkdownOrMdxAttachment(item) {
+  if (!item || typeof item !== "object") return false;
+  if (isMdxAttachment(item)) return true;
+  const rawMime = typeof item.content_type === "string"
+    ? item.content_type
+    : (typeof item.mime_type === "string" ? item.mime_type : (typeof item.type === "string" ? item.type : ""));
+  const normalizedMime = normalizeMimeType(rawMime);
+  if (normalizedMime && ALLOWED_MARKDOWN_MIME_TYPES.has(normalizedMime)) return true;
+  const candidates = [item.filename, item.name, item.url];
+  for (const candidate of candidates) {
+    if (typeof candidate !== "string") continue;
+    const clean = candidate.split("?")[0].split("#")[0].trim().toLowerCase();
+    if (clean.endsWith(".md") || clean.endsWith(".markdown")) return true;
+  }
+  return false;
+}
+
 const SAFE_RASTER_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
 function isProjectAttachmentPath(path) {
   const match = /^\/api\/v1\/projects\/([^/]+\/[^/]+)\/attachments\/[^/]+$/.exec(path);
@@ -2358,7 +2410,7 @@ function isLoopbackOrPrivateHost(hostname) {
 }
 
 /**
- * Strictly validate an attachment MIME type for the expected media kind (`"image"`, `"video"`, or `"audio"`).
+ * Strictly validate an attachment MIME type for the expected media kind (`"image"`, `"video"`, `"audio"`, `"markdown"`, or `"mdx"`).
  */
 export function isAllowedAttachmentMimeType(mimeType, kind) {
   const normalized = normalizeMimeType(mimeType);
@@ -2366,6 +2418,8 @@ export function isAllowedAttachmentMimeType(mimeType, kind) {
   if (kind === "image") return ALLOWED_IMAGE_MIME_TYPES.has(normalized);
   if (kind === "video") return ALLOWED_VIDEO_MIME_TYPES.has(normalized);
   if (kind === "audio") return ALLOWED_AUDIO_MIME_TYPES.has(normalized);
+  if (kind === "mdx") return ALLOWED_MDX_MIME_TYPES.has(normalized);
+  if (kind === "markdown") return ALLOWED_MARKDOWN_MIME_TYPES.has(normalized);
   return false;
 }
 

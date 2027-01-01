@@ -49,7 +49,7 @@ test("mo-5423ni Android: AdrDetail uses standardized monochrome buttons, conflic
   assert.doesNotMatch(src, /backgroundColor:\s*["']#(16a34a|22c55e|d97706|f59e0b|dc2626|ef4444)/i);
   // R1 regression checks: QuestionText children (never text=), valid theme key, loading gate, non-proposed read-only, non-empty quote fallback, localized errors.
   assert.doesNotMatch(src, /<QuestionText\s+text=/);
-  assert.match(src, /<QuestionText>\{/);
+  assert.match(src, /<QuestionText(?:\s+mdx=\{isMdxDocument\([^}]*\)\})?>\s*\{/);
   assert.doesNotMatch(src, /colors\["--color-background"\]/);
   assert.match(src, /colors\["--color-card"\]/);
   assert.match(src, /GENERAL_COMMENT_QUOTE/);

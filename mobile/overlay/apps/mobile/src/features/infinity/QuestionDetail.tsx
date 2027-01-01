@@ -35,6 +35,7 @@ import {
   type QuestionAttachmentItem,
 } from "./attachmentState";
 import { QuestionText } from "./QuestionText";
+import { isMdxDocument } from "./markdown";
 import { InlineAudioPlayer } from "./InlineAudioPlayer";
 import {
   ImageGalleryLightbox,
@@ -383,15 +384,24 @@ function PromptEditor({
     review?.title && review.title.trim() ? review.title.trim() : pillCopy.mdrDefaultTitle;
   const reviewFilename =
     review?.filename && review.filename.trim() ? review.filename.trim() : null;
+  const isMdxReview = Boolean(
+    review && (isMdxDocument(currentContent, reviewFilename) || (typeof review.content_type === "string" && review.content_type.toLowerCase().includes("mdx"))),
+  );
   const [mdrModalOpen, setMdrModalOpen] = useState(false);
   const [mdrSessionText, setMdrSessionText] = useState("");
+  const [mdrEditViewMode, setMdrEditViewMode] = useState<"source" | "preview">("source");
+  const isMdrSessionMdx = Boolean(
+    review && (isMdxDocument(mdrSessionText, reviewFilename) || (typeof review.content_type === "string" && review.content_type.toLowerCase().includes("mdx"))),
+  );
   const openMdrEditor = () => {
     if (!review || !allowEdit) return;
     setMdrSessionText(draft.markdownReview?.editedContent ?? review.content);
+    setMdrEditViewMode("source");
     setMdrModalOpen(true);
   };
   const cancelMdrEditor = () => {
     setMdrModalOpen(false);
+    setMdrEditViewMode("source");
     setMdrSessionText("");
   };
   const commitMdrEditor = () => {
@@ -408,6 +418,7 @@ function PromptEditor({
       },
     });
     setMdrModalOpen(false);
+    setMdrEditViewMode("source");
     setMdrSessionText("");
   };
   const comments = draft.markdownReview?.comments ?? [];
@@ -477,6 +488,8 @@ function PromptEditor({
       )}
       {prompt.prompt && (
         <QuestionText
+          mdx={isMdxDocument(prompt.prompt)}
+          locale={locale}
           className="text-sm leading-5 text-foreground"
           excludeImageKeys={optionImageKeys}
           allowedOrigin={client.origin}
@@ -495,6 +508,13 @@ function PromptEditor({
                 <Text className="min-w-0 shrink rounded bg-card px-1.5 py-0.5 font-mono text-[10.5px] text-foreground-muted">
                   {reviewFilename}
                 </Text>
+              )}
+              {isMdxReview && (
+                <View className="shrink-0 rounded-full border border-input-border/70 bg-card px-2 py-0.5">
+                  <Text className="text-[10.5px] font-t3-medium uppercase text-foreground-muted">
+                    {pillCopy.mdrMdxBadge}
+                  </Text>
+                </View>
               )}
               {isEdited && (
                 <View className="shrink-0 rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5">
@@ -519,7 +539,7 @@ function PromptEditor({
           </View>
           <View className="min-w-0 px-3 py-2.5">
             {currentContent.trim() ? (
-              <QuestionText className="text-sm leading-5 text-foreground">
+              <QuestionText mdx={isMdxReview} locale={locale} className="text-sm leading-5 text-foreground">
                 {currentContent}
               </QuestionText>
             ) : (
@@ -576,21 +596,79 @@ function PromptEditor({
                       </Text>
                     </Pressable>
                   </View>
+                  <View className="min-w-0 flex-row items-center gap-1.5 border-b border-input-border/40 px-4 py-2">
+                    <Pressable
+                      accessibilityRole="tab"
+                      accessibilityState={{ selected: mdrEditViewMode === "source" }}
+                      onPress={() => setMdrEditViewMode("source")}
+                      className={`rounded-lg px-3 py-1.5 active:opacity-75 ${
+                        mdrEditViewMode === "source"
+                          ? "bg-primary/15 border border-primary/40"
+                          : "border border-input-border/60 bg-subtle/40"
+                      }`}
+                    >
+                      <Text
+                        className={`text-xs font-t3-medium ${
+                          mdrEditViewMode === "source" ? "text-primary-text" : "text-foreground-muted"
+                        }`}
+                      >
+                        {pillCopy.mdrSource}
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="tab"
+                      accessibilityState={{ selected: mdrEditViewMode === "preview" }}
+                      onPress={() => setMdrEditViewMode("preview")}
+                      className={`rounded-lg px-3 py-1.5 active:opacity-75 ${
+                        mdrEditViewMode === "preview"
+                          ? "bg-primary/15 border border-primary/40"
+                          : "border border-input-border/60 bg-subtle/40"
+                      }`}
+                    >
+                      <Text
+                        className={`text-xs font-t3-medium ${
+                          mdrEditViewMode === "preview" ? "text-primary-text" : "text-foreground-muted"
+                        }`}
+                      >
+                        {pillCopy.mdrPreview}
+                      </Text>
+                    </Pressable>
+                  </View>
                   <ScrollView
                     className="flex-1 min-w-0"
                     contentContainerStyle={{ flexGrow: 1, padding: 16 }}
                     keyboardShouldPersistTaps="handled"
                   >
-                    <Input
-                      accessibilityLabel={pillCopy.mdrEditorLabel(reviewTitle)}
-                      multiline
-                      autoFocus
-                      scrollEnabled
-                      textAlignVertical="top"
-                      value={mdrSessionText}
-                      onChangeText={setMdrSessionText}
-                      className="min-h-[260px] flex-1 rounded-xl border border-input-border bg-subtle/40 p-3 font-mono text-sm leading-5 text-foreground"
-                    />
+                    {mdrEditViewMode === "preview" ? (
+                      <View className="min-h-[260px] flex-1 rounded-xl border border-input-border bg-subtle/40 p-3">
+                        {mdrSessionText.trim() ? (
+                          <QuestionText
+                            mdx={isMdrSessionMdx}
+                            locale={locale}
+                            className="text-sm leading-5 text-foreground"
+                          >
+                            {mdrSessionText}
+                          </QuestionText>
+                        ) : (
+                          <Text className="text-xs italic text-foreground-muted">
+                            {pillCopy.mdrEmptyPreview}
+                          </Text>
+                        )}
+                      </View>
+                    ) : (
+                      <Input
+                        accessibilityLabel={pillCopy.mdrEditorLabel(reviewTitle)}
+                        multiline
+                        autoFocus
+                        autoCorrect={false}
+                        autoCapitalize="none"
+                        scrollEnabled
+                        textAlignVertical="top"
+                        value={mdrSessionText}
+                        onChangeText={setMdrSessionText}
+                        className="min-h-[260px] flex-1 rounded-xl border border-input-border bg-subtle/40 p-3 font-mono text-sm leading-5 text-foreground"
+                      />
+                    )}
                   </ScrollView>
                 </View>
               </KeyboardAvoidingView>

@@ -97,10 +97,18 @@ export type PillCopy = {
   questionOf: (index: number, total: number) => string;
   questionNumber: (index: number) => string;
   mdrDefaultTitle: string;
+  mdrMdxBadge: string;
   mdrEdit: string;
   mdrEdited: string;
   mdrDone: string;
   mdrCancel: string;
+  mdrSource: string;
+  mdrPreview: string;
+  mdxMetadata: string;
+  mdxImportsExports: string;
+  mdxWarning: string;
+  mdxTip: string;
+  mdxNote: string;
   mdrEmptyPreview: string;
   mdrEditorLabel: (title: string) => string;
   mdrQuotedTextPlaceholder: string;
@@ -230,10 +238,18 @@ const COPY: Record<PillLocale, PillCopy> = {
     questionOf: (index, total) => `Question ${index} of ${total}`,
     questionNumber: (index) => `Question ${index}`,
     mdrDefaultTitle: "Markdown document",
+    mdrMdxBadge: "MDX",
     mdrEdit: "Edit",
     mdrEdited: "Edited",
     mdrDone: "Done",
     mdrCancel: "Cancel",
+    mdrSource: "Source",
+    mdrPreview: "Preview",
+    mdxMetadata: "Metadata",
+    mdxImportsExports: "Imports / Exports",
+    mdxWarning: "Warning",
+    mdxTip: "Tip",
+    mdxNote: "Note",
     mdrEmptyPreview: "No content yet. Tap Edit to add text.",
     mdrEditorLabel: (title) => `Edit ${title}`,
     mdrQuotedTextPlaceholder: "Quoted text",
@@ -361,10 +377,18 @@ const COPY: Record<PillLocale, PillCopy> = {
     questionOf: (index, total) => `คำถามที่ ${index} จาก ${total}`,
     questionNumber: (index) => `คำถามที่ ${index}`,
     mdrDefaultTitle: "เอกสาร Markdown",
+    mdrMdxBadge: "MDX",
     mdrEdit: "แก้ไข",
     mdrEdited: "แก้ไขแล้ว",
     mdrDone: "เสร็จสิ้น",
     mdrCancel: "ยกเลิก",
+    mdrSource: "โค้ด",
+    mdrPreview: "ตัวอย่าง",
+    mdxMetadata: "ข้อมูลเมตา",
+    mdxImportsExports: "นำเข้า / ส่งออก",
+    mdxWarning: "คำเตือน",
+    mdxTip: "เคล็ดลับ",
+    mdxNote: "หมายเหตุ",
     mdrEmptyPreview: "ยังไม่มีเนื้อหา แตะแก้ไขเพื่อเพิ่มข้อความ",
     mdrEditorLabel: (title) => `แก้ไข ${title}`,
     mdrQuotedTextPlaceholder: "ข้อความที่อ้างอิง",
