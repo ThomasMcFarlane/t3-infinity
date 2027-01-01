@@ -13,6 +13,7 @@ function read(relPath) {
 
 test("mo-fnlywm: QuestionDetail uses instant multi-select (no blocking cache copy), paperclip inside input box, progress, submit gating, and cache cleanup", () => {
   const source = read("mobile/overlay/apps/mobile/src/features/infinity/QuestionDetail.tsx");
+  const composerSource = read("mobile/overlay/apps/mobile/src/features/infinity/UnifiedCardComposer.tsx");
   const stateSource = read("mobile/overlay/apps/mobile/src/features/infinity/attachmentState.ts");
   assert.match(source, /getDocumentAsync\(\{[\s\S]*?copyToCacheDirectory:\s*false,[\s\S]*?multiple:\s*true/);
   assert.match(stateSource, /onProgress:\s*\(\{\s*percent\s*\}\)\s*=>/);
@@ -22,7 +23,9 @@ test("mo-fnlywm: QuestionDetail uses instant multi-select (no blocking cache cop
   assert.match(stateSource, /markAttachmentError\(prev,\s*item\.localId,\s*msg\)/);
   assert.match(source, /getAttachmentSubmitGate\(filesRef\.current\)/);
   // Paperclip button and attachment strip must live inside the composer input container.
-  assert.match(source, /testID="composer-input-box"[\s\S]*?<AttachmentStrip[\s\S]*?<Input[\s\S]*?testID="composer-toolbar"[\s\S]*?<PaperclipButton/);
+  assert.match(source, /<UnifiedCardComposer[\s\S]*?onAttachFiles=\{\(\) => void handlePickAttachments\(\)\}/);
+  assert.match(composerSource, /<AttachmentStrip[\s\S]*?<Input[\s\S]*?testID="unified-composer-attach"/);
+  assert.match(source, /testID="composer-input-box"[\s\S]*?<AttachmentStrip[\s\S]*?testID="composer-toolbar"[\s\S]*?<PaperclipButton/);
   assert.match(source, /disabled=\{!attachmentGate\.canSubmit\}/);
   assert.match(source, /collectCacheUrisToClean\(filesRef\.current\)/);
   assert.match(source, /cleanupAttachmentCacheFiles\(\[target\.assetUri\]\)/);
@@ -189,14 +192,16 @@ test("mo-fnlywm: QuestionDetail uses plain RN upload object, helper outside comp
 
 test("mo-fnlywm: QuestionDetail gates <Input> on allow_free_text !== false || options.length > 0 so typed text is never silently dropped", () => {
   const source = read("mobile/overlay/apps/mobile/src/features/infinity/QuestionDetail.tsx");
+  const composerSource = read("mobile/overlay/apps/mobile/src/features/infinity/UnifiedCardComposer.tsx");
   assert.match(
     source,
-    /\{\(prompt\.allow_free_text !== false \|\| options\.length > 0\)\s*&&\s*\(\s*<Input/,
+    /showInput=\{prompt\.allow_free_text !== false \|\| options\.length > 0\}/,
   );
-  // Composer container still renders attachment strip and paperclip toolbar when attachmentComposer is present.
+  assert.match(composerSource, /\{showInput && \(\s*<Input/);
+  // Composer container still renders attachment strip and paperclip toolbar when onAttachFiles is present.
   assert.match(
     source,
-    /\{\(prompt\.allow_free_text !== false \|\| options\.length > 0 \|\| attachmentComposer\)\s*&&\s*\(\s*<View\s+testID="composer-input-box"/,
+    /\{\(prompt\.allow_free_text !== false \|\| options\.length > 0 \|\| Boolean\(onAttachFiles\)\)\s*&&\s*\(\s*<UnifiedCardComposer/,
   );
 });
 

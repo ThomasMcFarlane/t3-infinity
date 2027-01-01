@@ -1,10 +1,16 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { Pressable, ScrollView, TextInput, View } from "react-native";
+import { File } from "expo-file-system";
+import { getDocumentAsync } from "expo-document-picker";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useControlTheme } from "../../components/ui/useControlTheme";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
+import { removeDocumentPickerCacheFiles } from "../../lib/composerImages";
+import { uuidv4 } from "../../lib/uuid";
+import { useGlobalVoiceInput } from "../voice-input/VoiceInputProvider";
 import {
   GENERAL_COMMENT_QUOTE,
+  appendAttachmentsMarkdown,
   normalizeAdrComment,
   normalizeAdrConflicts,
   normalizeAdrDetail,
@@ -14,10 +20,16 @@ import {
   type AdrDetail as AdrDetailModel,
   type AdrInlineComment,
   type AdrSummary,
+  type QuestionAttachment,
 } from "./momento-api-client.mjs";
 import { getPillCopy } from "./pillI18n";
 import { QuestionText } from "./QuestionText";
+import { UnifiedCardComposer, type UnifiedCardAttachment } from "./UnifiedCardComposer";
 import { client, subscribeMomentoAdrRefresh } from "./useMomento";
+
+type UploadedProjectAttachment = UnifiedCardAttachment & {
+  meta?: QuestionAttachment;
+};
 
 function formatAdrStatus(status: string | undefined, copy: ReturnType<typeof getPillCopy>): string {
   switch (String(status ?? "").toLowerCase()) {
@@ -93,6 +105,55 @@ async function fetchAdrDetailRequest(
   );
 }
 
+async function pickAndUploadProjectAttachmentFile(
+  projectSlug: string | undefined,
+  setter: Dispatch<SetStateAction<UploadedProjectAttachment[]>>,
+  setActionError: Dispatch<SetStateAction<string | null>>,
+): Promise<void> {
+  if (!projectSlug) {
+    setActionError("Project slug is required to upload attachments.");
+    return;
+  }
+  const picked = await getDocumentAsync({ copyToCacheDirectory: true });
+  const asset = picked.assets?.[0];
+  if (!asset) return;
+  const localId = `adr-att-${uuidv4()}`;
+  setActionError(null);
+  setter((prev) => [
+    ...prev,
+    { id: localId, filename: asset.name, status: "uploading", progress: 15 },
+  ]);
+  try {
+    const file = new File(asset.uri);
+    const uploaded = await client.uploadProjectAttachment(projectSlug, file, asset.name);
+    const id = uploaded?.id ?? uploaded?.attachment_id ?? localId;
+    const meta: QuestionAttachment = {
+      id,
+      filename: uploaded?.filename ?? asset.name,
+      content_type: uploaded?.content_type ?? asset.mimeType ?? file.type,
+      size_bytes: uploaded?.size_bytes ?? file.size,
+      url: uploaded?.url,
+    };
+    setter((prev) =>
+      prev.map((item) =>
+        item.id === localId
+          ? { id, filename: meta.filename ?? asset.name ?? undefined, status: "ready", progress: 100, meta }
+          : item,
+      ),
+    );
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : "Could not upload attachment.";
+    setActionError(msg);
+    setter((prev) =>
+      prev.map((item) =>
+        item.id === localId ? { ...item, status: "error", progress: undefined, error: msg } : item,
+      ),
+    );
+  } finally {
+    await removeDocumentPickerCacheFiles([asset.uri]);
+  }
+}
+
 export type AdrDetailProps = {
   adr: AdrSummary | AdrDetailModel;
   onSelectAdr?: (adrId: string) => void;
@@ -104,6 +165,7 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
   const dark = colorScheme === "dark";
   const locale = useFormattingLocale();
   const copy = getPillCopy(locale);
+  const voice = useGlobalVoiceInput();
 
   const [detail, setDetail] = useState<AdrDetailModel | null>(() =>
     "body_markdown" in initialAdr && typeof initialAdr.body_markdown === "string"
@@ -117,11 +179,14 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
   const [inlineComments, setInlineComments] = useState<AdrInlineComment[]>(detail?.inline_comments ?? []);
   const [quoteDraft, setQuoteDraft] = useState("");
   const [inlineCommentDraft, setInlineCommentDraft] = useState("");
+  const [inlineAttachments, setInlineAttachments] = useState<UploadedProjectAttachment[]>([]);
   const [comment, setComment] = useState("");
+  const [decisionAttachments, setDecisionAttachments] = useState<UploadedProjectAttachment[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [questionDraft, setQuestionDraft] = useState("");
+  const [questionAttachments, setQuestionAttachments] = useState<UploadedProjectAttachment[]>([]);
   const [questionSubmitting, setQuestionSubmitting] = useState(false);
   const [questionError, setQuestionError] = useState<string | null>(null);
   const [refreshError, setRefreshError] = useState<string | null>(null);
@@ -177,6 +242,7 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
 
   useEffect(() => {
     setQuestionDraft("");
+    setQuestionAttachments([]);
     setQuestionError(null);
     setRefreshError(null);
     questionIdempotencyRef.current = null;
@@ -219,9 +285,38 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
     : [];
   const supersedesList = Array.isArray(active.supersedes) ? active.supersedes : [];
 
+  const pickAndUploadProjectAttachment = useCallback(
+    (setter: Dispatch<SetStateAction<UploadedProjectAttachment[]>>) =>
+      pickAndUploadProjectAttachmentFile(active.project, setter, setActionError),
+    [active.project],
+  );
+
   const handleAskQuestion = async () => {
-    const text = questionDraft.trim();
+    const qaVoiceOwnerKey = `adr-qa:${active.id}`;
+    if (voice.isBusy) {
+      setQuestionError(copy.composerDictationActive);
+      return;
+    }
+    if (questionAttachments.some((a) => a.status === "uploading")) {
+      setQuestionError(copy.composerWaitUploads);
+      return;
+    }
+    if (questionAttachments.some((a) => a.status === "error")) {
+      setQuestionError("Remove failed attachments before submitting.");
+      return;
+    }
+    const readyQuestionAttachments = questionAttachments
+      .filter((a) => a.status === "ready" && a.meta)
+      .map((a) => a.meta!);
+    const text = appendAttachmentsMarkdown(
+      questionDraft.trim(),
+      readyQuestionAttachments,
+      active.project ?? null,
+    ).trim();
     if (!text || questionSubmitting) return;
+    if (voice.session.getSnapshot().ownerKey === qaVoiceOwnerKey) {
+      voice.session.cancel(qaVoiceOwnerKey);
+    }
     const existing = questionIdempotencyRef.current;
     const idempotencyKey = existing && existing.adrId === active.id && existing.text === text
       ? existing.key
@@ -247,6 +342,7 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
         });
       }
       setQuestionDraft("");
+      setQuestionAttachments([]);
     } else {
       setQuestionError(result.error instanceof Error ? result.error.message : copy.adrAskError);
     }
@@ -254,8 +350,27 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
   };
 
   const handleAddInlineComment = () => {
-    const c = inlineCommentDraft.trim();
+    const inlineVoiceOwnerKey = `adr-inline:${active.id}`;
+    if (voice.isBusy) {
+      setActionError(copy.composerDictationActive);
+      return;
+    }
+    if (inlineAttachments.some((a) => a.status === "uploading")) {
+      setActionError(copy.composerWaitUploads);
+      return;
+    }
+    if (inlineAttachments.some((a) => a.status === "error")) {
+      setActionError("Remove failed attachments before adding this comment.");
+      return;
+    }
+    const readyInline = inlineAttachments
+      .filter((a) => a.status === "ready" && a.meta)
+      .map((a) => a.meta!);
+    const c = appendAttachmentsMarkdown(inlineCommentDraft.trim(), readyInline, active.project ?? null).trim();
     if (!c) return;
+    if (voice.session.getSnapshot().ownerKey === inlineVoiceOwnerKey) {
+      voice.session.cancel(inlineVoiceOwnerKey);
+    }
     const q = quoteDraft.trim();
     const id = makeInlineCommentId();
     setInlineComments((prev) => [
@@ -264,6 +379,7 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
     ]);
     setQuoteDraft("");
     setInlineCommentDraft("");
+    setInlineAttachments([]);
     setActionError(null);
   };
 
@@ -303,6 +419,26 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
 
   const handleDecision = async (decision: AdrDecision) => {
     if (!detail || loading || loadError || submitting) return;
+    if (voice.isBusy) {
+      setActionError(copy.composerDictationActive);
+      return;
+    }
+    if (decisionAttachments.some((a) => a.status === "uploading")) {
+      setActionError(copy.composerWaitUploads);
+      return;
+    }
+    if (decisionAttachments.some((a) => a.status === "error")) {
+      setActionError("Remove failed attachments before submitting.");
+      return;
+    }
+    const readyDecisionAttachments = decisionAttachments
+      .filter((a) => a.status === "ready" && a.meta)
+      .map((a) => a.meta!);
+    const combinedComment = appendAttachmentsMarkdown(
+      comment.trim(),
+      readyDecisionAttachments,
+      active.project ?? null,
+    ).trim();
     const prevRevision = detail.revision;
     const sanitizedInlineComments = inlineComments.map((item) => ({
       ...item,
@@ -310,7 +446,7 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
     }));
     const payload = {
       decision,
-      comment: comment.trim() || undefined,
+      comment: combinedComment || undefined,
       inline_comments: sanitizedInlineComments,
       expected_revision: prevRevision,
       ...(isModified ? { edited_markdown: editedMarkdown } : {}),
@@ -328,6 +464,7 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
       (err) => ({ ok: false as const, err }),
     );
     if (result.ok) {
+      setDecisionAttachments([]);
       setActionNotice(copy.adrDecisionSuccess);
       onDone?.();
     } else {
@@ -544,29 +681,32 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
                     color: dark ? "#f4f4f5" : "#18181b",
                   }}
                 />
-                <View className="flex-row items-center gap-2">
-                  <TextInput
+                <View className="gap-1.5">
+                  <UnifiedCardComposer
+                    surface="markdown_review"
                     value={inlineCommentDraft}
                     onChangeText={setInlineCommentDraft}
                     placeholder={copy.mdrCommentPlaceholder}
-                    placeholderTextColor={dark ? "#71717a" : "#a1a1aa"}
-                    style={{
-                      flex: 1,
-                      borderWidth: 1,
-                      borderColor: mutedBorder,
-                      borderRadius: 8,
-                      paddingHorizontal: 8,
-                      paddingVertical: 6,
-                      fontSize: 12,
-                      color: dark ? "#f4f4f5" : "#18181b",
-                    }}
+                    accessibilityLabel={copy.mdrInlineCommentLabel}
+                    editable={isProposed && !actionsDisabled}
+                    isDark={dark}
+                    attachments={inlineAttachments}
+                    onAttachFiles={() => void pickAndUploadProjectAttachment(setInlineAttachments)}
+                    onRemoveAttachment={(id) =>
+                      setInlineAttachments((prev) => prev.filter((item) => item.id !== id))
+                    }
+                    voiceTargetId={`adr-inline:${active.id}`}
+                    onSubmitShortcut={handleAddInlineComment}
+                    minHeight={36}
                   />
-                  <Pressable
-                    onPress={handleAddInlineComment}
-                    style={{ borderWidth: 1, borderColor: mutedBorder, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6 }}
-                  >
-                    <Text className="text-xs text-foreground">{copy.mdrAddComment}</Text>
-                  </Pressable>
+                  <View className="flex-row justify-end">
+                    <Pressable
+                      onPress={handleAddInlineComment}
+                      style={{ borderWidth: 1, borderColor: mutedBorder, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6 }}
+                    >
+                      <Text className="text-xs text-foreground">{copy.mdrAddComment}</Text>
+                    </Pressable>
+                  </View>
                 </View>
               </View>
             ) : null}
@@ -630,7 +770,8 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
           </View>
         )}
         <View className="gap-1.5">
-          <TextInput
+          <UnifiedCardComposer
+            surface="adr"
             value={questionDraft}
             onChangeText={(val) => {
               if (questionIdempotencyRef.current && questionIdempotencyRef.current.text !== val.trim()) {
@@ -641,30 +782,40 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
             }}
             editable={!questionSubmitting}
             multiline
+            minHeight={48}
             placeholder={copy.adrAskPlaceholder}
-            placeholderTextColor={dark ? "#71717a" : "#a1a1aa"}
-            style={{
-              minHeight: 48,
-              borderWidth: 1,
-              borderColor: mutedBorder,
-              borderRadius: 8,
-              padding: 8,
-              fontSize: 12,
-              color: dark ? "#f4f4f5" : "#18181b",
-              textAlignVertical: "top",
-            }}
+            accessibilityLabel={copy.adrAskPlaceholder}
+            isDark={dark}
+            attachments={questionAttachments}
+            onAttachFiles={() => void pickAndUploadProjectAttachment(setQuestionAttachments)}
+            onRemoveAttachment={(id) =>
+              setQuestionAttachments((prev) => prev.filter((item) => item.id !== id))
+            }
+            voiceTargetId={`adr-qa:${active.id}`}
+            onSubmitShortcut={() => void handleAskQuestion()}
           />
           {questionError ? <Text className="text-xs text-red-500">{questionError}</Text> : null}
           <View className="flex-row justify-end">
             <Pressable
-              disabled={questionSubmitting || !questionDraft.trim()}
+              disabled={
+                questionSubmitting
+                || voice.isBusy
+                || questionAttachments.some((a) => a.status === "uploading")
+                || (!questionDraft.trim() && !questionAttachments.some((a) => a.status === "ready"))
+              }
               onPress={() => void handleAskQuestion()}
               style={{
                 backgroundColor: primaryBg,
                 borderRadius: 8,
                 paddingHorizontal: 12,
                 paddingVertical: 6,
-                opacity: questionSubmitting || !questionDraft.trim() ? 0.45 : 1,
+                opacity:
+                  questionSubmitting
+                  || voice.isBusy
+                  || questionAttachments.some((a) => a.status === "uploading")
+                  || (!questionDraft.trim() && !questionAttachments.some((a) => a.status === "ready"))
+                    ? 0.45
+                    : 1,
               }}
             >
               <Text style={{ color: primaryFg, fontSize: 12, fontWeight: "600" }}>
@@ -679,7 +830,8 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
         <>
           <View className="gap-1">
             <Text className="text-xs font-t3-bold text-foreground-muted">{copy.adrCommentLabel}</Text>
-            <TextInput
+            <UnifiedCardComposer
+              surface="adr"
               value={comment}
               onChangeText={(val) => {
                 setComment(val);
@@ -687,18 +839,16 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
               }}
               editable={!actionsDisabled}
               multiline
+              minHeight={56}
               placeholder={copy.adrCommentPlaceholder}
-              placeholderTextColor={dark ? "#71717a" : "#a1a1aa"}
-              style={{
-                minHeight: 56,
-                borderWidth: 1,
-                borderColor: mutedBorder,
-                borderRadius: 8,
-                padding: 8,
-                fontSize: 12,
-                color: dark ? "#f4f4f5" : "#18181b",
-                textAlignVertical: "top",
-              }}
+              accessibilityLabel={copy.adrCommentLabel}
+              isDark={dark}
+              attachments={decisionAttachments}
+              onAttachFiles={() => void pickAndUploadProjectAttachment(setDecisionAttachments)}
+              onRemoveAttachment={(id) =>
+                setDecisionAttachments((prev) => prev.filter((item) => item.id !== id))
+              }
+              voiceTargetId={`adr-decision:${active.id}`}
             />
           </View>
 
