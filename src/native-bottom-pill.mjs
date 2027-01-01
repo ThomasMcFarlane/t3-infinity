@@ -77,6 +77,8 @@ import {
   isOpaqueThreadId,
   isReadyForTestQuestion,
   isTransientMomentoSyncError,
+  normalizeAdrComment,
+  normalizeAdrConflicts,
   normalizeAdrDetail,
   normalizeAdrSummary,
   parseScopedThreadId,
@@ -3833,6 +3835,18 @@ const PILL_COPY_BY_LOCALE = {
     adrCommentPlaceholder: "Optional comment (required for Request changes unless inline comments are added)...",
     adrCommentRequired: "Add a review comment or at least one inline comment before requesting changes.",
     adrConflictsTitle: "Conflicts with",
+    adrCommentsTitle: "Questions & comments",
+    adrCommentsEmpty: "No questions or comments yet.",
+    adrCommentKindQuestion: "Question",
+    adrCommentKindReply: "Reply",
+    adrCommentKindComment: "Comment",
+    adrCommentHumanRole: "You",
+    adrCommentAgentRole: "Agent",
+    adrAskPlaceholder: "Ask a question about this ADR…",
+    adrAskSubmit: "Ask question",
+    adrAskSubmitting: "Sending…",
+    adrAskError: "Failed to post question.",
+    adrCommentsRefresh: "Refresh",
     adrSupersedes: "Supersedes",
     adrSupersededBy: "Superseded by",
     adrSourcePath: "Source",
@@ -3974,6 +3988,18 @@ const PILL_COPY_BY_LOCALE = {
     adrCommentPlaceholder: "ความคิดเห็นเพิ่มเติม (จำเป็นเมื่อเลือกขอแก้ไข หากไม่มีความคิดเห็นในเอกสาร)...",
     adrCommentRequired: "กรุณาเพิ่มความคิดเห็นหรือความคิดเห็นในเอกสารอย่างน้อยหนึ่งรายการก่อนขอแก้ไข",
     adrConflictsTitle: "ขัดแย้งกับ",
+    adrCommentsTitle: "คำถามและความคิดเห็น",
+    adrCommentsEmpty: "ยังไม่มีคำถามหรือความคิดเห็น",
+    adrCommentKindQuestion: "คำถาม",
+    adrCommentKindReply: "ตอบกลับ",
+    adrCommentKindComment: "ความคิดเห็น",
+    adrCommentHumanRole: "คุณ",
+    adrCommentAgentRole: "เอเจนต์",
+    adrAskPlaceholder: "ถามคำถามเกี่ยวกับ ADR นี้…",
+    adrAskSubmit: "ถามคำถาม",
+    adrAskSubmitting: "กำลังส่ง…",
+    adrAskError: "ไม่สามารถส่งคำถามได้",
+    adrCommentsRefresh: "รีเฟรช",
     adrSupersedes: "แทนที่",
     adrSupersededBy: "ถูกแทนที่โดย",
     adrSourcePath: "ไฟล์ต้นทาง",
@@ -9217,6 +9243,9 @@ export function NativeBottomPill({
   const [adrActionError, setAdrActionError] = useState(null);
   const [adrActionNotice, setAdrActionNotice] = useState(null);
   const [adrSubmitting, setAdrSubmitting] = useState(false);
+  const [adrQuestionDraftById, setAdrQuestionDraftById] = useState(() => ({}));
+  const [adrQuestionSubmittingId, setAdrQuestionSubmittingId] = useState(null);
+  const [adrQuestionErrorById, setAdrQuestionErrorById] = useState(() => ({}));
   const expandedAdrIdRef = useRef(null);
   expandedAdrIdRef.current = expandedAdrId;
   const adrDetailByIdRef = useRef(adrDetailById);
@@ -12753,7 +12782,7 @@ export function NativeBottomPill({
             if (expandedAdrIdRef.current === evtAdrId) {
               void loadAdrDetailRef.current?.(evtAdrId);
             }
-          } else if (evtAdrId && expandedAdrIdRef.current === evtAdrId && evtType === "adr.decided") {
+          } else if (evtAdrId && expandedAdrIdRef.current === evtAdrId && (evtType === "adr.decided" || evtType === "adr.comment_added")) {
             void loadAdrDetailRef.current?.(evtAdrId);
           }
           requestLiveRefresh(ac.signal);
@@ -14902,6 +14931,57 @@ export function NativeBottomPill({
       },
     }));
   }, []);
+
+  const handleAdrAskQuestion = useCallback(async (adrId) => {
+    const cleanId = typeof adrId === "string" ? adrId.trim() : "";
+    if (!cleanId || adrQuestionSubmittingId) return;
+    const text = (adrQuestionDraftById[cleanId] ?? "").trim();
+    if (!text) return;
+    if (typeof client?.addAdrComment !== "function") {
+      setAdrQuestionErrorById((prev) => ({ ...prev, [cleanId]: pillCopy.adrAskError }));
+      return;
+    }
+    setAdrQuestionSubmittingId(cleanId);
+    setAdrQuestionErrorById((prev) => {
+      if (!(cleanId in prev)) return prev;
+      const next = { ...prev };
+      delete next[cleanId];
+      return next;
+    });
+    try {
+      const res = await client.addAdrComment(cleanId, { body: text, kind: "question" });
+      if (!isMountedRef.current) return;
+      const created = normalizeAdrComment(res?.comment ?? res);
+      if (created) {
+        setAdrDetailById((prev) => {
+          const existing = prev[cleanId];
+          if (!existing) return prev;
+          const prevComments = Array.isArray(existing.comments) ? existing.comments : [];
+          if (prevComments.some((c) => c.id === created.id)) return prev;
+          const nextComments = [...prevComments, created];
+          return {
+            ...prev,
+            [cleanId]: {
+              ...existing,
+              comments: nextComments,
+              comment_count: nextComments.length,
+            },
+          };
+        });
+      }
+      setAdrQuestionDraftById((prev) => ({ ...prev, [cleanId]: "" }));
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      setAdrQuestionErrorById((prev) => ({
+        ...prev,
+        [cleanId]: err?.message || pillCopy.adrAskError,
+      }));
+    } finally {
+      if (isMountedRef.current) {
+        setAdrQuestionSubmittingId((cur) => (cur === cleanId ? null : cur));
+      }
+    }
+  }, [adrQuestionDraftById, adrQuestionSubmittingId, client, pillCopy.adrAskError]);
 
   const handleAdrSaveEdit = useCallback(async (adr) => {
     if (!adr?.id || adrSubmitting || typeof adr.body_markdown !== "string") return;
@@ -19858,6 +19938,28 @@ export function NativeBottomPill({
         const supersedesList = Array.isArray(adr.supersedes) ? adr.supersedes : [];
         const adrUrl = momentoOrigin ? `${momentoOrigin}/adrs/${encodeURIComponent(adr.id)}` : null;
 
+        const normalizedConflicts = normalizeAdrConflicts(adr);
+        const adrComments = Array.isArray(adr.comments) ? adr.comments : [];
+        const adrQuestionDraft = adrQuestionDraftById[adr.id] ?? "";
+        const adrQuestionSubmitting = adrQuestionSubmittingId === adr.id;
+        const adrQuestionError = adrQuestionErrorById[adr.id] ?? null;
+        const formatAdrCommentTime = (iso) => {
+          if (typeof iso !== "string" || !iso.trim()) return "";
+          const ts = Date.parse(iso);
+          if (!Number.isFinite(ts)) return iso;
+          const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+          if (diffSec < 60) return "just now";
+          if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+          if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+          return new Date(ts).toISOString().slice(0, 10);
+        };
+        const formatAdrCommentKind = (kind) => {
+          const k = String(kind ?? "").toLowerCase();
+          if (k === "question") return pillCopy.adrCommentKindQuestion;
+          if (k === "reply") return pillCopy.adrCommentKindReply;
+          return pillCopy.adrCommentKindComment;
+        };
+
         panelChildren = [
           jsx("div", {
             className: "ast-head t3-np-detail-head",
@@ -19951,18 +20053,51 @@ export function NativeBottomPill({
                       }, "sup-by-btn"),
                     ],
                   }, "superseded-by") : null,
-                  conflicts.length > 0 ? jsx("div", {
+                  normalizedConflicts.length > 0 ? jsx("div", {
                     className: "mo-adr-conflicts",
                     role: "alert",
+                    "data-t3-pill-adr-conflicts": String(normalizedConflicts.length),
                     children: [
-                      jsx("strong", { children: pillCopy.adrConflictsTitle }, "ct"),
-                      jsx("ul", {
-                        children: conflicts.map((c, idx) => {
-                          const label = typeof c === "string"
-                            ? c
-                            : [c.adr_id || c.id, c.reason || c.message || c.title].filter(Boolean).join(": ");
-                          return jsx("li", { children: label || String(idx + 1) }, `cf-${idx}`);
-                        }),
+                      jsx("strong", {
+                        className: "mo-adr-conflicts-heading",
+                        children: `${pillCopy.adrConflictsTitle} (${normalizedConflicts.length})`,
+                      }, "ct"),
+                      jsx("div", {
+                        className: "mo-adr-conflict-list",
+                        children: normalizedConflicts.map((cf, idx) => jsx("div", {
+                          className: "mo-adr-conflict-item",
+                          "data-t3-pill-adr-conflict-target": cf.adr_id || "",
+                          children: [
+                            jsx("div", {
+                              className: "mo-adr-conflict-head",
+                              children: [
+                                cf.adr_id
+                                  ? jsx("button", {
+                                    type: "button",
+                                    className: "mo-adr-ref-btn mo-adr-conflict-link",
+                                    onClick: (e) => handleOpenAdr(cf.adr_id, e),
+                                    children: cf.label || cf.adr_id,
+                                  }, "link")
+                                  : jsx("span", {
+                                    className: "mo-adr-conflict-label",
+                                    children: cf.label || String(idx + 1),
+                                  }, "lbl"),
+                                cf.status ? jsx("span", {
+                                  className: "mo-adr-chip mo-adr-conflict-chip",
+                                  children: adrStatusLabel(cf.status),
+                                }, "st") : null,
+                                cf.cross_project && cf.project ? jsx("span", {
+                                  className: "mo-adr-chip mo-adr-conflict-chip",
+                                  children: cf.project,
+                                }, "prj") : null,
+                              ].filter(Boolean),
+                            }, "head"),
+                            cf.reason ? jsx("div", {
+                              className: "mo-adr-conflict-reason",
+                              children: cf.reason,
+                            }, "reason") : null,
+                          ].filter(Boolean),
+                        }, `cf-${cf.adr_id || idx}`)),
                       }, "cl"),
                     ],
                   }, "conflicts") : null,
@@ -20022,6 +20157,101 @@ export function NativeBottomPill({
                     onReviewChange: handleAdrReviewChange,
                     keyPrefix: `adr-mdr-${adr.id}`,
                   })),
+              jsx("section", {
+                className: "mo-adr-qa",
+                "data-t3-pill-adr-qa": adr.id,
+                children: [
+                  jsx("div", {
+                    className: "mo-adr-qa-head",
+                    children: [
+                      jsx("span", {
+                        className: "mo-adr-qa-title",
+                        children: `${pillCopy.adrCommentsTitle} (${adrComments.length})`,
+                      }, "t"),
+                      typeof client?.getAdr === "function" ? jsx("button", {
+                        type: "button",
+                        className: "ast-btn is-ghost mo-adr-qa-refresh",
+                        disabled: isHydrating,
+                        onClick: () => void loadAdrDetail(adr.id),
+                        children: pillCopy.adrCommentsRefresh,
+                      }, "ref") : null,
+                    ].filter(Boolean),
+                  }, "qa-head"),
+                  adrComments.length === 0
+                    ? jsx("div", { className: "mo-adr-qa-empty", children: pillCopy.adrCommentsEmpty }, "empty")
+                    : jsx("div", {
+                      className: "mo-adr-qa-list",
+                      children: adrComments.map((item, idx) => jsx("article", {
+                        className: `mo-adr-qa-item${item.author_is_human ? " is-human" : " is-agent"}`,
+                        "data-t3-pill-adr-comment-id": String(item.id),
+                        children: [
+                          jsx("div", {
+                            className: "mo-adr-qa-meta",
+                            children: [
+                              jsx("span", {
+                                className: "mo-adr-qa-author",
+                                children: item.author || (item.author_is_human ? pillCopy.adrCommentHumanRole : pillCopy.adrCommentAgentRole),
+                              }, "author"),
+                              jsx("span", {
+                                className: "mo-adr-chip mo-adr-qa-kind",
+                                children: formatAdrCommentKind(item.kind),
+                              }, "kind"),
+                              item.created_at ? jsx("span", {
+                                className: "mo-adr-qa-time",
+                                children: formatAdrCommentTime(item.created_at),
+                              }, "time") : null,
+                            ].filter(Boolean),
+                          }, "meta"),
+                          jsx("div", {
+                            className: "mo-adr-qa-body",
+                            children: item.body,
+                          }, "body"),
+                        ],
+                      }, `qa-${item.id || idx}`)),
+                    }, "qa-list"),
+                  jsx("div", {
+                    className: "mo-adr-qa-composer",
+                    children: [
+                      jsx("textarea", {
+                        id: `mo-adr-ask-${adr.id}`,
+                        className: "ast-textarea mo-adr-comment-input mo-adr-qa-input",
+                        rows: 2,
+                        disabled: adrQuestionSubmitting,
+                        placeholder: pillCopy.adrAskPlaceholder,
+                        value: adrQuestionDraft,
+                        onChange: (e) => {
+                          const val = e?.target?.value ?? "";
+                          setAdrQuestionErrorById((prev) => {
+                            if (!(adr.id in prev)) return prev;
+                            const next = { ...prev };
+                            delete next[adr.id];
+                            return next;
+                          });
+                          setAdrQuestionDraftById((prev) => ({ ...prev, [adr.id]: val }));
+                        },
+                        onKeyDown: (e) => {
+                          if ((e?.metaKey || e?.ctrlKey) && e?.key === "Enter") {
+                            e.preventDefault?.();
+                            void handleAdrAskQuestion(adr.id);
+                          }
+                        },
+                      }, "ta"),
+                      adrQuestionError ? jsx("div", { className: "mo-adr-error", role: "alert", children: adrQuestionError }, "qerr") : null,
+                      jsx("div", {
+                        className: "mo-adr-qa-actions",
+                        children: jsx("button", {
+                          type: "button",
+                          className: "ast-btn is-primary",
+                          "data-t3-pill-adr-ask-submit": "true",
+                          disabled: adrQuestionSubmitting || !adrQuestionDraft.trim(),
+                          onClick: () => void handleAdrAskQuestion(adr.id),
+                          children: adrQuestionSubmitting ? pillCopy.adrAskSubmitting : pillCopy.adrAskSubmit,
+                        }, "ask"),
+                      }, "qact"),
+                    ].filter(Boolean),
+                  }, "qa-composer"),
+                ],
+              }, "qa"),
               isProposed ? jsx("div", {
                 className: "mo-adr-comment-box",
                 children: [
