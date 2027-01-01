@@ -351,3 +351,57 @@ test("R3-3: mobile unclosed [, (, or { in export/import consumes only the first 
     assert.match(JSON.stringify(nonImports), /Delete prod\?/, `Delete prod? missing outside imports for: ${input}`);
   }
 });
+
+test("R4-1 & R4-2: mobile 64 KB repeated import/export and unpaired JSX patterns stay linear (<200ms)", () => {
+  const TARGET = 64 * 1024;
+  const repeatTo64k = (chunk) => chunk.repeat(Math.ceil(TARGET / chunk.length)).slice(0, TARGET);
+  const cases = [
+    ["<A  ... >", repeatTo64k("<A ") + ">"],
+    ["<A  (no >)", repeatTo64k("<A ")],
+    ["<A x={ ...", repeatTo64k("<A x={")],
+    ["<A x={ ... }}}>", repeatTo64k("<A x={") + "}}}>"],
+    ["export {\\n", repeatTo64k("export {\n")],
+    ["import {\\n", repeatTo64k("import {\n")],
+    ["import {A}\\n", repeatTo64k("import {A}\n")],
+  ];
+  for (const [label, input] of cases) {
+    const t0 = performance.now();
+    parseMarkdownBlocks(input, { mdx: true });
+    const elapsed = performance.now() - t0;
+    assert.ok(elapsed < 200, `Mobile R4 ${label} took ${elapsed.toFixed(1)}ms`);
+  }
+});
+
+test("R4-2: mobile balanced import without from does not hide subsequent prompt", () => {
+  const input = "import {A}\n\nDelete prod?";
+  const blocks = parseMarkdownBlocks(input, { mdx: true });
+  const imports = blocks.filter((b) => b.type === "mdx_imports");
+  assert.doesNotMatch(JSON.stringify(imports), /Delete prod\?/);
+  const nonImports = blocks.filter((b) => b.type !== "mdx_imports");
+  assert.match(JSON.stringify(nonImports), /Delete prod\?/);
+});
+
+test("R4-4: mobile malformed earlier openers do not prevent later Callout or blocked style tag", () => {
+  const openers = [
+    "Use <Foo bar",
+    "<Foo x={",
+    '<Callout title="oops>',
+    "Is <Foo isn't ok?",
+  ];
+  for (const opener of openers) {
+    const input = `${opener}\n\n<Callout type="warning" title="Risk">Details</Callout>`;
+    const blocks = parseMarkdownBlocks(input, { mdx: true });
+    const callouts = blocks.filter((b) => b.type === "mdx_component" && b.tagName === "Callout");
+    assert.equal(callouts.length, 1, `Expected Callout after malformed opener: ${opener}`);
+    assert.equal(callouts[0].title, "Risk");
+    assert.match(JSON.stringify(callouts[0]), /Details/);
+  }
+
+  for (const sep of ["\n\n", " "]) {
+    const input = `<script isn't${sep}<style>b{}</style>`;
+    const blocks = parseMarkdownBlocks(input, { mdx: true });
+    const json = JSON.stringify(blocks);
+    assert.match(json, /"type":"mdx_blocked","tag":"style"/, `Expected style blocked for sep=${JSON.stringify(sep)}`);
+    assert.doesNotMatch(json, />b\{\}<\/style>/);
+  }
+});

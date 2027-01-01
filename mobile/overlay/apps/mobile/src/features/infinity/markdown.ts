@@ -574,17 +574,24 @@ function consumeMdxImportExportBlock(lines: string[], startIdx: number): { text:
   const totalDepth = () => braceDepth + bracketDepth + parenDepth;
   countDelims(firstTrim);
   const needsMoreImport = isImport && totalDepth() === 0 && !firstTrim.includes(" from ") && !/^import\s+["']/.test(firstTrim);
+  let sawFrom = firstTrim.includes(" from ");
+  const isSideEffectImport = isImport && /^import\s+["']/.test(firstTrim);
   let i = startIdx + 1;
-  while (i < lines.length && (totalDepth() > 0 || needsMoreImport)) {
+  while (i < lines.length && (totalDepth() > 0 || (needsMoreImport && !sawFrom))) {
     const cur = lines[i] ?? "";
+    const curTrim = cur.trim();
+    if (!curTrim || isMdxImportExportLine(curTrim)) break;
     collected.push(cur);
     countDelims(cur);
+    if (cur.includes(" from ") || /^\s*from\s+["']/.test(cur)) {
+      sawFrom = true;
+    }
     i += 1;
     if (totalDepth() === 0) {
-      if (!isImport || cur.includes(" from ") || /^\s*from\s+["']/.test(cur)) break;
+      if (!isImport || sawFrom) break;
     }
   }
-  if (totalDepth() > 0) {
+  if (totalDepth() > 0 || (isImport && !isSideEffectImport && !sawFrom)) {
     return { text: firstLine, nextIdx: startIdx + 1 };
   }
   return { text: collected.join("\n"), nextIdx: i };
@@ -593,8 +600,10 @@ function consumeMdxImportExportBlock(lines: string[], startIdx: number): { text:
 type MdxScanState = {
   lowerSource: string;
   noBlockedOpenAngleFrom: number;
+  noBlockedOpenAngleLimit: number;
   noBlockedCloseFrom: Map<string, number>;
   noJsxOpenAngleFrom: number;
+  noJsxOpenAngleLimit: number;
   jsxCloseByOpen?: Map<number, { start: number; end: number }>;
 };
 
@@ -617,8 +626,9 @@ type ScannedJsxTag = {
 
 function scanJsxOpenTag(source: string, startIdx: number, scanState: MdxScanState | null = null): ScannedJsxTag | null {
   if (source[startIdx] !== "<") return null;
-  if (scanState && startIdx >= scanState.noJsxOpenAngleFrom) return null;
+  if (scanState && startIdx >= scanState.noJsxOpenAngleFrom && startIdx < scanState.noJsxOpenAngleLimit) return null;
   const len = source.length;
+  let scanLimit = len;
   const posStart = startIdx + 1;
   if (posStart >= len) return null;
   const firstCh = source.charCodeAt(posStart);
@@ -644,10 +654,14 @@ function scanJsxOpenTag(source: string, startIdx: number, scanState: MdxScanStat
   let pos = nameEnd;
   let braceDepth = 0;
   let quote = "";
-  while (pos < len) {
+  while (pos < scanLimit) {
     const ch = source[pos] ?? "";
+    if (ch === "\n" && pos + 1 < scanLimit && source[pos + 1] === "\n") {
+      scanLimit = pos;
+      break;
+    }
     if (quote) {
-      if (ch === "\\" && pos + 1 < len) {
+      if (ch === "\\" && pos + 1 < scanLimit) {
         pos += 2;
         continue;
       }
@@ -671,6 +685,9 @@ function scanJsxOpenTag(source: string, startIdx: number, scanState: MdxScanStat
       continue;
     }
     if (braceDepth === 0) {
+      if (ch === "<") {
+        return null;
+      }
       if (ch === "/" && source[pos + 1] === ">") {
         return {
           tagName,
@@ -690,8 +707,11 @@ function scanJsxOpenTag(source: string, startIdx: number, scanState: MdxScanStat
     }
     pos += 1;
   }
-  if (scanState && startIdx < scanState.noJsxOpenAngleFrom) {
-    scanState.noJsxOpenAngleFrom = startIdx;
+  if (scanState) {
+    if (startIdx < scanState.noJsxOpenAngleFrom || scanLimit !== scanState.noJsxOpenAngleLimit) {
+      scanState.noJsxOpenAngleFrom = startIdx;
+      scanState.noJsxOpenAngleLimit = scanLimit;
+    }
   }
   return null;
 }
@@ -843,16 +863,22 @@ function scanBlockedHtmlTag(
       return null;
     }
   }
-  if (scanState && startIdx >= scanState.noBlockedOpenAngleFrom) {
+  if (scanState && startIdx >= scanState.noBlockedOpenAngleFrom && startIdx < scanState.noBlockedOpenAngleLimit) {
     return { tag: lowerTag, endIndex: nameEnd, closed: false, selfClosing: false };
   }
+  let scanLimit = len;
   let quote = "";
   let closeAngle = -1;
   let selfClosing = false;
-  for (let k = nameEnd; k < len; k += 1) {
+  let stoppedAtAngle = false;
+  for (let k = nameEnd; k < scanLimit; k += 1) {
     const ch = source[k] ?? "";
+    if (ch === "\n" && k + 1 < scanLimit && source[k + 1] === "\n") {
+      scanLimit = k;
+      break;
+    }
     if (quote) {
-      if (ch === "\\" && k + 1 < len) {
+      if (ch === "\\" && k + 1 < scanLimit) {
         k += 1;
         continue;
       }
@@ -863,6 +889,10 @@ function scanBlockedHtmlTag(
       quote = ch;
       continue;
     }
+    if (ch === "<") {
+      stoppedAtAngle = true;
+      break;
+    }
     if (ch === ">") {
       closeAngle = k;
       if (k > nameEnd && source[k - 1] === "/") selfClosing = true;
@@ -870,8 +900,11 @@ function scanBlockedHtmlTag(
     }
   }
   if (closeAngle === -1) {
-    if (scanState && startIdx < scanState.noBlockedOpenAngleFrom) {
-      scanState.noBlockedOpenAngleFrom = startIdx;
+    if (scanState && quote === "" && !stoppedAtAngle) {
+      if (startIdx < scanState.noBlockedOpenAngleFrom || scanLimit !== scanState.noBlockedOpenAngleLimit) {
+        scanState.noBlockedOpenAngleFrom = startIdx;
+        scanState.noBlockedOpenAngleLimit = scanLimit;
+      }
     }
     return { tag: lowerTag, endIndex: nameEnd, closed: false, selfClosing: false };
   }
@@ -1036,8 +1069,10 @@ export function isMdxDocument(content?: string | null, filename?: string | null)
       const lineScanState: MdxScanState = {
         lowerSource: "",
         noBlockedOpenAngleFrom: Number.POSITIVE_INFINITY,
+        noBlockedOpenAngleLimit: Number.POSITIVE_INFINITY,
         noBlockedCloseFrom: new Map(),
         noJsxOpenAngleFrom: Number.POSITIVE_INFINITY,
+        noJsxOpenAngleLimit: Number.POSITIVE_INFINITY,
       };
       for (let c = 0; c < line.length; c += 1) {
         const ch = line[c];
@@ -1082,8 +1117,10 @@ function parseInlineWithMdx(source: string): InlineNode[] {
   const scanState: MdxScanState = {
     lowerSource: source.toLowerCase(),
     noBlockedOpenAngleFrom: Number.POSITIVE_INFINITY,
+    noBlockedOpenAngleLimit: Number.POSITIVE_INFINITY,
     noBlockedCloseFrom: new Map(),
     noJsxOpenAngleFrom: Number.POSITIVE_INFINITY,
+    noJsxOpenAngleLimit: Number.POSITIVE_INFINITY,
   };
   const jsxCloseByOpen = buildMdxTagPairMap(source, scanState);
   const out: InlineNode[] = [];
@@ -1168,7 +1205,7 @@ function parseInlineWithMdx(source: string): InlineNode[] {
       cursor = i;
       continue;
     }
-    i += 1;
+    i = open.endIndex;
   }
   if (cursor < len) out.push(...parseInlineMarkdown(source.slice(cursor)));
   return out;
@@ -1232,8 +1269,10 @@ export function parseMarkdownBlocks(
     scanState = {
       lowerSource: docText.toLowerCase(),
       noBlockedOpenAngleFrom: Number.POSITIVE_INFINITY,
+      noBlockedOpenAngleLimit: Number.POSITIVE_INFINITY,
       noBlockedCloseFrom: new Map(),
       noJsxOpenAngleFrom: Number.POSITIVE_INFINITY,
+      noJsxOpenAngleLimit: Number.POSITIVE_INFINITY,
     };
     scanState.jsxCloseByOpen = buildMdxTagPairMap(docText, scanState);
   }

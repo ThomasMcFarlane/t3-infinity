@@ -3186,17 +3186,26 @@ function consumeMdxImportExportBlock(lines, startIdx) {
   const totalDepth = () => braceDepth + bracketDepth + parenDepth;
   countDelims(firstTrim);
   const firstNeedsMoreImport = isImport && totalDepth() === 0 && !firstTrim.includes(" from ") && !/^import\s+["']/.test(firstTrim);
+  let sawFrom = firstTrim.includes(" from ");
+  const isSideEffectImport = isImport && /^import\s+["']/.test(firstTrim);
   let i = startIdx + 1;
-  while (i < lines.length && (totalDepth() > 0 || firstNeedsMoreImport)) {
+  while (i < lines.length && (totalDepth() > 0 || (firstNeedsMoreImport && !sawFrom))) {
     const cur = lines[i];
+    const curTrim = cur.trim();
+    // Stop at a new import/export statement or blank line to prevent quadratic rescanning
+    // and swallowing unrelated paragraphs when delimiters are unclosed.
+    if (!curTrim || isMdxImportExportLine(curTrim)) break;
     collected.push(cur);
     countDelims(cur);
+    if (cur.includes(" from ") || /^\s*from\s+["']/.test(cur)) {
+      sawFrom = true;
+    }
     i += 1;
     if (totalDepth() === 0) {
-      if (!isImport || cur.includes(" from ") || /^\s*from\s+["']/.test(cur)) break;
+      if (!isImport || sawFrom) break;
     }
   }
-  if (totalDepth() > 0) {
+  if (totalDepth() > 0 || (isImport && !isSideEffectImport && !sawFrom)) {
     return { text: lines[startIdx], nextIdx: startIdx + 1 };
   }
   return { text: collected.join("\n"), nextIdx: i };
@@ -3210,8 +3219,13 @@ function consumeMdxImportExportBlock(lines, startIdx) {
  */
 function scanJsxOpenTag(source, startIdx, scanState = null) {
   if (source[startIdx] !== "<") return null;
-  if (scanState && startIdx >= scanState.noJsxOpenAngleFrom) return null;
   const len = source.length;
+  // Bound scanning to the current paragraph (stop at `\n\n`) so an unclosed quote
+  // or brace in paragraph 1 can never swallow or poison tags in paragraph 2.
+  let scanLimit = len;
+  if (scanState && startIdx >= scanState.noJsxOpenAngleFrom) {
+    if (startIdx < scanState.noJsxOpenAngleLimit) return null;
+  }
   let pos = startIdx + 1;
   if (pos >= len) return null;
   const firstCh = source.charCodeAt(pos);
@@ -3237,10 +3251,14 @@ function scanJsxOpenTag(source, startIdx, scanState = null) {
   pos = nameEnd;
   let braceDepth = 0;
   let quote = "";
-  while (pos < len) {
+  while (pos < scanLimit) {
     const ch = source[pos];
+    if (ch === "\n" && pos + 1 < scanLimit && source[pos + 1] === "\n") {
+      scanLimit = pos;
+      break;
+    }
     if (quote) {
-      if (ch === "\\" && pos + 1 < len) {
+      if (ch === "\\" && pos + 1 < scanLimit) {
         pos += 2;
         continue;
       }
@@ -3264,6 +3282,10 @@ function scanJsxOpenTag(source, startIdx, scanState = null) {
       continue;
     }
     if (braceDepth === 0) {
+      if (ch === "<") {
+        // An unquoted `<` at brace depth 0 means this opener is malformed (e.g. `Use <Foo bar <Callout>`).
+        return null;
+      }
       if (ch === "/" && source[pos + 1] === ">") {
         return {
           tagName,
@@ -3283,8 +3305,11 @@ function scanJsxOpenTag(source, startIdx, scanState = null) {
     }
     pos += 1;
   }
-  if (scanState && startIdx < scanState.noJsxOpenAngleFrom) {
-    scanState.noJsxOpenAngleFrom = startIdx;
+  if (scanState) {
+    if (startIdx < scanState.noJsxOpenAngleFrom || scanLimit !== scanState.noJsxOpenAngleLimit) {
+      scanState.noJsxOpenAngleFrom = startIdx;
+      scanState.noJsxOpenAngleLimit = scanLimit;
+    }
   }
   return null;
 }
@@ -3448,16 +3473,22 @@ function scanBlockedHtmlTag(source, startIdx, scanState = null) {
       return null;
     }
   }
-  if (scanState && startIdx >= scanState.noBlockedOpenAngleFrom) {
+  if (scanState && startIdx >= scanState.noBlockedOpenAngleFrom && startIdx < scanState.noBlockedOpenAngleLimit) {
     return { tag: lowerTag, endIndex: nameEnd, closed: false, selfClosing: false };
   }
+  let scanLimit = len;
   let quote = "";
   let closeAngle = -1;
   let selfClosing = false;
-  for (let k = nameEnd; k < len; k += 1) {
+  let stoppedAtAngle = false;
+  for (let k = nameEnd; k < scanLimit; k += 1) {
     const ch = source[k];
+    if (ch === "\n" && k + 1 < scanLimit && source[k + 1] === "\n") {
+      scanLimit = k;
+      break;
+    }
     if (quote) {
-      if (ch === "\\" && k + 1 < len) {
+      if (ch === "\\" && k + 1 < scanLimit) {
         k += 1;
         continue;
       }
@@ -3468,6 +3499,12 @@ function scanBlockedHtmlTag(source, startIdx, scanState = null) {
       quote = ch;
       continue;
     }
+    if (ch === "<") {
+      // Unquoted `<` stops an unclosed blocked opening tag so `<script isn't <style>b{}</style>`
+      // does not swallow the following `<style>` opening tag.
+      stoppedAtAngle = true;
+      break;
+    }
     if (ch === ">") {
       closeAngle = k;
       if (k > nameEnd && source[k - 1] === "/") selfClosing = true;
@@ -3475,8 +3512,13 @@ function scanBlockedHtmlTag(source, startIdx, scanState = null) {
     }
   }
   if (closeAngle === -1) {
-    if (scanState && startIdx < scanState.noBlockedOpenAngleFrom) {
-      scanState.noBlockedOpenAngleFrom = startIdx;
+    // Only memoise when we actually reached the paragraph/document limit without finding `>`
+    // (not when stopped early by a following `<`).
+    if (scanState && quote === "" && !stoppedAtAngle) {
+      if (startIdx < scanState.noBlockedOpenAngleFrom || scanLimit !== scanState.noBlockedOpenAngleLimit) {
+        scanState.noBlockedOpenAngleFrom = startIdx;
+        scanState.noBlockedOpenAngleLimit = scanLimit;
+      }
     }
     return { tag: lowerTag, endIndex: nameEnd, closed: false, selfClosing: false };
   }
@@ -3655,8 +3697,10 @@ export function isMdxDocument(content, filename = null) {
       const lineScanState = {
         lowerSource: "",
         noBlockedOpenAngleFrom: Infinity,
+        noBlockedOpenAngleLimit: Infinity,
         noBlockedCloseFrom: new Map(),
         noJsxOpenAngleFrom: Infinity,
+        noJsxOpenAngleLimit: Infinity,
       };
       for (let c = 0; c < line.length; c += 1) {
         const ch = line[c];
@@ -3855,8 +3899,10 @@ function renderInlineWithMdx(jsx, text, { inlineOpts, copy, keyPrefix, depth = 0
   const activeScanState = scanState ?? {
     lowerSource: text.toLowerCase(),
     noBlockedOpenAngleFrom: Infinity,
+    noBlockedOpenAngleLimit: Infinity,
     noBlockedCloseFrom: new Map(),
     noJsxOpenAngleFrom: Infinity,
+    noJsxOpenAngleLimit: Infinity,
   };
   const jsxCloseByOpen = buildMdxTagPairMap(text, activeScanState);
   const parts = [];
@@ -3949,7 +3995,8 @@ function renderInlineWithMdx(jsx, text, { inlineOpts, copy, keyPrefix, depth = 0
       cursor = i;
       continue;
     }
-    i += 1;
+    // Unpaired opener: advance past the scanned opening tag so repeated `<A <A ...>` stays O(n).
+    i = open.endIndex;
   }
 
   flushPlain(len);
@@ -4046,8 +4093,10 @@ export function renderQuestionMarkdown(jsx, text, {
     scanState = {
       lowerSource: docText.toLowerCase(),
       noBlockedOpenAngleFrom: Infinity,
+      noBlockedOpenAngleLimit: Infinity,
       noBlockedCloseFrom: new Map(),
       noJsxOpenAngleFrom: Infinity,
+      noJsxOpenAngleLimit: Infinity,
     };
     scanState.jsxCloseByOpen = buildMdxTagPairMap(docText, scanState);
   }

@@ -500,3 +500,59 @@ test("R3-3: unclosed [, (, or { in export/import consumes only the first line", 
     assert.match(outsideText, /Delete prod\?/, `Delete prod? missing outside imports for: ${input}`);
   }
 });
+
+test("R4-1 & R4-2: 64 KB repeated import/export and unpaired JSX patterns stay linear (<200ms)", () => {
+  const TARGET = 64 * 1024;
+  const repeatTo64k = (chunk) => chunk.repeat(Math.ceil(TARGET / chunk.length)).slice(0, TARGET);
+  const cases = [
+    ["<A  ... >", repeatTo64k("<A ") + ">"],
+    ["<A  (no >)", repeatTo64k("<A ")],
+    ["<A x={ ...", repeatTo64k("<A x={")],
+    ["<A x={ ... }}}>", repeatTo64k("<A x={") + "}}}>"],
+    ["export {\\n", repeatTo64k("export {\n")],
+    ["import {\\n", repeatTo64k("import {\n")],
+    ["import {A}\\n", repeatTo64k("import {A}\n")],
+  ];
+  for (const [label, input] of cases) {
+    const t0 = performance.now();
+    renderQuestionMarkdown(jsx, input, { mdx: true });
+    const elapsed = performance.now() - t0;
+    assert.ok(elapsed < 200, `Web R4 ${label} took ${elapsed.toFixed(1)}ms`);
+  }
+});
+
+test("R4-2: balanced import without from does not hide subsequent prompt", () => {
+  const input = "import {A}\n\nDelete prod?";
+  const tree = renderQuestionMarkdown(jsx, input, { mdx: true });
+  const imports = findAll(tree, (n) => n.props?.["data-t3-mdx-imports"] === "true");
+  assert.doesNotMatch(imports.map(collectText).join("\n"), /Delete prod\?/);
+  const paragraphs = findAll(tree, (n) => n.type === "p");
+  assert.match(paragraphs.map(collectText).join("\n"), /Delete prod\?/);
+});
+
+test("R4-4: malformed earlier openers do not prevent later Callout or blocked style tag", () => {
+  const openers = [
+    "Use <Foo bar",
+    "<Foo x={",
+    '<Callout title="oops>',
+    "Is <Foo isn't ok?",
+  ];
+  for (const opener of openers) {
+    const input = `${opener}\n\n<Callout type="warning" title="Risk">Details</Callout>`;
+    const tree = renderQuestionMarkdown(jsx, input, { mdx: true });
+    const callouts = findAll(tree, (n) => n.props?.["data-t3-mdx-component"] === "Callout");
+    assert.equal(callouts.length, 1, `Expected Callout after malformed opener: ${opener}`);
+    assert.match(collectText(callouts[0]), /Risk/);
+    assert.match(collectText(callouts[0]), /Details/);
+  }
+
+  for (const sep of ["\n\n", " "]) {
+    const input = `<script isn't${sep}<style>b{}</style>`;
+    const tree = renderQuestionMarkdown(jsx, input, { mdx: true });
+    const blocked = findAll(tree, (n) => n.props?.["data-t3-mdx-blocked"]);
+    assert.ok(blocked.some((n) => n.props["data-t3-mdx-blocked"] === "style"), `Expected style blocked for sep=${JSON.stringify(sep)}`);
+    const text = collectText(tree);
+    assert.doesNotMatch(text, />b\{\}<\/style>/);
+    assert.match(text, /\[Blocked HTML element\]/);
+  }
+});
