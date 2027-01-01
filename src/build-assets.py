@@ -671,6 +671,9 @@ def main(argv=None):
           .map(({ ref }) => Hn(C(ref.environmentId, ref.threadId))),
       );
     }
+    function trialAttentionThreadKeys(requests) {
+      return sidebarRequestKeys(requests, ref => Hn(trialDraftKeyRef(ref.environmentId, ref.threadId)));
+    }
     function trialVisibleChildKeys(children) {
       if (!Array.isArray(children) || children.length === 0) return [];
       return children.flatMap(c => [c.key, ...trialVisibleChildKeys(c.visibleChildren)]);
@@ -718,7 +721,7 @@ def main(argv=None):
             '''trialRouteKey=e.trialRouteThreadKey??l,
             trialPendingKeys=(0,Z.useMemo)(()=>trialPendingThreadKeys(trialPendingRequests),[trialPendingRequests]),
             trialOpenQuestionKeys=(0,Z.useMemo)(()=>trialOpenQuestionThreadKeys(trialPendingRequests),[trialPendingRequests]),
-            trialAttentionKeys=(0,Z.useMemo)(()=>sidebarRequestKeys(trialPendingRequests,ref=>Hn(C(ref.environmentId,ref.threadId))),[trialPendingRequests]),
+            trialAttentionKeys=(0,Z.useMemo)(()=>trialAttentionThreadKeys(trialPendingRequests),[trialPendingRequests]),
             trialHoverVersion=getSidebarHoverVersion(),
             {orchestratorGroupsByKey:trialOrchestratorGroupsByKey,customGroupThreads:trialCustomGroupThreads,pinned:M,active:N,working:P,snoozed:F,settled:I,inboxThread:trialInboxThread,inboxKey:trialInboxKey,pendingKeys:trialPlacedPendingKeys,renderedThreadKeys:trialRenderedThreadKeys}=(0,Z.useMemo)(()=>trialPartitionSidebar({
               pinned:j.pinnedThreads,active:j.activeThreads,working:j.workingThreads,snoozed:j.snoozedThreads,settled:j.settledThreads,
