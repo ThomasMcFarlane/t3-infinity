@@ -722,18 +722,26 @@ export function parseThreadRef(raw, defaultEnv = null) {
     return parseThreadRef(rel.threadId, cleanDefaultEnv);
   }
 
-  const decoded = safeDecodeThreadId(trimmed) || trimmed;
+  const decoded = decodeLinkThreadSegment(trimmed) || trimmed;
 
   if (decoded.includes("://")) {
     const linkExtracted = extractThreadIdFromLink(decoded);
-    if (linkExtracted) {
+    if (
+      linkExtracted
+      && linkExtracted !== decoded
+      && linkExtracted !== trimmed
+      && !linkExtracted.includes("://")
+    ) {
       return parseThreadRef(linkExtracted, cleanDefaultEnv);
     }
     const pathMatch = decoded.match(/\/threads\/([^/?#]+)/);
     if (pathMatch) {
-      const seg = safeDecodeThreadId(pathMatch[1]);
-      if (seg) return parseThreadRef(seg, cleanDefaultEnv);
+      const seg = decodeLinkThreadSegment(pathMatch[1]);
+      if (seg && seg !== decoded && seg !== trimmed && !seg.includes("://")) {
+        return parseThreadRef(seg, cleanDefaultEnv);
+      }
     }
+    return null;
   }
 
   const colonIdx = decoded.indexOf(":");
@@ -934,6 +942,509 @@ export function extractQuestionThreadCandidates(question) {
   }
 
   return [...candidates];
+}
+
+const MAX_APPROVAL_LINEAGE_DEPTH = 16;
+const SAFE_APPROVAL_THREAD_SCHEME_RE = /^(?:t3-thread|https?):\/\//i;
+
+function sanitizeApprovalThreadLink(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f\s]/.test(trimmed)) return null;
+  if (!SAFE_APPROVAL_THREAD_SCHEME_RE.test(trimmed)) return null;
+  return trimmed;
+}
+
+function asTrimmedNonEmpty(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed || null;
+}
+
+function asHumanLineageTitle(value) {
+  const clean = asTrimmedNonEmpty(value);
+  if (!clean || isOpaqueThreadId(clean)) return null;
+  return clean;
+}
+
+function formatLineageFallbackLabel(rawId) {
+  const clean = asTrimmedNonEmpty(rawId);
+  if (!clean) return "Thread";
+  const parsed = parseThreadRef(clean);
+  const bare = parsed?.bare ?? clean;
+  if (!isOpaqueThreadId(bare) && bare.length <= 40) return bare;
+  const mcpMatch = bare.match(/^((?:mcp|t3-h|sub|run)[-:][a-z]+[-:])([a-f0-9]{8,})$/i);
+  if (mcpMatch) return `${mcpMatch[1]}${mcpMatch[2].slice(0, 8)}…`;
+  if (/^[a-f0-9-]{12,}$/i.test(bare)) return `${bare.slice(0, 8)}…`;
+  return bare.length > 28 ? `${bare.slice(0, 27)}…` : bare;
+}
+
+function lineageRefsMatch(aId, aEnv, bId, bEnv) {
+  const refA = parseThreadRef(aId, aEnv);
+  const refB = parseThreadRef(bId, bEnv);
+  if (!refA?.bare || !refB?.bare) return false;
+  return threadRefsMatch(refA, refB);
+}
+
+function extractParentRefsFromThreadEntry(entry, defaultEnv) {
+  if (!entry || typeof entry !== "object") return [];
+  const refs = [];
+  const push = (rawId, envHint) => {
+    const clean = asTrimmedNonEmpty(rawId);
+    if (!clean) return;
+    const parsed = parseThreadRef(clean, envHint ?? defaultEnv);
+    if (!parsed?.bare) return;
+    refs.push({ id: parsed.full || parsed.bare, bare: parsed.bare, envId: parsed.env ?? envHint ?? defaultEnv ?? null });
+  };
+  const delCandidates = [
+    entry.delegatedFrom,
+    entry.source?.delegatedFrom,
+    entry.metadata?.delegatedFrom,
+  ];
+  for (const del of delCandidates) {
+    if (typeof del === "string") {
+      push(del, defaultEnv);
+    } else if (del && typeof del === "object") {
+      const pEnv = asTrimmedNonEmpty(del.environmentId ?? del.parentEnvironmentId ?? del.environment_id) ?? defaultEnv;
+      const pId = del.threadId ?? del.parentThreadId ?? del.thread_id ?? del.parent_thread_id ?? del.id;
+      push(pId, pEnv);
+    }
+  }
+  push(entry.parentThreadId ?? entry.parent_thread_id, entry.parentEnvironmentId ?? entry.parent_environment_id ?? defaultEnv);
+  push(entry.parentThreadKey ?? entry.parent_thread_key, defaultEnv);
+  const linCandidates = [entry.lineage, entry.source?.lineage, entry.metadata?.lineage];
+  for (const lin of linCandidates) {
+    if (!lin || typeof lin !== "object" || Array.isArray(lin)) continue;
+    const pEnv = asTrimmedNonEmpty(lin.parentEnvironmentId ?? lin.parent_environment_id) ?? defaultEnv;
+    push(lin.parentThreadId ?? lin.parent_thread_id, pEnv);
+    push(lin.parentThreadKey ?? lin.parent_thread_key, pEnv);
+  }
+  return refs;
+}
+
+function createThreadLookupReader(threadLookup) {
+  if (!threadLookup) return () => null;
+  if (typeof threadLookup === "function") {
+    return (rawId, envId = null) => {
+      if (!rawId) return null;
+      const hit = threadLookup(rawId, envId ?? null);
+      if (hit && typeof hit === "object") return hit;
+      const parsed = parseThreadRef(rawId, envId);
+      if (parsed?.bare && parsed.bare !== rawId) {
+        const bareHit = threadLookup(parsed.bare, parsed.env ?? envId ?? null);
+        if (bareHit && typeof bareHit === "object") return bareHit;
+      }
+      return null;
+    };
+  }
+  if (Array.isArray(threadLookup)) {
+    const byScoped = new Map();
+    const byBare = new Map();
+    const bareCounts = new Map();
+    for (const item of threadLookup) {
+      if (!item || typeof item !== "object") continue;
+      const env = asTrimmedNonEmpty(item.environmentId ?? item.environment_id ?? item.env);
+      const rawKey = asTrimmedNonEmpty(item.chatKey ?? item.chat_key ?? item.threadId ?? item.thread_id ?? item.id);
+      if (!rawKey) continue;
+      const parsed = parseThreadRef(rawKey, env);
+      if (!parsed?.bare) continue;
+      const effectiveEnv = parsed.env ?? env;
+      if (effectiveEnv) {
+        byScoped.set(`${effectiveEnv}:${parsed.bare}`, item);
+      }
+      if (rawKey !== parsed.bare) {
+        byScoped.set(rawKey, item);
+      }
+      const count = (bareCounts.get(parsed.bare) ?? 0) + 1;
+      bareCounts.set(parsed.bare, count);
+      if (count === 1) {
+        byBare.set(parsed.bare, item);
+      } else {
+        byBare.delete(parsed.bare);
+      }
+    }
+    return (rawId, envId = null) => {
+      const parsed = parseThreadRef(rawId, envId);
+      if (!parsed?.bare) return null;
+      const requiredEnv = parsed.env ?? asTrimmedNonEmpty(envId);
+      if (requiredEnv) {
+        const scoped = byScoped.get(`${requiredEnv}:${parsed.bare}`);
+        if (scoped) return scoped;
+      }
+      const direct = byScoped.get(rawId);
+      if (direct) {
+        const dEnv = asTrimmedNonEmpty(direct.environmentId ?? direct.environment_id ?? direct.env);
+        if (!requiredEnv || !dEnv || dEnv === requiredEnv) return direct;
+      }
+      const bareHit = byBare.get(parsed.bare);
+      if (bareHit) {
+        const bEnv = asTrimmedNonEmpty(bareHit.environmentId ?? bareHit.environment_id ?? bareHit.env);
+        if (!requiredEnv || !bEnv || bEnv === requiredEnv) return bareHit;
+      }
+      return null;
+    };
+  }
+  const isMap = threadLookup instanceof Map;
+  const getKey = (k) => (isMap ? threadLookup.get(k) : (Object.prototype.hasOwnProperty.call(threadLookup, k) ? threadLookup[k] : undefined));
+  if (isMap || typeof threadLookup === "object") {
+    return (rawId, envId = null) => {
+      const parsed = parseThreadRef(rawId, envId);
+      if (!parsed?.bare) return null;
+      const requiredEnv = parsed.env ?? asTrimmedNonEmpty(envId);
+      const candidates = [];
+      if (requiredEnv) candidates.push(`${requiredEnv}:${parsed.bare}`);
+      candidates.push(rawId);
+      if (!requiredEnv && parsed.bare !== rawId) candidates.push(parsed.bare);
+      for (const candidate of candidates) {
+        const hit = getKey(candidate);
+        if (!hit || typeof hit !== "object") continue;
+        const hEnv = asTrimmedNonEmpty(hit.environmentId ?? hit.environment_id ?? hit.env);
+        if (requiredEnv && hEnv && hEnv !== requiredEnv) continue;
+        return hit;
+      }
+      if (requiredEnv) {
+        const bareHit = getKey(parsed.bare);
+        if (bareHit && typeof bareHit === "object") {
+          const bEnv = asTrimmedNonEmpty(bareHit.environmentId ?? bareHit.environment_id ?? bareHit.env);
+          if (!bEnv || bEnv === requiredEnv) return bareHit;
+        }
+      }
+      return null;
+    };
+  }
+  return () => null;
+}
+
+function resolveLookupMapValue(mapOrArray, rawId, index) {
+  if (!mapOrArray) return null;
+  if (Array.isArray(mapOrArray)) {
+    return asTrimmedNonEmpty(mapOrArray[index]);
+  }
+  if (typeof mapOrArray === "object") {
+    const direct = asTrimmedNonEmpty(mapOrArray[rawId]);
+    if (direct) return direct;
+    const parsed = parseThreadRef(rawId);
+    if (parsed?.bare) {
+      const bareVal = asTrimmedNonEmpty(mapOrArray[parsed.bare]);
+      if (bareVal) return bareVal;
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolve the full ordered thread lineage chain for an approval/question card:
+ * Root -> ... -> Parent -> Requesting Thread.
+ *
+ * Supports:
+ * - Source 1: canonical `approval.subject.lineage_links` (array of `{ id, title?, link? }`)
+ * - Source 2: `approval.subject.lineage` / `host_context.lineage` / `lineage_entries`
+ * - Source 3: requesting thread (`subject.thread`, `subject.thread_id`, `question.thread_key`,
+ *   `host_context.threadId`) + upward parent walk via `threadLookup`.
+ *
+ * Normalises `agent-resource`'s leaf-first order (`[requesting, parent, ..., root]`) to
+ * Root -> Parent -> Requesting Thread, deduplicates, guards against cycles, caps at 16 nodes,
+ * and rejects unsafe URL schemes (allowing only `t3-thread://`, `https://`, and `http://`).
+ */
+export function resolveApprovalThreadLineage(question, threadLookup = null) {
+  if (!question || typeof question !== "object") return [];
+  const approval = question.approval && typeof question.approval === "object" ? question.approval : null;
+  const subject = approval?.subject && typeof approval.subject === "object" ? approval.subject : null;
+  const hostContext = question.host_context && typeof question.host_context === "object" && !Array.isArray(question.host_context)
+    ? question.host_context
+    : null;
+  const readStore = createThreadLookupReader(threadLookup);
+
+  const defaultEnvId =
+    asTrimmedNonEmpty(subject?.environment_id ?? subject?.environmentId ?? subject?.env)
+    ?? asTrimmedNonEmpty(approval?.environment_id ?? approval?.environmentId ?? approval?.env)
+    ?? asTrimmedNonEmpty(question.environment_id ?? question.environmentId ?? question.env)
+    ?? asTrimmedNonEmpty(hostContext?.environmentId ?? hostContext?.environment_id ?? hostContext?.env)
+    ?? null;
+
+  const rawLeafLink =
+    asTrimmedNonEmpty(subject?.thread_link ?? subject?.threadLink)
+    ?? asTrimmedNonEmpty(approval?.thread_link ?? approval?.threadLink)
+    ?? asTrimmedNonEmpty(question.thread_link ?? question.threadLink)
+    ?? asTrimmedNonEmpty(hostContext?.threadLink ?? hostContext?.thread_link)
+    ?? null;
+  const safeLeafLink = sanitizeApprovalThreadLink(rawLeafLink);
+  const leafLinkRef = safeLeafLink ? parseThreadRef(safeLeafLink, defaultEnvId) : null;
+
+  const leafId =
+    asTrimmedNonEmpty(subject?.thread ?? subject?.thread_id ?? subject?.thread_key ?? subject?.chat_key)
+    ?? asTrimmedNonEmpty(approval?.thread ?? approval?.thread_id ?? approval?.thread_key ?? approval?.chat_key)
+    ?? asTrimmedNonEmpty(question.thread_key ?? question.thread_id ?? question.thread ?? question.chat_key)
+    ?? asTrimmedNonEmpty(hostContext?.threadId ?? hostContext?.thread_id ?? hostContext?.chatKey ?? hostContext?.chat_key)
+    ?? (leafLinkRef?.full || leafLinkRef?.bare || null);
+
+  const leafRef = leafId ? parseThreadRef(leafId, defaultEnvId ?? leafLinkRef?.env ?? null) : leafLinkRef;
+  const leafEnvId = leafRef?.env ?? defaultEnvId ?? leafLinkRef?.env ?? null;
+  const leafTitle =
+    asHumanLineageTitle(subject?.thread_title ?? subject?.threadTitle)
+    ?? asHumanLineageTitle(approval?.thread_title ?? approval?.threadTitle)
+    ?? asHumanLineageTitle(question.thread_title ?? question.threadTitle)
+    ?? null;
+
+  const lineageTitlesMap =
+    subject?.lineage_titles ?? approval?.lineage_titles ?? question.lineage_titles ?? hostContext?.lineage_titles ?? null;
+  const lineageLinksMap =
+    subject?.lineage_links ?? approval?.lineage_links ?? question.lineage_links ?? hostContext?.lineage_links ?? null;
+
+  // Pick raw source array: Source 1 (lineage_links array) > Source 2 (lineage_entries array > lineage array)
+  // Align broker-order rule with Desktop: lineage_links is leaf-first; lineage_entries is root-first;
+  // lineage is leaf-first only when every entry is a string.
+  let rawEntries = null;
+  let sourceIsBrokerOrder = false;
+  for (const candidate of [
+    subject?.lineage_links,
+    approval?.lineage_links,
+    question.lineage_links,
+    hostContext?.lineage_links,
+  ]) {
+    if (Array.isArray(candidate) && candidate.length > 0) {
+      rawEntries = candidate;
+      sourceIsBrokerOrder = true;
+      break;
+    }
+  }
+  if (!rawEntries) {
+    for (const candidate of [
+      subject?.lineage_entries,
+      approval?.lineage_entries,
+      question.lineage_entries,
+      hostContext?.lineage_entries,
+    ]) {
+      if (Array.isArray(candidate) && candidate.length > 0) {
+        rawEntries = candidate;
+        sourceIsBrokerOrder = false;
+        break;
+      }
+    }
+  }
+  if (!rawEntries) {
+    for (const candidate of [
+      subject?.lineage,
+      approval?.lineage,
+      question.lineage,
+      hostContext?.lineage,
+    ]) {
+      if (Array.isArray(candidate) && candidate.length > 0) {
+        rawEntries = candidate;
+        sourceIsBrokerOrder = candidate.every((item) => typeof item === "string");
+        break;
+      }
+    }
+  }
+
+  const validateCandidateLink = (candidateLink, id, envId) => {
+    const rawSafe = sanitizeApprovalThreadLink(candidateLink);
+    if (!rawSafe) return null;
+    const rawLinkRef = parseThreadRef(rawSafe, envId ?? defaultEnvId);
+    const rawIdRef = id ? parseThreadRef(id, envId ?? defaultEnvId) : null;
+    const explicitNodeEnv = rawIdRef?.env ?? asTrimmedNonEmpty(envId) ?? defaultEnvId ?? null;
+    const isThreadScopedLink = Boolean(
+      rawSafe.toLowerCase().startsWith("t3-thread://") || parseScopedThreadId(rawSafe),
+    );
+    const isLinkEnvConflict = Boolean(
+      isThreadScopedLink && explicitNodeEnv && rawLinkRef?.env && rawLinkRef.env !== explicitNodeEnv,
+    );
+    const isLinkIdConflict = Boolean(
+      isThreadScopedLink && rawIdRef?.bare && rawLinkRef?.bare && rawLinkRef.bare !== rawIdRef.bare,
+    );
+    return (isLinkEnvConflict || isLinkIdConflict) ? null : rawSafe;
+  };
+
+  const buildNode = ({ id, title, link, envId, index = -1 }) => {
+    const rawLink = asTrimmedNonEmpty(link) ?? (index >= 0 ? resolveLookupMapValue(lineageLinksMap, id ?? "", index) : null);
+    const safeLink = validateCandidateLink(rawLink, id, envId);
+    const linkRef = safeLink ? parseThreadRef(safeLink, envId ?? defaultEnvId) : null;
+    const rawRef = id ? parseThreadRef(id, envId ?? linkRef?.env ?? defaultEnvId) : linkRef;
+    const resolvedEnv = rawRef?.env ?? linkRef?.env ?? envId ?? defaultEnvId ?? null;
+    const resolvedThreadId = rawRef?.bare ?? linkRef?.bare ?? null;
+    const canonicalId = asTrimmedNonEmpty(id)
+      ?? (resolvedEnv && resolvedThreadId ? `${resolvedEnv}:${resolvedThreadId}` : resolvedThreadId);
+    if (!canonicalId && !title && !safeLink) return null;
+
+    const storeHit = canonicalId ? readStore(canonicalId, resolvedEnv) : null;
+    const storeTitle = storeHit ? asHumanLineageTitle(storeHit.title ?? storeHit.thread_title ?? storeHit.threadTitle ?? storeHit.label) : null;
+    const storeLink = storeHit
+      ? validateCandidateLink(
+        storeHit.link ?? storeHit.thread_link ?? storeHit.threadLink ?? storeHit.href ?? storeHit.url,
+        canonicalId,
+        resolvedEnv,
+      )
+      : null;
+    const storeEnv = storeHit ? asTrimmedNonEmpty(storeHit.environmentId ?? storeHit.environment_id ?? storeHit.env) : null;
+
+    const isLeafMatch = Boolean(leafId && canonicalId && lineageRefsMatch(canonicalId, resolvedEnv, leafId, leafEnvId));
+    const mappedTitle = index >= 0 ? asHumanLineageTitle(resolveLookupMapValue(lineageTitlesMap, canonicalId ?? "", index)) : null;
+
+    const effectiveTitle =
+      asHumanLineageTitle(title)
+      ?? mappedTitle
+      ?? storeTitle
+      ?? (isLeafMatch ? leafTitle : null)
+      ?? formatLineageFallbackLabel(canonicalId ?? resolvedThreadId ?? "Thread");
+
+    const checkedLeafLink = isLeafMatch ? validateCandidateLink(safeLeafLink, canonicalId, resolvedEnv) : null;
+    const effectiveLink = safeLink ?? storeLink ?? checkedLeafLink ?? null;
+    const effectiveEnv = resolvedEnv ?? storeEnv ?? (isLeafMatch ? leafEnvId : null);
+
+    return {
+      id: canonicalId ?? effectiveTitle,
+      title: effectiveTitle,
+      link: effectiveLink,
+      environmentId: effectiveEnv,
+      threadId: resolvedThreadId,
+      isCurrent: isLeafMatch,
+      _hasRealTitle: Boolean(asHumanLineageTitle(title) ?? mappedTitle ?? storeTitle ?? (isLeafMatch ? leafTitle : null)),
+    };
+  };
+
+  let nodes = [];
+  if (rawEntries) {
+    rawEntries.forEach((entry, idx) => {
+      let id = null;
+      let title = null;
+      let link = null;
+      let envId = null;
+      if (typeof entry === "string") {
+        id = asTrimmedNonEmpty(entry);
+      } else if (entry && typeof entry === "object") {
+        id = asTrimmedNonEmpty(entry.id ?? entry.thread_id ?? entry.threadId ?? entry.thread_key ?? entry.threadKey ?? entry.chat_key ?? entry.chatKey ?? entry.thread);
+        title = asTrimmedNonEmpty(entry.title ?? entry.thread_title ?? entry.threadTitle ?? entry.label);
+        link = asTrimmedNonEmpty(entry.link ?? entry.thread_link ?? entry.threadLink ?? entry.href ?? entry.url);
+        envId = asTrimmedNonEmpty(entry.environment_id ?? entry.environmentId ?? entry.env);
+      }
+      const node = buildNode({ id, title, link, envId, index: idx });
+      if (node) nodes.push(node);
+    });
+
+    // Normalise to Root -> Parent -> Requesting Thread
+    if (nodes.length > 1) {
+      const firstIsLeaf = Boolean(leafId && lineageRefsMatch(nodes[0].id, nodes[0].environmentId, leafId, leafEnvId));
+      const lastIsLeaf = Boolean(leafId && lineageRefsMatch(nodes[nodes.length - 1].id, nodes[nodes.length - 1].environmentId, leafId, leafEnvId));
+      if (firstIsLeaf && !lastIsLeaf) {
+        nodes.reverse();
+      } else if (lastIsLeaf) {
+        // Already Root -> ... -> Requesting Thread
+      } else if (sourceIsBrokerOrder) {
+        // agent-resource emits leaf-first ([requesting, parent, ..., root])
+        nodes.reverse();
+      }
+    }
+  }
+
+  // Source 3: seed from requesting thread if no lineage array was provided
+  if (nodes.length === 0 && (leafId || leafTitle || safeLeafLink)) {
+    const leafNode = buildNode({
+      id: leafId,
+      title: leafTitle,
+      link: safeLeafLink,
+      envId: leafEnvId,
+    });
+    if (leafNode) nodes.push(leafNode);
+  }
+
+  // Deduplicate existing nodes while keeping order and preferring richer metadata
+  const dedupeNodes = (list) => {
+    const out = [];
+    const idxByKey = new Map();
+    for (const node of list) {
+      const ref = parseThreadRef(node.id, node.environmentId);
+      const key = ref?.bare
+        ? (node.environmentId ? `${node.environmentId}:${ref.bare}` : ref.bare)
+        : `title:${node.title}`;
+      const existingIdx = idxByKey.get(key);
+      if (existingIdx !== undefined) {
+        const prev = out[existingIdx];
+        const merged = {
+          ...prev,
+          title: (!prev._hasRealTitle && node._hasRealTitle) ? node.title : prev.title,
+          link: prev.link ?? node.link,
+          environmentId: prev.environmentId ?? node.environmentId,
+          threadId: prev.threadId ?? node.threadId,
+          isCurrent: prev.isCurrent || node.isCurrent,
+          _hasRealTitle: prev._hasRealTitle || node._hasRealTitle,
+        };
+        out[existingIdx] = merged;
+        continue;
+      }
+      idxByKey.set(key, out.length);
+      out.push(node);
+    }
+    return out;
+  };
+
+  nodes = dedupeNodes(nodes);
+
+  // Walk parent threads upward from the current root candidate via threadLookup (cycle-safe, max 16 hops)
+  if (nodes.length > 0 && threadLookup) {
+    const seen = new Set();
+    for (const n of nodes) {
+      const r = parseThreadRef(n.id, n.environmentId);
+      if (r?.bare) {
+        seen.add(n.environmentId ? `${n.environmentId}:${r.bare}` : r.bare);
+        seen.add(r.bare);
+      }
+    }
+    const ancestors = [];
+    let cursor = nodes[0];
+    for (let depth = 0; depth < MAX_APPROVAL_LINEAGE_DEPTH && nodes.length + ancestors.length < MAX_APPROVAL_LINEAGE_DEPTH; depth += 1) {
+      const storeHit = cursor?.id ? readStore(cursor.id, cursor.environmentId) : null;
+      if (!storeHit) break;
+      const parentRefs = extractParentRefsFromThreadEntry(storeHit, cursor.environmentId);
+      const nextParent = parentRefs.find((p) => {
+        const scopedKey = p.envId ? `${p.envId}:${p.bare}` : p.bare;
+        return !seen.has(scopedKey) && !seen.has(p.bare);
+      });
+      if (!nextParent) break;
+      seen.add(nextParent.envId ? `${nextParent.envId}:${nextParent.bare}` : nextParent.bare);
+      seen.add(nextParent.bare);
+      const parentNode = buildNode({
+        id: nextParent.id,
+        title: null,
+        link: null,
+        envId: nextParent.envId,
+      });
+      if (!parentNode) break;
+      ancestors.unshift(parentNode);
+      cursor = parentNode;
+    }
+    if (ancestors.length > 0) {
+      nodes = [...ancestors, ...nodes];
+    }
+  }
+
+  // Ensure requesting thread node is appended at the end if known and absent from payload ancestors
+  if (leafId && nodes.length > 0) {
+    const hasLeaf = nodes.some((n) => lineageRefsMatch(n.id, n.environmentId, leafId, leafEnvId));
+    if (!hasLeaf) {
+      const leafNode = buildNode({
+        id: leafId,
+        title: leafTitle,
+        link: safeLeafLink,
+        envId: leafEnvId,
+      });
+      if (leafNode) nodes.push({ ...leafNode, isCurrent: true });
+    }
+  }
+
+  nodes = dedupeNodes(nodes);
+  if (nodes.length > MAX_APPROVAL_LINEAGE_DEPTH) {
+    nodes = nodes.slice(nodes.length - MAX_APPROVAL_LINEAGE_DEPTH);
+  }
+
+  const anyMarkedCurrent = nodes.some((n) => n.isCurrent);
+  return nodes.map((node, idx) => ({
+    id: node.id,
+    title: node.title,
+    link: node.link,
+    environmentId: node.environmentId,
+    threadId: node.threadId,
+    isCurrent: anyMarkedCurrent ? Boolean(node.isCurrent) : idx === nodes.length - 1,
+  }));
 }
 
 /**

@@ -87,6 +87,7 @@ import {
   questionHasMarkdownReview,
   resolveAgentDisplayLabel,
   resolveApprovalOptions,
+  resolveApprovalThreadLineage,
   resolveContextProjectIconUrl,
   resolveCpuControlSpec,
   resolveDurationControlSpec,
@@ -3795,6 +3796,7 @@ const PILL_COPY_BY_LOCALE = {
     questionStep: (cur, total) => `Question ${cur} of ${total}`,
     testPageStep: (cur, total) => `${cur} / ${total}`,
     requestedPrefix: "Requested",
+    threadLineage: "Thread lineage",
     technicalDetails: "Technical details",
     noOpenQuestions: "No open questions in this scope.",
     questionFallback: "Question",
@@ -3935,6 +3937,7 @@ const PILL_COPY_BY_LOCALE = {
     questionStep: (cur, total) => `คำถาม ${cur} จาก ${total}`,
     testPageStep: (cur, total) => `${cur} / ${total}`,
     requestedPrefix: "ที่ขอ",
+    threadLineage: "สายลำดับเธรด",
     technicalDetails: "รายละเอียดเทคนิค",
     noOpenQuestions: "ไม่มีคำถามที่เปิดอยู่ในขอบเขตนี้",
     questionFallback: "คำถาม",
@@ -6292,16 +6295,27 @@ export function resolveApprovalMetadata(question, context = {}) {
     return null;
   };
 
-  const lineageTitlesMap = subject?.lineage_titles ?? approval?.lineage_titles ?? question.lineage_titles ?? null;
-  const lineageLinksMap = subject?.lineage_links ?? approval?.lineage_links ?? question.lineage_links ?? null;
-  const rawLineageEntries =
-    (Array.isArray(subject?.lineage_entries) && subject.lineage_entries)
-    || (Array.isArray(approval?.lineage_entries) && approval.lineage_entries)
-    || (Array.isArray(question.lineage_entries) && question.lineage_entries)
-    || (Array.isArray(subject?.lineage) && subject.lineage)
-    || (Array.isArray(approval?.lineage) && approval.lineage)
-    || (Array.isArray(question.lineage) && question.lineage)
-    || [];
+  const hostContext = question.host_context && typeof question.host_context === "object" && !Array.isArray(question.host_context)
+    ? question.host_context
+    : null;
+  const lineageTitlesMap = subject?.lineage_titles ?? approval?.lineage_titles ?? question.lineage_titles ?? hostContext?.lineage_titles ?? null;
+  const lineageLinksMap = subject?.lineage_links ?? approval?.lineage_links ?? question.lineage_links ?? hostContext?.lineage_links ?? null;
+  const rawLineageSource =
+    (Array.isArray(subject?.lineage_links) && subject.lineage_links.length > 0 && { entries: subject.lineage_links, brokerOrder: true })
+    || (Array.isArray(approval?.lineage_links) && approval.lineage_links.length > 0 && { entries: approval.lineage_links, brokerOrder: true })
+    || (Array.isArray(question.lineage_links) && question.lineage_links.length > 0 && { entries: question.lineage_links, brokerOrder: true })
+    || (Array.isArray(hostContext?.lineage_links) && hostContext.lineage_links.length > 0 && { entries: hostContext.lineage_links, brokerOrder: true })
+    || (Array.isArray(subject?.lineage_entries) && subject.lineage_entries.length > 0 && { entries: subject.lineage_entries, brokerOrder: false })
+    || (Array.isArray(approval?.lineage_entries) && approval.lineage_entries.length > 0 && { entries: approval.lineage_entries, brokerOrder: false })
+    || (Array.isArray(question.lineage_entries) && question.lineage_entries.length > 0 && { entries: question.lineage_entries, brokerOrder: false })
+    || (Array.isArray(hostContext?.lineage_entries) && hostContext.lineage_entries.length > 0 && { entries: hostContext.lineage_entries, brokerOrder: false })
+    || (Array.isArray(subject?.lineage) && subject.lineage.length > 0 && { entries: subject.lineage, brokerOrder: subject.lineage.every((e) => typeof e === "string") })
+    || (Array.isArray(approval?.lineage) && approval.lineage.length > 0 && { entries: approval.lineage, brokerOrder: approval.lineage.every((e) => typeof e === "string") })
+    || (Array.isArray(question.lineage) && question.lineage.length > 0 && { entries: question.lineage, brokerOrder: question.lineage.every((e) => typeof e === "string") })
+    || (Array.isArray(hostContext?.lineage) && hostContext.lineage.length > 0 && { entries: hostContext.lineage, brokerOrder: hostContext.lineage.every((e) => typeof e === "string") })
+    || null;
+  const rawLineageEntries = rawLineageSource?.entries ?? [];
+  const lineageIsBrokerOrder = Boolean(rawLineageSource?.brokerOrder);
 
   let threadProjMeta = lookupThreadProjectMeta(rawThreadId, approvalExplicitEnvId);
   if (!threadProjMeta) {
@@ -6435,7 +6449,10 @@ export function resolveApprovalMetadata(question, context = {}) {
     }
     const mappedLink = rawId ? resolveLineageLookupValue(lineageLinksMap, rawId, idx) : null;
     const rawSafeHref = sanitizeApprovalLinkUrl(explicitHref ?? mappedLink);
-    const rawHrefIdentity = rawSafeHref ? parseV2ThreadLinkIdentity(rawSafeHref) : null;
+    const isThreadScopedHref = Boolean(
+      rawSafeHref && (rawSafeHref.toLowerCase().startsWith("t3-thread://") || parseScopedThreadId(rawSafeHref)),
+    );
+    const rawHrefIdentity = isThreadScopedHref ? parseThreadRefIdentity(rawSafeHref) : null;
     const rawIdParsed = rawId ? parseThreadRefIdentity(rawId) : null;
     const entryExplicitEnvIdFromEntry = rawIdParsed?.envId
       ?? (entry && typeof entry === "object"
@@ -6447,11 +6464,13 @@ export function resolveApprovalMetadata(question, context = {}) {
     const isLineageHrefEnvConflict = Boolean(
       entryExplicitEnvIdFromEntry && rawHrefIdentity?.envId && rawHrefIdentity.envId !== entryExplicitEnvIdFromEntry,
     );
+    const isV2Href = Boolean(rawSafeHref && parseV2ThreadLinkIdentity(rawSafeHref));
     const isLineageHrefIdConflict = Boolean(
-      rawIdParsed?.envId
+      isThreadScopedHref
       && rawIdParsed?.threadId
       && rawHrefIdentity?.threadId
-      && rawHrefIdentity.threadId !== rawIdParsed.threadId,
+      && rawHrefIdentity.threadId !== rawIdParsed.threadId
+      && (rawIdParsed.envId || explicitHref || !isV2Href),
     );
     const safeHref = (isLineageHrefEnvConflict || isLineageHrefIdConflict) ? null : rawSafeHref;
     if (!rawId && safeHref) {
@@ -6526,8 +6545,12 @@ export function resolveApprovalMetadata(question, context = {}) {
     return true;
   };
 
-  // Broker payloads often emit [leaf, ..., root]; flip to Parent -> Child when leaf is first.
-  const orderedLineage = parsedLineage.length > 1 && rawThreadId && isSameLeafItem(parsedLineage[0])
+  // Broker payloads (agent-resource) emit [leaf, ..., root]; flip to Root -> Parent -> Requesting Thread
+  // when leaf is first, or when brokerOrder is set and neither endpoint matches rawThreadId.
+  const firstLineageIsLeaf = parsedLineage.length > 1 && rawThreadId && isSameLeafItem(parsedLineage[0]);
+  const lastLineageIsLeaf = parsedLineage.length > 1 && rawThreadId && isSameLeafItem(parsedLineage[parsedLineage.length - 1]);
+  const orderedLineage = (firstLineageIsLeaf && !lastLineageIsLeaf)
+    || (parsedLineage.length > 1 && lineageIsBrokerOrder && !firstLineageIsLeaf && !lastLineageIsLeaf)
     ? [...parsedLineage].reverse()
     : parsedLineage;
 
@@ -6541,9 +6564,104 @@ export function resolveApprovalMetadata(question, context = {}) {
   }
 
   // Omit duplicate leaf entry when the primary Thread row already displays it (respecting distinct environments).
-  const filteredLineage = rawThreadId
+  let filteredLineage = rawThreadId
     ? orderedLineage.filter((item) => !isSameLeafItem(item))
     : orderedLineage;
+
+  // Source 3 fallback & partial lineage parent walk: walk parent threads via
+  // context.threadLookup / context.threadShells using the shared resolveApprovalThreadLineage helper.
+  const threadLookup = context?.threadLookup ?? context?.threadShells ?? null;
+  if (filteredLineage.length === 0 && threadLookup) {
+    const walked = resolveApprovalThreadLineage(question, threadLookup);
+    if (walked.length > 0) {
+      const walkedLeaf = walked[walked.length - 1];
+      if (threadEntry?.isFallback && walkedLeaf?.title && !isOpaqueThreadId(walkedLeaf.title)) {
+        threadEntry.label = walkedLeaf.title;
+        threadEntry.isFallback = false;
+      }
+      const walkedMapped = walked.map((node) => ({
+        rawId: node.id,
+        label: node.title,
+        isFallback: isOpaqueThreadId(node.title),
+        href: node.link,
+        target: normalizeThreadNavigationTarget(node.id, node.link, { fallbackEnvId: node.environmentId }),
+      }));
+      filteredLineage = rawThreadId
+        ? walkedMapped.filter((item) => !isSameLeafItem(item))
+        : walkedMapped;
+    }
+  } else if (filteredLineage.length > 0 && threadLookup) {
+    const topNode = filteredLineage[0];
+    if (topNode?.rawId) {
+      const walkedFromTop = resolveApprovalThreadLineage(
+        {
+          thread_key: topNode.rawId,
+          environment_id: topNode.target?.environmentId ?? approvalExplicitEnvId ?? null,
+        },
+        threadLookup,
+      );
+      const walkedTop = walkedFromTop[walkedFromTop.length - 1];
+      if (topNode.isFallback && walkedTop?.title && !isOpaqueThreadId(walkedTop.title)) {
+        topNode.label = walkedTop.title;
+        topNode.isFallback = false;
+        if (!topNode.href && walkedTop.link) {
+          topNode.href = walkedTop.link;
+          topNode.target = normalizeThreadNavigationTarget(topNode.rawId, walkedTop.link, { fallbackEnvId: walkedTop.environmentId });
+        }
+      }
+      if (walkedFromTop.length > 1) {
+        const existingScoped = new Set();
+        const existingScopedBares = new Set();
+        const existingUnscoped = new Set();
+        const recordExisting = (rawId, envId = null) => {
+          const id = parseThreadRefIdentity(rawId);
+          if (!id?.threadId) return;
+          const effEnv = id.envId ?? envId ?? null;
+          if (effEnv) {
+            existingScoped.add(`${effEnv}:${id.threadId}`);
+            existingScopedBares.add(id.threadId);
+          } else {
+            existingUnscoped.add(id.threadId);
+          }
+        };
+        const isExisting = (rawId, envId = null) => {
+          const id = parseThreadRefIdentity(rawId);
+          if (!id?.threadId) return false;
+          const effEnv = id.envId ?? envId ?? null;
+          if (effEnv) {
+            return existingScoped.has(`${effEnv}:${id.threadId}`) || existingUnscoped.has(id.threadId);
+          }
+          return existingUnscoped.has(id.threadId) || existingScopedBares.has(id.threadId);
+        };
+        for (const item of filteredLineage) {
+          recordExisting(item.rawId, item.target?.environmentId ?? null);
+        }
+        const extraAncestors = [];
+        for (const node of walkedFromTop) {
+          if (isExisting(node.id, node.environmentId)) continue;
+          const mapped = {
+            rawId: node.id,
+            label: node.title,
+            isFallback: isOpaqueThreadId(node.title),
+            href: node.link,
+            target: normalizeThreadNavigationTarget(node.id, node.link, { fallbackEnvId: node.environmentId }),
+          };
+          if (rawThreadId && isSameLeafItem(mapped)) continue;
+          extraAncestors.push(mapped);
+          recordExisting(node.id, node.environmentId);
+        }
+        if (extraAncestors.length > 0) {
+          filteredLineage = [...extraAncestors, ...filteredLineage];
+        }
+      }
+    }
+  }
+
+  // Keep max lineage depth consistent with Android (16 nodes including the primary Thread row).
+  const maxAncestorNodes = threadEntry ? 15 : 16;
+  if (filteredLineage.length > maxAncestorNodes) {
+    filteredLineage = filteredLineage.slice(filteredLineage.length - maxAncestorNodes);
+  }
 
   const technicalDetails = extractTechnicalApprovalDetails(approval, question);
   return {
@@ -18277,7 +18395,7 @@ export function NativeBottomPill({
                                   className: "mo-ap-meta-item",
                                   "data-t3-approval-lineage": "true",
                                   children: [
-                                    jsx("dt", { children: "Lineage" }, "dt"),
+                                    jsx("dt", { children: pillCopy.threadLineage }, "dt"),
                                     jsx("dd", {
                                       className: "mo-ap-meta-val-human mo-ap-lineage-chain",
                                       children: resolvedMeta.lineage.flatMap((entry, idx) => {

@@ -1,4 +1,8 @@
-import type { Question } from "./momento-api-client.mjs";
+import type {
+  ApprovalThreadLineageNode,
+  ApprovalThreadLookup,
+  Question,
+} from "./momento-api-client.mjs";
 import { getPillCopy } from "./pillI18n.ts";
 
 export type ApprovalDetailRow = { label: string; value: string };
@@ -13,6 +17,7 @@ export type ParsedApprovalCard = {
   expiresAt: string | number | null;
   threadTitle: string | null;
   threadLink: string | null;
+  lineageNodes: ApprovalThreadLineageNode[];
   metadataRows: ApprovalDetailRow[];
   readOnlyControlRows: ApprovalDetailRow[];
   technicalRows: ApprovalDetailRow[];
@@ -481,7 +486,16 @@ function pushUniqueRow(rows: ApprovalDetailRow[], seen: Set<string>, label: stri
   rows.push({ label, value });
 }
 
-export function parseApprovalCard(question: Question): ParsedApprovalCard {
+export type ApprovalLineageResolver = (
+  question: Question,
+  threadLookup?: ApprovalThreadLookup | null,
+) => ApprovalThreadLineageNode[];
+
+export function parseApprovalCard(
+  question: Question,
+  threadLookup?: ApprovalThreadLookup | null,
+  resolveLineage?: ApprovalLineageResolver,
+): ParsedApprovalCard {
   const firstPrompt = question.prompts?.[0]?.prompt;
   const parsedFromPrompt = tryParseApprovalJson(firstPrompt);
   const parsedFromContext = tryParseApprovalJson(question.context);
@@ -799,6 +813,10 @@ export function parseApprovalCard(question: Question): ParsedApprovalCard {
     }
   }
 
+  const lineageNodes = resolveLineage
+    ? resolveLineage(question, threadLookup ?? null)
+    : [];
+
   // Extract technical details for collapsed-by-default disclosure
   const techSources: Array<Record<string, unknown>> = [
     ...(structured ? [structured] : []),
@@ -808,6 +826,7 @@ export function parseApprovalCard(question: Question): ParsedApprovalCard {
   for (const src of techSources) {
     for (const [k, v] of Object.entries(src)) {
       if (!TECHNICAL_KEYS.has(k)) continue;
+      if (lineageNodes.length > 0 && k === "lineage") continue;
       pushUniqueRow(technicalRows, techSeen, formatDetailKey(k), formatFieldValue(k, v));
     }
   }
@@ -825,6 +844,7 @@ export function parseApprovalCard(question: Question): ParsedApprovalCard {
     expiresAt,
     threadTitle,
     threadLink,
+    lineageNodes,
     metadataRows,
     readOnlyControlRows,
     technicalRows,
