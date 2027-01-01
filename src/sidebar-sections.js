@@ -8,6 +8,8 @@ import {
   searchGroupIcons,
 } from "./group-icons.mjs";
 
+import { isThreadShellActive } from "./thread-running-state.mjs";
+
 export { GROUP_ICON_CATEGORIES, searchGroupIcons };
 
 export const orderKey = "t3code:sidebar:section-order:v1";
@@ -2579,16 +2581,7 @@ export function getThreadStatusBucket(thread, key, pendingKeys = null, attention
   ) {
     return 1;
   }
-  const activeRunId = thread?.activeRunId ?? thread?.runtime?.activeRunId ?? null;
-  if (
-    activeRunId != null ||
-    latestRunStatus === "running" ||
-    latestRunStatus === "working" ||
-    latestRunStatus === "in_progress" ||
-    threadStatus === "running" ||
-    threadStatus === "working" ||
-    threadStatus === "in_progress"
-  ) {
+  if (isThreadShellActive(thread)) {
     return 2;
   }
   return 3;
