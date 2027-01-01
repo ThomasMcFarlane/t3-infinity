@@ -18,6 +18,8 @@ import {
 import {
   getPillCopy,
   NativeBottomPill,
+  renderQuestionMarkdown,
+  safeQuestionLinkHref,
 } from "../src/native-bottom-pill.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -447,6 +449,27 @@ test("Desktop/Web pill and Mobile AdrDetail wire conflicts, Q&A, and SSE without
   assert.match(pillCss, /\.mo-adr-qa-item/);
   assert.doesNotMatch(pillCss, /border-left\s*:\s*[34]px\s+solid/);
 
+  // Flattened ADR detail: no bordered box around Q&A section, Q&A comment items, or conflict items,
+  // and no double-bordered .mo-adr-comment-input inside .mo-unified-composer.
+  const qaBlock = pillCss.match(/\.t3-native-bottom-pill \.mo-adr-qa \{[^}]*\}/)?.[0] ?? "";
+  assert.match(qaBlock, /border:\s*0;/);
+  assert.match(qaBlock, /background:\s*transparent;/);
+  const qaItemBlock = pillCss.match(/\.t3-native-bottom-pill \.mo-adr-qa-item \{[^}]*\}/)?.[0] ?? "";
+  assert.match(qaItemBlock, /border:\s*0;/);
+  assert.match(qaItemBlock, /background:\s*transparent;/);
+  const conflictItemBlock = pillCss.match(/\.t3-native-bottom-pill \.mo-adr-conflict-item \{[^}]*\}/)?.[0] ?? "";
+  assert.match(conflictItemBlock, /border:\s*0;/);
+  assert.match(conflictItemBlock, /background:\s*transparent;/);
+  assert.match(pillCss, /\.t3-native-bottom-pill \.mo-unified-composer \.mo-composer-input \{[^}]*border:\s*0;/);
+  assert.doesNotMatch(pillSrc, /inputClassName:\s*"mo-adr-comment-input/);
+  assert.doesNotMatch(pillSrc, /inputClassName:\s*"mo-mdr-comment-input"/);
+  assert.match(pillSrc, /className:\s*"mo-adr-qa-body",\s*children:\s*renderQuestionMarkdown\(/);
+  assert.match(pillSrc, /resolveImageSrc:\s*resolveQuestionImageSrc/);
+  assert.match(pillCss, /\.t3-native-bottom-pill \.mo-adr-detail \.mo-mdr \{[^}]*border:\s*0;/);
+  assert.match(pillCss, /\.t3-native-bottom-pill \.mo-adr-detail \.mo-mdr-doc \{[^}]*border:\s*0;/);
+  assert.match(pillCss, /\.t3-native-bottom-pill \.mo-adr-detail \.mo-mdr-comment \{[^}]*border:\s*0;/);
+  assert.match(pillCss, /\.t3-native-bottom-pill \.mo-adr-qa-item\.is-human \.mo-adr-qa-author \{[^}]*color:\s*var\(--ast-blue\);/);
+
   assert.match(mobileSrc, /normalizeAdrConflicts\(active\)/);
   assert.match(mobileSrc, /subscribeMomentoAdrRefresh\(/);
   assert.match(mobileSrc, /client\.addAdrComment/);
@@ -585,4 +608,30 @@ test("mo-al85rc Web: renders enriched conflicts, reuses idempotencyKey across Q&
     assert.equal(addCalls.length, 3);
     assert.notEqual(addCalls[2].idempotencyKey, firstKey, "New draft must rotate idempotencyKey");
   });
+});
+
+test("mo-al85rc Web: safeQuestionLinkHref and renderQuestionMarkdown support Momento attachment images and links", () => {
+  const origin = "https://momento.example.test";
+  assert.equal(
+    safeQuestionLinkHref("/api/v1/projects/org/repo/attachments/att-2", origin),
+    `${origin}/api/v1/projects/org/repo/attachments/att-2`,
+  );
+  assert.equal(safeQuestionLinkHref("/api/v1/projects/org/../repo/attachments/att-2", origin), null);
+  assert.equal(safeQuestionLinkHref("/other/path", origin), null);
+
+  const md = "See ![s.png](/api/v1/projects/org/repo/attachments/att-1) and [log.txt](/api/v1/projects/org/repo/attachments/att-2)";
+  const tree = renderQuestionMarkdown(miniJsx, md, {
+    momentoOrigin: origin,
+    resolveImageSrc: (url) => (url === "/api/v1/projects/org/repo/attachments/att-1" ? "blob:att-1" : null),
+  }, "qa-att");
+
+  const imgs = walkTree(tree, (n) => n.type === "img");
+  assert.equal(imgs.length, 1);
+  assert.equal(imgs[0].props.src, "blob:att-1");
+  assert.equal(imgs[0].props.alt, "s.png");
+
+  const links = walkTree(tree, (n) => n.type === "a");
+  assert.equal(links.length, 1);
+  assert.equal(links[0].props.href, `${origin}/api/v1/projects/org/repo/attachments/att-2`);
+  assert.match(textOf(links[0]), /log\.txt/);
 });

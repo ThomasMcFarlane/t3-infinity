@@ -830,10 +830,24 @@ const SAFE_MOMENTO_ATTACHMENT_PATH_RE = /^\/api\/v1\/projects\/([^/]+)\/([^/]+)\
 const ENCODED_TRAVERSAL_RE = /%(?:2e|2f|5c)/i;
 const STANDALONE_IMAGE_LINE_RE = /^!\[([^\]]*)\]\(([^)\s]+(?:\s+"[^"]*")?)\)$/;
 
-export function safeQuestionLinkHref(rawHref) {
+export function safeQuestionLinkHref(rawHref, momentoOrigin = null) {
   if (typeof rawHref !== "string") return null;
   const trimmed = rawHref.trim();
   if (!trimmed || trimmed.startsWith("//") || CONTROL_CHAR_RE.test(trimmed)) return null;
+  if (trimmed.startsWith("/")) {
+    if (trimmed.includes("\\") || ENCODED_TRAVERSAL_RE.test(trimmed)) return null;
+    if (trimmed.split("/").some((seg) => seg === "." || seg === "..")) return null;
+    try {
+      const baseOrigin = momentoOrigin ? new URL(String(momentoOrigin)).origin : "https://momento.invalid";
+      const parsed = new URL(trimmed, baseOrigin);
+      if (parsed.origin !== baseOrigin || parsed.search || parsed.hash) return null;
+      const match = SAFE_MOMENTO_ATTACHMENT_PATH_RE.exec(parsed.pathname);
+      if (!match || match.slice(1).some((seg) => seg === "." || seg === "..")) return null;
+      return momentoOrigin ? `${baseOrigin}${parsed.pathname}` : parsed.pathname;
+    } catch {
+      return null;
+    }
+  }
   try {
     const parsed = new URL(trimmed);
     const proto = parsed.protocol.toLowerCase();
@@ -2234,7 +2248,7 @@ function renderMarkdownReviewSection(jsx, {
             renderUnifiedCardComposer(jsx, {
               surface: "markdown_review",
               pillCopy: copy,
-              inputClassName: "mo-mdr-comment-input",
+              inputClassName: "",
               inputDataAttrs: { "data-t3-pill-mdr-comment-input": "true" },
               rows: 2,
               disabled,
@@ -2349,7 +2363,7 @@ function renderMarkdownReviewSection(jsx, {
                         renderUnifiedCardComposer(jsx, {
                           surface: "markdown_review",
                           pillCopy: copy,
-                          inputClassName: "mo-mdr-comment-input",
+                          inputClassName: "",
                           inputDataAttrs: { "data-t3-pill-mdr-comment-edit-input": item.id },
                           rows: 2,
                           disabled,
@@ -2858,7 +2872,7 @@ function renderInlineMarkdown(jsx, source, options = {}) {
         if (closeParen !== -1) {
           const label = text.slice(cursor + 1, closeBracket);
           const rawHref = stripMarkdownImageTitle(text.slice(closeBracket + 2, closeParen));
-          const safeHref = allowLinks && safeQuestionLinkHref(rawHref);
+          const safeHref = allowLinks && safeQuestionLinkHref(rawHref, momentoOrigin);
           if (safeHref) {
             // A URL in a label is text, even inside emphasis. Never nest anchors.
             const labelChildren = renderInlineMarkdown(jsx, label, {
@@ -15647,7 +15661,10 @@ export function NativeBottomPill({
     const qPrompts = Array.isArray(activeQuestionForImages?.prompts) ? activeQuestionForImages.prompts : EMPTY_LIST;
     const rawStep = activeQuestionForImages ? (stepIndexByQuestionId[activeQuestionForImages.id] ?? 0) : 0;
     const stepIndex = qPrompts.length > 0 ? Math.max(0, Math.min(qPrompts.length - 1, rawStep)) : 0;
-    const currentImageContextKey = activeQuestionForImages ? `${activeQuestionForImages.id}:${stepIndex}` : null;
+    const activeAdrComments = Array.isArray(openAdrDetailObj?.comments) ? openAdrDetailObj.comments : EMPTY_LIST;
+    const currentImageContextKey = activeQuestionForImages
+      ? `${activeQuestionForImages.id}:${stepIndex}`
+      : (openAdrDetailObj?.id ? `adr:${openAdrDetailObj.id}` : null);
     const imageContextChanged = lastImageContextKeyRef.current !== currentImageContextKey;
     if (imageContextChanged) {
       lastImageContextKeyRef.current = currentImageContextKey;
@@ -15659,6 +15676,15 @@ export function NativeBottomPill({
       const info = safeQuestionImageUrl(rawUrl, momentoOrigin);
       if (info && info.needsAuth) activeUrls.add(info.url);
     };
+    if (openAdrDetailObj && activeAdrComments.length > 0) {
+      for (const comment of activeAdrComments) {
+        if (comment?.body) {
+          for (const u of collectMarkdownImageUrls(String(comment.body), momentoOrigin)) {
+            activeUrls.add(u);
+          }
+        }
+      }
+    }
     if (activeQuestionForImages) {
       if (activeQuestionForImages?.context) {
         for (const u of collectMarkdownImageUrls(String(activeQuestionForImages.context), momentoOrigin)) {
@@ -15778,7 +15804,7 @@ export function NativeBottomPill({
       });
     }
     return undefined;
-  }, [client, momentoOrigin, activeQuestionForImages, stepIndexByQuestionId]);
+  }, [client, momentoOrigin, activeQuestionForImages, stepIndexByQuestionId, openAdrDetailObj]);
 
   const activeMediaQuestion = useMemoHook(() => {
     if (!effectiveExpanded || (effectiveTab !== "input" && effectiveTab !== "ready_for_test") || !expandedInputId) return null;
@@ -22436,7 +22462,12 @@ export function NativeBottomPill({
                           }, "meta"),
                           jsx("div", {
                             className: "mo-adr-qa-body",
-                            children: item.body,
+                            children: renderQuestionMarkdown(jsx, String(item.body ?? ""), {
+                              momentoOrigin,
+                              resolveImageSrc: resolveQuestionImageSrc,
+                              onZoomImage: setLightbox,
+                              onOpenThread: handleOpenThread,
+                            }, "body-md"),
                           }, "body"),
                         ],
                       }, `qa-${item.id || idx}`)),
@@ -22454,7 +22485,7 @@ export function NativeBottomPill({
                         return renderUnifiedCardComposer(jsx, {
                           surface: "adr",
                           inputId: `mo-adr-ask-${adr.id}`,
-                          inputClassName: "mo-adr-comment-input mo-adr-qa-input",
+                          inputClassName: "",
                           inputDataAttrs: { "data-t3-pill-adr-ask-input": adr.id },
                           rows: 2,
                           disabled: adrQuestionSubmitting,
@@ -22554,7 +22585,7 @@ export function NativeBottomPill({
                     return renderUnifiedCardComposer(jsx, {
                       surface: "adr",
                       inputId: `mo-adr-comment-${adr.id}`,
-                      inputClassName: "mo-adr-comment-input",
+                      inputClassName: "",
                       inputDataAttrs: { "data-t3-adr-comment": adr.id },
                       rows: 2,
                       disabled: decisionDisabled,
