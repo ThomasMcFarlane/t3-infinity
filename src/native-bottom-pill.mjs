@@ -59,6 +59,7 @@ import {
   computeTaskDurationMs,
   createAudioPlaybackCoordinator,
   createMomentoApiClient,
+  deepEqualJson,
   extractHostChatKey,
   extractOptionAudioPreview,
   extractPromptAudioMedia,
@@ -575,6 +576,18 @@ function makeLocalApprovalReasonKey(questionId) {
   return `${LOCAL_APPROVAL_REASON_STORAGE_PREFIX}${questionId}`;
 }
 
+const localApprovalReasonCacheByStorage = new WeakMap();
+
+function getLocalApprovalReasonCache(storage) {
+  if (!storage || typeof storage !== "object") return null;
+  let map = localApprovalReasonCacheByStorage.get(storage);
+  if (!map) {
+    map = new Map();
+    localApprovalReasonCacheByStorage.set(storage, map);
+  }
+  return map;
+}
+
 function writeLocalApprovalReasonDraft(questionId, reason, savedAtMs = Date.now(), { cleared = false } = {}) {
   if (!questionId) return false;
   const text = typeof reason === "string" ? reason : "";
@@ -585,16 +598,20 @@ function writeLocalApprovalReasonDraft(questionId, reason, savedAtMs = Date.now(
   }
   const storage = getDraftFallbackStorage();
   if (!storage || typeof storage.setItem !== "function") return false;
+  const entry = {
+    savedAtMs: ts,
+    reason: cleared ? "" : text,
+    cleared: Boolean(cleared),
+  };
   try {
-    storage.setItem(
-      makeLocalApprovalReasonKey(questionId),
-      JSON.stringify({
-        questionId,
-        savedAtMs: ts,
-        reason: cleared ? "" : text,
-        ...(cleared ? { cleared: true } : {}),
-      }),
-    );
+    const raw = JSON.stringify({
+      questionId,
+      savedAtMs: ts,
+      reason: entry.reason,
+      ...(cleared ? { cleared: true } : {}),
+    });
+    storage.setItem(makeLocalApprovalReasonKey(questionId), raw);
+    getLocalApprovalReasonCache(storage)?.set(questionId, { raw, value: entry });
     return true;
   } catch {
     return false;
@@ -605,21 +622,37 @@ function readLocalApprovalReasonDraft(questionId) {
   if (!questionId) return null;
   const storage = getDraftFallbackStorage();
   if (!storage || typeof storage.getItem !== "function") return null;
+  const cache = getLocalApprovalReasonCache(storage);
   try {
     const raw = storage.getItem(makeLocalApprovalReasonKey(questionId));
-    if (!raw) return null;
+    const cached = cache?.get(questionId);
+    if (cached && cached.raw === raw) {
+      return cached.value;
+    }
+    if (!raw) {
+      cache?.set(questionId, { raw: raw ?? null, value: null });
+      return null;
+    }
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object") return null;
+    if (!parsed || typeof parsed !== "object") {
+      cache?.set(questionId, { raw, value: null });
+      return null;
+    }
     const savedAtMs = typeof parsed.savedAtMs === "number" && Number.isFinite(parsed.savedAtMs)
       ? parsed.savedAtMs
       : 0;
     if (parsed.cleared === true) {
-      return { savedAtMs, reason: "", cleared: true };
+      const value = { savedAtMs, reason: "", cleared: true };
+      cache?.set(questionId, { raw, value });
+      return value;
     }
     if (typeof parsed.reason !== "string" || !parsed.reason.trim()) {
+      cache?.set(questionId, { raw, value: null });
       return null;
     }
-    return { savedAtMs, reason: parsed.reason, cleared: false };
+    const value = { savedAtMs, reason: parsed.reason, cleared: false };
+    cache?.set(questionId, { raw, value });
+    return value;
   } catch {
     return null;
   }
@@ -629,6 +662,7 @@ function clearLocalApprovalReasonDraft(questionId) {
   if (!questionId) return;
   const storage = getDraftFallbackStorage();
   if (!storage || typeof storage.removeItem !== "function") return;
+  getLocalApprovalReasonCache(storage)?.set(questionId, { raw: null, value: null });
   try {
     storage.removeItem(makeLocalApprovalReasonKey(questionId));
   } catch {
@@ -652,6 +686,7 @@ function pruneLocalApprovalReasonDrafts({
   ) {
     return 0;
   }
+  const cache = getLocalApprovalReasonCache(storage);
   const keys = [];
   try {
     for (let i = 0; i < storage.length; i += 1) {
@@ -689,13 +724,17 @@ function pruneLocalApprovalReasonDrafts({
     if (invalidEntry || expiredByTtl || missingFromActive) {
       try {
         storage.removeItem(key);
+        cache?.set(keyQuestionId, { raw: null, value: null });
+        if (entryQuestionId && entryQuestionId !== keyQuestionId) {
+          cache?.set(entryQuestionId, { raw: null, value: null });
+        }
         removed += 1;
       } catch {
         // Ignore storage cleanup errors.
       }
       continue;
     }
-    kept.push({ key, savedAtMs });
+    kept.push({ key, keyQuestionId, entryQuestionId, savedAtMs });
   }
   if (maxEntries >= 0 && kept.length > maxEntries) {
     kept.sort((a, b) => a.savedAtMs - b.savedAtMs);
@@ -703,6 +742,10 @@ function pruneLocalApprovalReasonDrafts({
     for (let i = 0; i < excess; i += 1) {
       try {
         storage.removeItem(kept[i].key);
+        cache?.set(kept[i].keyQuestionId, { raw: null, value: null });
+        if (kept[i].entryQuestionId && kept[i].entryQuestionId !== kept[i].keyQuestionId) {
+          cache?.set(kept[i].entryQuestionId, { raw: null, value: null });
+        }
         removed += 1;
       } catch {
         // Ignore storage cleanup errors.
@@ -3095,6 +3138,25 @@ function parseListLine(line) {
   return null;
 }
 
+// Bounded per-jsx LRU cache for rendered question markdown trees so typing
+// in composer/approval inputs never re-parses or re-allocates unchanged
+// markdown blocks, tables, lists, or inline formatted option labels.
+const MARKDOWN_RENDER_CACHE_MAX = 256;
+const markdownRenderCacheByJsx = new WeakMap();
+const markdownCacheObjIds = new WeakMap();
+let markdownCacheObjSeq = 0;
+
+function getMarkdownCacheRefId(ref) {
+  if (ref === null || ref === undefined) return "0";
+  if (typeof ref !== "object" && typeof ref !== "function") return String(ref);
+  let id = markdownCacheObjIds.get(ref);
+  if (id === undefined) {
+    id = String(++markdownCacheObjSeq);
+    markdownCacheObjIds.set(ref, id);
+  }
+  return id;
+}
+
 /**
  * Parse a safe URL for MDX component attributes (href/url/src).
  * Rejects `javascript:`, `vbscript:`, `data:`, `file:`, credentials, and control chars.
@@ -4235,6 +4297,51 @@ export function renderQuestionMarkdown(jsx, text, {
 
   const effectiveCopy = copy ?? PILL_COPY_BY_LOCALE["en-GB"];
   const enableMdx = Boolean(mdx);
+
+  let mdCache = null;
+  let mdCacheKey = null;
+  if (typeof jsx === "function") {
+    mdCache = markdownRenderCacheByJsx.get(jsx);
+    if (!mdCache) {
+      mdCache = new Map();
+      markdownRenderCacheByJsx.set(jsx, mdCache);
+    }
+    const excludeSig = excludeImageKeys instanceof Set
+      ? (excludeImageKeys.size > 0 ? [...excludeImageKeys].sort().join("\u001e") : "")
+      : (Array.isArray(excludeImageKeys) && excludeImageKeys.length > 0 ? excludeImageKeys.join("\u001e") : "");
+    mdCacheKey = [
+      inline ? "1" : "0",
+      enableMdx ? "1" : "0",
+      String(_mdxDepth),
+      stopLinkPropagation ? "1" : "0",
+      key,
+      String(momentoOrigin ?? ""),
+      getMarkdownCacheRefId(effectiveCopy),
+      getMarkdownCacheRefId(resolveImageSrc),
+      getMarkdownCacheRefId(onZoomImage),
+      getMarkdownCacheRefId(onOpenThread),
+      excludeSig,
+      normalizedRaw,
+    ].join("\u001f");
+    if (mdCache.has(mdCacheKey)) {
+      const cached = mdCache.get(mdCacheKey);
+      mdCache.delete(mdCacheKey);
+      mdCache.set(mdCacheKey, cached);
+      return cached;
+    }
+  }
+  const cacheRenderedMarkdown = (result) => {
+    if (mdCache && mdCacheKey !== null) {
+      if (mdCache.has(mdCacheKey)) mdCache.delete(mdCacheKey);
+      mdCache.set(mdCacheKey, result);
+      while (mdCache.size > MARKDOWN_RENDER_CACHE_MAX) {
+        const oldestKey = mdCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        mdCache.delete(oldestKey);
+      }
+    }
+    return result;
+  };
   const inlineOpts = {
     stopLinkPropagation,
     momentoOrigin,
@@ -4246,13 +4353,13 @@ export function renderQuestionMarkdown(jsx, text, {
 
   if (inline) {
     const cleanedInline = enableMdx ? stripMdxJsxComments(normalizedRaw) : normalizedRaw;
-    return jsx("span", {
+    return cacheRenderedMarkdown(jsx("span", {
       className: "question-markdown is-inline",
       "data-t3-pill-markdown": "inline",
       children: enableMdx
         ? renderInlineWithMdx(jsx, cleanedInline, { inlineOpts, copy: effectiveCopy, keyPrefix: `${key}-il`, depth: _mdxDepth })
         : renderInlineMarkdown(jsx, cleanedInline, { ...inlineOpts, keyPrefix: `${key}-il` }),
-    }, key);
+    }, key));
   }
 
   const frontmatter = enableMdx && _mdxDepth === 0
@@ -4807,11 +4914,11 @@ export function renderQuestionMarkdown(jsx, text, {
     );
   }
 
-  return jsx("div", {
+  return cacheRenderedMarkdown(jsx("div", {
     className: "question-markdown",
     "data-t3-pill-markdown": "block",
     children: blocks,
-  }, key);
+  }, key));
 }
 
 /* ---- Hidden / control character scanner (verbatim from Momento HostApprovalCard.tsx) ---- */
@@ -11102,6 +11209,11 @@ export function NativeBottomPill({
   }, []);
   const [rawAdrs, setRawAdrs] = useState(() => (Array.isArray(initialAdrs) ? initialAdrs.map(normalizeAdrSummary).filter(Boolean) : EMPTY_LIST));
   const [adrsLoaded, setAdrsLoaded] = useState(() => Array.isArray(initialAdrs) || Boolean(disableLiveUpdates));
+  const rawAdrsRef = useRef(rawAdrs);
+  rawAdrsRef.current = rawAdrs;
+  const adrsLoadedRef = useRef(adrsLoaded);
+  adrsLoadedRef.current = adrsLoaded;
+  const lastPrunedApprovalIdsSigRef = useRef(null);
   const [expandedAdrId, setExpandedAdrId] = useState(null);
   const [adrDetailById, setAdrDetailById] = useState(() => {
     const out = {};
@@ -11276,6 +11388,10 @@ export function NativeBottomPill({
   const [approvalError, setApprovalError] = useState(null);
   const errorMessage = approvalError?.key === expandedApprovalKey ? approvalError?.message : null;
   const [loadError, setLoadError] = useState(null);
+  const loadErrorRef = useRef(null);
+  useEffect(() => {
+    loadErrorRef.current = loadError;
+  }, [loadError]);
   const [streamError, setStreamError] = useState(null);
   const streamErrorIsAuthRef = useRef(false);
   const effectiveLoadError = loadError ?? streamError;
@@ -11303,6 +11419,7 @@ export function NativeBottomPill({
   const lightboxOpenRef = useRef(false);
   lightboxZoomRef.current = lightboxZoom;
   const attachmentLocalSeqRef = useRef(0);
+  const removedAttachmentLocalIdsRef = useRef(new Set());
   const fetchedIconAttemptedRef = useRef(new Set());
   const fetchedImageAttemptedRef = useRef(new Set());
   const imageObjectUrlsRef = useRef(new Map());
@@ -13500,28 +13617,36 @@ export function NativeBottomPill({
     // client-side `filterQuestionsByScope`.
     const questionsQueryProject = null;
 
+    const isAdrsOnly = opts?.adrsOnly === true;
+    const isQuestionsOnly = opts?.questionsOnly === true;
+    const hasActiveErrorOrOutage = Boolean(loadErrorRef.current || outageSurfacedRef.current);
+    const canSkipFeed = !hasActiveErrorOrOutage
+      && (isAdrsOnly || isQuestionsOnly)
+      && Boolean(feedStateRef.current?.loaded);
     const usePinnedFeed = typeof client.loadPinnedFeedData === "function";
-    const feedPromise = observeEarlyError(
-      usePinnedFeed
-        ? client.loadPinnedFeedData({
-          scope,
-          projectKey,
-          projectName: contextRef.current?.projectName ?? null,
-          workspacePath: contextRef.current?.workspacePath ?? null,
-          chatKey,
-          threadId,
-          environmentId,
-          subtaskThreadKeys,
-          reuseInbox: opts?.questionsOnly === true,
-          orchestratorThreadLink: orchestratorLink,
-          onEarlyError: handleEarlySubError,
-        }, readSignal)
-        : (typeof client.listActiveAndWaitingIssues === "function"
-          ? client.listActiveAndWaitingIssues({ project: issueProject }, readSignal, handleEarlySubError)
-          : (typeof client.listIssues === "function"
-            ? client.listIssues({ project: issueProject }, readSignal, handleEarlySubError)
-            : Promise.resolve(EMPTY_LIST))),
-    );
+    const feedPromise = canSkipFeed
+      ? Promise.resolve(null)
+      : observeEarlyError(
+        usePinnedFeed
+          ? client.loadPinnedFeedData({
+            scope,
+            projectKey,
+            projectName: contextRef.current?.projectName ?? null,
+            workspacePath: contextRef.current?.workspacePath ?? null,
+            chatKey,
+            threadId,
+            environmentId,
+            subtaskThreadKeys,
+            reuseInbox: isQuestionsOnly,
+            orchestratorThreadLink: orchestratorLink,
+            onEarlyError: handleEarlySubError,
+          }, readSignal)
+          : (typeof client.listActiveAndWaitingIssues === "function"
+            ? client.listActiveAndWaitingIssues({ project: issueProject }, readSignal, handleEarlySubError)
+            : (typeof client.listIssues === "function"
+              ? client.listIssues({ project: issueProject }, readSignal, handleEarlySubError)
+              : Promise.resolve(EMPTY_LIST))),
+      );
 
     const routedProjectsForFetch = [];
     const routedProjectsForFetchSeen = new Set();
@@ -13663,24 +13788,31 @@ export function NativeBottomPill({
       return merged;
     };
 
-    const questionsPromise = observeEarlyError(
-      scope === "thread" && typeof client.listQuestionsForThread === "function"
-        ? client.listQuestionsForThread({
-          status: "open",
-          project: null,
-          routedProjects: routedProjectsForFetch,
-          routedTargets: routedTargetsForFetch,
-          chatKey,
-          threadId,
-          environmentId,
-          onEarlyError: handleEarlySubError,
-        }, readSignal)
-        : (typeof client.listQuestions === "function"
-          ? fetchListQuestionsWithRouting()
-          : Promise.resolve(EMPTY_LIST)),
-    );
+    const canSkipQuestions = !hasActiveErrorOrOutage
+      && isAdrsOnly
+      && Boolean(scopeQuestionsSettledRef.current);
+    const questionsPromise = canSkipQuestions
+      ? Promise.resolve(null)
+      : observeEarlyError(
+        scope === "thread" && typeof client.listQuestionsForThread === "function"
+          ? client.listQuestionsForThread({
+            status: "open",
+            project: null,
+            routedProjects: routedProjectsForFetch,
+            routedTargets: routedTargetsForFetch,
+            chatKey,
+            threadId,
+            environmentId,
+            onEarlyError: handleEarlySubError,
+          }, readSignal)
+          : (typeof client.listQuestions === "function"
+            ? fetchListQuestionsWithRouting()
+            : Promise.resolve(EMPTY_LIST)),
+      );
 
-    const adrsPromise = typeof client.listAdrs === "function"
+    const shouldFetchAdrs = typeof client.listAdrs === "function"
+      && (!isQuestionsOnly || !adrsLoadedRef.current);
+    const adrsPromise = shouldFetchAdrs
       ? client.listAdrs(
         { status: "proposed", limit: 100 },
         readSignal,
@@ -13690,9 +13822,18 @@ export function NativeBottomPill({
           return res;
         }
         const list = Array.isArray(res?.adrs) ? res.adrs : EMPTY_LIST;
-        setRawAdrs(list);
-        setAdrsLoaded(true);
-        if (effectiveAttentionStore && typeof effectiveAttentionStore.applyMessage === "function") {
+        const adrsChanged = !deepEqualJson(rawAdrsRef.current, list);
+        const isFirstAdrLoad = !adrsLoadedRef.current;
+        const shouldApplyAdrs = adrsChanged || isFirstAdrLoad;
+        if (adrsChanged) {
+          rawAdrsRef.current = list;
+          setRawAdrs(list);
+        }
+        if (isFirstAdrLoad) {
+          adrsLoadedRef.current = true;
+          setAdrsLoaded(true);
+        }
+        if (shouldApplyAdrs && effectiveAttentionStore && typeof effectiveAttentionStore.applyMessage === "function") {
           const adrItems = buildAdrAttentionItems(list);
           selfUpdatingAttentionRef.current = true;
           try {
@@ -13760,17 +13901,31 @@ export function NativeBottomPill({
         || (qFetchMeta && qFetchMeta.complete === false),
       );
       if (!fetchIncomplete) {
-        rawQuestionsRef.current = filteredQuestions;
-        setRawQuestions(filteredQuestions);
+        const questionsUnchanged = deepEqualJson(rawQuestionsRef.current, filteredQuestions);
+        if (!questionsUnchanged) {
+          rawQuestionsRef.current = filteredQuestions;
+          setRawQuestions(filteredQuestions);
+        }
         setQuestionsLoaded(true);
         scopeQuestionsSettledRef.current = true;
-        effectivePillStore?.setQuestions?.(pillStoreKey, filteredQuestions, { meta: pillStoreMetaRef.current });
+        const pillEntryLoaded = Boolean(effectivePillStore?.get?.(pillStoreKey)?.questionsLoaded);
+        if (!questionsUnchanged || !pillEntryLoaded) {
+          effectivePillStore?.setQuestions?.(pillStoreKey, filteredQuestions, { meta: pillStoreMetaRef.current });
+        }
         if (qFetchMeta?.globalComplete) {
-          effectivePillStore?.setInboxQuestions?.(filteredQuestions);
-          pruneLocalApprovalReasonDrafts({
-            activeIds: new Set(filteredQuestions.map((q) => q?.id).filter(Boolean)),
-          });
-        } else if (filteredQuestions.length > 0) {
+          const inboxEntryLoaded = Boolean(effectivePillStore?.getInbox?.()?.questionsLoaded);
+          if (!questionsUnchanged || !inboxEntryLoaded) {
+            effectivePillStore?.setInboxQuestions?.(filteredQuestions);
+          }
+          const activeIdsList = filteredQuestions.map((q) => q?.id).filter(Boolean).sort();
+          const activeIdsSig = activeIdsList.join("\u001f");
+          if (lastPrunedApprovalIdsSigRef.current !== activeIdsSig) {
+            lastPrunedApprovalIdsSigRef.current = activeIdsSig;
+            pruneLocalApprovalReasonDrafts({
+              activeIds: new Set(activeIdsList),
+            });
+          }
+        } else if (!questionsUnchanged && filteredQuestions.length > 0) {
           effectivePillStore?.seedInboxQuestions?.(filteredQuestions, { settledIds: settledQuestionIdsRef.current });
         }
         mergeServerDraftsIntoState(filteredQuestions, {
@@ -13811,8 +13966,8 @@ export function NativeBottomPill({
     const hadScopedCachedItems = cachedMomentoScopeKeyRef.current === opScopeKey
       && hasCachedMomentoItemsForScopeRef.current;
 
-    const qOk = qResult.status === "fulfilled" && Array.isArray(qResult.value);
-    const iOk = iResult.status === "fulfilled" && (usePinnedFeed ? Boolean(iResult.value && typeof iResult.value === "object") : Array.isArray(iResult.value));
+    const qOk = canSkipQuestions || (qResult.status === "fulfilled" && Array.isArray(qResult.value));
+    const iOk = canSkipFeed || (iResult.status === "fulfilled" && (usePinnedFeed ? Boolean(iResult.value && typeof iResult.value === "object") : Array.isArray(iResult.value)));
     // A cancelled read can reject independently of the outer signal. Keep
     // the previous snapshot for that read and still report a real sibling error.
     const qErr = qResult.status === "rejected" && qResult.reason?.name !== "AbortError" ? qResult.reason : null;
@@ -13830,7 +13985,7 @@ export function NativeBottomPill({
     lastAppliedSeqRef.current = seq;
     const canApplySnapshot = seq > lastSettledSeqRef.current;
 
-    if (canApplySnapshot && qOk) {
+    if (canApplySnapshot && !canSkipQuestions && qOk) {
       const qFetchMeta = qResult.value.__fetchMeta ?? null;
       const fetchHadFailure = Boolean(qFetchMeta && qFetchMeta.failedCount > 0);
       const fetchTruncated = Boolean(qFetchMeta ? qFetchMeta.truncated : qResult.value.length >= 100);
@@ -13971,15 +14126,29 @@ export function NativeBottomPill({
           }
         }
       } else {
-        rawQuestionsRef.current = filteredQuestions;
-        setRawQuestions(filteredQuestions);
-        effectivePillStore?.setQuestions?.(pillStoreKey, filteredQuestions, { meta: pillStoreMetaRef.current });
+        const questionsUnchanged = deepEqualJson(rawQuestionsRef.current, filteredQuestions);
+        const pillEntryLoaded = Boolean(effectivePillStore?.get?.(pillStoreKey)?.questionsLoaded);
+        if (!questionsUnchanged) {
+          rawQuestionsRef.current = filteredQuestions;
+          setRawQuestions(filteredQuestions);
+        }
+        if (!questionsUnchanged || !pillEntryLoaded) {
+          effectivePillStore?.setQuestions?.(pillStoreKey, filteredQuestions, { meta: pillStoreMetaRef.current });
+        }
         if (globalComplete) {
-          effectivePillStore?.setInboxQuestions?.(filteredQuestions);
-          pruneLocalApprovalReasonDrafts({
-            activeIds: new Set(filteredQuestions.map((q) => q?.id).filter(Boolean)),
-          });
-        } else if (filteredQuestions.length > 0) {
+          const inboxEntryLoaded = Boolean(effectivePillStore?.getInbox?.()?.questionsLoaded);
+          if (!questionsUnchanged || !inboxEntryLoaded) {
+            effectivePillStore?.setInboxQuestions?.(filteredQuestions);
+          }
+          const activeIdsList = filteredQuestions.map((q) => q?.id).filter(Boolean).sort();
+          const activeIdsSig = activeIdsList.join("\u001f");
+          if (lastPrunedApprovalIdsSigRef.current !== activeIdsSig) {
+            lastPrunedApprovalIdsSigRef.current = activeIdsSig;
+            pruneLocalApprovalReasonDrafts({
+              activeIds: new Set(activeIdsList),
+            });
+          }
+        } else if (!questionsUnchanged && filteredQuestions.length > 0) {
           effectivePillStore?.seedInboxQuestions?.(filteredQuestions, { settledIds: settledQuestionIdsRef.current });
         }
       }
@@ -14358,7 +14527,7 @@ export function NativeBottomPill({
         }
       }
     }
-    if (canApplySnapshot && iOk) {
+    if (canApplySnapshot && !canSkipFeed && iOk) {
       if (usePinnedFeed) {
         const feed = iResult.value;
         const nextFeedState = {
@@ -14377,13 +14546,17 @@ export function NativeBottomPill({
             ? feed.activeTreeIssueIds
             : (feed.activeTreeIssueIds instanceof Set ? [...feed.activeTreeIssueIds] : null),
         };
-        setFeedState(nextFeedState);
-        effectivePillStore?.setFeed?.(pillStoreKey, nextFeedState, {
-          meta: pillStoreMetaRef.current,
-          ...(feed.projectIconUrls && typeof feed.projectIconUrls === "object"
-            ? { serverProjectIcons: feed.projectIconUrls }
-            : {}),
-        });
+        const feedUnchanged = deepEqualJson(feedStateRef.current, nextFeedState);
+        if (!feedUnchanged) {
+          feedStateRef.current = nextFeedState;
+          setFeedState(nextFeedState);
+          effectivePillStore?.setFeed?.(pillStoreKey, nextFeedState, {
+            meta: pillStoreMetaRef.current,
+            ...(feed.projectIconUrls && typeof feed.projectIconUrls === "object"
+              ? { serverProjectIcons: feed.projectIconUrls }
+              : {}),
+          });
+        }
         if (feed.projectIconUrls && typeof feed.projectIconUrls === "object") {
           setServerProjectIcons((prev) => {
             let changed = false;
@@ -14405,12 +14578,12 @@ export function NativeBottomPill({
 
     if (canApplySnapshot && (qOk || iOk)) {
       const currentFeedState = feedStateRef.current;
-      const resolvedProjectKey = (iOk && usePinnedFeed)
+      const resolvedProjectKey = (!canSkipFeed && iOk && usePinnedFeed)
         ? (iResult.value.project ?? projectKey)
         : (currentFeedState.loaded ? (currentFeedState.project ?? projectKey) : projectKey);
       const resolvedTreeThreadKeys = (() => {
         const out = new Set();
-        const feedKeys = (iOk && usePinnedFeed)
+        const feedKeys = (!canSkipFeed && iOk && usePinnedFeed)
           ? iResult.value.treeThreadKeys
           : currentFeedState.treeThreadKeys;
         if (Array.isArray(feedKeys)) {
@@ -14425,7 +14598,7 @@ export function NativeBottomPill({
         for (const k of subtaskThreadKeys) out.add(k);
         return [...out];
       })();
-      const resolvedIssueIds = (iOk && usePinnedFeed)
+      const resolvedIssueIds = (!canSkipFeed && iOk && usePinnedFeed)
         ? (Array.isArray(iResult.value.activeTreeIssueIds)
           ? iResult.value.activeTreeIssueIds
           : (iResult.value.activeTreeIssueIds instanceof Set ? [...iResult.value.activeTreeIssueIds] : null))
@@ -14433,7 +14606,7 @@ export function NativeBottomPill({
       const questionsForScopeCheck = Array.isArray(rawQuestionsRef.current)
         ? rawQuestionsRef.current
         : (Array.isArray(filteredQuestions) ? filteredQuestions : EMPTY_LIST);
-      const loadedQuestionsHaveItems = qOk
+      const loadedQuestionsHaveItems = !canSkipQuestions && qOk
         && filterQuestionsByScope(questionsForScopeCheck, {
           scope,
           projectKey: resolvedProjectKey,
@@ -14445,7 +14618,7 @@ export function NativeBottomPill({
           subtaskThreadKeys: resolvedTreeThreadKeys,
           issueIds: scope === "thread" ? resolvedIssueIds : undefined,
         }).some((q) => !q?.status || q.status === "open");
-      const loadedFeedHasItems = iOk && (usePinnedFeed
+      const loadedFeedHasItems = !canSkipFeed && iOk && (usePinnedFeed
         ? ((Array.isArray(iResult.value.activeTasks) && iResult.value.activeTasks.length > 0)
           || (Array.isArray(iResult.value.waitingTasks) && iResult.value.waitingTasks.length > 0))
         : filterIssuesByScope(iResult.value, {
@@ -14488,7 +14661,7 @@ export function NativeBottomPill({
       return;
     }
 
-    if (canApplySnapshot && qOk) {
+    if (canApplySnapshot && !canSkipQuestions && qOk) {
       for (const [questionId, entry] of draftSaveQueueByQuestionRef.current.entries()) {
         if (
           entry?.retriesExhausted && seq > entry.blockedAtRefresh
@@ -14511,10 +14684,19 @@ export function NativeBottomPill({
     } else if (qOk && iOk) {
       // A settlement during backoff bypasses the usual SSE pending flag.
       const shouldRunPending = !canApplySnapshot || pendingSseRefreshRef.current;
-      resetOutageGraceState();
-      setLoadError(null);
-      if (!streamErrorIsAuthRef.current) {
-        setStreamError(null);
+      if (!canSkipQuestions && !canSkipFeed) {
+        resetOutageGraceState();
+        setLoadError(null);
+        if (!streamErrorIsAuthRef.current) {
+          setStreamError(null);
+        }
+      } else {
+        if (!outageSurfacedRef.current) {
+          resetOutageGraceState();
+        }
+        if (shouldRunPending) {
+          pendingSseRefreshRef.current = false;
+        }
       }
       if (
         shouldRunPending
@@ -14679,8 +14861,8 @@ export function NativeBottomPill({
           } else if (evtAdrId && expandedAdrIdRef.current === evtAdrId && (evtType === "adr.decided" || evtType === "adr.comment_added")) {
             void loadAdrDetailRef.current?.(evtAdrId);
           }
-          requestLiveRefresh(ac.signal);
-          return;
+          requestLiveRefresh(ac.signal, { adrsOnly: true });
+          return true;
         }
         if (!evtType.startsWith("question.") && evtType !== "approval.expired") return;
 
@@ -14869,6 +15051,8 @@ export function NativeBottomPill({
           requestLiveRefresh(ac.signal, { questionsOnly: true });
           return true;
         }
+        requestLiveRefresh(ac.signal, { questionsOnly: true });
+        return true;
       },
     });
     return () => {
@@ -16182,15 +16366,39 @@ export function NativeBottomPill({
   }, [effectiveExpanded, effectiveTab, detailId, activeStep, chatKey]);
 
   // A draft can change on hydration, voice input and step changes without an input event.
+  // Keep ResizeObserver strictly bound to panel/question/step identity so typing never
+  // tears down and recreates the observer on every keystroke.
+  const activeComposerFreeText = useMemoHook(() => {
+    if (!effectiveExpanded || !expandedInputId) return "";
+    const qDrafts = draftsByQuestionId[expandedInputId];
+    if (!qDrafts || typeof qDrafts !== "object") return "";
+    const q = rawQuestions.find((item) => item?.id === expandedInputId) ?? null;
+    const prompts = q ? groupReadyForTestPrompts(q) : EMPTY_LIST;
+    const promptId = prompts[activeStep]?.id ?? prompts[0]?.id ?? null;
+    return promptId ? (qDrafts[promptId]?.freeText ?? "") : "";
+  }, [effectiveExpanded, expandedInputId, activeStep, draftsByQuestionId, rawQuestions]);
+  const lastSizedComposerElRef = useRef(null);
+  const lastSizedComposerTextRef = useRef(null);
+
   useLayoutEffectHook(() => {
     const el = composerTextareaRef.current;
     if (!el?.style) return;
+    if (lastSizedComposerElRef.current === el && lastSizedComposerTextRef.current === activeComposerFreeText) {
+      return;
+    }
+    lastSizedComposerElRef.current = el;
+    lastSizedComposerTextRef.current = activeComposerFreeText;
+    el.style.height = "auto";
+    el.style.height = `${el.scrollHeight}px`;
+  }, [effectiveExpanded, expandedInputId, activeStep, activeComposerFreeText]);
+
+  useLayoutEffectHook(() => {
+    const el = composerTextareaRef.current;
+    if (!el?.style || typeof ResizeObserver !== "function") return;
     const resize = () => {
       el.style.height = "auto";
       el.style.height = `${el.scrollHeight}px`;
     };
-    resize();
-    if (typeof ResizeObserver !== "function") return;
     let width = el.clientWidth;
     let rafId = null;
     const view = el.ownerDocument?.defaultView ?? globalThis;
@@ -16218,7 +16426,7 @@ export function NativeBottomPill({
       }
       observer.disconnect();
     };
-  }, [effectiveExpanded, expandedInputId, activeStep, draftsByQuestionId]);
+  }, [effectiveExpanded, expandedInputId, activeStep]);
 
   // Track the live rendered panel height while open so close always collapses
   // from the exact pre-close pixel height (mo-3k8x96).
@@ -17338,14 +17546,29 @@ export function NativeBottomPill({
       ...prev,
       [questionId]: [...(prev[questionId] ?? EMPTY_LIST), ...entries],
     }));
-    for (const entry of entries) {
-      void uploadSingleAttachment(questionId, entry.localId, entry.file);
+    const MAX_CONCURRENT_ATTACHMENT_UPLOADS = 2;
+    let nextIndex = 0;
+    const workerCount = Math.min(MAX_CONCURRENT_ATTACHMENT_UPLOADS, entries.length);
+    const runWorker = async () => {
+      while (nextIndex < entries.length) {
+        const entry = entries[nextIndex++];
+        if (!entry) break;
+        if (removedAttachmentLocalIdsRef.current.has(entry.localId)) {
+          removedAttachmentLocalIdsRef.current.delete(entry.localId);
+          continue;
+        }
+        await uploadSingleAttachment(questionId, entry.localId, entry.file);
+      }
+    };
+    for (let w = 0; w < workerCount; w += 1) {
+      void runWorker();
     }
   }, [uploadSingleAttachment]);
 
   const handleRemoveAttachment = useCallback((questionId, localId, event) => {
     stopEvent(event);
     if (!questionId || !localId) return;
+    removedAttachmentLocalIdsRef.current.add(localId);
     const list = attachmentsByQuestionId[questionId] ?? EMPTY_LIST;
     const target = list.find((item) => item.localId === localId);
     setAttachmentsByQuestionId((prev) => {

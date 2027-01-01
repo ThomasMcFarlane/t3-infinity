@@ -1,6 +1,6 @@
-import { File, Paths } from "expo-file-system";
+import { Directory, File, Paths } from "expo-file-system";
 import { VideoView, useVideoPlayer } from "expo-video";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import {
   Image,
   Modal,
@@ -26,7 +26,7 @@ import {
 } from "./momento-api-client.mjs";
 import { InlineAudioPlayer } from "./InlineAudioPlayer";
 import { getPillCopy } from "./pillI18n";
-import { client } from "./useMomento";
+import { client, registerMomentoAuthCacheClearer } from "./useMomento";
 
 export type ImageMeta = {
   itemKey?: string;
@@ -50,47 +50,269 @@ function Clip({ uri }: { uri: string }) {
   );
 }
 
+const MAX_CACHED_ATTACHMENT_FILES = 24;
+const MAX_CACHED_ATTACHMENT_TOTAL_BYTES = 50 * 1024 * 1024;
+const MEDIA_CACHE_SUBDIR = "infinity-media-cache";
+type CachedAttachmentEntry = {
+  file: File;
+  uri: string;
+  sizeBytes: number;
+  refCount: number;
+};
+type InFlightAttachmentFetch = {
+  promise: Promise<string | null>;
+  controller: AbortController;
+  subscribers: number;
+};
+const cachedAttachmentFiles = new Map<string, CachedAttachmentEntry>();
+const inFlightAttachmentFetches = new Map<string, InFlightAttachmentFetch>();
+let cachedAttachmentTotalBytes = 0;
+let mediaCacheStartupWiped = false;
+
+function getMediaCacheDirectory(): Directory {
+  return new Directory(Paths.cache, MEDIA_CACHE_SUBDIR);
+}
+
+function wipeMediaCacheDirectory(): void {
+  try {
+    const dir = getMediaCacheDirectory();
+    if (dir.exists) {
+      dir.delete();
+    }
+    dir.create({ intermediates: true, idempotent: true });
+  } catch {
+    // Best-effort cache directory wipe/init.
+  }
+}
+
+function ensureMediaCacheDirReady(): Directory {
+  const dir = getMediaCacheDirectory();
+  if (!mediaCacheStartupWiped) {
+    mediaCacheStartupWiped = true;
+    wipeMediaCacheDirectory();
+    return dir;
+  }
+  try {
+    if (!dir.exists) dir.create({ intermediates: true, idempotent: true });
+  } catch {
+    // Ignore if already created.
+  }
+  return dir;
+}
+
+export function clearAttachmentDiskCache(): void {
+  cachedAttachmentFiles.clear();
+  cachedAttachmentTotalBytes = 0;
+  mediaCacheStartupWiped = true;
+  wipeMediaCacheDirectory();
+}
+
+registerMomentoAuthCacheClearer(clearAttachmentDiskCache);
+
+function isMediaAuthError(error: unknown): boolean {
+  const status = (error as { status?: unknown } | null)?.status;
+  return status === 401 || status === 403;
+}
+
+function deleteEntryFile(entry: CachedAttachmentEntry | undefined): void {
+  if (!entry) return;
+  try {
+    if (entry.file.exists) entry.file.delete();
+  } catch {
+    // Best-effort cleanup of cache file.
+  }
+}
+
+function evictAttachmentCacheOverflow(exemptKey?: string): void {
+  for (const [key, entry] of cachedAttachmentFiles.entries()) {
+    if (
+      cachedAttachmentFiles.size <= MAX_CACHED_ATTACHMENT_FILES
+      && cachedAttachmentTotalBytes <= MAX_CACHED_ATTACHMENT_TOTAL_BYTES
+    ) {
+      break;
+    }
+    if (key === exemptKey || entry.refCount > 0) continue;
+    cachedAttachmentFiles.delete(key);
+    cachedAttachmentTotalBytes = Math.max(0, cachedAttachmentTotalBytes - entry.sizeBytes);
+    deleteEntryFile(entry);
+  }
+}
+
+function retainCachedAttachmentEntry(cacheKey: string): void {
+  const entry = cachedAttachmentFiles.get(cacheKey);
+  if (entry) entry.refCount += 1;
+}
+
+function releaseCachedAttachmentEntry(cacheKey: string): void {
+  const entry = cachedAttachmentFiles.get(cacheKey);
+  if (!entry) return;
+  entry.refCount = Math.max(0, entry.refCount - 1);
+  evictAttachmentCacheOverflow();
+}
+
+function getCachedAttachmentUri(cacheKey: string): string | null {
+  const entry = cachedAttachmentFiles.get(cacheKey);
+  if (!entry) return null;
+  if (!entry.file.exists) {
+    cachedAttachmentFiles.delete(cacheKey);
+    cachedAttachmentTotalBytes = Math.max(0, cachedAttachmentTotalBytes - entry.sizeBytes);
+    return null;
+  }
+  // Touch LRU order.
+  cachedAttachmentFiles.delete(cacheKey);
+  cachedAttachmentFiles.set(cacheKey, entry);
+  return entry.uri;
+}
+
+function storeCachedAttachmentFile(cacheKey: string, file: File, sizeBytes: number): string {
+  const existing = cachedAttachmentFiles.get(cacheKey);
+  const carriedRefCount = existing ? existing.refCount : 0;
+  if (existing) {
+    cachedAttachmentFiles.delete(cacheKey);
+    cachedAttachmentTotalBytes = Math.max(0, cachedAttachmentTotalBytes - existing.sizeBytes);
+    if (existing.file !== file && existing.refCount === 0) {
+      deleteEntryFile(existing);
+    }
+  }
+  const safeSize = Math.max(0, Number.isFinite(sizeBytes) ? sizeBytes : 0);
+  cachedAttachmentFiles.set(cacheKey, {
+    file,
+    uri: file.uri,
+    sizeBytes: safeSize,
+    refCount: carriedRefCount,
+  });
+  cachedAttachmentTotalBytes += safeSize;
+  evictAttachmentCacheOverflow(cacheKey);
+  return file.uri;
+}
+
+function blobToArrayBuffer(blob: Blob): Promise<ArrayBuffer> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (reader.result instanceof ArrayBuffer) {
+        resolve(reader.result);
+      } else {
+        reject(new Error("Attachment read failed."));
+      }
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("Attachment read failed."));
+    reader.onabort = () => reject(new Error("Attachment read aborted."));
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
+function fetchAndCacheAttachment(
+  cacheKey: string,
+  url: string,
+  kind: Media["kind"],
+): { promise: Promise<string | null>; release: () => void } {
+  let entry = inFlightAttachmentFetches.get(cacheKey);
+  if (!entry) {
+    const controller = new AbortController();
+    const record: InFlightAttachmentFetch = {
+      controller,
+      subscribers: 0,
+      promise: Promise.resolve(null),
+    };
+    record.promise = (async () => {
+      try {
+        const blob = await client.fetchAttachmentBlob(url, { kind, signal: controller.signal });
+        if (controller.signal.aborted || !blob) return null;
+        const bytes = await blobToArrayBuffer(blob);
+        if (controller.signal.aborted) return null;
+        const subtype = (blob.type.split("/")[1] || "bin").replace(/[^a-z0-9._-]/gi, "") || "bin";
+        const dir = ensureMediaCacheDirReady();
+        const file = new File(dir, uuidv4() + "." + subtype);
+        const payload = new Uint8Array(bytes);
+        file.write(payload);
+        return storeCachedAttachmentFile(cacheKey, file, payload.byteLength);
+      } catch (error) {
+        if (isMediaAuthError(error)) {
+          clearAttachmentDiskCache();
+        }
+        return null;
+      } finally {
+        if (inFlightAttachmentFetches.get(cacheKey) === record) {
+          inFlightAttachmentFetches.delete(cacheKey);
+        }
+      }
+    })();
+    inFlightAttachmentFetches.set(cacheKey, record);
+    entry = record;
+  }
+  entry.subscribers += 1;
+  let released = false;
+  return {
+    promise: entry.promise,
+    release: () => {
+      if (released) return;
+      released = true;
+      entry.subscribers = Math.max(0, entry.subscribers - 1);
+      if (entry.subscribers === 0 && inFlightAttachmentFetches.get(cacheKey) === entry) {
+        inFlightAttachmentFetches.delete(cacheKey);
+        entry.controller.abort();
+      }
+    },
+  };
+}
+
 export function useCachedAttachmentUri(url: string, kind: Media["kind"], retryKey: number) {
   const isDirectDataImage = kind === "image" && /^data:image\//i.test(url);
-  const [uri, setUri] = useState<string | null | undefined>(isDirectDataImage ? url : undefined);
+  const cacheKey = `${kind}:${url}`;
+  const [uri, setUri] = useState<string | null | undefined>(() => {
+    if (isDirectDataImage) return url;
+    if (retryKey === 0) {
+      const cached = getCachedAttachmentUri(cacheKey);
+      if (cached) return cached;
+    }
+    return undefined;
+  });
   useEffect(() => {
     if (isDirectDataImage) {
       setUri(url);
       return;
     }
-    const controller = new AbortController();
-    let file: File | undefined;
-    const reader = new FileReader();
-    const fail = () => {
-      if (!controller.signal.aborted) setUri(null);
+    let active = true;
+    let retained = false;
+    const retainOnce = () => {
+      if (retained) return;
+      if (cachedAttachmentFiles.has(cacheKey)) {
+        retainCachedAttachmentEntry(cacheKey);
+        retained = true;
+      }
     };
-    setUri(undefined);
-    reader.onerror = fail;
-    void client
-      .fetchAttachmentBlob(url, { kind, signal: controller.signal })
-      .then((blob) => {
-        if (controller.signal.aborted) return;
-        if (!blob) return fail();
-        reader.onload = () => {
-          if (controller.signal.aborted || !(reader.result instanceof ArrayBuffer)) return fail();
-          try {
-            const subtype = blob.type.split("/")[1] || "bin";
-            file = new File(Paths.cache, uuidv4() + "." + subtype);
-            file.write(new Uint8Array(reader.result));
-            setUri(file.uri);
-          } catch {
-            fail();
-          }
+    if (retryKey === 0) {
+      const cached = getCachedAttachmentUri(cacheKey);
+      if (cached) {
+        retainOnce();
+        setUri(cached);
+        return () => {
+          active = false;
+          if (retained) releaseCachedAttachmentEntry(cacheKey);
         };
-        reader.readAsArrayBuffer(blob);
-      })
-      .catch(fail);
+      }
+    } else {
+      const stale = cachedAttachmentFiles.get(cacheKey);
+      if (stale && stale.refCount === 0) {
+        cachedAttachmentFiles.delete(cacheKey);
+        cachedAttachmentTotalBytes = Math.max(0, cachedAttachmentTotalBytes - stale.sizeBytes);
+        deleteEntryFile(stale);
+      }
+    }
+    setUri(undefined);
+    const inFlight = fetchAndCacheAttachment(cacheKey, url, kind);
+    void inFlight.promise.then((storedUri) => {
+      if (!active) return;
+      if (storedUri) retainOnce();
+      setUri(storedUri);
+    });
     return () => {
-      controller.abort();
-      reader.abort();
-      if (file?.exists) file.delete();
+      active = false;
+      inFlight.release();
+      if (retained) releaseCachedAttachmentEntry(cacheKey);
     };
-  }, [isDirectDataImage, kind, url, retryKey]);
+  }, [cacheKey, isDirectDataImage, kind, url, retryKey]);
   return uri;
 }
 
@@ -126,7 +348,7 @@ function Attachment({
   return <Clip uri={uri} />;
 }
 
-function ImageGalleryItem({
+const ImageGalleryItem = memo(function ImageGalleryItem({
   meta,
   index,
   total,
@@ -218,6 +440,8 @@ function ImageGalleryItem({
     >
       <Image
         resizeMode={isStrip ? "cover" : "contain"}
+        resizeMethod={isStrip ? "resize" : "auto"}
+        fadeDuration={0}
         source={{ uri }}
         onLoad={
           isStrip
@@ -245,7 +469,7 @@ function ImageGalleryItem({
       )}
     </Pressable>
   );
-}
+});
 
 function getLightboxItemKey(item: ResolvedImageItem): string {
   return item.itemKey ?? item.url;
@@ -483,7 +707,7 @@ export function ImageGalleryLightbox({
   );
 }
 
-export function OptionImagePreviewThumb({
+const OptionImagePreviewThumbInner = memo(function OptionImagePreviewThumbInner({
   meta,
   index,
   total,
@@ -553,6 +777,8 @@ export function OptionImagePreviewThumb({
     >
       <Image
         resizeMode="cover"
+        resizeMethod="resize"
+        fadeDuration={0}
         source={{ uri }}
         style={{ width: "100%", aspectRatio: 16 / 10, maxHeight: 160 }}
       />
@@ -563,9 +789,20 @@ export function OptionImagePreviewThumb({
       )}
     </Pressable>
   );
+});
+
+export function OptionImagePreviewThumb(props: {
+  meta: ImageMeta;
+  index: number;
+  total: number;
+  pillCopy: ReturnType<typeof getPillCopy>;
+  onRegisterResolved: (url: string, item: ResolvedImageItem) => void;
+  onOpenLightbox: (url: string) => void;
+}) {
+  return <OptionImagePreviewThumbInner {...props} />;
 }
 
-export function QuestionMedia({
+export const QuestionMedia = memo(function QuestionMedia({
   question,
   index,
   locale,
@@ -576,7 +813,7 @@ export function QuestionMedia({
   locale?: string | null;
   dedupOptionPreviews?: boolean;
 }) {
-  const pillCopy = getPillCopy(locale);
+  const pillCopy = useMemo(() => getPillCopy(locale), [locale]);
   const [resolvedMap, setResolvedMap] = useState<Record<string, ResolvedImageItem>>({});
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
 
@@ -597,10 +834,14 @@ export function QuestionMedia({
     });
   }, []);
 
-  const orderedItems = collectOrderedPromptMediaItems(question, client.origin, {
-    promptIndex: index,
-    dedupOptionPreviews,
-  });
+  const orderedItems = useMemo(
+    () =>
+      collectOrderedPromptMediaItems(question, client.origin, {
+        promptIndex: index,
+        dedupOptionPreviews,
+      }),
+    [question, index, dedupOptionPreviews],
+  );
   const prompt = question.prompts?.[index];
 
   const imageMetas = useMemo<ImageMeta[]>(() => {
@@ -614,24 +855,38 @@ export function QuestionMedia({
       }));
   }, [orderedItems]);
 
-  const videoEntries = orderedItems.filter((entry) => entry.kind === "video" && !entry.url.toLowerCase().startsWith("data:"));
+  const videoEntries = useMemo(
+    () => orderedItems.filter((entry) => entry.kind === "video" && !entry.url.toLowerCase().startsWith("data:")),
+    [orderedItems],
+  );
 
-  const audioItems = Array.isArray(prompt?.media)
-    ? prompt.media
-        .map((item, mediaIdx) => ({
-          key: `aud-${prompt.id ?? index}-${mediaIdx}`,
-          audio: extractPromptAudioMedia(item, client.origin),
-        }))
-        .filter((entry): entry is { key: string; audio: NonNullable<typeof entry.audio> } => Boolean(entry.audio))
-    : [];
+  const audioItems = useMemo(
+    () =>
+      Array.isArray(prompt?.media)
+        ? prompt.media
+            .map((item, mediaIdx) => ({
+              key: `aud-${prompt.id ?? index}-${mediaIdx}`,
+              audio: extractPromptAudioMedia(item, client.origin),
+            }))
+            .filter((entry): entry is { key: string; audio: NonNullable<typeof entry.audio> } => Boolean(entry.audio))
+        : [],
+    [prompt, index],
+  );
+
+  const readyLightboxItems = useMemo(
+    () =>
+      imageMetas
+        .map((m) => resolvedMap[m.url] ?? { ...m, uri: undefined, retry: () => {} })
+        .filter((it) => Boolean(it.uri)),
+    [imageMetas, resolvedMap],
+  );
+
+  const handleCloseLightbox = useCallback(() => setLightboxUrl(null), []);
 
   if (!imageMetas.length && !videoEntries.length && !audioItems.length) return null;
 
   const isStrip = imageMetas.length > 1;
   const firstImage = imageMetas[0];
-  const readyLightboxItems = imageMetas
-    .map((m) => resolvedMap[m.url] ?? { ...m, uri: undefined, retry: () => {} })
-    .filter((it) => Boolean(it.uri));
 
   return (
     <View className="min-w-0 gap-2">
@@ -696,9 +951,9 @@ export function QuestionMedia({
           items={readyLightboxItems}
           initialUrl={lightboxUrl}
           pillCopy={pillCopy}
-          onClose={() => setLightboxUrl(null)}
+          onClose={handleCloseLightbox}
         />
       )}
     </View>
   );
-}
+});

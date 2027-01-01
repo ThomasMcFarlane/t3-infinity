@@ -366,52 +366,63 @@ test("mo-dij2gx: NativeBottomPill fetches catalogue-only displayKey icons and do
     },
   };
 
-  const approvals = [
-    {
-      requestId: "req-cat-1",
-      threadId: "t-cat-1",
-      environmentId: "hq0",
-      projectKey: "DynacomSolutions/SoiRush",
-      projectName: "SoiRush",
-      title: "Catalogue approval",
-      expiresAt: Date.now() + 60_000,
+  // Seed a saved project filter with NO host approvals so this project enters
+  // the icon fetch effect ONLY through inboxProjectCatalog (and inboxCatalogKeysSignature).
+  const storageKey = "t3-infinity.inbox.project-filter.v1";
+  const prevWindowDescriptor = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const prevStorage = new Map([[storageKey, JSON.stringify(["DynacomSolutions/SoiRush"])]]);
+  const fakeWindow = {
+    ...(globalThis.window ?? {}),
+    localStorage: {
+      getItem: (k) => prevStorage.get(k) ?? null,
+      setItem: (k, v) => { prevStorage.set(k, String(v)); },
+      removeItem: (k) => { prevStorage.delete(k); },
     },
-  ];
-  const hostApprovalsStore = {
-    subscribeApprovals: () => () => {},
-    getApprovalsForScope: () => approvals,
-    getApprovalsForChat: () => approvals,
   };
-  const baseProps = {
-    React: harness.React,
-    jsx,
-    apiClient: fakeClient,
-    disableLiveUpdates: true,
-    hostApprovalsStore,
-    context: {
-      scope: "inbox",
-      environmentId: "hq0",
-      threadId: "t-inbox",
-      chatKey: "hq0:t-inbox",
-      projectIcons: {
-        "DynacomSolutions/SoiRush": "/api/v1/projects/DynacomSolutions/SoiRush/icon",
+  Object.defineProperty(globalThis, "window", { value: fakeWindow, configurable: true, writable: true });
+  try {
+    const emptyHostApprovalsStore = {
+      subscribeApprovals: () => () => {},
+      getApprovalsForScope: () => [],
+      getApprovalsForChat: () => [],
+    };
+    const baseProps = {
+      React: harness.React,
+      jsx,
+      apiClient: fakeClient,
+      disableLiveUpdates: true,
+      hostApprovalsStore: emptyHostApprovalsStore,
+      context: {
+        scope: "inbox",
+        environmentId: "hq0",
+        threadId: "t-inbox",
+        chatKey: "hq0:t-inbox",
+        projectIcons: {
+          "DynacomSolutions/SoiRush": "/api/v1/projects/DynacomSolutions/SoiRush/icon",
+        },
       },
-    },
-  };
+    };
 
-  harness.render(() => NativeBottomPill(baseProps));
-  assert.deepEqual(calls, ["/api/v1/projects/DynacomSolutions/SoiRush/icon"]);
-  assert.equal(abortedCount, 0);
-
-  // Resolve the icon and re-render several times; inboxProjectCatalog rebuilds
-  // with the new data URI, but inboxCatalogKeysSignature stays stable so the
-  // effect must NOT abort or re-fetch.
-  resolveIcon();
-  for (let i = 0; i < 4; i += 1) {
-    await new Promise((r) => setTimeout(r, 10));
     harness.render(() => NativeBottomPill(baseProps));
+    assert.deepEqual(calls, ["/api/v1/projects/DynacomSolutions/SoiRush/icon"]);
+    assert.equal(abortedCount, 0);
+
+    // Resolve the icon and re-render several times; inboxProjectCatalog rebuilds
+    // with the new data URI, but inboxCatalogKeysSignature stays stable so the
+    // effect must NOT abort or re-fetch.
+    resolveIcon();
+    for (let i = 0; i < 4; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+      harness.render(() => NativeBottomPill(baseProps));
+    }
+    assert.equal(abortedCount, 0, "Icon fetch must not be aborted when icons resolve");
+    assert.equal(calls.length, 1, `Expected 1 icon fetch across re-renders, got ${calls.length}`);
+    harness.unmount();
+  } finally {
+    if (prevWindowDescriptor) {
+      Object.defineProperty(globalThis, "window", prevWindowDescriptor);
+    } else {
+      delete globalThis.window;
+    }
   }
-  assert.equal(abortedCount, 0, "Icon fetch must not be aborted when icons resolve");
-  assert.equal(calls.length, 1, `Expected 1 icon fetch across re-renders, got ${calls.length}`);
-  harness.unmount();
 });

@@ -5874,6 +5874,10 @@ export function createMomentoApiClient({
   const reads = new Map();
   const lastTasks = new Map();
   const watchedIssuesCache = new Map();
+  const projectLinksCache = new Map();
+  const scopedFeedCache = new Map();
+  const PROJECT_LINKS_CACHE_TTL_MS = 60_000;
+  const MAX_SCOPED_FEED_CACHE_ENTRIES = 32;
   let inboxSnapshot = null;
   let projectDirectory = null;
   function sharedRead(key, signal, read, onEarlyError = null) {
@@ -5928,6 +5932,8 @@ export function createMomentoApiClient({
       projectDirectory = null;
       lastTasks.clear();
       watchedIssuesCache.clear();
+      projectLinksCache.clear();
+      scopedFeedCache.clear();
       cachedToken = null;
       expiresAtMs = 0;
     }
@@ -6640,6 +6646,8 @@ function validateMarkdownReviewPayloadSize(answersMap) {
         inboxSnapshot = null;
         lastTasks.clear();
         watchedIssuesCache.clear();
+        projectLinksCache.clear();
+        scopedFeedCache.clear();
       }
       const data = await readJsonResponse(response);
       const projects = Array.isArray(data) ? data : data?.items;
@@ -6787,6 +6795,9 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       xhr.setRequestHeader("Authorization", `Bearer ${token}`);
       xhr.setRequestHeader("X-Momento-Client", "t3-infinity-pill");
       if (typeof onProgress === "function" && xhr.upload) {
+        let lastEmittedPercent = -1;
+        let lastEmittedAtMs = 0;
+        const UPLOAD_PROGRESS_THROTTLE_MS = 100;
         xhr.upload.onprogress = (evt) => {
           if (!evt) return;
           const loaded = typeof evt.loaded === "number" && Number.isFinite(evt.loaded) ? Math.max(0, evt.loaded) : 0;
@@ -6794,6 +6805,15 @@ function validateMarkdownReviewPayloadSize(answersMap) {
             ? evt.total
             : 0;
           const percent = total > 0 ? Math.max(0, Math.min(100, Math.round((loaded / total) * 100))) : 0;
+          if (percent === lastEmittedPercent) return;
+          const ts = now();
+          const isTerminal = percent === 0 || percent === 100;
+          const bigStep = lastEmittedPercent >= 0 && Math.abs(percent - lastEmittedPercent) >= 15;
+          if (!isTerminal && !bigStep && lastEmittedAtMs > 0 && ts - lastEmittedAtMs < UPLOAD_PROGRESS_THROTTLE_MS) {
+            return;
+          }
+          lastEmittedPercent = percent;
+          lastEmittedAtMs = ts;
           try {
             onProgress({ loaded, total, percent });
           } catch {
@@ -7204,12 +7224,26 @@ function validateMarkdownReviewPayloadSize(answersMap) {
 
   async function listProjectLinks(project, signal = undefined, onEarlyError = null) {
     if (!isOwnerRepo(project)) return [];
-    const data = await authedJson(`/api/v1/projects/${projectSegment(project.trim())}/links`, {
-      method: "GET",
-      signal,
-      onEarlyError,
-    });
-    return Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
+    const trimmed = project.trim();
+    const cacheKey = trimmed.toLowerCase();
+    const cached = projectLinksCache.get(cacheKey);
+    if (cached && now() - cached.at < PROJECT_LINKS_CACHE_TTL_MS) {
+      return cached.items;
+    }
+    const path = `/api/v1/projects/${projectSegment(trimmed)}/links`;
+    const items = await sharedRead(`links:${cacheKey}`, signal, async (transport, notify) => {
+      const data = await authedJson(path, {
+        method: "GET",
+        signal: transport,
+        onEarlyError: notify,
+      });
+      const list = Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
+      if (!transport.aborted) {
+        projectLinksCache.set(cacheKey, { at: now(), items: list });
+      }
+      return list;
+    }, onEarlyError);
+    return items;
   }
 
   const MAX_ICON_DATA_URI_ENTRIES = 512;
@@ -7555,11 +7589,38 @@ function validateMarkdownReviewPayloadSize(answersMap) {
         } catch (err) {
           if (!transport.aborted) {
             inboxSnapshot = null;
-            if (isMomentoAuthError(err)) lastTasks.clear();
+            if (isMomentoAuthError(err)) {
+              lastTasks.clear();
+              projectLinksCache.clear();
+              scopedFeedCache.clear();
+            }
           }
           throw err;
         }
       }, onEarlyError);
+    }
+
+    // Reuse fresh scoped feed snapshots when callers only need question/SSE updates.
+    const feedTtlMs = pollIntervalMs || DEFAULT_POLL_INTERVAL_MS;
+    const subKeysSig = Array.isArray(subtaskThreadKeys) && subtaskThreadKeys.length > 0
+      ? [...subtaskThreadKeys].sort().join(",")
+      : "";
+    const scopedCacheKey = [
+      normScope,
+      String(projectKey ?? "").trim().toLowerCase(),
+      String(projectName ?? "").trim().toLowerCase(),
+      String(workspacePath ?? "").trim().toLowerCase(),
+      String(chatKey ?? "").trim(),
+      String(threadId ?? "").trim(),
+      String(environmentId ?? "").trim(),
+      subKeysSig,
+      String(orchestratorThreadLink ?? "").trim(),
+    ].join("\u001f");
+    if (reuseInbox) {
+      const cachedFeed = scopedFeedCache.get(scopedCacheKey);
+      if (cachedFeed && now() - cachedFeed.at < feedTtlMs) {
+        return cachedFeed.data;
+      }
     }
 
     // A host title alone is not a project identity. Only look up aliases
@@ -7567,9 +7628,18 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     const ctxObj = { projectKey, projectName, workspacePath };
     let resolvedProject = resolveProjectKey(ctxObj);
     if (resolvedProject) {
-      const projects = projectDirectory && now() - projectDirectory.at < (pollIntervalMs || DEFAULT_POLL_INTERVAL_MS)
-        ? projectDirectory.projects
-        : await listProjects(signal, onEarlyError);
+      let projects;
+      try {
+        projects = projectDirectory && now() - projectDirectory.at < (pollIntervalMs || DEFAULT_POLL_INTERVAL_MS)
+          ? projectDirectory.projects
+          : await listProjects(signal, onEarlyError);
+      } catch (err) {
+        if (isMomentoAuthError(err)) {
+          projectLinksCache.clear();
+          scopedFeedCache.clear();
+        }
+        throw err;
+      }
       resolvedProject = resolveProjectKey(ctxObj, projects);
       for (const proj of projects) {
         if (proj.icon_url) discoveredIcons[proj.key] = proj.icon_url;
@@ -7597,6 +7667,10 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       try {
         return await getOrchestratorStatus(key, undefined, signal, onEarlyError);
       } catch (err) {
+        if (isMomentoAuthError(err)) {
+          projectLinksCache.clear();
+          scopedFeedCache.clear();
+        }
         if (signal?.aborted || (err?.status !== 404 && !isStatusFetchFailure(err))) throw err;
         if (isStatusFetchFailure(err)) unavailable++;
         return undefined;
@@ -7605,7 +7679,17 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     let status = await readStatus(resolvedProject);
     if (status === undefined) {
       // Reconcile a rename or removal without probing any unlisted key.
-      const remapped = resolveProjectKey(ctxObj, await listProjects(signal, onEarlyError));
+      let retryProjects;
+      try {
+        retryProjects = await listProjects(signal, onEarlyError);
+      } catch (err) {
+        if (isMomentoAuthError(err)) {
+          projectLinksCache.clear();
+          scopedFeedCache.clear();
+        }
+        throw err;
+      }
+      const remapped = resolveProjectKey(ctxObj, retryProjects);
       if (!remapped) return emptyFeed();
       if (remapped !== resolvedProject) {
         resolvedProject = remapped;
@@ -7621,20 +7705,32 @@ function validateMarkdownReviewPayloadSize(answersMap) {
 
     let fullIssues;
     let hasCompleteCounts = false;
-    try {
-      const listed = await listIssues({ project: canonicalProject, limit: ISSUE_LIST_LIMIT, sort: "updated" }, signal, onEarlyError);
-      fullIssues = listed;
-      hasCompleteCounts = listed.length < ISSUE_LIST_LIMIT;
-    } catch (err) {
-      if (isMomentoAuthError(err)) throw err;
+    let projectLinks;
+    const [issuesResult, linksResult] = await Promise.allSettled([
+      listIssues({ project: canonicalProject, limit: ISSUE_LIST_LIMIT, sort: "updated" }, signal, onEarlyError),
+      listProjectLinks(canonicalProject, signal, onEarlyError),
+    ]);
+    if (issuesResult.status === "fulfilled") {
+      fullIssues = issuesResult.value;
+      hasCompleteCounts = fullIssues.length < ISSUE_LIST_LIMIT;
+    } else {
+      const err = issuesResult.reason;
+      if (isMomentoAuthError(err)) {
+        projectLinksCache.clear();
+        scopedFeedCache.clear();
+        throw err;
+      }
       if (isTransientMomentoSyncError(err)) unavailable++;
     }
-
-    let projectLinks;
-    try {
-      projectLinks = await listProjectLinks(canonicalProject, signal, onEarlyError);
-    } catch (err) {
-      if (isMomentoAuthError(err)) throw err;
+    if (linksResult.status === "fulfilled") {
+      projectLinks = linksResult.value;
+    } else {
+      const err = linksResult.reason;
+      if (isMomentoAuthError(err)) {
+        projectLinksCache.clear();
+        scopedFeedCache.clear();
+        throw err;
+      }
       if (isTransientMomentoSyncError(err)) unavailable++;
     }
 
@@ -7661,7 +7757,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     const activeTasks = runningTasks.filter((i) => RUNNING_TASK_STATUSES.has(String(i.status ?? "").toLowerCase()));
     const waitingTasks = runningTasks.filter((i) => !RUNNING_TASK_STATUSES.has(String(i.status ?? "").toLowerCase()));
 
-    return {
+    const feedResult = {
       project: canonicalProject,
       projectThreadLink,
       ...(unavailable ? { unavailable } : {}),
@@ -7676,6 +7772,16 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       treeThreadKeys,
       hasCompleteCounts,
     };
+    if (!signal?.aborted && !unavailable) {
+      if (scopedFeedCache.has(scopedCacheKey)) scopedFeedCache.delete(scopedCacheKey);
+      scopedFeedCache.set(scopedCacheKey, { at: now(), data: feedResult });
+      while (scopedFeedCache.size > MAX_SCOPED_FEED_CACHE_ENTRIES) {
+        const oldestKey = scopedFeedCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        scopedFeedCache.delete(oldestKey);
+      }
+    }
+    return feedResult;
   }
 
   // Panes with the same subscription share the stream and fallback poll.
@@ -8125,4 +8231,34 @@ export function subscribeHostQuestionSync(listener) {
     hostQuestionSyncListeners.delete(listener);
     teardownQuestionSyncChannelsIfIdle();
   };
+}
+
+/**
+ * Fast allocation-free structural equality check for JSON-like API payloads.
+ * Avoids `JSON.stringify` allocations and exits on the first mismatch.
+ */
+export function deepEqualJson(a, b, depth = 0) {
+  if (Object.is(a, b)) return true;
+  if (depth > 32) return false;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
+    return false;
+  }
+  const aIsArray = Array.isArray(a);
+  if (aIsArray !== Array.isArray(b)) return false;
+  if (aIsArray) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!deepEqualJson(a[i], b[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    const key = keysA[i];
+    if (!Object.prototype.hasOwnProperty.call(b, key)) return false;
+    if (!deepEqualJson(a[key], b[key], depth + 1)) return false;
+  }
+  return true;
 }

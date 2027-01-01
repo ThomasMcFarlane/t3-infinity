@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { Image, Pressable, View } from "react-native";
 import { Path, Polyline, Rect, Svg } from "react-native-svg";
 import { AppText as Text } from "../../components/ui/AppText";
@@ -67,7 +68,7 @@ function ImagePlaceholderIcon({ color = "#9ca3af" }: { color?: string }) {
   );
 }
 
-function ImageAttachmentTile({
+const ImageAttachmentTile = memo(function ImageAttachmentTile({
   item,
   disabled,
   progressPct,
@@ -109,6 +110,8 @@ function ImageAttachmentTile({
           source={{ uri: item.previewUri as string }}
           style={{ width: "100%", height: "100%" }}
           resizeMode="cover"
+          resizeMethod="resize"
+          fadeDuration={0}
         />
       ) : (
         <View className="h-full w-full items-center justify-center bg-white/10">
@@ -204,9 +207,9 @@ function ImageAttachmentTile({
       </Pressable>
     </View>
   );
-}
+});
 
-function FileAttachmentChip({
+const FileAttachmentChip = memo(function FileAttachmentChip({
   item,
   disabled,
   progressPct,
@@ -320,9 +323,9 @@ function FileAttachmentChip({
       )}
     </View>
   );
-}
+});
 
-export function AttachmentChip({
+export const AttachmentChip = memo(function AttachmentChip({
   item,
   disabled,
   onRetry,
@@ -354,7 +357,7 @@ export function AttachmentChip({
       onRemove={onRemove}
     />
   );
-}
+});
 
 export function PaperclipButton({
   uploadingCount = 0,
@@ -411,7 +414,7 @@ export function PaperclipButton({
   );
 }
 
-export function AttachmentStrip({
+export const AttachmentStrip = memo(function AttachmentStrip({
   items,
   disabled,
   onRetry,
@@ -439,4 +442,4 @@ export function AttachmentStrip({
       ))}
     </View>
   );
-}
+});

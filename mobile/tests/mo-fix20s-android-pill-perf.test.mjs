@@ -125,8 +125,9 @@ test("mo-fix20s: useMomento guards attention map against raw now-tick thrashing 
   assert.match(src, /buildThreadAttentionMap\(questions, threads, rowAttentionDeps, now, adrs\)/);
   assert.match(src, /areAttentionMapsEqual\(existing\.map, nextMap\)/);
   assert.match(src, /\[questions, adrs, threads, expiredFingerprint\]/);
-  assert.match(src, /function areAdrSummariesEqual\(/);
-  assert.match(src, /setRawAdrs\(\(prev\) => \(areAdrSummariesEqual\(prev, nextAdrs\) \? prev : nextAdrs\)\)/);
+  assert.match(src, /useSyncExternalStore\(inbox\.subscribeAdrs, getAdrsSnapshot\)/);
+  assert.doesNotMatch(src, /setInterval\(/);
+  assert.doesNotMatch(src, /JSON\.stringify\(/);
   assert.match(src, /return useMemo\(\(\) => \{\s*return \{ \.\.\.snapshot, questions, adrs/);
 
   // Behavioural check: nested approval.expires_at clears sidebar attention once expired.
@@ -284,4 +285,158 @@ test("mo-fix20s: host approvals, row badges, picker, and sidebar stabilize refer
 
   const sidebarSrc = readFeature("useSidebarList.ts");
   assert.match(sidebarSrc, /const lastProjectByKeyRef = useRef/);
+  assert.doesNotMatch(sidebarSrc, /\buseMomento\(/, "useSidebarList must not call unused useMomento()");
+});
+
+test("mo-fix20s R2: QuestionDetail removes 1s Editor interval, avoids sync SQLite writes on typing/prune, memoizes PromptEditor, and caps upload concurrency", () => {
+  const src = readFeature("QuestionDetail.tsx");
+  assert.doesNotMatch(src, /setInterval\(\(\) => setNow\(Date\.now\(\)\), 1000\)/, "Editor must not re-render whole tree every 1s");
+  assert.match(src, /const ExpiryBadge = memo\(function ExpiryBadge/);
+  assert.match(src, /const SecretIntakeExpiryText = memo\(function SecretIntakeExpiryText/);
+  assert.match(src, /const PromptEditor = memo\(function PromptEditor/);
+
+  // writeApprovalReasonDraft must debounce async SQLite writes (never Storage.setItemSync directly).
+  const writeFn = src.slice(
+    src.indexOf("function writeApprovalReasonDraft("),
+    src.indexOf("export function clearApprovalReasonDraft("),
+  );
+  assert.doesNotMatch(writeFn, /Storage\.setItemSync\(/, "writeApprovalReasonDraft must not call sync SQLite setItemSync per keystroke");
+
+  // pruneApprovalReasonDrafts must not scan all keys synchronously via getAllKeysSync.
+  const pruneFn = src.slice(
+    src.indexOf("export function pruneApprovalReasonDrafts("),
+    src.indexOf("type OpenThreadParams"),
+  );
+  assert.doesNotMatch(pruneFn, /getAllKeysSync/, "pruneApprovalReasonDrafts must not call getAllKeysSync on JS thread");
+
+  // commitFiles bails out when updater returns same reference and uploads cap concurrency at 2.
+  assert.match(src, /if \(next === prev\) return prev;/);
+  assert.match(src, /const concurrency = Math\.min\(2, queue\.length\);/);
+});
+
+test("mo-fix20s R2: InfinityPill virtualizes list via FlatList and resets scroll per tab/approval key", () => {
+  const src = readFeature("InfinityPill.tsx");
+  assert.match(src, /<FlatList\s+key=\{current\.tab\}[\s\S]*data=\{visible\}[\s\S]*renderItem=\{renderListRow\}/);
+  assert.match(src, /<ScrollView\s+key=\{selected\?\.id \?\? "empty"\}/);
+  assert.match(src, /removeClippedSubviews=\{Platform\.OS === "android"\}/);
+});
+
+test("mo-fix20s R2: attachment strip, media cache, attachmentState, inbox, and markdown prevent churn and bitmap decode spikes", async () => {
+  const stripSrc = readFeature("QuestionAttachmentStrip.tsx");
+  assert.match(stripSrc, /const AttachmentChip = memo\(function AttachmentChip/);
+  assert.match(stripSrc, /export const AttachmentStrip = memo\(function AttachmentStrip/);
+  assert.match(stripSrc, /resizeMethod="resize"/);
+
+  const mediaSrc = readFeature("QuestionMedia.tsx");
+  assert.match(mediaSrc, /const cachedAttachmentFiles = new Map</);
+  assert.match(mediaSrc, /export const QuestionMedia = memo\(function QuestionMedia/);
+  const hookSection = mediaSrc.slice(
+    mediaSrc.indexOf("function useCachedAttachmentUri("),
+    mediaSrc.indexOf("function VideoAttachmentCard("),
+  );
+  const unmountCleanup = hookSection.slice(hookSection.lastIndexOf("return () => {"));
+  assert.doesNotMatch(unmountCleanup, /file\.delete\(\)/, "useCachedAttachmentUri must not delete cached files on unmount");
+
+  const inboxSrc = readFeature("inbox.ts");
+  assert.doesNotMatch(inboxSrc, /JSON\.stringify\(/, "inbox equality checks must use deepEqualJson, not JSON.stringify");
+  assert.match(inboxSrc, /if \(isAdrRefreshEvent\(evt, eventName\)\) \{[\s\S]*?return true;/);
+  assert.match(inboxSrc, /refreshAdrs:\s*\(\) => refreshAdrs\(\)/);
+
+  const pillBarSrc = readFeature("PillBar.tsx");
+  assert.match(pillBarSrc, /export const PillBar = memo\(function PillBar/);
+
+  const attState = await import("../overlay/apps/mobile/src/features/infinity/attachmentState.ts").catch(() => null);
+  if (attState) {
+    const items = attState.createPendingAttachmentItems([{ uri: "file:///a.png", name: "a.png", mimeType: "image/png", size: 100 }]);
+    const uploading = attState.markAttachmentUploading(items, items[0].localId);
+    const p1 = attState.markAttachmentProgress(uploading, uploading[0].localId, 42);
+    const p2 = attState.markAttachmentProgress(p1, p1[0].localId, 42);
+    assert.equal(p1, p2, "identical attachment progress percent must preserve array reference");
+  }
+
+  const md = await import("../overlay/apps/mobile/src/features/infinity/markdown.ts").catch(() => null);
+  if (md) {
+    const sample = "## Heading\n- **Bold** item with `code`";
+    const first = md.parseMarkdownBlocks(sample);
+    const second = md.parseMarkdownBlocks(sample);
+    assert.equal(first, second, "parseMarkdownBlocks must return cached AST on identical input");
+    const in1 = md.parseInlineMarkdown("Hello **world**");
+    const in2 = md.parseInlineMarkdown("Hello **world**");
+    assert.equal(in1, in2, "parseInlineMarkdown must return cached AST on identical input");
+  }
+});
+
+test("mo-fix20s R2 Opus blockers: inbox immutable updatedAt, 150ms question debounce, media cache dir/cap/refcount/dedup, expiry lock, and draft timer cancel", () => {
+  const inboxSrc = readFeature("inbox.ts");
+  assert.doesNotMatch(inboxSrc, /existing\.updatedAt\s*=/, "setFeed must not mutate readonly FeedEntry.updatedAt");
+  assert.match(inboxSrc, /const refreshed: FeedEntry = \{ \.\.\.existing, updatedAt: nowMs \};/);
+  assert.match(inboxSrc, /function scheduleQuestionEventRefresh\(/);
+  assert.match(inboxSrc, /\},\s*150\);/);
+  assert.match(inboxSrc, /registerAuthCacheClearer\(/);
+
+  const mediaSrc = readFeature("QuestionMedia.tsx");
+  assert.match(mediaSrc, /const MEDIA_CACHE_SUBDIR = "infinity-media-cache";/);
+  assert.match(mediaSrc, /const MAX_CACHED_ATTACHMENT_TOTAL_BYTES = 50 \* 1024 \* 1024;/);
+  assert.match(mediaSrc, /const inFlightAttachmentFetches = new Map<string, InFlightAttachmentFetch>\(\);/);
+  assert.match(mediaSrc, /if \(key === exemptKey \|\| entry\.refCount > 0\) continue;/);
+  assert.match(mediaSrc, /registerMomentoAuthCacheClearer\(clearAttachmentDiskCache\);/);
+
+  const detailSrc = readFeature("QuestionDetail.tsx");
+  assert.match(detailSrc, /if \(allBoundaries\.some\(\(ms\) => ms <= nowMs && expiryNow < ms\)\) \{\s*setExpiryNow\(nowMs\);/);
+  assert.match(detailSrc, /cancelApprovalReasonStorageTimer\(q\.id\);\s*try \{\s*Storage\.removeItemSync\(/);
+});
+
+test("mo-fix20s R2 Blocker 2: newly stored cache entry (including > 50 MiB) is exempt from its own eviction pass", () => {
+  const mediaSrc = readFeature("QuestionMedia.tsx");
+  assert.match(mediaSrc, /function evictAttachmentCacheOverflow\(exemptKey\?: string\): void/);
+  assert.match(mediaSrc, /if \(key === exemptKey \|\| entry\.refCount > 0\) continue;/);
+  assert.match(mediaSrc, /evictAttachmentCacheOverflow\(cacheKey\);/);
+
+  // Extract the eviction + store functions and execute them with a > 50 MiB entry.
+  const evictStart = mediaSrc.indexOf("function evictAttachmentCacheOverflow(");
+  const evictEnd = mediaSrc.indexOf("function retainCachedAttachmentEntry(");
+  const storeStart = mediaSrc.indexOf("function storeCachedAttachmentFile(");
+  const storeEnd = mediaSrc.indexOf("function blobToArrayBuffer(");
+  assert.ok(evictStart > 0 && evictEnd > evictStart && storeStart > 0 && storeEnd > storeStart);
+
+  const stripTypes = (code) => code
+    .replace(/\(([^)]*)\):\s*[A-Za-z0-9_<>\[\]|&\s]+(?=\s*\{)/g, (_, params) =>
+      `(${params.replace(/:\s*[A-Za-z0-9_<>\[\]|&\s]+/g, "").replace(/\?/g, "")})`)
+    .replace(/:\s*CachedAttachmentEntry\s*\|\s*undefined/g, "");
+
+  const harness = new Function(`
+    const MAX_CACHED_ATTACHMENT_FILES = 24;
+    const MAX_CACHED_ATTACHMENT_TOTAL_BYTES = 50 * 1024 * 1024;
+    const cachedAttachmentFiles = new Map();
+    let cachedAttachmentTotalBytes = 0;
+    const deleted = [];
+    const deleteEntryFile = (entry) => { if (entry) deleted.push(entry.uri); };
+    ${stripTypes(mediaSrc.slice(evictStart, evictEnd))}
+    ${stripTypes(mediaSrc.slice(storeStart, storeEnd))}
+    return {
+      storeCachedAttachmentFile,
+      evictAttachmentCacheOverflow,
+      has: (k) => cachedAttachmentFiles.has(k),
+      size: () => cachedAttachmentFiles.size,
+      totalBytes: () => cachedAttachmentTotalBytes,
+      deleted,
+    };
+  `)();
+
+  const oldFile = { uri: "file:///old.bin", exists: true };
+  harness.storeCachedAttachmentFile("image:old", oldFile, 10 * 1024 * 1024);
+  assert.equal(harness.has("image:old"), true);
+
+  // Store a 60 MiB file (> 50 MiB cap). Old unretained file is evicted, new file is KEPT.
+  const hugeFile = { uri: "file:///huge.mp4", exists: true };
+  const storedUri = harness.storeCachedAttachmentFile("video:huge", hugeFile, 60 * 1024 * 1024);
+  assert.equal(storedUri, "file:///huge.mp4");
+  assert.equal(harness.has("video:huge"), true, "newly stored >50 MiB file must NOT be evicted before caller retains/displays it");
+  assert.equal(harness.has("image:old"), false, "older unretained file should be evicted to free space");
+  assert.deepEqual(harness.deleted, ["file:///old.bin"]);
+
+  // Once caller releases (calls eviction without exemptKey), the unretained >50 MiB file can be evicted.
+  harness.evictAttachmentCacheOverflow();
+  assert.equal(harness.has("video:huge"), false);
+  assert.deepEqual(harness.deleted, ["file:///old.bin", "file:///huge.mp4"]);
 });
