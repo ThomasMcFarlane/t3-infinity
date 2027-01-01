@@ -6672,6 +6672,22 @@ export function resolveApprovalMetadata(question, context = {}) {
   };
 }
 
+export function stripRedundantThreadLineageLines(text, options = null) {
+  if (typeof text !== "string" || !text) return text;
+  const hasStructuredAncestors = options ? Boolean(options.hasStructuredAncestors) : true;
+  const lines = text.split(/\r?\n/);
+  const kept = lines.filter((line) => {
+    const match = line.match(/^\s*(?:[-*]\s+)?(?:\*\*)?thread\s+lineage(?:\*\*)?\s*:\s*(.*)$/i);
+    if (!match) return true;
+    if (hasStructuredAncestors) return false;
+    const value = (match[1] ?? "").trim();
+    const isMultiHop = /\s(?:>|→|›|»|\/)\s|->/.test(value);
+    return isMultiHop;
+  });
+  if (kept.length === lines.length) return text;
+  return kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
 export function extractApprovalDetails(approval, askedBy = null) {
   if (!approval || typeof approval !== "object") return EMPTY_LIST;
   const rows = [];
@@ -18223,7 +18239,15 @@ export function NativeBottomPill({
                   ? q.prompts[0].prompt.trim()
                   : "";
                 const cardTitle = q.approval?.title || q.title || pillCopy.approvalFallbackTitle;
-                const summaryText = q.approval?.summary || q.context || "";
+                const fullLineageChain = resolvedMeta.lineage.length > 0
+                  ? (resolvedMeta.thread ? [...resolvedMeta.lineage, resolvedMeta.thread] : resolvedMeta.lineage)
+                  : EMPTY_LIST;
+                const rawSummaryText = q.approval?.summary || q.context || "";
+                const summaryText = (resolvedMeta.lineage.length > 0 || resolvedMeta.thread)
+                  ? stripRedundantThreadLineageLines(rawSummaryText, {
+                    hasStructuredAncestors: resolvedMeta.lineage.length > 0,
+                  })
+                  : rawSummaryText;
                 const approvalReasonText = typeof q.approval?.reason === "string" && q.approval.reason.trim()
                   ? q.approval.reason.trim()
                   : "";
@@ -18370,49 +18394,76 @@ export function NativeBottomPill({
                                   children: [
                                     jsx("dt", { children: "Project" }, "dt"),
                                     jsx("dd", {
-                                      className: "mo-ap-meta-val-human",
+                                      className: "mo-ap-meta-val-human mo-ap-meta-val-with-icon",
                                       title: resolvedMeta.project.projectName || resolvedMeta.project.projectKey || undefined,
-                                      children: resolvedMeta.project.displayLabel,
+                                      children: [
+                                        renderProjectIcon(jsx, {
+                                          projectKey: qProject ?? resolvedMeta.project.displayLabel ?? "",
+                                          iconUrl: resolveProjectIconUrl(qProject),
+                                          allowedIconOrigins,
+                                          onIconError: handleProjectIconError,
+                                          size: "xs",
+                                          className: "mo-ap-meta-project-icon",
+                                        }, "proj-icon"),
+                                        jsx("span", {
+                                          className: "mo-ap-meta-val-text",
+                                          children: resolvedMeta.project.displayLabel,
+                                        }, "proj-label"),
+                                      ],
                                     }, "dd"),
                                   ],
                                 }, "meta-project")]
                                 : []),
-                              ...(resolvedMeta.thread
-                                ? [jsx("div", {
-                                  className: "mo-ap-meta-item",
-                                  "data-t3-approval-thread": "true",
-                                  children: [
-                                    jsx("dt", { children: "Thread" }, "dt"),
-                                    jsx("dd", {
-                                      className: "mo-ap-meta-val-human",
-                                      children: renderThreadRef(resolvedMeta.thread, "thr-ref"),
-                                    }, "dd"),
-                                  ],
-                                }, "meta-thread")]
-                                : []),
-                              ...(resolvedMeta.lineage.length > 0
+                              ...(fullLineageChain.length > 0
                                 ? [jsx("div", {
                                   className: "mo-ap-meta-item",
                                   "data-t3-approval-lineage": "true",
                                   children: [
                                     jsx("dt", { children: pillCopy.threadLineage }, "dt"),
                                     jsx("dd", {
-                                      className: "mo-ap-meta-val-human mo-ap-lineage-chain",
-                                      children: resolvedMeta.lineage.flatMap((entry, idx) => {
-                                        const nodes = [renderThreadRef(entry, `lin-${idx}`)];
-                                        if (idx < resolvedMeta.lineage.length - 1) {
-                                          nodes.push(jsx("span", {
-                                            className: "mo-ap-lineage-sep",
-                                            "aria-hidden": "true",
-                                            children: " → ",
-                                          }, `lin-sep-${idx}`));
-                                        }
-                                        return nodes;
-                                      }),
+                                      className: "mo-ap-meta-val-human mo-ap-meta-val-with-icon mo-ap-lineage-chain",
+                                      children: [
+                                        ...(qProject || resolvedMeta.project?.displayLabel
+                                          ? [renderProjectIcon(jsx, {
+                                            projectKey: qProject ?? resolvedMeta.project?.displayLabel ?? "",
+                                            iconUrl: resolveProjectIconUrl(qProject),
+                                            allowedIconOrigins,
+                                            onIconError: handleProjectIconError,
+                                            size: "xs",
+                                            className: "mo-ap-meta-project-icon",
+                                          }, "lin-proj-icon")]
+                                          : []),
+                                        jsx("span", {
+                                          className: "mo-ap-lineage-crumbs",
+                                          children: fullLineageChain.flatMap((entry, idx) => {
+                                            const nodes = [renderThreadRef(entry, `lin-${idx}`)];
+                                            if (idx < fullLineageChain.length - 1) {
+                                              nodes.push(jsx("span", {
+                                                className: "mo-ap-lineage-sep",
+                                                "aria-hidden": "true",
+                                                children: " / ",
+                                              }, `lin-sep-${idx}`));
+                                            }
+                                            return nodes;
+                                          }),
+                                        }, "lin-crumbs"),
+                                      ],
                                     }, "dd"),
                                   ],
                                 }, "meta-lineage")]
-                                : []),
+                                : resolvedMeta.thread
+                                  ? [jsx("div", {
+                                    className: "mo-ap-meta-item",
+                                    "data-t3-approval-thread": "true",
+                                    children: [
+                                      jsx("dt", { children: "Thread" }, "dt"),
+                                      jsx("dd", {
+                                        className: "mo-ap-meta-val-human",
+                                        children: renderThreadRef(resolvedMeta.thread, "thr-ref"),
+                                      }, "dd"),
+                                    ],
+                                  }, "meta-thread")]
+                                  : []),
                             ],
                           }, "context-details")]
                           : []),

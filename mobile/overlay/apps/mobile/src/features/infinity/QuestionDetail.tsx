@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Alert,
   KeyboardAvoidingView,
@@ -1002,6 +1002,8 @@ type DetailProps = {
   onResolved: () => void;
   threadLookup?: ApprovalThreadLookup | null;
   onOpenThread?: (params: OpenThreadParams) => void;
+  projectLabel?: string | null;
+  projectIcon?: ReactNode;
 };
 
 export function QuestionDetail(props: DetailProps) {
@@ -1010,7 +1012,14 @@ export function QuestionDetail(props: DetailProps) {
   return <LoadQuestion key={question.id} {...props} />;
 }
 
-function LoadQuestion({ question, onResolved, threadLookup, onOpenThread }: DetailProps) {
+function LoadQuestion({
+  question,
+  onResolved,
+  threadLookup,
+  onOpenThread,
+  projectLabel,
+  projectIcon,
+}: DetailProps) {
   const [loaded, setLoaded] = useState<Question>();
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -1043,6 +1052,8 @@ function LoadQuestion({ question, onResolved, threadLookup, onOpenThread }: Deta
         onResolved={onResolved}
         threadLookup={threadLookup}
         onOpenThread={onOpenThread}
+        projectLabel={projectLabel}
+        projectIcon={projectIcon}
       />
     );
   if (failed || loaded)
@@ -1059,7 +1070,14 @@ function LoadQuestion({ question, onResolved, threadLookup, onOpenThread }: Deta
   return <Text>Loading question…</Text>;
 }
 
-function Editor({ question: q, onResolved, threadLookup, onOpenThread }: DetailProps) {
+function Editor({
+  question: q,
+  onResolved,
+  threadLookup,
+  onOpenThread,
+  projectLabel,
+  projectIcon,
+}: DetailProps) {
   const [drafts, setDrafts] = useState<Drafts>(
     () => edited.get(q.id) ?? hydrateDraftsFromQuestion(q),
   );
@@ -1607,63 +1625,93 @@ function Editor({ question: q, onResolved, threadLookup, onOpenThread }: DetailP
             />
           ))}
 
-          {parsedApproval.lineageNodes.length > 0 && (
+          {((projectLabel || parsedApproval.projectLabel) || parsedApproval.lineageNodes.length > 0) && (
             <View
               testID="approval-thread-lineage"
               accessibilityLabel={pillCopy.threadLineage}
-              className="min-w-0 gap-1 rounded-xl border border-input-border/60 bg-subtle/50 px-3 py-2"
+              className="min-w-0 gap-1.5 rounded-xl border border-input-border/60 bg-subtle/50 px-3 py-2"
             >
-              <Text className="text-[11px] font-t3-medium text-foreground-muted">
-                {pillCopy.threadLineage}
-              </Text>
-              <View className="min-w-0 flex-row flex-wrap items-center gap-1">
-                {parsedApproval.lineageNodes.flatMap((node, idx) => {
-                  const canOpenT3 = Boolean(
-                    onOpenThread &&
-                      ((node.link && /^t3-thread:\/\//i.test(node.link) && parseT3ThreadHref(node.link)?.ok) ||
-                        (node.environmentId && node.threadId)),
-                  );
-                  const canOpenHttp = Boolean(node.link && /^https?:\/\//i.test(node.link));
-                  const clickable = canOpenT3 || canOpenHttp;
-                  const nodeEl = clickable ? (
-                    <Pressable
-                      key={`lin-${idx}-${node.id}`}
-                      accessibilityRole="link"
-                      accessibilityLabel={node.title}
-                      onPress={() => openLineageNode(node)}
-                      className="min-w-0 rounded px-1 py-0.5 active:opacity-70"
-                    >
-                      <Text
-                        className={`min-w-0 text-xs underline ${node.isCurrent ? "font-t3-semibold text-foreground" : "text-primary"}`}
-                      >
-                        {node.title}
-                      </Text>
-                    </Pressable>
-                  ) : (
+              {(projectLabel || parsedApproval.projectLabel) ? (
+                <View
+                  testID="approval-project-row"
+                  className="min-w-0 flex-row items-center gap-2"
+                >
+                  <Text className="w-24 shrink-0 text-xs font-t3-medium text-foreground-muted">
+                    Project
+                  </Text>
+                  <View className="min-w-0 flex-1 flex-row items-center gap-1.5">
+                    {projectIcon ? (
+                      <View className="shrink-0">{projectIcon}</View>
+                    ) : null}
                     <Text
-                      key={`lin-${idx}-${node.id}`}
                       selectable
-                      className={`min-w-0 text-xs ${node.isCurrent ? "font-t3-semibold text-foreground" : "text-foreground-muted"}`}
+                      className="min-w-0 flex-1 text-xs text-foreground"
                     >
-                      {node.title}
+                      {projectLabel || parsedApproval.projectLabel}
                     </Text>
-                  );
-                  if (idx < parsedApproval.lineageNodes.length - 1) {
-                    return [
-                      nodeEl,
-                      <Text
-                        key={`lin-sep-${idx}`}
-                        accessibilityElementsHidden
-                        importantForAccessibility="no"
-                        className="text-xs text-foreground-muted"
-                      >
-                        ›
-                      </Text>,
-                    ];
-                  }
-                  return [nodeEl];
-                })}
-              </View>
+                  </View>
+                </View>
+              ) : null}
+              {parsedApproval.lineageNodes.length > 0 ? (
+                <View className="min-w-0 flex-row items-start gap-2">
+                  <Text className="w-24 shrink-0 pt-0.5 text-xs font-t3-medium text-foreground-muted">
+                    {pillCopy.threadLineage}
+                  </Text>
+                  <View className="min-w-0 flex-1 flex-row items-start gap-1.5">
+                    {projectIcon ? (
+                      <View className="mt-0.5 shrink-0">{projectIcon}</View>
+                    ) : null}
+                    <View className="min-w-0 flex-1 flex-row flex-wrap items-center gap-1">
+                      {parsedApproval.lineageNodes.flatMap((node, idx) => {
+                        const canOpenT3 = Boolean(
+                          onOpenThread &&
+                            ((node.link && /^t3-thread:\/\//i.test(node.link) && parseT3ThreadHref(node.link)?.ok) ||
+                              (node.environmentId && node.threadId)),
+                        );
+                        const canOpenHttp = Boolean(node.link && /^https?:\/\//i.test(node.link));
+                        const clickable = canOpenT3 || canOpenHttp;
+                        const nodeEl = clickable ? (
+                          <Pressable
+                            key={`lin-${idx}-${node.id}`}
+                            accessibilityRole="link"
+                            accessibilityLabel={node.title}
+                            onPress={() => openLineageNode(node)}
+                            className="min-w-0 rounded px-0.5 py-0.5 active:opacity-70"
+                          >
+                            <Text
+                              className={`min-w-0 text-xs underline ${node.isCurrent ? "font-t3-semibold text-foreground" : "text-primary"}`}
+                            >
+                              {node.title}
+                            </Text>
+                          </Pressable>
+                        ) : (
+                          <Text
+                            key={`lin-${idx}-${node.id}`}
+                            selectable
+                            className={`min-w-0 text-xs ${node.isCurrent ? "font-t3-semibold text-foreground" : "text-foreground-muted"}`}
+                          >
+                            {node.title}
+                          </Text>
+                        );
+                        if (idx < parsedApproval.lineageNodes.length - 1) {
+                          return [
+                            nodeEl,
+                            <Text
+                              key={`lin-sep-${idx}`}
+                              accessibilityElementsHidden
+                              importantForAccessibility="no"
+                              className="text-xs text-foreground-muted"
+                            >
+                              /
+                            </Text>,
+                          ];
+                        }
+                        return [nodeEl];
+                      })}
+                    </View>
+                  </View>
+                </View>
+              ) : null}
             </View>
           )}
 

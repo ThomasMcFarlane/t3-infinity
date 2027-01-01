@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { parseThreadRef, resolveApprovalThreadLineage } from "../src/momento-api-client.mjs";
-import { resolveApprovalMetadata } from "../src/native-bottom-pill.mjs";
+import { resolveApprovalMetadata, stripRedundantThreadLineageLines } from "../src/native-bottom-pill.mjs";
 
 test("mo-k8xv4j: canonical approval.subject.lineage_links in root-first order with subject.thread_id", () => {
   const question = {
@@ -539,4 +539,48 @@ test("mo-k8xv4j R2 Low 4: Desktop cycle dedup normalises scoped vs unscoped keys
     ["top", "mid"],
   );
   assert.equal(desktopMeta.thread?.target?.threadId, "leaf");
+});
+
+test("mo-k8xv4j feedback moq-dmswpuz2: strip redundant Thread lineage line from summary", () => {
+  const raw = [
+    "Project: ThomasMcFarlane/t3-custom-frontend. Allow SSH lease to hq0 for 10 minutes.",
+    "Thread lineage: [t3-infinity Orchestrator](t3-thread://v2/hq0/root) -> Parent -> Leaf",
+    "Live 3-level thread lineage verification test for mo-k8xv4j",
+  ].join("\n");
+  assert.equal(
+    stripRedundantThreadLineageLines(raw),
+    [
+      "Project: ThomasMcFarlane/t3-custom-frontend. Allow SSH lease to hq0 for 10 minutes.",
+      "Live 3-level thread lineage verification test for mo-k8xv4j",
+    ].join("\n"),
+  );
+  assert.equal(
+    stripRedundantThreadLineageLines("- **Thread lineage:** Root -> Leaf\nKeep me"),
+    "Keep me",
+  );
+  // R1 fix: when no structured ancestors exist, preserve multi-hop text-only Thread lineage
+  // while still stripping redundant single-thread lines.
+  assert.equal(
+    stripRedundantThreadLineageLines(raw, { hasStructuredAncestors: false }),
+    raw,
+  );
+  assert.equal(
+    stripRedundantThreadLineageLines("Summary\nThread lineage: Leaf Only\nKeep", { hasStructuredAncestors: false }),
+    "Summary\nKeep",
+  );
+});
+
+test("mo-k8xv4j feedback moq-dmswpuz2: Desktop pill renders single Thread lineage row with slash breadcrumbs and project icons on Project and Thread lineage rows", () => {
+  const src = fs.readFileSync(new URL("../src/native-bottom-pill.mjs", import.meta.url), "utf8");
+  assert.match(src, /const fullLineageChain = resolvedMeta\.lineage\.length > 0/);
+  assert.match(src, /children:\s*" \/ "/);
+  assert.doesNotMatch(src, /className:\s*"mo-ap-lineage-sep"[\s\S]{0,120}children:\s*" → "/);
+  // Both Project row and Thread lineage row render renderProjectIcon
+  const projectRowIdx = src.indexOf('"data-t3-approval-project": "true"');
+  const lineageRowIdx = src.indexOf('"data-t3-approval-lineage": "true"');
+  assert.ok(projectRowIdx > 0 && lineageRowIdx > projectRowIdx);
+  assert.match(src.slice(projectRowIdx, lineageRowIdx), /renderProjectIcon\(/);
+  assert.match(src.slice(lineageRowIdx, lineageRowIdx + 1200), /renderProjectIcon\(/);
+  // Separate Thread row is only rendered in the else branch when fullLineageChain is empty
+  assert.match(src, /"meta-lineage"\)\]\s*:\s*resolvedMeta\.thread/);
 });

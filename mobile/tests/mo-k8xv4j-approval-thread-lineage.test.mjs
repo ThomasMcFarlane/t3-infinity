@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { resolveApprovalThreadLineage } from "../../src/momento-api-client.mjs";
-import { parseApprovalCard } from "../overlay/apps/mobile/src/features/infinity/approvalCard.ts";
+import { parseApprovalCard, stripRedundantThreadLineageLines } from "../overlay/apps/mobile/src/features/infinity/approvalCard.ts";
 
 const questionDetailSrc = fs.readFileSync(
   new URL("../overlay/apps/mobile/src/features/infinity/QuestionDetail.tsx", import.meta.url),
@@ -130,4 +130,76 @@ test("mo-k8xv4j mobile: InfinityPill wires useThreadShells and onOpenThread into
   assert.match(infinityPillSrc, /useThreadShells/);
   assert.match(infinityPillSrc, /threadLookup=\{threadShells\}/);
   assert.match(infinityPillSrc, /onOpenThread=\{\(params\) =>/);
+  assert.match(infinityPillSrc, /projectIcon=\{/);
+});
+
+test("mo-k8xv4j mobile feedback moq-dmswpuz2: strips duplicate summary lineage line, omits duplicate Thread row, uses slash separator, and shows project icon on both rows", () => {
+  const card = parseApprovalCard(
+    {
+      id: "moq-dmswpuz2-mobile",
+      approval: {
+        action: "host_ssh",
+        summary: "Allow SSH to hq0\nThread lineage: Root -> Parent -> Leaf\nVerify chain",
+        subject: {
+          project: "t3-infinity",
+          thread: "hq0:leaf",
+          thread_title: "Leaf Approval Trigger",
+          lineage_links: [
+            { id: "hq0:root", title: "Root Orchestrator", link: "t3-thread://v2/hq0/root" },
+            { id: "hq0:parent", title: "Parent Trigger", link: "t3-thread://v2/hq0/parent" },
+            { id: "hq0:leaf", title: "Leaf Approval Trigger", link: "t3-thread://v2/hq0/leaf" },
+          ],
+        },
+      },
+    },
+    null,
+    resolveApprovalThreadLineage,
+  );
+  assert.equal(card.summary, "Allow SSH to hq0\nVerify chain");
+  assert.equal(card.projectLabel, "t3-infinity");
+  assert.equal(card.lineageNodes.length, 3);
+  assert.equal(
+    card.metadataRows.find((r) => r.label === "Thread"),
+    undefined,
+    "must not emit duplicate Thread row when Thread lineage is shown",
+  );
+  assert.equal(stripRedundantThreadLineageLines("Thread lineage: a -> b\nkeep"), "keep");
+  assert.equal(
+    stripRedundantThreadLineageLines("Thread lineage: a -> b\nkeep", { hasStructuredAncestors: false }),
+    "Thread lineage: a -> b\nkeep",
+  );
+  assert.equal(
+    stripRedundantThreadLineageLines("Thread lineage: single-thread\nkeep", { hasStructuredAncestors: false }),
+    "keep",
+  );
+
+  // R1 fix: agent-written text-only multi-hop lineage is preserved when no structured ancestors exist
+  const textOnlyCard = parseApprovalCard(
+    {
+      id: "moq-r1-text-only-lineage",
+      approval: {
+        action: "host_ssh",
+        summary: "Allow SSH to hq0\nThread lineage: Root -> Parent -> Leaf",
+        subject: {
+          project: "t3-infinity",
+          thread: "hq0:leaf",
+          thread_title: "Leaf Only",
+        },
+      },
+    },
+    null,
+    resolveApprovalThreadLineage,
+  );
+  assert.equal(textOnlyCard.lineageNodes.length, 1);
+  assert.match(textOnlyCard.summary, /Thread lineage: Root -> Parent -> Leaf/);
+
+  const lineageIdx = questionDetailSrc.indexOf('testID="approval-thread-lineage"');
+  const projectRowIdx = questionDetailSrc.indexOf('testID="approval-project-row"');
+  assert.ok(lineageIdx > 0 && projectRowIdx > lineageIdx);
+  const block = questionDetailSrc.slice(lineageIdx, lineageIdx + 4500);
+  assert.doesNotMatch(block, />\s*›\s*<\//, "must use slash separator, not chevron");
+  assert.doesNotMatch(block, />\s*→\s*<\//, "must use slash separator, not arrow");
+  assert.match(block, />\s*\/\s*<\/Text>/, "must render slash breadcrumb separator");
+  const iconMatches = block.match(/\{projectIcon \?/g) ?? [];
+  assert.ok(iconMatches.length >= 2, "must render projectIcon on both Project and Thread lineage rows");
 });
