@@ -59,7 +59,9 @@ const allThreadsPendingApprovalsAtom = Atom.make((get) => {
   // subagents, delegated tasks, side chats, workflow steps, and scratch threads are included.
   const threads = get(environmentThreadShells.threadShellsAtom);
   const connectedEnvironmentIds = get(connectedEnvironmentIdsAtom);
-  const candidates = selectInboxApprovalThreads(threads, null, { connectedEnvironmentIds });
+  const candidates = selectInboxApprovalThreads(threads, null, {
+    connectedEnvironmentIds: new Set(connectedEnvironmentIds),
+  });
   const next: RawInboxHostApproval[] = [];
   for (const thread of candidates) {
     const ref = { environmentId: thread.environmentId, threadId: thread.id };

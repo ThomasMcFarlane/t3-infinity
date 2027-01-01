@@ -253,7 +253,7 @@ export function selectInboxApprovalThreads<T extends HostApprovalThreadCandidate
 export function resolveHostApprovalProjectLabel(
   thread: Pick<HostApprovalThreadCandidate, "environmentId" | "projectId">,
   projects: ReadonlyArray<HostApprovalProjectCandidate> | null | undefined,
-  resolveProjectName?: (project: HostApprovalProjectCandidate) => string,
+  resolveProjectName?: (project: HostApprovalProjectCandidate) => string | null | undefined,
 ): string {
   const projectId = clean(thread.projectId);
   const envId = clean(thread.environmentId);
