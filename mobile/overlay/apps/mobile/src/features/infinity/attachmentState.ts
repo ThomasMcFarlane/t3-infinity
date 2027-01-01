@@ -97,13 +97,20 @@ export function patchAttachmentItem(
   localId: string,
   patch: Partial<QuestionAttachmentItem>,
 ): QuestionAttachmentItem[] {
+  const idx = items.findIndex((item) => item.localId === localId);
+  if (idx === -1) return items as QuestionAttachmentItem[];
+  const existing = items[idx]!;
   let changed = false;
-  const next = items.map((item) => {
-    if (item.localId !== localId) return item;
-    changed = true;
-    return { ...item, ...patch };
-  });
-  return changed ? next : [...items];
+  for (const key of Object.keys(patch) as Array<keyof QuestionAttachmentItem>) {
+    if (!Object.is(existing[key], patch[key])) {
+      changed = true;
+      break;
+    }
+  }
+  if (!changed) return items as QuestionAttachmentItem[];
+  const next = items.slice();
+  next[idx] = { ...existing, ...patch };
+  return next;
 }
 
 export function markAttachmentUploading(

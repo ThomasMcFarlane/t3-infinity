@@ -13,7 +13,7 @@ import { scopedProjectKey } from "../../lib/scopedEntities";
 import { useThreadShells, useVisibleThreadShells } from "../../state/entities";
 import { connectedEnvironmentIdsAtom } from "../../state/presentation";
 import { useThreadList } from "../threads/useThreadList";
-import { useMomento, useMomentoThreadAttentionMap } from "./useMomento";
+import { useMomentoThreadAttentionMap } from "./useMomento";
 import { useSidebarHostPendingRequests } from "./useInboxHostApprovals";
 import { resolveProjectNameForAttention } from "./projectIconMatch";
 import type { ThreadAttentionCandidate } from "./rowAttention";
@@ -124,7 +124,6 @@ export function useSidebarList(
   const locale = useSyncExternalStore(subscribeSidebarLocale, readSidebarLocale);
   const strings = useMemo(() => getMobileSidebarStrings(locale), [locale]);
   const [menu, open] = useState<Menu | null>(null);
-  useMomento({});
   const { threads, now, selectedThreadKey, searchQuery } = options;
   const [observe] = useState(() => createStatusObserver(isThreadShellActive));
   const shells = useThreadShells();

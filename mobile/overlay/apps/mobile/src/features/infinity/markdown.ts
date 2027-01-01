@@ -105,8 +105,21 @@ function parseTextWithLinks(text: string): InlineNode[] {
 const INLINE_TOKEN_SOURCE =
   "(`[^`\\n]+`|\\*\\*[^*\\n](?:[\\s\\S]*?[^*\\n])?\\*\\*|__[^_\\n](?:[\\s\\S]*?[^_\\n])?__|~~[^~\\n]+~~|(?<!\\*)\\*[^*\\n]+?\\*(?!\\*)|(?<![\\w])_[^_\\n]+?_(?![\\w]))";
 
+const INLINE_MARKDOWN_CACHE_LIMIT = 512;
+const inlineMarkdownCache = new Map<string, InlineNode[]>();
+const BLOCK_MARKDOWN_CACHE_LIMIT = 256;
+const blockMarkdownCache = new Map<string, MarkdownBlock[]>();
+
 export function parseInlineMarkdown(source: string, depth = 0): InlineNode[] {
   if (!source) return [];
+  if (depth === 0) {
+    const cached = inlineMarkdownCache.get(source);
+    if (cached) {
+      inlineMarkdownCache.delete(source);
+      inlineMarkdownCache.set(source, cached);
+      return cached;
+    }
+  }
   if (depth > 6) return parseTextWithLinks(source);
   const out: InlineNode[] = [];
   // First protect links (including [label](url) with underscores/asterisks inside URLs).
@@ -148,6 +161,13 @@ export function parseInlineMarkdown(source: string, depth = 0): InlineNode[] {
     if (last < text.length) {
       out.push({ type: "text", text: text.slice(last) });
     }
+  }
+  if (depth === 0) {
+    if (inlineMarkdownCache.size >= INLINE_MARKDOWN_CACHE_LIMIT) {
+      const oldest = inlineMarkdownCache.keys().next().value;
+      if (oldest !== undefined) inlineMarkdownCache.delete(oldest);
+    }
+    inlineMarkdownCache.set(source, out);
   }
   return out;
 }
@@ -1281,6 +1301,13 @@ export function parseMarkdownBlocks(
   const depth = typeof optionsOrDepth === "number" ? optionsOrDepth : (optionsOrDepth.depth ?? 0);
   const rawNormalized = typeof source === "string" ? source.replace(/\r\n?/g, "\n") : "";
   if (!rawNormalized.trim()) return [];
+  const cacheKey = `${mdx ? "1" : "0"}:${depth}:${rawNormalized}`;
+  const cached = blockMarkdownCache.get(cacheKey);
+  if (cached) {
+    blockMarkdownCache.delete(cacheKey);
+    blockMarkdownCache.set(cacheKey, cached);
+    return cached;
+  }
   const frontmatter = mdx && depth === 0 ? parseMdxFrontmatter(rawNormalized) : { entries: [], body: rawNormalized };
   const normalized = mdx ? stripMdxJsxComments(frontmatter.body) : frontmatter.body;
   const lines =
@@ -1611,5 +1638,10 @@ export function parseMarkdownBlocks(
     blocks.splice(insertIdx, 0, { type: "mdx_imports", lines: importLines });
   }
 
+  if (blockMarkdownCache.size >= BLOCK_MARKDOWN_CACHE_LIMIT) {
+    const oldest = blockMarkdownCache.keys().next().value;
+    if (oldest !== undefined) blockMarkdownCache.delete(oldest);
+  }
+  blockMarkdownCache.set(cacheKey, blocks);
   return blocks;
 }
