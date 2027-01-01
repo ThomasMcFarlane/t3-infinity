@@ -110,6 +110,11 @@ export function markAttachmentUploading(
   items: ReadonlyArray<QuestionAttachmentItem>,
   localId: string,
 ): QuestionAttachmentItem[] {
+  const existing = items.find((item) => item.localId === localId);
+  if (!existing) return items as QuestionAttachmentItem[];
+  if (existing.status === "uploading" && existing.progress === 0 && existing.error === null) {
+    return items as QuestionAttachmentItem[];
+  }
   return patchAttachmentItem(items, localId, {
     status: "uploading",
     progress: 0,
@@ -123,6 +128,11 @@ export function markAttachmentProgress(
   percent: number,
 ): QuestionAttachmentItem[] {
   const clamped = clampUploadPercent(percent);
+  const existing = items.find((item) => item.localId === localId);
+  if (!existing) return items as QuestionAttachmentItem[];
+  if (existing.status === "uploading" && existing.progress === clamped && existing.error === null) {
+    return items as QuestionAttachmentItem[];
+  }
   return patchAttachmentItem(items, localId, {
     status: "uploading",
     progress: clamped,
@@ -261,7 +271,7 @@ export function collectCacheUrisToClean(
 ): string[] {
   const uris = new Set<string>();
   for (const item of items) {
-    if (item.assetUri) {
+    if (item.assetUri && item.assetUri.startsWith("file://")) {
       uris.add(item.assetUri);
     }
   }

@@ -11,31 +11,43 @@ function read(relPath) {
   return fs.readFileSync(path.join(repoRoot, relPath), "utf-8");
 }
 
-test("mo-fnlywm: QuestionDetail enables multi-select, real upload progress, submit gating, and cache cleanup", () => {
+test("mo-fnlywm: QuestionDetail uses instant multi-select (no blocking cache copy), paperclip inside input box, progress, submit gating, and cache cleanup", () => {
   const source = read("mobile/overlay/apps/mobile/src/features/infinity/QuestionDetail.tsx");
-  assert.match(source, /getDocumentAsync\(\{[\s\S]*?copyToCacheDirectory:\s*true,[\s\S]*?multiple:\s*true/);
+  assert.match(source, /getDocumentAsync\(\{[\s\S]*?copyToCacheDirectory:\s*false,[\s\S]*?multiple:\s*true/);
   assert.match(source, /onProgress:\s*\(\{\s*percent\s*\}\)\s*=>/);
   assert.match(source, /createPendingAttachmentItems\(picked\.assets\)/);
   assert.match(source, /markAttachmentProgress\(prev,\s*item\.localId,\s*percent\)/);
   assert.match(source, /markAttachmentReady\(prev,\s*item\.localId,\s*result\)/);
   assert.match(source, /markAttachmentError\(prev,\s*item\.localId,\s*msg\)/);
   assert.match(source, /getAttachmentSubmitGate\(filesRef\.current\)/);
-  assert.match(source, /<AttachmentStrip[\s\S]*?onPickFiles=[\s\S]*?onRetry=[\s\S]*?onRemove=/);
+  // Paperclip button and attachment strip must live inside the composer input container.
+  assert.match(source, /testID="composer-input-box"[\s\S]*?<AttachmentStrip[\s\S]*?<Input[\s\S]*?testID="composer-toolbar"[\s\S]*?<PaperclipButton/);
   assert.match(source, /disabled=\{!attachmentGate\.canSubmit\}/);
   assert.match(source, /collectCacheUrisToClean\(filesRef\.current\)/);
   assert.match(source, /removeDocumentPickerCacheFiles\(\[target\.assetUri\]\)/);
-  // Ensure we no longer render the old bare Choice("Remove " + file.filename) list.
+  // Ensure no external Attach file button exists outside the composer box.
   assert.doesNotMatch(source, /label=\{"Remove "\s*\+\s*file\.filename\}/);
+  assert.doesNotMatch(source, /<Choice[^>]*label="Attach file/);
 });
 
-test("mo-fnlywm: QuestionAttachmentStrip renders preview images, percentage bars, retry/remove, and overflow safety", () => {
+test("mo-fnlywm: QuestionAttachmentStrip renders compact square desktop-style thumbnails (no half-width pill), overlay progress, corner remove, and paperclip button", () => {
   const strip = read("mobile/overlay/apps/mobile/src/features/infinity/QuestionAttachmentStrip.tsx");
+  // Square thumbnail tile with fixed size, NOT half-width minWidth: 120 pill.
+  assert.match(strip, /export const ATTACHMENT_THUMB_SIZE = 64;/);
+  assert.match(strip, /width:\s*ATTACHMENT_THUMB_SIZE,\s*\n\s*height:\s*ATTACHMENT_THUMB_SIZE,/);
+  assert.doesNotMatch(strip, /minWidth:\s*120/);
+  assert.doesNotMatch(strip, /maxWidth:\s*hasPreview\s*\?\s*200/);
+  // Image preview, centered overlay percentage, bottom progress bar, corner remove, retry on error.
   assert.match(strip, /<Image[\s\S]*?source=\{\{\s*uri:\s*item\.previewUri/);
-  assert.match(strip, /Uploading \{progressPct\}%/);
   assert.match(strip, /\{progressPct\}%/);
   assert.match(strip, /width:\s*`\$\{progressPct\}%`/);
+  assert.match(strip, /position:\s*"absolute",\s*\n\s*top:\s*3,\s*\n\s*right:\s*3,/);
   assert.match(strip, /Retry upload \$\{item\.filename\}/);
   assert.match(strip, /Remove \$\{item\.filename\}/);
+  assert.match(strip, /export function PaperclipButton\(/);
+  assert.match(strip, /testID="composer-attach-btn"/);
+  // AttachmentStrip no longer renders an external "Attach files" button below the chips.
+  assert.doesNotMatch(strip, />Attach files</);
   assert.match(strip, /numberOfLines=\{1\}/);
   assert.match(strip, /minWidth:\s*0/);
   assert.doesNotMatch(strip, /borderLeftWidth:\s*[34]/);
@@ -171,4 +183,33 @@ test("mo-fnlywm: QuestionDetail uses plain RN upload object, helper outside comp
   assert.match(source, /removedAttachmentIdsRef\.current\.add\(localId\)/);
   assert.match(source, /if \(!isImageAttachment\(item\)\) \{\s*cleanupCache = true;/);
   assert.match(source, /if \(cleanupCache\)/);
+});
+
+test("mo-fnlywm: multi-selected content:// URIs immediately populate optimistic uploading chips and skip file://-only cache cleanup", async () => {
+  const state = await import(
+    "../overlay/apps/mobile/src/features/infinity/attachmentState.ts"
+  );
+  const pickedAssets = [
+    { uri: "content://com.android.providers.media.documents/document/image%3A1", name: "photo1.jpg", mimeType: "image/jpeg", size: 4200000 },
+    { uri: "content://com.android.providers.media.documents/document/image%3A2", name: "photo2.png", mimeType: "image/png", size: 3100000 },
+    { uri: "file:///cache/doc.pdf", name: "doc.pdf", mimeType: "application/pdf", size: 102400 },
+  ];
+  const pending = state.createPendingAttachmentItems(pickedAssets);
+  assert.equal(pending.length, 3);
+  for (const item of pending) {
+    assert.equal(item.status, "uploading");
+    assert.equal(item.progress, 0);
+  }
+  assert.equal(pending[0].previewUri, pickedAssets[0].uri);
+  assert.equal(pending[1].previewUri, pickedAssets[1].uri);
+  assert.equal(pending[2].previewUri, null);
+
+  // Only file:// cache copies are returned for cache cleanup, never content:// URIs.
+  assert.deepEqual(state.collectCacheUrisToClean(pending), ["file:///cache/doc.pdf"]);
+
+  // No-op progress updates return the exact same array reference to avoid redundant re-renders.
+  const sameRef = state.markAttachmentProgress(pending, pending[0].localId, 0);
+  assert.equal(sameRef, pending);
+  const sameUploadingRef = state.markAttachmentUploading(pending, pending[0].localId);
+  assert.equal(sameUploadingRef, pending);
 });

@@ -19,7 +19,7 @@ import { File } from "expo-file-system";
 import { getDocumentAsync } from "expo-document-picker";
 import Storage from "expo-sqlite/kv-store";
 import { removeDocumentPickerCacheFiles } from "../../lib/composerImages";
-import { AttachmentStrip } from "./QuestionAttachmentStrip";
+import { AttachmentStrip, PaperclipButton } from "./QuestionAttachmentStrip";
 import {
   collectCacheUrisToClean,
   createPendingAttachmentItems,
@@ -356,12 +356,22 @@ function PromptEditor({
   locale,
   update,
   pillCopy,
+  attachmentComposer,
 }: {
   prompt: Prompt;
   draft: Draft;
   locale?: string | null;
   update: (next: Draft) => void;
   pillCopy: ReturnType<typeof getPillCopy>;
+  attachmentComposer?: {
+    items: ReadonlyArray<QuestionAttachmentItem>;
+    uploadingCount: number;
+    readyCount: number;
+    disabled?: boolean;
+    onPickFiles: () => void;
+    onRetry: (localId: string) => void;
+    onRemove: (localId: string) => void;
+  };
 }) {
   const insets = useSafeAreaInsets();
   const mdrModalTopInset = Math.max(
@@ -744,13 +754,41 @@ function PromptEditor({
           })}
         </View>
       )}
-      {(prompt.allow_free_text !== false || options.length > 0) && (
-        <Input
-          multiline
-          placeholder={options.length ? "Add a note or custom answer…" : "Your reply"}
-          value={draft.freeText}
-          onChangeText={(freeText) => update({ ...draft, freeText })}
-        />
+      {(prompt.allow_free_text !== false || options.length > 0 || attachmentComposer) && (
+        <View
+          testID="composer-input-box"
+          className="min-w-0 overflow-hidden rounded-xl border border-input-border bg-subtle/40"
+        >
+          {attachmentComposer && (
+            <AttachmentStrip
+              items={attachmentComposer.items}
+              disabled={attachmentComposer.disabled}
+              onRetry={attachmentComposer.onRetry}
+              onRemove={attachmentComposer.onRemove}
+            />
+          )}
+          <Input
+            multiline
+            placeholder={options.length ? "Add a note or custom answer…" : "Your reply"}
+            value={draft.freeText}
+            onChangeText={(freeText) => update({ ...draft, freeText })}
+            className="min-h-[40px] border-0 bg-transparent px-3 py-2 text-sm text-foreground"
+            style={{ backgroundColor: "transparent", borderWidth: 0 }}
+          />
+          {attachmentComposer && (
+            <View
+              testID="composer-toolbar"
+              className="flex-row items-center justify-between px-2 pb-1.5"
+            >
+              <PaperclipButton
+                uploadingCount={attachmentComposer.uploadingCount}
+                readyCount={attachmentComposer.readyCount}
+                disabled={attachmentComposer.disabled}
+                onPress={attachmentComposer.onPickFiles}
+              />
+            </View>
+          )}
+        </View>
       )}
       {optionLightboxKey && readyOptionLightboxItems.length > 0 && (
         <ImageGalleryLightbox
@@ -1194,6 +1232,7 @@ function Editor({
   const commitFiles = useCallback(
     (updater: (prev: QuestionAttachmentItem[]) => QuestionAttachmentItem[]) => {
       const next = updater(filesRef.current);
+      if (next === filesRef.current) return next;
       filesRef.current = next;
       uploads.set(q.id, next);
       if (mountedRef.current) setFiles(next);
@@ -1226,13 +1265,16 @@ function Editor({
   const handlePickAttachments = useCallback(async () => {
     setError("");
     try {
+      // copyToCacheDirectory: false returns content:// URIs immediately without
+      // synchronously blocking the Android UI/bridge copying multi-select files.
       const picked = await getDocumentAsync({
-        copyToCacheDirectory: true,
+        copyToCacheDirectory: false,
         multiple: true,
       });
       if (picked.canceled || !picked.assets?.length) return;
       const pending = createPendingAttachmentItems(picked.assets);
       if (!pending.length) return;
+      // Commit optimistic uploading chips synchronously before kicking off any upload work.
       commitFiles((prev) => [...prev, ...pending]);
       for (const item of pending) {
         void uploadSingleAttachment(item);
@@ -2667,6 +2709,15 @@ function Editor({
                 draft={drafts[pagination.currentPrompt.id] ?? { selectedOptionIds: [], freeText: "" }}
                 pillCopy={pillCopy}
                 locale={uiLocale}
+                attachmentComposer={{
+                  items: files,
+                  uploadingCount: attachmentGate.uploadingCount,
+                  readyCount: attachmentGate.readyCount,
+                  disabled: busy,
+                  onPickFiles: () => void handlePickAttachments(),
+                  onRetry: handleRetryAttachment,
+                  onRemove: (localId) => void handleRemoveAttachment(localId),
+                }}
                 update={(next) => {
                   const prompt = pagination.currentPrompt!;
                   const changed = { ...drafts, [prompt.id]: next };
@@ -2679,15 +2730,30 @@ function Editor({
               />
             </View>
           )}
-          <AttachmentStrip
-            items={files}
-            uploadingCount={attachmentGate.uploadingCount}
-            readyCount={attachmentGate.readyCount}
-            disabled={busy}
-            onPickFiles={() => void handlePickAttachments()}
-            onRetry={handleRetryAttachment}
-            onRemove={(localId) => void handleRemoveAttachment(localId)}
-          />
+          {!pagination?.currentPrompt && (
+            <View
+              testID="composer-input-box"
+              className="min-w-0 overflow-hidden rounded-xl border border-input-border bg-subtle/40"
+            >
+              <AttachmentStrip
+                items={files}
+                disabled={busy}
+                onRetry={handleRetryAttachment}
+                onRemove={(localId) => void handleRemoveAttachment(localId)}
+              />
+              <View
+                testID="composer-toolbar"
+                className="flex-row items-center justify-between px-2 py-1.5"
+              >
+                <PaperclipButton
+                  uploadingCount={attachmentGate.uploadingCount}
+                  readyCount={attachmentGate.readyCount}
+                  disabled={busy}
+                  onPress={() => void handlePickAttachments()}
+                />
+              </View>
+            </View>
+          )}
           {!attachmentGate.canSubmit && attachmentGate.reason && (
             <Text
               accessibilityRole="alert"
