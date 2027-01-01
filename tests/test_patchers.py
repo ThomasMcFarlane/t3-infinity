@@ -2563,6 +2563,60 @@ console.log("ok");
             "Both 0.1.17 and 0.1.19 ChatView window-focus handlers must preserve focus inside [data-t3-native-bottom-pill]",
         )
 
+    def test_mo_xz3642_0119_ore_does_not_call_shadowed_C_in_sidebar_request_keys(self):
+        """mo-xz3642 (P0): 0.1.19 Ore(e) shadows module-level AM as C; trialAttentionKeys must use module-level trialAttentionThreadKeys with trialDraftKeyRef."""
+        build_assets = (SRC / "build-assets.py").read_text(encoding="utf-8")
+        self.assertIn(
+            "function trialAttentionThreadKeys(requests) {\n      return sidebarRequestKeys(requests, ref => Hn(trialDraftKeyRef(ref.environmentId, ref.threadId)));\n    }",
+            build_assets,
+            "0.1.19 branch must define module-scope trialAttentionThreadKeys using unshadowed trialDraftKeyRef",
+        )
+        self.assertIn(
+            "trialAttentionKeys=(0,Z.useMemo)(()=>trialAttentionThreadKeys(trialPendingRequests),[trialPendingRequests]),",
+            build_assets,
+            "0.1.19 Ore(e) must call trialAttentionThreadKeys(trialPendingRequests) instead of inline C(...)",
+        )
+        self.assertNotIn(
+            "trialAttentionKeys=(0,Z.useMemo)(()=>sidebarRequestKeys(trialPendingRequests,ref=>Hn(C(ref.environmentId,ref.threadId))),[trialPendingRequests]),",
+            build_assets,
+            "0.1.19 Ore(e) must never call shadowed local C(...) inside sidebarRequestKeys",
+        )
+        harness = """
+import assert from "node:assert/strict";
+import { sidebarRequestKeys } from "./src/sidebar-sections.js";
+
+const Hn = (ref) => `${ref.environmentId}:${ref.threadId}`;
+const trialDraftKeyRef = (environmentId, threadId) => ({ environmentId, threadId });
+function trialAttentionThreadKeys(requests) {
+  return sidebarRequestKeys(requests, (ref) => Hn(trialDraftKeyRef(ref.environmentId, ref.threadId)));
+}
+function OreSimulated(requests) {
+  // Mirrors 0.1.19 Ore(e) where local C=tg(Ure) shadows module-level AM as C
+  const C = { shadowedNonFunction: true };
+  void C;
+  return trialAttentionThreadKeys(requests);
+}
+const keys = OreSimulated([
+  { ref: { environmentId: "env1", threadId: "t1" }, kind: "widget_approval", isApproval: true },
+  { ref: { environmentId: "env1", threadId: "t2" }, kind: "question" },
+  { ref: { environmentId: "env1", threadId: "t3" }, kind: "widget_adr" },
+  { ref: { environmentId: "env1", threadId: "t4" }, kind: "widget_ready_for_test" },
+]);
+assert.equal(keys.approval.has("env1:t1"), true);
+assert.equal(keys.input.has("env1:t2"), true);
+assert.equal(keys.adr.has("env1:t3"), true);
+assert.equal(keys.readyForTest.has("env1:t4"), true);
+console.log("ok");
+"""
+        proc = subprocess.run(
+            ["node", "--input-type=module", "-e", harness],
+            cwd=str(SRC.parent),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, f"node failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
+        self.assertEqual(proc.stdout.strip(), "ok")
+
 
 if __name__ == "__main__":
     unittest.main()
