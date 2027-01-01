@@ -1260,7 +1260,7 @@ function isBlockBoundary(
   if (HR_RE.test(trimmed)) return true;
   if (/^>\s?/.test(trimmed)) return true;
   if (mdx && isMdxImportExportLine(trimmed)) return true;
-  if (mdx && trimmed.startsWith("<") && (scanJsxOpenTag(trimmed, 0, scanState) || scanBlockedHtmlTag(trimmed, 0, scanState))) {
+  if (mdx && trimmed.startsWith("<") && (scanJsxOpenTag(trimmed, 0) || scanBlockedHtmlTag(trimmed, 0))) {
     return true;
   }
   if (UNORDERED_LIST_RE.test(line) || ORDERED_LIST_RE.test(line)) return true;

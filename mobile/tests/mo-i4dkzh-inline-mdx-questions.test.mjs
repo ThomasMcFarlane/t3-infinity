@@ -458,3 +458,20 @@ test("R5-2: mobile strict from module check and Imports/Exports rendered at ever
   assert.match(JSON.stringify(nestedRealImports[0]), /import X from \\"y\\"/);
   assert.match(JSON.stringify(nestedRealCallouts[0]), /Keep this visible/);
 });
+
+test("R6-1: mobile single-line block boundary does not leak doc-level scanState", () => {
+  const caseA = "Approve this?\n<script>\nalert(1)\n</script>\nEnd";
+  const blocksA = parseMarkdownBlocks(caseA, { mdx: true });
+  const jsonA = JSON.stringify(blocksA);
+  assert.match(jsonA, /"type":"mdx_blocked","tag":"script"/, "Expected <script> to be blocked");
+  assert.doesNotMatch(jsonA, /alert\(1\)/);
+  assert.match(jsonA, /End/);
+
+  const caseB = '<Foo {\n\nSecond para\n<Callout type="warning" title="Danger">\nDeletes prod\n</Callout>\n\nEnd';
+  const blocksB = parseMarkdownBlocks(caseB, { mdx: true });
+  const calloutsB = blocksB.filter((b) => b.type === "mdx_component" && b.tagName === "Callout");
+  assert.equal(calloutsB.length, 1, "Expected Callout block after malformed opener and paragraph");
+  assert.equal(calloutsB[0].title, "Danger");
+  assert.match(JSON.stringify(calloutsB[0]), /Deletes prod/);
+  assert.match(JSON.stringify(blocksB), /End/);
+});

@@ -4312,7 +4312,7 @@ export function renderQuestionMarkdown(jsx, text, {
     if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed)) return true;
     if (/^>\s?/.test(trimmed)) return true;
     if (enableMdx && isMdxImportExportLine(trimmed)) return true;
-    if (enableMdx && trimmed.startsWith("<") && (scanJsxOpenTag(trimmed, 0, scanState) || scanBlockedHtmlTag(trimmed, 0, scanState))) return true;
+    if (enableMdx && trimmed.startsWith("<") && (scanJsxOpenTag(trimmed, 0) || scanBlockedHtmlTag(trimmed, 0))) return true;
     if (STANDALONE_IMAGE_LINE_RE.test(trimmed)) return true;
     if (parseListLine(line)) return true;
     if (line.includes("|") && idx + 1 < lines.length && isTableSeparatorLine(lines[idx + 1])) return true;

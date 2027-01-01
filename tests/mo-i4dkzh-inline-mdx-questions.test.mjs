@@ -608,3 +608,23 @@ test("R5-2: strict from module check and Imports/Exports rendered at every depth
   assert.match(collectText(nestedRealImports[0]), /import X from "y"/);
   assert.match(collectText(nestedRealCallouts[0]), /Keep this visible/);
 });
+
+test("R6-1: single-line block boundary does not leak doc-level scanState", () => {
+  const caseA = "Approve this?\n<script>\nalert(1)\n</script>\nEnd";
+  const treeA = renderQuestionMarkdown(jsx, caseA, { mdx: true });
+  const blockedA = findAll(treeA, (n) => n.props?.["data-t3-mdx-blocked"]);
+  assert.ok(blockedA.some((n) => n.props["data-t3-mdx-blocked"] === "script"), "Expected <script> to be blocked");
+  const textA = collectText(treeA);
+  assert.match(textA, /\[Blocked HTML element\]/);
+  assert.doesNotMatch(textA, /alert\(1\)/);
+  assert.match(textA, /End/);
+
+  const caseB = '<Foo {\n\nSecond para\n<Callout type="warning" title="Danger">\nDeletes prod\n</Callout>\n\nEnd';
+  const treeB = renderQuestionMarkdown(jsx, caseB, { mdx: true });
+  const calloutsB = findAll(treeB, (n) => n.props?.["data-t3-mdx-component"] === "Callout");
+  assert.equal(calloutsB.length, 1, "Expected Callout block after malformed opener and paragraph");
+  const calloutTextB = collectText(calloutsB[0]);
+  assert.match(calloutTextB, /Danger/);
+  assert.match(calloutTextB, /Deletes prod/);
+  assert.match(collectText(treeB), /End/);
+});
