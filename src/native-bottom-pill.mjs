@@ -7810,8 +7810,8 @@ function resolveQuestionAttentionThreadTarget(question) {
     const envPrefix = `${explicitEnv}:`;
     if (chatKey && !chatKey.startsWith(envPrefix) && !parseScopedThreadId(chatKey)?.envId) {
       chatKey = `${envPrefix}${chatKey}`;
-    } else if (!chatKey && threadKey && !threadKey.startsWith(envPrefix) && !parseScopedThreadId(threadKey)?.envId) {
-      chatKey = `${envPrefix}${threadKey}`;
+    } else if (!chatKey && threadKey && !parseScopedThreadId(threadKey)?.envId) {
+      chatKey = threadKey.startsWith(envPrefix) ? threadKey : `${envPrefix}${threadKey}`;
     } else if (!chatKey && parsedHref?.threadId && !parsedHref?.envId) {
       chatKey = parsedHref.threadId.startsWith(envPrefix) ? parsedHref.threadId : `${envPrefix}${parsedHref.threadId}`;
     }

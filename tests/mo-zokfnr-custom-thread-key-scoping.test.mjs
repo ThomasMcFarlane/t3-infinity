@@ -324,3 +324,96 @@ test("mo-zokfnr R2 Should-Fix 2: Desktop badge chatKey does not triple-prefix en
   assert.equal(items.length, 1);
   assert.equal(items[0].chatKey, "env-b:foo:bar");
 });
+
+test("mo-zokfnr R3 Blocker 1: bracketed HTTPS, uppercase, and unclosed links never recurse or corrupt valid batches", () => {
+  assert.deepEqual(parseThreadRef("<https://t3.dynacom.dev/t3/env-b/foo:bar>"), {
+    env: "env-b",
+    bare: "foo:bar",
+    full: "env-b:foo:bar",
+  });
+  assert.deepEqual(parseThreadRef("<T3-THREAD://v2/env-b/foo:bar>"), {
+    env: "env-b",
+    bare: "foo:bar",
+    full: "env-b:foo:bar",
+  });
+  // Unclosed bracketed link must not recurse or throw.
+  assert.doesNotThrow(() => parseThreadRef("<t3-thread://v2/env-b/foo:bar"));
+  assert.doesNotThrow(() => parseThreadRef("<https://t3.dynacom.dev/env-b/foo:bar>"));
+
+  const validQuestion = {
+    id: "moq-r3-valid",
+    kind: "sign_off",
+    status: "open",
+    project: "OrgAlpha/ProjectAlpha",
+    title: "Valid sign-off in same batch",
+    environment_id: "env-a",
+    thread_link: "t3-thread://v2/env-a/worker-1",
+    prompts: [{ id: "p-1", prompt: "Verify", options: [{ id: "ok", label: "OK" }] }],
+  };
+  const badBatch = [
+    {
+      id: "moq-r3-https-bracket",
+      kind: "sign_off",
+      status: "open",
+      project: "OrgAlpha/ProjectAlpha",
+      title: "Bracketed HTTPS link",
+      environment_id: "env-a",
+      thread_link: "<https://t3.dynacom.dev/env-b/foo:bar>",
+      prompts: [{ id: "p-1", prompt: "Verify", options: [{ id: "ok", label: "OK" }] }],
+    },
+    {
+      id: "moq-r3-upper-bracket",
+      kind: "sign_off",
+      status: "open",
+      project: "OrgAlpha/ProjectAlpha",
+      title: "Uppercase bracketed link conflict",
+      environment_id: "env-a",
+      thread_link: "<T3-THREAD://v2/env-b/foo:bar>",
+      prompts: [{ id: "p-1", prompt: "Verify", options: [{ id: "ok", label: "OK" }] }],
+    },
+    {
+      id: "moq-r3-unclosed-bracket",
+      kind: "sign_off",
+      status: "open",
+      project: "OrgAlpha/ProjectAlpha",
+      title: "Unclosed bracketed link",
+      environment_id: "env-a",
+      thread_link: "<t3-thread://v2/env-b/foo:bar",
+      prompts: [{ id: "p-1", prompt: "Verify", options: [{ id: "ok", label: "OK" }] }],
+    },
+    validQuestion,
+  ];
+
+  // Uppercase bracketed cross-env conflict must be rejected.
+  assert.equal(hasConflictingQuestionEnvs(badBatch[1]), true);
+  // Batch filtering must not throw and must still return the valid question.
+  const inboxFiltered = filterQuestionsByScope(badBatch, { scope: "inbox" });
+  assert.equal(inboxFiltered.some((q) => q.id === "moq-r3-valid"), true);
+  assert.equal(inboxFiltered.some((q) => q.id === "moq-r3-upper-bracket"), false);
+});
+
+test("mo-zokfnr R3 Should-Fix 2: already-prefixed colon thread_key keeps chatKey and merges with thread_link question", () => {
+  const q1 = {
+    id: "moq-r3-prefixed-tk",
+    kind: "sign_off",
+    status: "open",
+    project: "OrgAlpha/ProjectAlpha",
+    title: "Prefixed thread_key",
+    environment_id: "env-b",
+    thread_key: "env-b:foo:bar",
+    prompts: [{ id: "p-1", prompt: "Verify", options: [{ id: "ok", label: "OK" }] }],
+  };
+  const q2 = {
+    id: "moq-r3-v2-link",
+    kind: "sign_off",
+    status: "open",
+    project: "OrgAlpha/ProjectAlpha",
+    title: "Same thread via v2 thread_link",
+    thread_link: "t3-thread://v2/env-b/foo:bar",
+    prompts: [{ id: "p-1", prompt: "Verify", options: [{ id: "ok", label: "OK" }] }],
+  };
+  const items = buildQuestionAttentionItems([q1, q2]);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].chatKey, "env-b:foo:bar");
+  assert.equal(items[0].count, 2);
+});

@@ -728,7 +728,7 @@ export function parseThreadRef(raw, defaultEnv = null) {
   if (decoded.includes("://")) {
     if (/^<?(?:t3-thread:|https?:\/\/)/i.test(decoded)) {
       const scopedLink = parseScopedThreadId(decoded);
-      if (scopedLink?.threadId) {
+      if (scopedLink?.threadId && scopedLink.threadId !== decoded) {
         if (scopedLink.envId) {
           return {
             env: scopedLink.envId,
@@ -736,7 +736,9 @@ export function parseThreadRef(raw, defaultEnv = null) {
             full: `${scopedLink.envId}:${scopedLink.threadId}`,
           };
         }
-        return parseThreadRef(scopedLink.threadId, cleanDefaultEnv);
+        if (!scopedLink.threadId.includes("://")) {
+          return parseThreadRef(scopedLink.threadId, cleanDefaultEnv);
+        }
       }
     }
     const linkExtracted = extractThreadIdFromLink(decoded);
@@ -1490,7 +1492,7 @@ export function parseScopedThreadId(raw) {
   if (typeof raw !== "string") return null;
   const rawTrimmed = raw.trim();
   if (!rawTrimmed) return null;
-  const trimmed = rawTrimmed.startsWith("<t3-thread://") && rawTrimmed.endsWith(">")
+  const trimmed = /^<(?:t3-thread|https?):\/\/.*>$/i.test(rawTrimmed)
     ? rawTrimmed.slice(1, -1).trim()
     : rawTrimmed;
   if (!trimmed) return null;
