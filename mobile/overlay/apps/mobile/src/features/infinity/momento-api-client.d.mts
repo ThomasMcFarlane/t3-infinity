@@ -316,6 +316,12 @@ export interface AdrSummary {
   implementation_status: AdrImplementationStatus | string;
   implementation_progress: number | null;
   implementation_notes: string;
+  implemented?: boolean;
+  verified?: boolean;
+  decision?: string | null;
+  closed_at?: string | null;
+  approved_at?: string | null;
+  signed_off_at?: string | null;
   supersedes: string[];
   superseded_by: string | null;
   conflicts_with: Array<string | Record<string, unknown>>;
@@ -346,6 +352,7 @@ export function buildAdrIdempotencyKey(prefix?: string): string;
 export function normalizeAdrSummary(raw: unknown): AdrSummary | null;
 export function normalizeAdrDetail(raw: unknown): AdrDetail | null;
 export function validateAdrDecisionPayload(payload: unknown): { valid: boolean; code?: string; error?: string };
+export function isPendingAdrSignOff(adr: unknown): boolean;
 export function filterAdrsByScope(
   adrs: AdrSummary[],
   options?: {

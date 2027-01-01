@@ -75,6 +75,7 @@ import {
   isApprovalQuestion,
   isMomentoAuthError,
   isOpaqueThreadId,
+  isPendingAdrSignOff,
   isReadyForTestQuestion,
   isTransientMomentoSyncError,
   normalizeAdrDetail,
@@ -8538,9 +8539,7 @@ export function buildAdrAttentionItems(adrs) {
   if (!Array.isArray(adrs) || adrs.length === 0) return [];
   const items = [];
   for (const adr of adrs) {
-    if (!adr || typeof adr !== "object") continue;
-    const status = String(adr.status ?? "").toLowerCase();
-    if (status && status !== "proposed" && status !== "open") continue;
+    if (!isPendingAdrSignOff(adr)) continue;
     const fields = resolveQuestionAttentionTargetFields(adr);
     if (!fields) continue;
     const itemId = typeof adr.id === "string" && adr.id.trim() ? adr.id.trim() : null;
@@ -13515,10 +13514,8 @@ export function NativeBottomPill({
 
   const adrProjectAliases = context.projectAliases;
   const scopedAdrs = useMemoHook(() => {
-    const proposed = (Array.isArray(rawAdrs) ? rawAdrs : EMPTY_LIST).filter(
-      (adr) => adr && typeof adr === "object" && String(adr.status ?? "").toLowerCase() === "proposed",
-    );
-    return filterAdrsByScope(proposed, {
+    const pending = (Array.isArray(rawAdrs) ? rawAdrs : EMPTY_LIST).filter(isPendingAdrSignOff);
+    return filterAdrsByScope(pending, {
       scope: isInboxPill ? "inbox" : scope,
       projectKey,
       projectAliases: adrProjectAliases,
@@ -13527,10 +13524,8 @@ export function NativeBottomPill({
   }, [rawAdrs, isInboxPill, scope, projectKey, adrProjectAliases, hasActiveInboxProjectFilter, inboxSelectedProjectSet]);
 
   const unfilteredScopedAdrs = useMemoHook(() => {
-    const proposed = (Array.isArray(rawAdrs) ? rawAdrs : EMPTY_LIST).filter(
-      (adr) => adr && typeof adr === "object" && String(adr.status ?? "").toLowerCase() === "proposed",
-    );
-    return filterAdrsByScope(proposed, {
+    const pending = (Array.isArray(rawAdrs) ? rawAdrs : EMPTY_LIST).filter(isPendingAdrSignOff);
+    return filterAdrsByScope(pending, {
       scope: isInboxPill ? "inbox" : scope,
       projectKey,
       projectAliases: adrProjectAliases,
@@ -19753,76 +19748,61 @@ export function NativeBottomPill({
         panelChildren = [
           renderAdrHeader(scopedAdrs.length),
           jsx("div", {
-            className: "ast-list mo-adr-list",
+            className: "ast-list",
             "data-t3-pill-adr-list": "true",
             role: "list",
             children: scopedAdrs.map((adr) => {
-              const adrProjIcon = resolveProjectIconUrl(adr.project);
               const numLabel = adr.adr_number ? `ADR-${adr.adr_number}` : adr.id;
               const titleText = adr.title ? `${numLabel}: ${adr.title}` : numLabel;
-              const hasConflicts = Array.isArray(adr.conflicts_with) && adr.conflicts_with.length > 0;
               const adrSeenId = `adr:${adr.id}`;
               const adrRevision = resolveAttentionRevision("adr", adr);
               const isUnread = attentionSeen[adrSeenId] !== adrRevision;
-              return jsx("button", {
-                type: "button",
-                className: `ast-row mo-adr-row${isUnread ? " is-unread" : " is-read"}`,
+              const askedTime = formatQuestionAskedTime(adr.created_at ?? adr.updated_at, effectiveNowMs);
+              const openDetail = (event) => handleOpenAdr(adr.id, event);
+              return jsx("div", {
+                className: `ast-row${isUnread ? " is-unread" : " is-read"}`,
+                role: "button",
+                tabIndex: 0,
                 "data-t3-pill-adr-row": adr.id,
                 ...(isUnread ? { "data-t3-pill-row-unread": "true" } : {}),
-                onClick: (event) => handleOpenAdr(adr.id, event),
+                onClick: openDetail,
+                onKeyDown: (event) => {
+                  if (event?.key === "Enter" || event?.key === " ") {
+                    openDetail(event);
+                  }
+                },
                 children: [
                   renderUnreadDotSlot(jsx, isUnread, "adr", "seen-dot"),
                   jsx("span", {
                     className: "ast-row-main",
                     children: [
-                      jsx("span", {
-                        className: "mo-adr-row-title-line",
-                        children: [
-                          jsx("strong", { className: "mo-adr-row-title", children: titleText }, "t"),
-                        ],
-                      }, "tline"),
-                      jsx("span", {
-                        className: "mo-adr-row-meta",
-                        children: [
-                          adr.project ? jsx("span", {
-                            className: "mo-adr-chip mo-adr-chip-project",
-                            children: [
-                              adrProjIcon && !failedIconUrls.has(adrProjIcon)
-                                ? jsx("img", {
-                                  src: adrProjIcon,
-                                  alt: "",
-                                  width: 14,
-                                  height: 14,
-                                  className: "mo-adr-proj-ico",
-                                  onError: () => setFailedIconUrls((prev) => {
-                                    if (prev.has(adrProjIcon)) return prev;
-                                    const next = new Set(prev);
-                                    next.add(adrProjIcon);
-                                    return next;
-                                  }),
-                                }, "pico")
-                                : null,
-                              jsx("span", { className: "mo-adr-proj-name", title: adr.project, children: adr.project }, "pname"),
-                            ].filter(Boolean),
-                          }, "proj") : null,
-                          jsx("span", { className: "mo-adr-chip", children: adrStatusLabel(adr.status) }, "st"),
-                          jsx("span", { className: "mo-adr-chip", children: pillCopy.adrRevision(adr.revision ?? 1) }, "rev"),
-                          adr.implementation_status
-                            ? jsx("span", {
-                              className: "mo-adr-chip",
-                              children: adr.implementation_progress !== null && adr.implementation_progress !== undefined
-                                ? `${adrImplLabel(adr.implementation_status)} ${adr.implementation_progress}%`
-                                : adrImplLabel(adr.implementation_status),
-                            }, "impl")
-                            : null,
-                          hasConflicts
-                            ? jsx("span", { className: "mo-adr-chip is-warn", children: `${pillCopy.adrConflictsTitle}: ${adr.conflicts_with.length}` }, "conf")
-                            : null,
-                        ].filter(Boolean),
+                      jsx("b", {
+                        title: titleText,
+                        children: titleText,
+                      }, "b"),
+                      renderMetaProjectLine(jsx, {
+                        projectKey: adr.project || null,
+                        iconUrl: resolveProjectIconUrl(adr.project),
+                        allowedIconOrigins,
+                        onIconError: handleProjectIconError,
+                        extraMeta: adr.issue_id || null,
                       }, "meta"),
                     ],
                   }, "main"),
-                ],
+                  askedTime
+                    ? jsx("span", {
+                      className: "ast-row-meta",
+                      children: jsx("time", {
+                        className: "ast-question-asked-time",
+                        dateTime: askedTime.iso,
+                        title: askedTime.title,
+                        "data-t3-live-clock": "asked",
+                        "data-t3-live-at": String(adr.created_at ?? adr.updated_at),
+                        children: askedTime.label,
+                      }, "asked"),
+                    }, "cnt")
+                    : null,
+                ].filter(Boolean),
               }, `adr-row:${adr.id}`);
             }),
           }, "adr-list"),

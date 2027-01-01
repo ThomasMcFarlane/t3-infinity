@@ -12,6 +12,7 @@ import {
   filterQuestionsByScope,
   hasConflictingQuestionEnvs,
   isApprovalQuestion,
+  isPendingAdrSignOff,
   isQuestionExpired,
   isReadyForTestQuestion,
   isTransientMomentoSyncError,
@@ -145,6 +146,7 @@ const rowAttentionDeps = {
   hasConflictingQuestionEnvs,
   isApprovalQuestion,
   isReadyForTestQuestion,
+  isPendingAdrSignOff,
   isQuestionExpired,
   parseThreadRef,
   parseT3ThreadHref,
@@ -513,7 +515,7 @@ export function useMomento({
   const adrs = useMemo(
     () =>
       filterAdrsByScope(
-        rawAdrs.filter((a) => String(a.status ?? "").toLowerCase() === "proposed"),
+        rawAdrs.filter(isPendingAdrSignOff),
         {
           scope: derivedScope,
           projectKey,

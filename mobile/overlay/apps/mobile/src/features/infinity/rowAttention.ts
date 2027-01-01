@@ -9,6 +9,7 @@ export type RowAttentionDeps = {
   readonly hasConflictingQuestionEnvs: (question: Question) => boolean;
   readonly isApprovalQuestion: (question: Question) => boolean;
   readonly isReadyForTestQuestion?: (question: Question) => boolean;
+  readonly isPendingAdrSignOff?: (adr: unknown) => boolean;
   readonly isQuestionExpired: (question: Question, now?: number) => boolean;
   readonly parseThreadRef: (
     value?: string,
@@ -627,10 +628,26 @@ export function buildThreadAttentionIndex(
   }
 
   if (Array.isArray(adrs)) {
+    const checkPendingAdr = deps.isPendingAdrSignOff ?? ((adr: unknown) => {
+      if (!adr || typeof adr !== "object") return false;
+      const rec = adr as Record<string, unknown>;
+      const status = String(rec.status ?? "").trim().toLowerCase();
+      if (status && status !== "proposed" && status !== "draft" && status !== "pending" && status !== "under_review" && status !== "open") {
+        return false;
+      }
+      const impl = String(rec.implementation_status ?? "").trim().toLowerCase();
+      if (impl === "implemented" || impl === "verified" || impl === "done" || impl === "completed" || impl === "complete" || impl === "closed") {
+        return false;
+      }
+      if (rec.implemented === true || rec.verified === true || rec.closed_at || rec.approved_at || rec.signed_off_at) {
+        return false;
+      }
+      const progress = rec.implementation_progress ?? rec.progress;
+      if (typeof progress === "number" && Number.isFinite(progress) && progress >= 100) return false;
+      return true;
+    });
     for (const adr of adrs) {
-      if (!adr || typeof adr !== "object") continue;
-      const status = String(adr.status ?? "").toLowerCase();
-      if (status && status !== "proposed" && status !== "open") continue;
+      if (!checkPendingAdr(adr)) continue;
       indexItem(adr as unknown as Question, "adr");
     }
   }

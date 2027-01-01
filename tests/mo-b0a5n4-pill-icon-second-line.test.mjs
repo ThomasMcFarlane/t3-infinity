@@ -28,19 +28,16 @@ test("mo-b0a5n4: Desktop/Web bottom pill keeps only seen/unseen dot in left gutt
     /renderUnreadDotSlot\(jsx, isUnread, "approval", "seen-dot"\),\s*jsx\("span", \{\s*className: "ast-row-main",\s*children: \[\s*jsx\("b", \{[\s\S]*?title: cardTitle[\s\S]*?renderMetaProjectLine\(/,
   );
 
-  // ADR row: title line has NO project icon; second meta line places mo-adr-proj-ico directly before mo-adr-proj-name
-  const adrRowStart = src.indexOf("className: `ast-row mo-adr-row");
+  // ADR row: matches Questions / Ready for Test row structure (dot slot in gutter, renderMetaProjectLine on line 2)
+  assert.match(
+    src,
+    /renderUnreadDotSlot\(jsx, isUnread, "adr", "seen-dot"\),\s*jsx\("span", \{\s*className: "ast-row-main",\s*children: \[\s*jsx\("b",[\s\S]*?renderMetaProjectLine\(/,
+  );
+  const adrRowStart = src.indexOf('"data-t3-pill-adr-row": adr.id');
   assert.ok(adrRowStart !== -1, "Expected ADR list row");
-  const adrRowSnippet = src.slice(adrRowStart, adrRowStart + 2600);
-  const titleLineMatch = adrRowSnippet.match(/className: "mo-adr-row-title-line",[\s\S]*?\}, "tline"\)/);
-  assert.ok(titleLineMatch, "Expected mo-adr-row-title-line");
-  assert.doesNotMatch(titleLineMatch[0], /mo-adr-proj-ico/, "ADR title line must not contain project icon");
-
-  const metaLineMatch = adrRowSnippet.match(/className: "mo-adr-row-meta",[\s\S]*?"proj"\)/);
-  assert.ok(metaLineMatch, "Expected mo-adr-row-meta project chip");
-  assert.match(metaLineMatch[0], /className: "mo-adr-chip mo-adr-chip-project"/);
-  assert.match(metaLineMatch[0], /className: "mo-adr-proj-ico"/);
-  assert.match(metaLineMatch[0], /className: "mo-adr-proj-name"/);
+  const adrRowSnippet = src.slice(Math.max(0, adrRowStart - 200), adrRowStart + 1200);
+  assert.doesNotMatch(adrRowSnippet, /mo-adr-row-title-line/, "ADR row must use standard ast-row-main layout without custom mo-adr-row-title-line");
+  assert.doesNotMatch(adrRowSnippet, /mo-adr-chip/, "ADR list row must not render extra mo-adr-chip clutter");
 });
 
 test("mo-b0a5n4: Desktop/Web bottom pill CSS enforces compact icon sizing, overflow clipping, and no thick left accent borders", () => {
@@ -49,9 +46,12 @@ test("mo-b0a5n4: Desktop/Web bottom pill CSS enforces compact icon sizing, overf
   // Shared meta project line overflow protection
   assert.match(css, /\.t3-native-bottom-pill \.ast-meta-project-name \{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s);
 
-  // ADR project icon and name overflow protection
+  // ADR project icon overflow protection
   assert.match(css, /\.t3-native-bottom-pill \.mo-adr-proj-ico \{[^}]*flex-shrink:\s*0;/s);
-  assert.match(css, /\.t3-native-bottom-pill \.mo-adr-proj-name \{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s);
+
+  // No bottom border or custom row rules on ADR list rows (parity with Ready for Test & Questions)
+  assert.doesNotMatch(css, /\.t3-native-bottom-pill \.mo-adr-row\s*\{/);
+  assert.doesNotMatch(css, /\.t3-native-bottom-pill \.mo-adr-list\s*\{/);
 
   // No thick left accent borders on rows
   assert.doesNotMatch(css, /\.ast-row[^}]*border-left:\s*[34]px\s+solid/s);
