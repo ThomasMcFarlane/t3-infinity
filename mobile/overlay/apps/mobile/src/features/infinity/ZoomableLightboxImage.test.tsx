@@ -9,17 +9,30 @@ type SharedValueStub<T> = {
   set: (next: T) => void;
 };
 
-type GestureStub = {
-  readonly kind: string;
-  readonly config: Record<string, unknown>;
+type TouchEventStub = {
+  handlerTag: number;
+  allTouches: Array<{ id: number; x: number; y: number }>;
+  changedTouches: Array<{ id: number; x: number; y: number }>;
+};
+
+type ManualConfigStub = {
+  shouldCancelWhenOutside?: boolean;
+  onTouchesDown?: (e: TouchEventStub) => void;
+  onTouchesMove?: (e: TouchEventStub) => void;
+  onTouchesUp?: (e: TouchEventStub) => void;
+  onTouchesCancel?: (e: TouchEventStub) => void;
+};
+
+type ManualGestureStub = {
+  readonly kind: "manual";
+  readonly config: ManualConfigStub;
 };
 
 const recorded = vi.hoisted(() => ({
-  pinches: [] as GestureStub[],
-  pans: [] as GestureStub[],
-  taps: [] as GestureStub[],
-  simultaneous: [] as GestureStub[][],
+  manuals: [] as ManualGestureStub[],
+  detectors: [] as ManualGestureStub[],
   animatedStyles: [] as Array<() => Record<string, unknown>>,
+  stateCommands: [] as Array<{ cmd: string; tag: number }>,
 }));
 
 function makeSharedValue<T>(initial: T): SharedValueStub<T> {
@@ -49,25 +62,31 @@ vi.mock("react-native", () => ({
 }));
 
 vi.mock("react-native-gesture-handler", () => ({
-  GestureDetector: ({ children }: { children?: ReactNode }) => children ?? null,
-  usePinchGesture: (config: Record<string, unknown>) => {
-    const stub: GestureStub = { kind: "pinch", config };
-    recorded.pinches.push(stub);
-    return stub;
+  GestureDetector: ({
+    gesture,
+    children,
+  }: {
+    gesture: ManualGestureStub;
+    children?: ReactNode;
+  }) => {
+    recorded.detectors.push(gesture);
+    return children ?? null;
   },
-  usePanGesture: (config: Record<string, unknown>) => {
-    const stub: GestureStub = { kind: "pan", config };
-    recorded.pans.push(stub);
-    return stub;
+  GestureStateManager: {
+    activate: (tag: number) => {
+      recorded.stateCommands.push({ cmd: "activate", tag });
+    },
+    deactivate: (tag: number) => {
+      recorded.stateCommands.push({ cmd: "deactivate", tag });
+    },
+    fail: (tag: number) => {
+      recorded.stateCommands.push({ cmd: "fail", tag });
+    },
   },
-  useTapGesture: (config: Record<string, unknown>) => {
-    const stub: GestureStub = { kind: "tap", config };
-    recorded.taps.push(stub);
+  useManualGesture: (config: ManualConfigStub) => {
+    const stub: ManualGestureStub = { kind: "manual", config };
+    recorded.manuals.push(stub);
     return stub;
-  },
-  useSimultaneousGestures: (...gestures: GestureStub[]) => {
-    recorded.simultaneous.push(gestures);
-    return { kind: "simultaneous", gestures };
   },
 }));
 
@@ -79,15 +98,6 @@ vi.mock("react-native-reanimated", () => ({
   cancelAnimation: vi.fn(),
   runOnJS: <Args extends unknown[]>(fn: (...args: Args) => void) => fn,
   useSharedValue: <T,>(initial: T) => makeSharedValue(initial),
-  useDerivedValue: <T,>(updater: () => T) => ({
-    get value() {
-      return updater();
-    },
-    get() {
-      return updater();
-    },
-    set() {},
-  }),
   useAnimatedStyle: (updater: () => Record<string, unknown>) => {
     recorded.animatedStyles.push(updater);
     return updater();
@@ -106,11 +116,11 @@ import {
 } from "./ZoomableLightboxImage";
 
 afterEach(() => {
-  recorded.pinches.length = 0;
-  recorded.pans.length = 0;
-  recorded.taps.length = 0;
-  recorded.simultaneous.length = 0;
+  recorded.manuals.length = 0;
+  recorded.detectors.length = 0;
   recorded.animatedStyles.length = 0;
+  recorded.stateCommands.length = 0;
+  vi.restoreAllMocks();
   document.body.innerHTML = "";
 });
 
@@ -143,9 +153,12 @@ describe("ZoomableLightboxImage worklet math", () => {
   });
 });
 
-describe("ZoomableLightboxImage UI-thread gestures", () => {
-  it("scales on pinch, pans on 1-finger drag when zoomed, and toggles on double-tap with zero React re-renders", async () => {
+describe("ZoomableLightboxImage single-detector multi-touch gestures", () => {
+  it("handles simultaneous pinch, 2->1 pan handoff, clamped pan, and double-tap with zero React re-renders", async () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    let now = 1000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+
     const container = document.createElement("div");
     const root = createRoot(container);
     const zoomedShared = makeSharedValue(false);
@@ -157,76 +170,121 @@ describe("ZoomableLightboxImage UI-thread gestures", () => {
           accessibilityLabel="Sample"
           width={400}
           height={600}
+          contentPaddingHorizontal={12}
           active
           zoomedShared={zoomedShared as never}
         />,
       );
     });
 
-    const initialRenderCount = recorded.pinches.length;
-    const pinch = recorded.pinches.at(-1)!;
-    const pan = recorded.pans.at(-1)!;
-    const doubleTap = recorded.taps.at(-1)!;
+    const initialManualCount = recorded.manuals.length;
+    const manual = recorded.manuals.at(-1)!;
     const styleUpdater = recorded.animatedStyles.at(-1)!;
+    expect(manual.config.shouldCancelWhenOutside).toBe(false);
 
-    // Pan starts disabled via SharedValue, and uses maxPointers: 1.
-    expect((pan.config.enabled as SharedValueStub<boolean>).value).toBe(false);
-    expect(pan.config.minPointers).toBe(1);
-    expect(pan.config.maxPointers).toBe(1);
-    expect(doubleTap.config.numberOfTaps).toBe(2);
-
-    // 1. Pinch zoom in from 1x -> 2.4x without triggering a React re-render.
-    const onPinchActivate = pinch.config.onActivate as (e: Record<string, number>) => void;
-    const onPinchUpdate = pinch.config.onUpdate as (e: Record<string, number>) => void;
-    const onPinchFinalize = pinch.config.onFinalize as () => void;
-
-    onPinchActivate({ scale: 1, focalX: 200, focalY: 300, numberOfPointers: 2 });
+    // 1. Simultaneous 2-finger pinch immediately scales from 1x -> 2x on frame 1 (no slop deadzone).
+    const f1 = { id: 1, x: 150, y: 300 };
+    const f2 = { id: 2, x: 250, y: 300 };
+    manual.config.onTouchesDown?.({ handlerTag: 7, allTouches: [f1, f2], changedTouches: [f1, f2] });
     expect(zoomedShared.value).toBe(true);
-    // Pan stays disabled mid-pinch so no mid-gesture handler churn occurs.
-    expect((pan.config.enabled as SharedValueStub<boolean>).value).toBe(false);
+    expect(recorded.stateCommands).toContainEqual({ cmd: "activate", tag: 7 });
 
-    onPinchUpdate({ scale: 2.4, focalX: 200, focalY: 300, numberOfPointers: 2 });
-    expect(styleUpdater()).toEqual({
-      transform: [{ translateX: 0 }, { translateY: 0 }, { scale: 2.4 }],
+    now += 16;
+    manual.config.onTouchesMove?.({
+      handlerTag: 7,
+      allTouches: [
+        { id: 1, x: 100, y: 300 },
+        { id: 2, x: 300, y: 300 },
+      ],
+      changedTouches: [
+        { id: 1, x: 100, y: 300 },
+        { id: 2, x: 300, y: 300 },
+      ],
     });
-    // Zero React re-renders during active pinch!
-    expect(recorded.pinches.length).toBe(initialRenderCount);
+    expect(styleUpdater()).toEqual({
+      transform: [{ translateX: 0 }, { translateY: 0 }, { scale: 2 }],
+    });
+    expect(recorded.manuals.length).toBe(initialManualCount);
 
-    onPinchFinalize();
+    // 2. Lift finger 2 (RNGH Android keeps lifted touch inside allTouches!).
+    now += 16;
+    manual.config.onTouchesUp?.({
+      handlerTag: 7,
+      allTouches: [
+        { id: 1, x: 100, y: 300 },
+        { id: 2, x: 300, y: 300 },
+      ],
+      changedTouches: [{ id: 2, x: 300, y: 300 }],
+    });
+    // Remaining finger 1 pans smoothly with zero jump and clamps to 2x bounds (+/-200, +/-300).
+    now += 16;
+    manual.config.onTouchesMove?.({
+      handlerTag: 7,
+      allTouches: [{ id: 1, x: 180, y: 210 }],
+      changedTouches: [{ id: 1, x: 180, y: 210 }],
+    });
+    expect(styleUpdater()).toEqual({
+      transform: [{ translateX: 80 }, { translateY: -90 }, { scale: 2 }],
+    });
+    now += 16;
+    manual.config.onTouchesMove?.({
+      handlerTag: 7,
+      allTouches: [{ id: 1, x: 9999, y: -9999 }],
+      changedTouches: [{ id: 1, x: 9999, y: -9999 }],
+    });
+    expect(styleUpdater()).toEqual({
+      transform: [{ translateX: 200 }, { translateY: -300 }, { scale: 2 }],
+    });
+
+    // Lift last finger -> deactivates cleanly.
+    now += 16;
+    manual.config.onTouchesUp?.({
+      handlerTag: 7,
+      allTouches: [{ id: 1, x: 9999, y: -9999 }],
+      changedTouches: [{ id: 1, x: 9999, y: -9999 }],
+    });
+    expect(recorded.stateCommands).toContainEqual({ cmd: "deactivate", tag: 7 });
     expect(zoomedShared.value).toBe(true);
-    expect((pan.config.enabled as SharedValueStub<boolean>).value).toBe(true);
 
-    // 2. One-finger pan while zoomed moves smoothly and clamps to image bounds.
-    const onPanActivate = pan.config.onActivate as () => void;
-    const onPanUpdate = pan.config.onUpdate as (e: Record<string, number>) => void;
-    onPanActivate();
-    onPanUpdate({ translationX: 90, translationY: -120 });
-    expect(styleUpdater()).toEqual({
-      transform: [{ translateX: 90 }, { translateY: -120 }, { scale: 2.4 }],
+    // 3. Double-tap resets cleanly back to 1x.
+    now += 100;
+    manual.config.onTouchesDown?.({
+      handlerTag: 7,
+      allTouches: [{ id: 3, x: 200, y: 300 }],
+      changedTouches: [{ id: 3, x: 200, y: 300 }],
     });
-    onPanUpdate({ translationX: 9999, translationY: -9999 });
-    // Max offset at scale 2.4 on 400x600: ((2.4 - 1) * 400)/2 = 280, ((2.4 - 1) * 600)/2 = 420.
-    const clampedTransform = (styleUpdater().transform as Array<Record<string, number>>);
-    expect(clampedTransform[0]?.translateX).toBeCloseTo(280, 5);
-    expect(clampedTransform[1]?.translateY).toBeCloseTo(-420, 5);
-
-    // 3. Double-tap resets back to 1x and re-enables gallery pager.
-    const onDoubleTap = doubleTap.config.onDeactivate as (e: Record<string, unknown>) => void;
-    onDoubleTap({ canceled: false, x: 200, y: 300 });
+    now += 40;
+    manual.config.onTouchesUp?.({
+      handlerTag: 7,
+      allTouches: [{ id: 3, x: 200, y: 300 }],
+      changedTouches: [{ id: 3, x: 200, y: 300 }],
+    });
+    now += 120;
+    manual.config.onTouchesDown?.({
+      handlerTag: 7,
+      allTouches: [{ id: 4, x: 204, y: 298 }],
+      changedTouches: [{ id: 4, x: 204, y: 298 }],
+    });
+    now += 40;
+    manual.config.onTouchesUp?.({
+      handlerTag: 7,
+      allTouches: [{ id: 4, x: 204, y: 298 }],
+      changedTouches: [{ id: 4, x: 204, y: 298 }],
+    });
     expect(styleUpdater()).toEqual({
       transform: [{ translateX: 0 }, { translateY: 0 }, { scale: 1 }],
     });
     expect(zoomedShared.value).toBe(false);
-    expect((pan.config.enabled as SharedValueStub<boolean>).value).toBe(false);
-
-    // Still zero React re-renders across the entire pinch -> pan -> double-tap lifecycle!
-    expect(recorded.pinches.length).toBe(initialRenderCount);
+    expect(recorded.manuals.length).toBe(initialManualCount);
 
     await act(async () => root.unmount());
   });
 
-  it("wires pinch simultaneousWith LightboxGalleryPager and ignores cancelled pager drags", async () => {
+  it("mounts ONE GestureDetector in LightboxGalleryPager, converts staggered swipe-then-second-finger directly to pinch, and swipes cleanly with 1 finger", async () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    let now = 5000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+
     const container = document.createElement("div");
     const root = createRoot(container);
     const zoomedShared = makeSharedValue(false);
@@ -246,8 +304,9 @@ describe("ZoomableLightboxImage UI-thread gestures", () => {
             <ZoomableLightboxImage
               uri={`file:///cache/img-${idx}.png`}
               accessibilityLabel={`Img ${idx}`}
-              width={366}
+              width={390}
               height={600}
+              contentPaddingHorizontal={12}
               active={isActive}
               zoomedShared={isActive ? (zoomedShared as never) : undefined}
             />
@@ -256,32 +315,109 @@ describe("ZoomableLightboxImage UI-thread gestures", () => {
       );
     });
 
-    // First pan registered is the outer LightboxGalleryPager pan handler.
-    const pagerPan = recorded.pans[0]!;
-    expect(pagerPan.config.minPointers).toBe(1);
-    expect(pagerPan.config.maxPointers).toBe(1);
-    expect(pagerPan.config.activeOffsetX).toEqual([-12, 12]);
-    expect(pagerPan.config.failOffsetY).toEqual([-20, 20]);
+    // Zero nested detectors: only the outer LightboxGalleryPager mounts GestureDetector.
+    expect(recorded.detectors.length).toBe(1);
+    const pagerGesture = recorded.detectors[0]!;
+    const trackStyleUpdater = recorded.animatedStyles[0]!;
+    // Active slide is index 1 (slides rendered are 0, 1, 2 -> animatedStyles[1], [2], [3]).
+    const activeSlideStyleUpdater = recorded.animatedStyles[2]!;
 
-    // Every child pinch handler declares simultaneousWith: pagerPan so staggered
-    // 2-finger pinch is never cancelled when pagerPan activates on finger 1.
-    expect(recorded.pinches.length).toBeGreaterThan(0);
-    for (const pinch of recorded.pinches) {
-      expect(pinch.config.simultaneousWith).toBe(pagerPan);
-    }
+    // 1. Staggered pinch: finger 1 lands and drags 50px left (starts gallery swipe),
+    //    then finger 2 lands 80ms later -> swipe cancels, track snaps back, pinch begins!
+    pagerGesture.config.onTouchesDown?.({
+      handlerTag: 9,
+      allTouches: [{ id: 1, x: 240, y: 300 }],
+      changedTouches: [{ id: 1, x: 240, y: 300 }],
+    });
+    now += 40;
+    pagerGesture.config.onTouchesMove?.({
+      handlerTag: 9,
+      allTouches: [{ id: 1, x: 190, y: 300 }],
+      changedTouches: [{ id: 1, x: 190, y: 300 }],
+    });
+    now += 40;
+    pagerGesture.config.onTouchesDown?.({
+      handlerTag: 9,
+      allTouches: [
+        { id: 1, x: 190, y: 300 },
+        { id: 2, x: 290, y: 300 },
+      ],
+      changedTouches: [{ id: 2, x: 290, y: 300 }],
+    });
+    expect(trackStyleUpdater()).toEqual({ transform: [{ translateX: "-100%" }] });
+    expect(zoomedShared.value).toBe(true);
 
-    // Cancelled pager swipe (second finger landed) must not switch slides.
-    const onPagerDeactivate = pagerPan.config.onDeactivate as (e: Record<string, unknown>) => void;
-    onPagerDeactivate({ canceled: true, translationX: -220, velocityX: -900 });
+    // Spread fingers from 100px -> 160px => scale = 1.6 immediately!
+    now += 16;
+    pagerGesture.config.onTouchesMove?.({
+      handlerTag: 9,
+      allTouches: [
+        { id: 1, x: 160, y: 300 },
+        { id: 2, x: 320, y: 300 },
+      ],
+      changedTouches: [
+        { id: 1, x: 160, y: 300 },
+        { id: 2, x: 320, y: 300 },
+      ],
+    });
+    const activeTransform = activeSlideStyleUpdater().transform as Array<Record<string, number>>;
+    expect(activeTransform[2]?.scale).toBeCloseTo(1.6, 5);
     expect(onIndexChange).not.toHaveBeenCalled();
 
-    // Uncancelled 1-finger swipe switches to slide 2.
-    onPagerDeactivate({ canceled: false, translationX: -160, velocityX: -300 });
-    expect(onIndexChange).toHaveBeenCalledWith(2);
+    // Pinch back to 1x and lift both fingers.
+    now += 16;
+    pagerGesture.config.onTouchesMove?.({
+      handlerTag: 9,
+      allTouches: [
+        { id: 1, x: 190, y: 300 },
+        { id: 2, x: 290, y: 300 },
+      ],
+      changedTouches: [
+        { id: 1, x: 190, y: 300 },
+        { id: 2, x: 290, y: 300 },
+      ],
+    });
+    now += 16;
+    pagerGesture.config.onTouchesUp?.({
+      handlerTag: 9,
+      allTouches: [
+        { id: 1, x: 190, y: 300 },
+        { id: 2, x: 290, y: 300 },
+      ],
+      changedTouches: [
+        { id: 1, x: 190, y: 300 },
+        { id: 2, x: 290, y: 300 },
+      ],
+    });
+    expect(zoomedShared.value).toBe(false);
+    expect(onIndexChange).not.toHaveBeenCalled();
 
-    // When zoomedShared flips true, pagerEnabled derives false without re-rendering.
-    zoomedShared.set(true);
-    expect((pagerPan.config.enabled as SharedValueStub<boolean>).value).toBe(false);
+    // 2. Clean 1-finger horizontal swipe at 1x switches from slide 1 -> slide 2.
+    now += 100;
+    pagerGesture.config.onTouchesDown?.({
+      handlerTag: 9,
+      allTouches: [{ id: 5, x: 300, y: 300 }],
+      changedTouches: [{ id: 5, x: 300, y: 300 }],
+    });
+    now += 20;
+    pagerGesture.config.onTouchesMove?.({
+      handlerTag: 9,
+      allTouches: [{ id: 5, x: 280, y: 300 }],
+      changedTouches: [{ id: 5, x: 280, y: 300 }],
+    });
+    now += 30;
+    pagerGesture.config.onTouchesMove?.({
+      handlerTag: 9,
+      allTouches: [{ id: 5, x: 140, y: 300 }],
+      changedTouches: [{ id: 5, x: 140, y: 300 }],
+    });
+    now += 20;
+    pagerGesture.config.onTouchesUp?.({
+      handlerTag: 9,
+      allTouches: [{ id: 5, x: 140, y: 300 }],
+      changedTouches: [{ id: 5, x: 140, y: 300 }],
+    });
+    expect(onIndexChange).toHaveBeenCalledWith(2);
 
     await act(async () => root.unmount());
   });
