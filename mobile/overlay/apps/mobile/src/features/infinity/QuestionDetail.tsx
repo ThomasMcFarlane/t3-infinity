@@ -24,10 +24,12 @@ import {
   collectCacheUrisToClean,
   createPendingAttachmentItems,
   getAttachmentSubmitGate,
+  isImageAttachment,
   markAttachmentError,
   markAttachmentProgress,
   markAttachmentReady,
   markAttachmentUploading,
+  markUploadingAttachmentsInterrupted,
   removeAttachmentItem,
   toUploadedAttachmentsPayload,
   type QuestionAttachmentItem,
@@ -810,6 +812,93 @@ async function pickAndReadSecretIntakeFile(): Promise<PickedSecretFileResult> {
 const saves = new Map<string, Promise<unknown>>();
 const edited = new Map<string, Drafts>();
 const uploads = new Map<string, QuestionAttachmentItem[]>();
+
+interface RunAttachmentUploadArgs {
+  questionId: string;
+  item: QuestionAttachmentItem;
+  controller: AbortController;
+  controllers: Map<string, AbortController>;
+  removedIds: Set<string>;
+  commitFiles: (
+    updater: (prev: QuestionAttachmentItem[]) => QuestionAttachmentItem[],
+  ) => QuestionAttachmentItem[];
+}
+
+async function runAttachmentUpload({
+  questionId,
+  item,
+  controller,
+  controllers,
+  removedIds,
+  commitFiles,
+}: RunAttachmentUploadArgs): Promise<void> {
+  const assetUri = item.assetUri;
+  if (!assetUri) {
+    commitFiles((prev) => markAttachmentError(prev, item.localId, "Attachment file is unavailable."));
+    return;
+  }
+  const mimeType = (item.content_type || item.mimeType || "application/octet-stream").trim()
+    || "application/octet-stream";
+  const uploadPart = {
+    uri: assetUri,
+    name: item.filename,
+    type: mimeType,
+  };
+  let cleanupCache = false;
+  try {
+    const result = await client.uploadQuestionAttachment(
+      questionId,
+      uploadPart,
+      item.filename,
+      controller.signal,
+      {
+        onProgress: ({ percent }) => {
+          if (controller.signal.aborted || removedIds.has(item.localId)) return;
+          commitFiles((prev) => markAttachmentProgress(prev, item.localId, percent));
+        },
+      },
+    );
+    const uploadedId = result?.id ?? result?.attachment_id ?? null;
+    if (controller.signal.aborted || removedIds.has(item.localId)) {
+      if (uploadedId) {
+        try {
+          await client.deleteQuestionAttachment(questionId, uploadedId);
+        } catch {
+          // Best-effort cleanup of orphaned upload after cancel/remove race.
+        }
+      }
+      return;
+    }
+    const next = commitFiles((prev) => markAttachmentReady(prev, item.localId, result));
+    const stillPresent = next.some((entry) => entry.localId === item.localId);
+    if (!stillPresent && uploadedId) {
+      try {
+        await client.deleteQuestionAttachment(questionId, uploadedId);
+      } catch {
+        // Best-effort cleanup if item disappeared during commit.
+      }
+      return;
+    }
+    if (!isImageAttachment(item)) {
+      cleanupCache = true;
+    }
+  } catch (e) {
+    if (controller.signal.aborted || removedIds.has(item.localId)) return;
+    const msg = e instanceof Error && e.message ? e.message : "Upload failed.";
+    commitFiles((prev) => markAttachmentError(prev, item.localId, msg));
+  } finally {
+    if (controllers.get(item.localId) === controller) {
+      controllers.delete(item.localId);
+    }
+    if (cleanupCache) {
+      try {
+        await removeDocumentPickerCacheFiles([assetUri]);
+      } catch {
+        // Best-effort cleanup of staged non-image cache copy after upload success.
+      }
+    }
+  }
+}
 const approvalReasonDraftKeyPrefix = "infinity.approvalReasonDraft.v1:";
 const approvalReasonDraftMaxAgeMs = 7 * 24 * 60 * 60 * 1000;
 const approvalReasonDraftMaxEntries = 100;
@@ -1081,17 +1170,26 @@ function Editor({
   const [files, setFiles] = useState<QuestionAttachmentItem[]>(() => uploads.get(q.id) ?? []);
   const filesRef = useRef<QuestionAttachmentItem[]>(files);
   const uploadControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const removedAttachmentIdsRef = useRef<Set<string>>(new Set());
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
+    const controllers = uploadControllersRef.current;
+    const questionId = q.id;
     return () => {
       mountedRef.current = false;
-      for (const controller of uploadControllersRef.current.values()) {
+      for (const controller of controllers.values()) {
         controller.abort();
       }
-      uploadControllersRef.current.clear();
+      controllers.clear();
+      const interrupted = markUploadingAttachmentsInterrupted(
+        filesRef.current,
+        "Upload interrupted. Tap retry to upload again.",
+      );
+      filesRef.current = interrupted;
+      uploads.set(questionId, interrupted);
     };
-  }, []);
+  }, [q.id]);
   const commitFiles = useCallback(
     (updater: (prev: QuestionAttachmentItem[]) => QuestionAttachmentItem[]) => {
       const next = updater(filesRef.current);
@@ -1103,40 +1201,24 @@ function Editor({
     [q.id],
   );
   const uploadSingleAttachment = useCallback(
-    async (item: QuestionAttachmentItem) => {
+    (item: QuestionAttachmentItem) => {
       if (!item.assetUri) {
         commitFiles((prev) => markAttachmentError(prev, item.localId, "Attachment file is unavailable."));
         return;
       }
+      removedAttachmentIdsRef.current.delete(item.localId);
       const controller = new AbortController();
       uploadControllersRef.current.get(item.localId)?.abort();
       uploadControllersRef.current.set(item.localId, controller);
       commitFiles((prev) => markAttachmentUploading(prev, item.localId));
-      try {
-        const file = new File(item.assetUri);
-        const result = await client.uploadQuestionAttachment(
-          q.id,
-          file,
-          item.filename,
-          controller.signal,
-          {
-            onProgress: ({ percent }) => {
-              if (controller.signal.aborted) return;
-              commitFiles((prev) => markAttachmentProgress(prev, item.localId, percent));
-            },
-          },
-        );
-        if (controller.signal.aborted) return;
-        commitFiles((prev) => markAttachmentReady(prev, item.localId, result));
-      } catch (e) {
-        if (controller.signal.aborted) return;
-        const msg = e instanceof Error && e.message ? e.message : "Upload failed.";
-        commitFiles((prev) => markAttachmentError(prev, item.localId, msg));
-      } finally {
-        if (uploadControllersRef.current.get(item.localId) === controller) {
-          uploadControllersRef.current.delete(item.localId);
-        }
-      }
+      void runAttachmentUpload({
+        questionId: q.id,
+        item,
+        controller,
+        controllers: uploadControllersRef.current,
+        removedIds: removedAttachmentIdsRef.current,
+        commitFiles,
+      });
     },
     [commitFiles, q.id],
   );
@@ -1169,6 +1251,7 @@ function Editor({
   );
   const handleRemoveAttachment = useCallback(
     async (localId: string) => {
+      removedAttachmentIdsRef.current.add(localId);
       const activeController = uploadControllersRef.current.get(localId);
       if (activeController) {
         activeController.abort();

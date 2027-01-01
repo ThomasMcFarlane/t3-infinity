@@ -99,8 +99,9 @@ function AttachmentChip({
           : "border-white/15 bg-white/5"
       }`}
       style={{
-        minWidth: 0,
-        maxWidth: hasPreview ? 176 : "100%",
+        minWidth: 120,
+        maxWidth: hasPreview ? 200 : "100%",
+        flexShrink: 1,
       }}
     >
       <View className="min-w-0 flex-row items-center gap-2 px-2 py-1.5">
@@ -140,7 +141,7 @@ function AttachmentChip({
           </View>
         )}
 
-        <View className="min-w-0 flex-1" style={{ minWidth: 0 }}>
+        <View className="min-w-0 shrink" style={{ minWidth: 0, flexShrink: 1 }}>
           <Text
             numberOfLines={1}
             ellipsizeMode="middle"
@@ -156,7 +157,8 @@ function AttachmentChip({
             ) : isError ? (
               <Text
                 numberOfLines={1}
-                className="min-w-0 flex-1 text-[10px] text-red-400"
+                className="min-w-0 shrink text-[10px] text-red-400"
+                style={{ minWidth: 0, flexShrink: 1 }}
               >
                 {item.error || "Upload failed"}
               </Text>

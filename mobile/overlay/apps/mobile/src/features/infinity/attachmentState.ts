@@ -172,6 +172,23 @@ export function markAttachmentError(
   });
 }
 
+export function markUploadingAttachmentsInterrupted(
+  items: ReadonlyArray<QuestionAttachmentItem>,
+  message = "Upload interrupted.",
+): QuestionAttachmentItem[] {
+  let changed = false;
+  const next = items.map((item) => {
+    if (item.status !== "uploading") return item;
+    changed = true;
+    return {
+      ...item,
+      status: "error" as const,
+      error: message,
+    };
+  });
+  return changed ? next : [...items];
+}
+
 export function removeAttachmentItem(
   items: ReadonlyArray<QuestionAttachmentItem>,
   localId: string,

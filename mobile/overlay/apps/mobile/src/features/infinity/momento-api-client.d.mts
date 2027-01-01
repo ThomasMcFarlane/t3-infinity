@@ -113,8 +113,14 @@ export type UploadProgress = {
   total: number;
   percent: number;
 };
+export type ReactNativeUploadFile = {
+  uri: string;
+  name: string;
+  type: string;
+};
 export type UploadQuestionAttachmentOptions = {
   onProgress?: (progress: UploadProgress) => void;
+  timeoutMs?: number;
 };
 export function collectAuthorizedMediaEntries(
   q: Question,
@@ -372,7 +378,7 @@ export function createMomentoApiClient(options: { origin: string; fetchImpl: unk
   ): Promise<Blob | null>;
   uploadQuestionAttachment(
     id: string,
-    file: Blob,
+    file: Blob | ReactNativeUploadFile,
     name?: string,
     signal?: AbortSignal,
     options?: UploadQuestionAttachmentOptions | ((progress: UploadProgress) => void),

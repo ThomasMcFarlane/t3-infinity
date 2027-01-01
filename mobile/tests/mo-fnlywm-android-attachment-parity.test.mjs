@@ -124,6 +124,51 @@ test("mo-fnlywm: attachmentState transitions cover multi-select, progress clampi
 test("mo-fnlywm: momento-api-client.d.mts declares UploadProgress and optional onProgress", () => {
   const dts = read("mobile/overlay/apps/mobile/src/features/infinity/momento-api-client.d.mts");
   assert.match(dts, /export type UploadProgress = \{/);
+  assert.match(dts, /export type ReactNativeUploadFile = \{/);
   assert.match(dts, /onProgress\?: \(progress: UploadProgress\) => void/);
+  assert.match(dts, /timeoutMs\?: number/);
   assert.match(dts, /uploadQuestionAttachment\([\s\S]*?options\?: UploadQuestionAttachmentOptions/);
+});
+
+test("mo-fnlywm: unmount interrupts uploading attachments so reopen shows retryable error instead of stuck uploading", async () => {
+  const state = await import(
+    "../overlay/apps/mobile/src/features/infinity/attachmentState.ts"
+  );
+  const pending = state.createPendingAttachmentItems([
+    { uri: "file:///cache/a.png", name: "shot.png", mimeType: "image/png", size: 2048 },
+    { uri: "file:///cache/b.pdf", name: "spec.pdf", mimeType: "application/pdf", size: 4096 },
+  ]);
+  const mixed = state.markAttachmentReady(pending, pending[0].localId, {
+    id: "att-ready",
+    filename: "shot.png",
+    content_type: "image/png",
+    size_bytes: 2048,
+  });
+
+  // Simulate unmount interrupting only in-flight uploads while preserving ready attachments.
+  const reopened = state.markUploadingAttachmentsInterrupted(
+    mixed,
+    "Upload interrupted. Tap retry to upload again.",
+  );
+  assert.equal(reopened[0].status, "ready");
+  assert.equal(reopened[0].id, "att-ready");
+  assert.equal(reopened[1].status, "error");
+  assert.match(reopened[1].error ?? "", /Upload interrupted/);
+
+  // Reopen submit gate reports failed (retryable/removable) rather than permanently uploading.
+  const gate = state.getAttachmentSubmitGate(reopened);
+  assert.equal(gate.uploadingCount, 0);
+  assert.equal(gate.failedCount, 1);
+  assert.equal(gate.canSubmit, false);
+  assert.match(gate.reason ?? "", /Retry or remove/i);
+});
+
+test("mo-fnlywm: QuestionDetail uses plain RN upload object, helper outside component, unmount interrupt, and orphan delete", () => {
+  const source = read("mobile/overlay/apps/mobile/src/features/infinity/QuestionDetail.tsx");
+  assert.match(source, /async function runAttachmentUpload\(/);
+  assert.match(source, /uri:\s*assetUri,\s*name:\s*item\.filename,\s*type:\s*mimeType/);
+  assert.match(source, /markUploadingAttachmentsInterrupted\(/);
+  assert.match(source, /removedAttachmentIdsRef\.current\.add\(localId\)/);
+  assert.match(source, /if \(!isImageAttachment\(item\)\) \{\s*cleanupCache = true;/);
+  assert.match(source, /if \(cleanupCache\)/);
 });

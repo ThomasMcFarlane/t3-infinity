@@ -6408,7 +6408,36 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     return normalizeMomentoQuestion(data);
   }
 
-  function uploadFormWithXhr(url, form, token, { signal, onProgress, XhrCtor }) {
+  const DEFAULT_UPLOAD_TIMEOUT_MS = 120_000;
+
+  function isReactNativeFilePart(file) {
+    return (
+      Boolean(file) &&
+      typeof file === "object" &&
+      typeof file.uri === "string" &&
+      file.uri.trim().length > 0 &&
+      !(typeof Blob === "function" && file instanceof Blob)
+    );
+  }
+
+  function appendUploadFile(form, file, filename) {
+    const resolvedName = filename ?? file?.name ?? "attachment";
+    if (isReactNativeFilePart(file)) {
+      const part = {
+        uri: file.uri,
+        name: resolvedName,
+        type: (typeof file.type === "string" && file.type.trim())
+          ? file.type.trim()
+          : "application/octet-stream",
+      };
+      form.append("file", part);
+      return part;
+    }
+    form.append("file", file, resolvedName);
+    return file;
+  }
+
+  function uploadFormWithXhr(url, form, token, { signal, onProgress, timeoutMs, XhrCtor }) {
     return new Promise((resolve, reject) => {
       const xhr = new XhrCtor();
       let settled = false;
@@ -6449,6 +6478,11 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       }
       xhr.open("POST", url, true);
       xhr.withCredentials = false;
+      const effectiveTimeoutMs =
+        typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+          ? timeoutMs
+          : DEFAULT_UPLOAD_TIMEOUT_MS;
+      xhr.timeout = effectiveTimeoutMs;
       xhr.setRequestHeader("Accept", "application/json");
       xhr.setRequestHeader("Authorization", `Bearer ${token}`);
       xhr.setRequestHeader("X-Momento-Client", "t3-infinity-pill");
@@ -6480,6 +6514,13 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       xhr.onerror = () => {
         finishReject(new TypeError("Network request failed."));
       };
+      xhr.ontimeout = () => {
+        const timeoutErr = Object.assign(
+          new Error(`Upload timed out after ${Math.round(effectiveTimeoutMs / 1000)}s.`),
+          { name: "TimeoutError", code: "ETIMEDOUT" },
+        );
+        finishReject(timeoutErr);
+      };
       xhr.onabort = () => {
         const abortErr = typeof DOMException === "function"
           ? new DOMException("Upload aborted.", "AbortError")
@@ -6504,8 +6545,9 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     const onProgress = typeof options === "function"
       ? options
       : (typeof options?.onProgress === "function" ? options.onProgress : null);
+    const timeoutMs = typeof options === "object" && options !== null ? options.timeoutMs : undefined;
     const form = new FormData();
-    form.append("file", file, filename ?? file.name ?? "attachment");
+    appendUploadFile(form, file, filename);
     const uploadPath = `/api/v1/questions/${encodeURIComponent(id.trim())}/attachments`;
     const XhrCtor = typeof globalThis.XMLHttpRequest === "function" ? globalThis.XMLHttpRequest : null;
     let response;
@@ -6514,13 +6556,13 @@ function validateMarkdownReviewPayloadSize(answersMap) {
         ? uploadPath
         : `${validOrigin}${uploadPath}`;
       let token = await ensureToken({ signal });
-      response = await uploadFormWithXhr(resolvedUrl, form, token, { signal, onProgress, XhrCtor });
+      response = await uploadFormWithXhr(resolvedUrl, form, token, { signal, onProgress, timeoutMs, XhrCtor });
       if (response.status === 401) {
         invalidateToken(token);
         token = await ensureToken({ forceRefresh: true, signal });
         const retryForm = new FormData();
-        retryForm.append("file", file, filename ?? file.name ?? "attachment");
-        response = await uploadFormWithXhr(resolvedUrl, retryForm, token, { signal, onProgress, XhrCtor });
+        appendUploadFile(retryForm, file, filename);
+        response = await uploadFormWithXhr(resolvedUrl, retryForm, token, { signal, onProgress, timeoutMs, XhrCtor });
       }
     } else {
       response = await authedFetch(uploadPath, {

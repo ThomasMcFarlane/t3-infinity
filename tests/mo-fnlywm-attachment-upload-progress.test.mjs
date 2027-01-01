@@ -213,3 +213,146 @@ test("mo-fnlywm: uploadQuestionAttachment surfaces server error status and messa
     globalThis.XMLHttpRequest = prevXhr;
   }
 });
+
+test("mo-fnlywm: uploadQuestionAttachment preserves RN FormData part own enumerable properties under shallow spread", async () => {
+  const prevXhr = globalThis.XMLHttpRequest;
+  const prevFormData = globalThis.FormData;
+  const capturedParts = [];
+
+  class RNFormData {
+    constructor() {
+      this._parts = [];
+    }
+    append(key, value) {
+      this._parts.push([key, value]);
+    }
+    getParts() {
+      return this._parts.map(([fieldName, val]) => {
+        if (typeof val === "object" && val !== null) {
+          // Simulates React Native's FormData.getParts() shallow object spread.
+          return { ...val, fieldName };
+        }
+        return { string: String(val), fieldName };
+      });
+    }
+  }
+
+  class MockXHR {
+    constructor() {
+      this.headers = {};
+      this.upload = {};
+    }
+    open() {}
+    setRequestHeader(key, value) {
+      this.headers[key] = value;
+    }
+    send(body) {
+      capturedParts.push(...body.getParts());
+      this.status = 201;
+      this.responseText = JSON.stringify({
+        id: "att-rn",
+        filename: "clip.png",
+        content_type: "image/png",
+        size_bytes: 512,
+      });
+      this.onload?.();
+    }
+    abort() {
+      this.onabort?.();
+    }
+  }
+
+  globalThis.FormData = RNFormData;
+  globalThis.XMLHttpRequest = MockXHR;
+  try {
+    // Mimics an Expo File-like object with prototype/getter properties.
+    class ProtoFile {
+      get name() {
+        return "proto-name.png";
+      }
+    }
+    Object.defineProperty(ProtoFile.prototype, "uri", { value: "file:///cache/clip.png", enumerable: false });
+    Object.defineProperty(ProtoFile.prototype, "type", { value: "image/png", enumerable: false });
+    const fileLike = new ProtoFile();
+
+    const { client } = createClientWithToken(async () => {
+      throw new Error("fetch should not be called");
+    });
+    const uploaded = await client.uploadQuestionAttachment(
+      "q-rn",
+      fileLike,
+      "clip.png",
+      undefined,
+      { onProgress: () => {} },
+    );
+
+    assert.equal(uploaded.id, "att-rn");
+    assert.equal(capturedParts.length, 1);
+    assert.equal(capturedParts[0].fieldName, "file");
+    assert.equal(capturedParts[0].uri, "file:///cache/clip.png");
+    assert.equal(capturedParts[0].name, "clip.png");
+    assert.equal(capturedParts[0].type, "image/png");
+    assert.ok(Object.prototype.hasOwnProperty.call(capturedParts[0], "uri"));
+    assert.ok(Object.prototype.hasOwnProperty.call(capturedParts[0], "name"));
+    assert.ok(Object.prototype.hasOwnProperty.call(capturedParts[0], "type"));
+  } finally {
+    globalThis.FormData = prevFormData;
+    globalThis.XMLHttpRequest = prevXhr;
+  }
+});
+
+test("mo-fnlywm: uploadQuestionAttachment sets XHR timeout and rejects cleanly on ontimeout", async () => {
+  const prevXhr = globalThis.XMLHttpRequest;
+  const seenTimeouts = [];
+
+  class MockXHR {
+    constructor() {
+      this.headers = {};
+      this.upload = {};
+      this.timeout = 0;
+    }
+    open() {}
+    setRequestHeader(key, value) {
+      this.headers[key] = value;
+    }
+    send() {
+      seenTimeouts.push(this.timeout);
+      this.ontimeout?.();
+    }
+    abort() {
+      this.onabort?.();
+    }
+  }
+
+  globalThis.XMLHttpRequest = MockXHR;
+  try {
+    const { client } = createClientWithToken(async () => {
+      throw new Error("fetch should not be called");
+    });
+    await assert.rejects(
+      () => client.uploadQuestionAttachment(
+        "q-timeout",
+        new Blob(["x"], { type: "text/plain" }),
+        "slow.txt",
+        undefined,
+        { onProgress: () => {}, timeoutMs: 45_000 },
+      ),
+      (err) => err instanceof Error && err.name === "TimeoutError" && err.code === "ETIMEDOUT" && /45s/.test(err.message),
+    );
+    assert.deepEqual(seenTimeouts, [45_000]);
+
+    await assert.rejects(
+      () => client.uploadQuestionAttachment(
+        "q-timeout-default",
+        new Blob(["x"], { type: "text/plain" }),
+        "slow-default.txt",
+        undefined,
+        { onProgress: () => {} },
+      ),
+      (err) => err instanceof Error && err.name === "TimeoutError" && /120s/.test(err.message),
+    );
+    assert.deepEqual(seenTimeouts, [45_000, 120_000]);
+  } finally {
+    globalThis.XMLHttpRequest = prevXhr;
+  }
+});
