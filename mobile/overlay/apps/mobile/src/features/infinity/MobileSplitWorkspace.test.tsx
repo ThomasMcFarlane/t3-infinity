@@ -1,4 +1,4 @@
-import { use } from "react";
+import { createContext, use, type ReactNode } from "react";
 import { act, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
@@ -12,7 +12,16 @@ import { MobileSplitWorkspace } from "./MobileSplitWorkspace";
 import { PaneBackActionContext, PaneHeaderControlsContext } from "./paneVisits";
 import type { Edge, Thread } from "./splitTree";
 
+vi.mock("react-native-safe-area-context", () => {
+  const ctx = { top: 24, bottom: 0, left: 0, right: 0 };
+  const Context = createContext(ctx);
+  return {
+    SafeAreaInsetsContext: Context,
+    useSafeAreaInsets: () => use(Context),
+  };
+});
 vi.mock("react-native", () => ({
+  Platform: { OS: "android" },
   View: ({
     children,
     accessibilityLabel,

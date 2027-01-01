@@ -1,13 +1,15 @@
-diff --git a/apps/mobile/src/features/threads/thread-list-items.tsx b/apps/mobile/src/features/threads/thread-list-items.tsx
---- a/apps/mobile/src/features/threads/thread-list-items.tsx
-+++ b/apps/mobile/src/features/threads/thread-list-items.tsx
-@@ -1,5 +1,15 @@
+diff --git aa/apps/mobile/src/features/threads/thread-list-items.tsx bb/apps/mobile/src/features/threads/thread-list-items.tsx
+index 54ebf6e..deb2e4e 100644
+--- aa/apps/mobile/src/features/threads/thread-list-items.tsx
++++ bb/apps/mobile/src/features/threads/thread-list-items.tsx
+@@ -1,5 +1,16 @@
  import { ThreadRowAttentionBadges } from "../infinity/ThreadRowAttentionBadges";
  import type { RowAttentionSummary } from "../infinity/rowAttention";
 +import {
 +  getSplitCopy,
 +  isSplitWorkspaceActive,
 +  openThreadInSplit,
++  openThreadOrganiseMenu,
 +  subscribeSplitWorkspace,
 +} from "../infinity/mobileSplitBridge";
 +import {
@@ -17,7 +19,7 @@ diff --git a/apps/mobile/src/features/threads/thread-list-items.tsx b/apps/mobil
  import {
    threadGroupRowLayout,
    type ThreadGroupDestination,
-@@ -71,6 +81,7 @@ import {
+@@ -71,6 +82,7 @@ import {
    useMemo,
    useRef,
    useState,
@@ -25,7 +27,7 @@ diff --git a/apps/mobile/src/features/threads/thread-list-items.tsx b/apps/mobil
    type ComponentProps,
    type ReactNode,
  } from "react";
-@@ -1563,6 +1574,16 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
+@@ -1564,6 +1576,16 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
    const metrics = useThreadRowMetrics();
    const gt = useGT();
    const m = useMessages();
@@ -42,11 +44,21 @@ diff --git a/apps/mobile/src/features/threads/thread-list-items.tsx b/apps/mobil
    const {
      thread,
      variant,
-@@ -1976,7 +1997,25 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
+@@ -1976,7 +1998,36 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
        ...action,
        title: m(action.title),
      });
 +    const splitCopy = getSplitCopy(sidebarLocale);
++    const organiseMenuItems: MenuAction[] =
++      sidebarPane && !selectionMode
++        ? [
++            {
++              id: "organise-thread",
++              title: splitCopy.organise,
++              image: "slider.horizontal.3",
++            },
++          ]
++        : [];
 +    const splitMenuItems: MenuAction[] =
 +      sidebarPane && splitWorkspaceActive && !selectionMode
 +        ? [
@@ -64,11 +76,12 @@ diff --git a/apps/mobile/src/features/threads/thread-list-items.tsx b/apps/mobil
 +          ]
 +        : [];
      const quickTail: MenuAction[] = [
++      ...organiseMenuItems,
 +      ...splitMenuItems,
        ...(onStartMultiSelect
          ? [
              {
-@@ -2134,6 +2173,10 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
+@@ -2134,6 +2185,10 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
      secondaryMetaItems,
      snoozePresetActions,
      snoozedRow,
@@ -79,10 +92,14 @@ diff --git a/apps/mobile/src/features/threads/thread-list-items.tsx b/apps/mobil
      gt,
      m,
      swipeActions.secondary,
-@@ -2148,6 +2191,13 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
+@@ -2148,6 +2203,17 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
          onStartMultiSelect?.(thread);
          return;
        }
++      if (nativeEvent.event === "organise-thread") {
++        openThreadOrganiseMenu(`${thread.environmentId}:${thread.id}`);
++        return;
++      }
 +      if (nativeEvent.event.startsWith("split:")) {
 +        const edge = nativeEvent.event.slice("split:".length);
 +        if (edge === "left" || edge === "right" || edge === "top" || edge === "bottom") {
@@ -93,3 +110,23 @@ diff --git a/apps/mobile/src/features/threads/thread-list-items.tsx b/apps/mobil
        if (nativeEvent.event === "new-thread-on-branch") onNewThreadOnBranch(thread);
        if (nativeEvent.event === "group:new") addThreadToNewGroup(thread, m);
        if (nativeEvent.event === "group:remove") removeThreadFromGroup(thread, m);
+diff --git aa/apps/mobile/src/components/ui/Menu.android.tsx bb/apps/mobile/src/components/ui/Menu.android.tsx
+index 1f9a66d..9524ba4 100644
+--- aa/apps/mobile/src/components/ui/Menu.android.tsx
++++ bb/apps/mobile/src/components/ui/Menu.android.tsx
+@@ -2,6 +2,7 @@ import * as Haptics from "expo-haptics";
+ import { cloneElement, isValidElement, type ReactElement } from "react";
+ import type { PressableProps } from "react-native";
+ 
++import { notifySidebarRowMenuOpen } from "../../features/infinity/mobileSplitBridge";
+ import { isHeldPress } from "../../lib/heldPress";
+ import { AndroidAnchoredMenu } from "./AndroidAnchoredMenu.android";
+ import type { MenuProps } from "./Menu.types";
+@@ -22,6 +23,7 @@ export function Menu(props: MenuProps) {
+         {(open) => {
+           const { onPress } = child.props;
+           const openFromHold = () => {
++            notifySidebarRowMenuOpen();
+             void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+             open();
+           };

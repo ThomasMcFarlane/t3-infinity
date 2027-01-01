@@ -9,6 +9,7 @@ import { createContext, use, useLayoutEffect, useState, type ReactNode } from "r
 export type PaneHeaderControls = {
   readonly dragHandle: ReactNode;
   readonly onClose: () => void;
+  readonly isFirstPane?: boolean;
 };
 
 export const PaneVisibleContext = createContext<boolean | null>(null);

@@ -9,11 +9,14 @@ import {
 } from "react";
 import {
   PanResponder,
+  Platform,
+  Pressable,
   StyleSheet,
   Text,
   useWindowDimensions,
   View,
 } from "react-native";
+import { SafeAreaInsetsContext, useSafeAreaInsets } from "react-native-safe-area-context";
 import {
   getSplitCopy,
   isDragThresholdMet,
@@ -57,6 +60,7 @@ type Props = {
   focused?: boolean;
   choices: readonly Choice[];
   colors: Colors;
+  sidebarToggle?: { accessibilityLabel: string; onPress: () => void } | null;
   onSelect: (thread: Thread) => void;
   onBack?: () => void;
   onMultiChange?: (multi: boolean) => void;
@@ -173,13 +177,14 @@ export function MobileSplitWorkspace({
   expanded,
   focused = true,
   colors,
-  choices,
+  sidebarToggle = null,
   renderThread,
   onSelect,
   onBack,
   onMultiChange,
 }: Props) {
   const { height: windowHeight } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
   const sidebarLocale = useSyncExternalStore(
     subscribeSidebarLocale,
     readSidebarLocale,
@@ -218,8 +223,6 @@ export function MobileSplitWorkspace({
   const display = fits
     ? { panes, dividers }
     : layoutTree(state.current, { left: 0, top: 0, ...size });
-  const titles = new Map(choices.map((t) => [keyOf(t), t.title]));
-  void titles;
   const multi = panes.length > 1;
   const cancel = () => setDragging(null);
   function commit(next: Tree, selected: Thread) {
@@ -314,12 +317,13 @@ export function MobileSplitWorkspace({
         cancel();
       }}
     >
-      {panes.map(({ thread, box }) => {
+      {panes.map(({ thread, box }, index) => {
         const selected = same(thread, active);
         const visiblePane = expanded ? fits || selected : selected;
         const edge =
           dragging?.drop && same(dragging.drop.target, thread) ? dragging.drop.edge : null;
         const bottomGap = paneBottomGap(windowHeight, originState.y, box, expanded, fits);
+        const paneInsets = expanded && fits && box.top > 0 ? { ...insets, top: 0 } : insets;
         const headerControls =
           expanded && multi
             ? {
@@ -336,8 +340,10 @@ export function MobileSplitWorkspace({
                   const next = close(tree, thread);
                   commit(next, selected ? threads(next)[0]! : active);
                 },
+                isFirstPane: index === 0,
               }
             : null;
+        const iosPaneHeader = Platform.OS === "ios" && headerControls !== null;
         return (
           <View
             key={keyOf(thread)}
@@ -350,24 +356,70 @@ export function MobileSplitWorkspace({
               !visiblePane && styles.hiddenPane,
               {
                 backgroundColor: colors.background,
-                ...(expanded && multi ? { borderWidth: StyleSheet.hairlineWidth, borderColor: colors.border } : null),
               },
             ]}
           >
             <View style={styles.flex} onTouchStart={() => !selected && onSelect(thread)}>
-              <PaneVisibleContext value={visiblePane}>
-                <PaneBottomGapContext value={bottomGap}>
-                  <PaneBackActionContext value={onBack ?? null}>
-                    <PaneHeaderControlsContext value={headerControls}>
-                      {renderThread(thread, multi, (target) => {
-                        // Accessibility actions can fire without a preceding touch to focus this pane.
-                        commit(navigate(tree, thread, target), target);
-                      })}
-                    </PaneHeaderControlsContext>
-                  </PaneBackActionContext>
-                </PaneBottomGapContext>
-              </PaneVisibleContext>
+              {iosPaneHeader && headerControls ? (
+                <View
+                  style={[
+                    styles.iosHeader,
+                    {
+                      backgroundColor: colors.background,
+                      borderBottomColor: colors.border,
+                    },
+                  ]}
+                >
+                  {headerControls.isFirstPane && sidebarToggle ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={sidebarToggle.accessibilityLabel}
+                      onPress={sidebarToggle.onPress}
+                      style={[styles.control, styles.centre]}
+                    >
+                      <Text style={{ color: colors.text, fontSize: 16 }}>◫</Text>
+                    </Pressable>
+                  ) : null}
+                  {headerControls.dragHandle}
+                  <View style={styles.spacer} />
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={splitCopy.closePane}
+                    onPress={headerControls.onClose}
+                    style={[styles.control, styles.centre]}
+                  >
+                    <Text style={{ color: colors.text, fontSize: 20 }}>×</Text>
+                  </Pressable>
+                </View>
+              ) : null}
+              <SafeAreaInsetsContext.Provider value={paneInsets}>
+                <PaneVisibleContext value={visiblePane}>
+                  <PaneBottomGapContext value={bottomGap}>
+                    <PaneBackActionContext value={onBack ?? null}>
+                      <PaneHeaderControlsContext value={iosPaneHeader ? null : headerControls}>
+                        {renderThread(thread, multi, (target) => {
+                          // Accessibility actions can fire without a preceding touch to focus this pane.
+                          commit(navigate(tree, thread, target), target);
+                        })}
+                      </PaneHeaderControlsContext>
+                    </PaneBackActionContext>
+                  </PaneBottomGapContext>
+                </PaneVisibleContext>
+              </SafeAreaInsetsContext.Provider>
             </View>
+            {expanded && multi ? (
+              <View
+                pointerEvents="none"
+                style={[
+                  StyleSheet.absoluteFill,
+                  {
+                    borderWidth: selected ? 1 : StyleSheet.hairlineWidth,
+                    borderColor: colors.border,
+                    opacity: selected ? 1 : 0.4,
+                  },
+                ]}
+              />
+            ) : null}
             {edge && (
               <View
                 pointerEvents="none"
@@ -414,8 +466,14 @@ const styles = StyleSheet.create({
   flex: { flex: 1, minWidth: 0, minHeight: 0, overflow: "hidden" },
   absolute: { position: "absolute", overflow: "hidden" },
   hiddenPane: { display: "none" },
-  row: { flexDirection: "row", alignItems: "center", minHeight: grip, minWidth: 0 },
-  title: { flex: 1, minWidth: 0, fontSize: 15, fontWeight: "600", paddingHorizontal: 8 },
+  iosHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    minHeight: grip,
+    minWidth: 0,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  spacer: { flex: 1, minWidth: 0 },
   centre: { alignItems: "center", justifyContent: "center" },
   control: { width: grip, height: grip, flexShrink: 1 },
   vertical: { width: 3, height: grip, borderRadius: 2 },

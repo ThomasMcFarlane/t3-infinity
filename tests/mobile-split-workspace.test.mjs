@@ -412,9 +412,120 @@ test("split pane header removes extra black bar, double top inset, blue highligh
   assert.match(menuPatchSource, /split:bottom/);
 
   // Main thread header places drag handle on left, close button on right, and sidebar toggle in rail above new thread.
-  assert.match(patchSource, /paneHeaderControls\?\.dragHandle/);
-  assert.match(patchSource, /accessibilityLabel=\{gt`Close pane`\}/);
-  assert.match(patchSource, /panes\.primarySidebarVisible\) return null/);
+  assert.match(patchSource, /paneHeaderControls\.dragHandle/);
+  assert.match(patchSource, /accessibilityLabel=\{splitCopy\.closePane\}/);
+  assert.match(patchSource, /hasNavigationRail/);
   assert.match(patchSource, /showSidebarToggle=\{rail && sidebarToggleable\}/);
   assert.match(patchSource, /if \(showSidebarToggle\)/);
+  assert.match(patchSource, /t3_panel_left/);
+  assert.match(patchSource, /collapseSidebarTitle/);
+  assert.match(patchSource, /openSidebarTitle/);
+  assert.match(patchSource, /props\.sheet \|\| props\.embedded \? null : rawPaneHeaderControls/);
+  assert.match(patchSource, /PaneHeaderControlsContext\.Provider value=\{null\}/);
+});
+
+test("R1 fixes B1-B6 and S1-S5 regression checks (mo-ycyxz0)", () => {
+  const workspaceSource = readFileSync(
+    new URL(
+      "../mobile/overlay/apps/mobile/src/features/infinity/MobileSplitWorkspace.tsx",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const sidebarSource = readFileSync(
+    new URL(
+      "../mobile/overlay/apps/mobile/src/features/infinity/SidebarControls.tsx",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const bridgeSource = readFileSync(
+    new URL(
+      "../mobile/overlay/apps/mobile/src/features/infinity/mobileSplitBridge.ts",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const splitTreeSource = readFileSync(
+    new URL(
+      "../mobile/overlay/apps/mobile/src/features/infinity/splitTree.ts",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const menuPatchSource = readFileSync(
+    new URL(
+      "../mobile/patches/19-mobile-sidebar-split-menu.patch",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const patchSource = readFileSync(
+    new URL(
+      "../mobile/patches/20-mobile-split-header-sidebar-ux.patch",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const readmeSource = readFileSync(
+    new URL("../mobile/README.md", import.meta.url),
+    "utf8",
+  );
+
+  // B1: lower pane in top/bottom split zeroes top safe-area inset while upper pane keeps real inset.
+  assert.match(workspaceSource, /SafeAreaInsetsContext\.Provider/);
+  assert.match(workspaceSource, /expanded && fits && box\.top > 0 \? \{ \.\.\.insets, top: 0 \} : insets/);
+
+  // B2: AppBar guards sheet/embedded and Sheet.android resets PaneHeaderControlsContext to null.
+  assert.match(patchSource, /const paneHeaderControls = props\.sheet \|\| props\.embedded \? null : rawPaneHeaderControls;/);
+  assert.match(patchSource, /<PaneHeaderControlsContext\.Provider value=\{null\}>/);
+
+  // B3: hasNavigationRail controls Material rail vs One UI / iPad sidebar toggle.
+  assert.match(patchSource, /hasNavigationRail: shouldRenderNavigationRail/);
+  assert.match(patchSource, /if \(role !== "content" \|\| !sidebarToggleable \|\| hasNavigationRail\) return null;/);
+  assert.match(patchSource, /paneHeaderControls\.isFirstPane/);
+
+  // B4: iOS split panes render a compact in-tree header bar with drag handle and close button.
+  assert.match(workspaceSource, /Platform\.OS === "ios" && headerControls !== null/);
+  assert.match(workspaceSource, /accessibilityLabel=\{splitCopy\.closePane\}/);
+
+  // B5: Organise… lives in the long-press menu and invokes sidebar.open({ kind: "thread", thread }).
+  assert.match(menuPatchSource, /organise-thread/);
+  assert.match(menuPatchSource, /openThreadOrganiseMenu/);
+  assert.match(sidebarSource, /registerThreadOrganiseHandler/);
+  assert.match(readmeSource, /Organise…/);
+
+  // B6 + S2: drag disarms when hold menu opens, measures from arm point, triggers light haptic, no refs in PanResponder.
+  assert.match(menuPatchSource, /notifySidebarRowMenuOpen/);
+  assert.match(sidebarSource, /subscribeSidebarRowMenuOpen/);
+  assert.match(sidebarSource, /Haptics\.impactAsync\(Haptics\.ImpactFeedbackStyle\.Light\)/);
+  assert.match(sidebarSource, /startPoint = lastPoint \?\? startPoint/);
+  assert.doesNotMatch(sidebarSource, /dragArmedRef/);
+  assert.doesNotMatch(sidebarSource, /longPressTimerRef/);
+  assert.doesNotMatch(sidebarSource, /startPointRef/);
+
+  // S1: neutral active-pane border cue (stronger border on active pane, zero blue tints).
+  assert.match(workspaceSource, /borderWidth: selected \? 1 : StyleSheet\.hairlineWidth/);
+  assert.doesNotMatch(workspaceSource, /colors\.primary/);
+
+  // S4: translated labels for en-GB and th.
+  const en = getSplitCopy("en-GB");
+  const th = getSplitCopy("th");
+  assert.equal(en.closePane, "Close pane");
+  assert.equal(en.organise, "Organise…");
+  assert.equal(en.collapseSidebar, "Collapse sidebar");
+  assert.equal(en.openSidebar, "Open sidebar");
+  assert.equal(th.closePane, "ปิดหน้าต่าง");
+  assert.equal(th.organise, "จัดระเบียบ…");
+  assert.equal(th.collapseSidebar, "ซ่อนแถบด้านข้าง");
+  assert.equal(th.openSidebar, "เปิดแถบด้านข้าง");
+  assert.match(bridgeSource, /closePane:/);
+  assert.match(bridgeSource, /organise:/);
+
+  // S5: dead code removed and minimumPaneHeight no longer reserves 46dp header bar.
+  assert.doesNotMatch(workspaceSource, /void titles/);
+  assert.doesNotMatch(workspaceSource, /const titles =/);
+  assert.doesNotMatch(workspaceSource, /\brow:\s*\{/);
+  assert.doesNotMatch(workspaceSource, /\btitle:\s*\{/);
+  assert.match(splitTreeSource, /export const minimumPaneHeight = 75 \+ 184 \+ 1;/);
 });

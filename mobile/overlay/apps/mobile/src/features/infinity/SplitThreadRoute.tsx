@@ -5,6 +5,7 @@ import { View } from "react-native";
 import { useMobileNavigationTheme } from "../../lib/useMobileNavigationTheme";
 import { useDestinationThreadShells } from "../../state/entities";
 import { useAdaptiveWorkspaceLayout } from "../layout/adaptive-workspace-context";
+import { useSidebarToggle } from "../layout/useSidebarToggle";
 import { useAndroidWorkspaceBack } from "../layout/workspace/useAndroidWorkspaceNavigation";
 import { ThreadRouteScreen } from "../threads/ThreadRouteScreen";
 import { InspectorContentScope } from "../threads/thread-inspector-preview";
@@ -32,6 +33,7 @@ function LiveWorkspace({
   threadId: string;
 }) {
   const { layout } = useAdaptiveWorkspaceLayout();
+  const sidebarToggle = useSidebarToggle();
   const navigation = useNavigation();
   const focused = useIsFocused();
   const goBack = useAndroidWorkspaceBack();
@@ -50,6 +52,7 @@ function LiveWorkspace({
         focused={focused}
         active={{ environmentId, threadId }}
         colors={colors}
+        sidebarToggle={sidebarToggle}
         onBack={goBack}
         choices={shells
           .filter((t) => t.archivedAt === null)

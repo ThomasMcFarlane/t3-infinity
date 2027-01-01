@@ -5,7 +5,8 @@ import type {
 } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import * as Haptics from "expo-haptics";
+import { useEffect, useLayoutEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
   Alert,
   KeyboardAvoidingView,
@@ -31,7 +32,9 @@ import {
   isDragThresholdMet,
   isSplitWorkspaceActive,
   openThreadInSplit,
+  registerThreadOrganiseHandler,
   subscribeSidebarDrag,
+  subscribeSidebarRowMenuOpen,
   subscribeSplitWorkspace,
 } from "./mobileSplitBridge";
 import { SymbolIcon } from "./PillBar";
@@ -202,27 +205,29 @@ function SidebarDragRow({
   splitActive: boolean;
   children: ReactNode;
 }) {
-  const dragArmedRef = useRef(false);
-  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const startPointRef = useRef<{ x: number; y: number } | null>(null);
   const [pan] = useState(() => {
     let latestThread = thread;
     let latestSplitActive = splitActive;
+    let dragArmed = false;
+    let longPressTimer: ReturnType<typeof setTimeout> | null = null;
+    let startPoint: { x: number; y: number } | null = null;
+    let lastPoint: { x: number; y: number } | null = null;
     let owningDrag = false;
     let draggedThread: { thread: { environmentId: string; threadId: string }; title: string } = {
       thread: { environmentId: thread.environmentId, threadId: thread.id },
       title: thread.title,
     };
     const clearTimer = () => {
-      if (longPressTimerRef.current) {
-        clearTimeout(longPressTimerRef.current);
-        longPressTimerRef.current = null;
+      if (longPressTimer) {
+        clearTimeout(longPressTimer);
+        longPressTimer = null;
       }
     };
     const cancelIfOwning = () => {
       clearTimer();
-      dragArmedRef.current = false;
-      startPointRef.current = null;
+      dragArmed = false;
+      startPoint = null;
+      lastPoint = null;
       if (!owningDrag) return;
       owningDrag = false;
       dispatchSidebarThreadDrag({
@@ -233,38 +238,60 @@ function SidebarDragRow({
         y: 0,
       });
     };
+    const hasMovedPastThreshold = (x: number, y: number, dx: number, dy: number) => {
+      if (startPoint && Number.isFinite(x) && Number.isFinite(y)) {
+        return isDragThresholdMet(x - startPoint.x, y - startPoint.y);
+      }
+      return isDragThresholdMet(dx, dy);
+    };
     const responder = PanResponder.create({
       onStartShouldSetPanResponder: () => false,
       onStartShouldSetPanResponderCapture: (evt) => {
         if (!latestSplitActive) return false;
         clearTimer();
-        dragArmedRef.current = false;
-        startPointRef.current = { x: evt.nativeEvent.pageX, y: evt.nativeEvent.pageY };
-        longPressTimerRef.current = setTimeout(() => {
-          dragArmedRef.current = true;
+        dragArmed = false;
+        startPoint = { x: evt.nativeEvent.pageX, y: evt.nativeEvent.pageY };
+        lastPoint = startPoint;
+        longPressTimer = setTimeout(() => {
+          dragArmed = true;
+          startPoint = lastPoint ?? startPoint;
           draggedThread = {
             thread: { environmentId: latestThread.environmentId, threadId: latestThread.id },
             title: latestThread.title,
           };
+          try {
+            void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)?.catch?.(() => undefined);
+          } catch {
+            // Haptics unavailable in test/unsupported hosts.
+          }
         }, 280);
         return false;
       },
-      onMoveShouldSetPanResponderCapture: (_evt, g) => {
+      onMoveShouldSetPanResponderCapture: (evt, g) => {
         if (!latestSplitActive) return false;
-        if (!dragArmedRef.current) {
-          if (Math.hypot(g.dx, g.dy) > 10) {
+        const pageX = evt.nativeEvent.pageX;
+        const pageY = evt.nativeEvent.pageY;
+        if (Number.isFinite(pageX) && Number.isFinite(pageY)) {
+          lastPoint = { x: pageX, y: pageY };
+        }
+        if (!dragArmed) {
+          const dist =
+            startPoint && Number.isFinite(pageX) && Number.isFinite(pageY)
+              ? Math.hypot(pageX - startPoint.x, pageY - startPoint.y)
+              : Math.hypot(g.dx, g.dy);
+          if (dist > 10) {
             clearTimer();
-            startPointRef.current = null;
+            startPoint = null;
           }
           return false;
         }
-        return isDragThresholdMet(g.dx, g.dy);
+        return hasMovedPastThreshold(g.moveX || pageX, g.moveY || pageY, g.dx, g.dy);
       },
       onPanResponderTerminationRequest: () => !owningDrag,
       onShouldBlockNativeResponder: () => owningDrag,
       onPanResponderGrant: () => {
         clearTimer();
-        if (!dragArmedRef.current) return;
+        if (!dragArmed) return;
         draggedThread = {
           thread: { environmentId: latestThread.environmentId, threadId: latestThread.id },
           title: latestThread.title,
@@ -281,14 +308,20 @@ function SidebarDragRow({
           y: g.moveY,
         });
       },
-      onPanResponderRelease: (_, g) => {
+      onPanResponderRelease: (evt, g) => {
         clearTimer();
-        dragArmedRef.current = false;
-        startPointRef.current = null;
+        const metThreshold = hasMovedPastThreshold(
+          g.moveX || evt.nativeEvent.pageX,
+          g.moveY || evt.nativeEvent.pageY,
+          g.dx,
+          g.dy,
+        );
+        dragArmed = false;
+        startPoint = null;
         if (!owningDrag) return;
         owningDrag = false;
         dispatchSidebarThreadDrag({
-          phase: isDragThresholdMet(g.dx, g.dy) ? "drop" : "cancel",
+          phase: metThreshold ? "drop" : "cancel",
           thread: draggedThread.thread,
           title: draggedThread.title,
           x: g.moveX,
@@ -309,6 +342,7 @@ function SidebarDragRow({
   useLayoutEffect(() => {
     pan.update(thread, splitActive);
   });
+  useEffect(() => subscribeSidebarRowMenuOpen(pan.cancelIfOwning), [pan]);
   useEffect(
     () => () => {
       pan.cancelIfOwning();
@@ -365,6 +399,10 @@ export function ThreadTools({
   const flags = sidebar.attention.get(key);
   const section = sidebar.owners.get(key);
   const pinned = section && sidebar.prefs.sections[section.key]?.pins?.includes(key);
+  useEffect(
+    () => registerThreadOrganiseHandler(key, () => sidebar.open({ kind: "thread", thread })),
+    [key, sidebar, thread],
+  );
   return (
     <View className="min-w-0 flex-row items-center overflow-hidden">
       <SidebarDragRow thread={thread} splitActive={splitActive}>

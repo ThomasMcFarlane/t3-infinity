@@ -688,10 +688,13 @@ test("SidebarDragRow enables whole-row long-press drag, removes right-side icons
   assert.match(source, /function SidebarDragRow/);
   assert.match(source, /onStartShouldSetPanResponderCapture/);
   assert.match(source, /onMoveShouldSetPanResponderCapture/);
-  assert.match(source, /onPanResponderGrant: \(\) => \{\s*clearTimer\(\);\s*if \(!dragArmedRef\.current\) return;\s*draggedThread = \{/);
+  assert.match(source, /onPanResponderGrant: \(\) => \{\s*clearTimer\(\);\s*if \(!dragArmed\) return;\s*draggedThread = \{/);
   assert.match(source, /owningDrag = true;/);
   assert.match(source, /pan\.cancelIfOwning\(\);/);
-  assert.match(source, /isDragThresholdMet\(g\.dx, g\.dy\)/);
+  assert.match(source, /hasMovedPastThreshold\(/);
+  assert.match(source, /startPoint = lastPoint \?\? startPoint/);
+  assert.match(source, /subscribeSidebarRowMenuOpen\(pan\.cancelIfOwning\)/);
+  assert.match(source, /Haptics\.impactAsync\(Haptics\.ImpactFeedbackStyle\.Light\)/);
   assert.match(source, /splitCopy\.edges\[edge\]/);
   const threadToolsBlock = source.slice(
     source.indexOf("export function ThreadTools"),
@@ -718,5 +721,7 @@ test("19-mobile-sidebar-split-menu.patch places Split pane at top level with squ
   assert.match(patch, /export const ThreadListRow[\s\S]*const splitWorkspaceActive = useSyncExternalStore/);
   assert.match(patch, /export const ThreadListRow[\s\S]*const sidebarLocale = useSyncExternalStore/);
   assert.doesNotMatch(patch, /ThreadListPendingRow/);
+  assert.match(patch, /\.\.\.organiseMenuItems,/);
   assert.match(patch, /\.\.\.splitMenuItems,/);
+  assert.match(patch, /notifySidebarRowMenuOpen/);
 });
