@@ -314,10 +314,10 @@ test("mo-fix20s R2: QuestionDetail removes 1s Editor interval, avoids sync SQLit
   assert.match(src, /const concurrency = Math\.min\(2, queue\.length\);/);
 });
 
-test("mo-fix20s R2: InfinityPill virtualizes list via FlatList without ScrollView key remounts", () => {
+test("mo-fix20s R2: InfinityPill virtualizes list via FlatList and resets scroll per tab/approval key", () => {
   const src = readFeature("InfinityPill.tsx");
-  assert.doesNotMatch(src, /<ScrollView\s+key=\{selected\?\.id \?\? current\.tab\}/, "ScrollView must not remount on every tab/selection change");
-  assert.match(src, /<FlatList[\s\S]*data=\{visible\}[\s\S]*renderItem=\{renderListRow\}/);
+  assert.match(src, /<FlatList\s+key=\{current\.tab\}[\s\S]*data=\{visible\}[\s\S]*renderItem=\{renderListRow\}/);
+  assert.match(src, /<ScrollView\s+key=\{selected\?\.id \?\? "empty"\}/);
   assert.match(src, /removeClippedSubviews=\{Platform\.OS === "android"\}/);
 });
 
@@ -364,4 +364,24 @@ test("mo-fix20s R2: attachment strip, media cache, attachmentState, inbox, and m
     const in2 = md.parseInlineMarkdown("Hello **world**");
     assert.equal(in1, in2, "parseInlineMarkdown must return cached AST on identical input");
   }
+});
+
+test("mo-fix20s R2 Opus blockers: inbox immutable updatedAt, 150ms question debounce, media cache dir/cap/refcount/dedup, expiry lock, and draft timer cancel", () => {
+  const inboxSrc = readFeature("inbox.ts");
+  assert.doesNotMatch(inboxSrc, /existing\.updatedAt\s*=/, "setFeed must not mutate readonly FeedEntry.updatedAt");
+  assert.match(inboxSrc, /const refreshed: FeedEntry = \{ \.\.\.existing, updatedAt: nowMs \};/);
+  assert.match(inboxSrc, /function scheduleQuestionEventRefresh\(/);
+  assert.match(inboxSrc, /\},\s*150\);/);
+  assert.match(inboxSrc, /registerAuthCacheClearer\(/);
+
+  const mediaSrc = readFeature("QuestionMedia.tsx");
+  assert.match(mediaSrc, /const MEDIA_CACHE_SUBDIR = "infinity-media-cache";/);
+  assert.match(mediaSrc, /const MAX_CACHED_ATTACHMENT_TOTAL_BYTES = 50 \* 1024 \* 1024;/);
+  assert.match(mediaSrc, /const inFlightAttachmentFetches = new Map<string, InFlightAttachmentFetch>\(\);/);
+  assert.match(mediaSrc, /if \(entry\.refCount > 0\) continue;/);
+  assert.match(mediaSrc, /registerMomentoAuthCacheClearer\(clearAttachmentDiskCache\);/);
+
+  const detailSrc = readFeature("QuestionDetail.tsx");
+  assert.match(detailSrc, /if \(allBoundaries\.some\(\(ms\) => ms <= nowMs && expiryNow < ms\)\) \{\s*setExpiryNow\(nowMs\);/);
+  assert.match(detailSrc, /cancelApprovalReasonStorageTimer\(q\.id\);\s*try \{\s*Storage\.removeItemSync\(/);
 });

@@ -604,16 +604,14 @@ function writeLocalApprovalReasonDraft(questionId, reason, savedAtMs = Date.now(
     cleared: Boolean(cleared),
   };
   try {
-    storage.setItem(
-      makeLocalApprovalReasonKey(questionId),
-      JSON.stringify({
-        questionId,
-        savedAtMs: ts,
-        reason: entry.reason,
-        ...(cleared ? { cleared: true } : {}),
-      }),
-    );
-    getLocalApprovalReasonCache(storage)?.set(questionId, entry);
+    const raw = JSON.stringify({
+      questionId,
+      savedAtMs: ts,
+      reason: entry.reason,
+      ...(cleared ? { cleared: true } : {}),
+    });
+    storage.setItem(makeLocalApprovalReasonKey(questionId), raw);
+    getLocalApprovalReasonCache(storage)?.set(questionId, { raw, value: entry });
     return true;
   } catch {
     return false;
@@ -625,18 +623,19 @@ function readLocalApprovalReasonDraft(questionId) {
   const storage = getDraftFallbackStorage();
   if (!storage || typeof storage.getItem !== "function") return null;
   const cache = getLocalApprovalReasonCache(storage);
-  if (cache && cache.has(questionId)) {
-    return cache.get(questionId);
-  }
   try {
     const raw = storage.getItem(makeLocalApprovalReasonKey(questionId));
+    const cached = cache?.get(questionId);
+    if (cached && cached.raw === raw) {
+      return cached.value;
+    }
     if (!raw) {
-      cache?.set(questionId, null);
+      cache?.set(questionId, { raw: raw ?? null, value: null });
       return null;
     }
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object") {
-      cache?.set(questionId, null);
+      cache?.set(questionId, { raw, value: null });
       return null;
     }
     const savedAtMs = typeof parsed.savedAtMs === "number" && Number.isFinite(parsed.savedAtMs)
@@ -644,15 +643,15 @@ function readLocalApprovalReasonDraft(questionId) {
       : 0;
     if (parsed.cleared === true) {
       const value = { savedAtMs, reason: "", cleared: true };
-      cache?.set(questionId, value);
+      cache?.set(questionId, { raw, value });
       return value;
     }
     if (typeof parsed.reason !== "string" || !parsed.reason.trim()) {
-      cache?.set(questionId, null);
+      cache?.set(questionId, { raw, value: null });
       return null;
     }
     const value = { savedAtMs, reason: parsed.reason, cleared: false };
-    cache?.set(questionId, value);
+    cache?.set(questionId, { raw, value });
     return value;
   } catch {
     return null;
@@ -663,7 +662,7 @@ function clearLocalApprovalReasonDraft(questionId) {
   if (!questionId) return;
   const storage = getDraftFallbackStorage();
   if (!storage || typeof storage.removeItem !== "function") return;
-  getLocalApprovalReasonCache(storage)?.set(questionId, null);
+  getLocalApprovalReasonCache(storage)?.set(questionId, { raw: null, value: null });
   try {
     storage.removeItem(makeLocalApprovalReasonKey(questionId));
   } catch {
@@ -725,9 +724,9 @@ function pruneLocalApprovalReasonDrafts({
     if (invalidEntry || expiredByTtl || missingFromActive) {
       try {
         storage.removeItem(key);
-        cache?.set(keyQuestionId, null);
+        cache?.set(keyQuestionId, { raw: null, value: null });
         if (entryQuestionId && entryQuestionId !== keyQuestionId) {
-          cache?.set(entryQuestionId, null);
+          cache?.set(entryQuestionId, { raw: null, value: null });
         }
         removed += 1;
       } catch {
@@ -743,9 +742,9 @@ function pruneLocalApprovalReasonDrafts({
     for (let i = 0; i < excess; i += 1) {
       try {
         storage.removeItem(kept[i].key);
-        cache?.set(kept[i].keyQuestionId, null);
+        cache?.set(kept[i].keyQuestionId, { raw: null, value: null });
         if (kept[i].entryQuestionId && kept[i].entryQuestionId !== kept[i].keyQuestionId) {
-          cache?.set(kept[i].entryQuestionId, null);
+          cache?.set(kept[i].entryQuestionId, { raw: null, value: null });
         }
         removed += 1;
       } catch {
@@ -9938,6 +9937,10 @@ export function NativeBottomPill({
   const [approvalError, setApprovalError] = useState(null);
   const errorMessage = approvalError?.key === expandedApprovalKey ? approvalError?.message : null;
   const [loadError, setLoadError] = useState(null);
+  const loadErrorRef = useRef(null);
+  useEffect(() => {
+    loadErrorRef.current = loadError;
+  }, [loadError]);
   const [streamError, setStreamError] = useState(null);
   const streamErrorIsAuthRef = useRef(false);
   const effectiveLoadError = loadError ?? streamError;
@@ -9965,6 +9968,7 @@ export function NativeBottomPill({
   const lightboxOpenRef = useRef(false);
   lightboxZoomRef.current = lightboxZoom;
   const attachmentLocalSeqRef = useRef(0);
+  const removedAttachmentLocalIdsRef = useRef(new Set());
   const fetchedIconAttemptedRef = useRef(new Set());
   const fetchedImageAttemptedRef = useRef(new Set());
   const imageObjectUrlsRef = useRef(new Map());
@@ -12164,7 +12168,9 @@ export function NativeBottomPill({
 
     const isAdrsOnly = opts?.adrsOnly === true;
     const isQuestionsOnly = opts?.questionsOnly === true;
-    const canSkipFeed = (isAdrsOnly || isQuestionsOnly)
+    const hasActiveErrorOrOutage = Boolean(loadErrorRef.current || outageSurfacedRef.current);
+    const canSkipFeed = !hasActiveErrorOrOutage
+      && (isAdrsOnly || isQuestionsOnly)
       && Boolean(feedStateRef.current?.loaded);
     const usePinnedFeed = typeof client.loadPinnedFeedData === "function";
     const feedPromise = canSkipFeed
@@ -12331,7 +12337,9 @@ export function NativeBottomPill({
       return merged;
     };
 
-    const canSkipQuestions = isAdrsOnly && Boolean(scopeQuestionsSettledRef.current);
+    const canSkipQuestions = !hasActiveErrorOrOutage
+      && isAdrsOnly
+      && Boolean(scopeQuestionsSettledRef.current);
     const questionsPromise = canSkipQuestions
       ? Promise.resolve(null)
       : observeEarlyError(
@@ -12364,15 +12372,17 @@ export function NativeBottomPill({
         }
         const list = Array.isArray(res?.adrs) ? res.adrs : EMPTY_LIST;
         const adrsChanged = !deepEqualJson(rawAdrsRef.current, list);
+        const isFirstAdrLoad = !adrsLoadedRef.current;
+        const shouldApplyAdrs = adrsChanged || isFirstAdrLoad;
         if (adrsChanged) {
           rawAdrsRef.current = list;
           setRawAdrs(list);
         }
-        if (!adrsLoadedRef.current) {
+        if (isFirstAdrLoad) {
           adrsLoadedRef.current = true;
           setAdrsLoaded(true);
         }
-        if (adrsChanged && effectiveAttentionStore && typeof effectiveAttentionStore.applyMessage === "function") {
+        if (shouldApplyAdrs && effectiveAttentionStore && typeof effectiveAttentionStore.applyMessage === "function") {
           const adrItems = buildAdrAttentionItems(list);
           selfUpdatingAttentionRef.current = true;
           try {
@@ -12447,11 +12457,13 @@ export function NativeBottomPill({
         }
         setQuestionsLoaded(true);
         scopeQuestionsSettledRef.current = true;
-        if (!questionsUnchanged) {
+        const pillEntryLoaded = Boolean(effectivePillStore?.get?.(pillStoreKey)?.questionsLoaded);
+        if (!questionsUnchanged || !pillEntryLoaded) {
           effectivePillStore?.setQuestions?.(pillStoreKey, filteredQuestions, { meta: pillStoreMetaRef.current });
         }
         if (qFetchMeta?.globalComplete) {
-          if (!questionsUnchanged) {
+          const inboxEntryLoaded = Boolean(effectivePillStore?.getInbox?.()?.questionsLoaded);
+          if (!questionsUnchanged || !inboxEntryLoaded) {
             effectivePillStore?.setInboxQuestions?.(filteredQuestions);
           }
           const activeIdsList = filteredQuestions.map((q) => q?.id).filter(Boolean).sort();
@@ -12664,13 +12676,17 @@ export function NativeBottomPill({
         }
       } else {
         const questionsUnchanged = deepEqualJson(rawQuestionsRef.current, filteredQuestions);
+        const pillEntryLoaded = Boolean(effectivePillStore?.get?.(pillStoreKey)?.questionsLoaded);
         if (!questionsUnchanged) {
           rawQuestionsRef.current = filteredQuestions;
           setRawQuestions(filteredQuestions);
+        }
+        if (!questionsUnchanged || !pillEntryLoaded) {
           effectivePillStore?.setQuestions?.(pillStoreKey, filteredQuestions, { meta: pillStoreMetaRef.current });
         }
         if (globalComplete) {
-          if (!questionsUnchanged) {
+          const inboxEntryLoaded = Boolean(effectivePillStore?.getInbox?.()?.questionsLoaded);
+          if (!questionsUnchanged || !inboxEntryLoaded) {
             effectivePillStore?.setInboxQuestions?.(filteredQuestions);
           }
           const activeIdsList = filteredQuestions.map((q) => q?.id).filter(Boolean).sort();
@@ -13214,7 +13230,7 @@ export function NativeBottomPill({
     if (!firstErr && (!qOk || !iOk)) {
       // A retry may have armed the outage deadline before it was cancelled.
       resetOutageGraceState();
-    } else if (qOk && iOk) {
+    } else if (qOk && iOk && !canSkipQuestions && !canSkipFeed) {
       // A settlement during backoff bypasses the usual SSE pending flag.
       const shouldRunPending = !canApplySnapshot || pendingSseRefreshRef.current;
       resetOutageGraceState();
@@ -16056,6 +16072,10 @@ export function NativeBottomPill({
       while (nextIndex < entries.length) {
         const entry = entries[nextIndex++];
         if (!entry) break;
+        if (removedAttachmentLocalIdsRef.current.has(entry.localId)) {
+          removedAttachmentLocalIdsRef.current.delete(entry.localId);
+          continue;
+        }
         await uploadSingleAttachment(questionId, entry.localId, entry.file);
       }
     };
@@ -16067,6 +16087,7 @@ export function NativeBottomPill({
   const handleRemoveAttachment = useCallback((questionId, localId, event) => {
     stopEvent(event);
     if (!questionId || !localId) return;
+    removedAttachmentLocalIdsRef.current.add(localId);
     const list = attachmentsByQuestionId[questionId] ?? EMPTY_LIST;
     const target = list.find((item) => item.localId === localId);
     setAttachmentsByQuestionId((prev) => {

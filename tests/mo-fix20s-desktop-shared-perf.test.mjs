@@ -174,3 +174,106 @@ test("mo-fix20s: desktop native-bottom-pill splits ResizeObserver from typing, d
   assert.match(cssSrc, /\.ast-list\s*\{[^}]*contain:\s*layout style;/);
   assert.match(cssSrc, /\.ast-row\s*\{[^}]*contain:\s*layout style;/);
 });
+
+test("mo-fix20s R2 Opus blockers: loadPinnedFeedData clears scoped/links caches on 403 from any endpoint", async () => {
+  for (const failingEndpoint of ["projects", "issues", "links", "status"]) {
+    let shouldFail = false;
+    const counts = { projects: 0, issues: 0, links: 0, status: 0 };
+    const fakeFetch = async (url) => {
+      const u = String(url);
+      if (/\/api\/v1\/projects\/[^/]+\/links/.test(u)) {
+        counts.links += 1;
+        if (shouldFail && failingEndpoint === "links") {
+          return new Response(JSON.stringify({ error: "forbidden" }), { status: 403, headers: { "content-type": "application/json" } });
+        }
+        return new Response(JSON.stringify({ items: [{ url: "t3-thread://v2/hq0/t-1" }] }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (/\/api\/v1\/projects\/[^/]+\//.test(u) || u.includes("/status")) {
+        counts.status += 1;
+        if (shouldFail && failingEndpoint === "status") {
+          return new Response(JSON.stringify({ error: "forbidden" }), { status: 403, headers: { "content-type": "application/json" } });
+        }
+        return new Response(JSON.stringify({ workers: [], leases: [], active_leases: [] }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (u.includes("/api/v1/projects")) {
+        counts.projects += 1;
+        if (shouldFail && failingEndpoint === "projects") {
+          return new Response(JSON.stringify({ error: "forbidden" }), { status: 403, headers: { "content-type": "application/json" } });
+        }
+        return new Response(JSON.stringify({ items: [{ key: "ThomasMcFarlane/t3-infinity", name: "t3-infinity" }] }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (u.includes("/api/v1/issues")) {
+        counts.issues += 1;
+        if (shouldFail && failingEndpoint === "issues") {
+          return new Response(JSON.stringify({ error: "forbidden" }), { status: 403, headers: { "content-type": "application/json" } });
+        }
+        return new Response(JSON.stringify({ items: [{ id: "mo-1", title: "Task", status: "in_progress", project: "ThomasMcFarlane/t3-infinity" }] }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    };
+
+    let nowMs = Date.now();
+    const client = createMomentoApiClient({
+      origin: "https://momento.example.test",
+      now: () => nowMs,
+      pollIntervalMs: 1_000,
+      fetchImpl: fakeFetch,
+      tokenExchangeImpl: async () => ({
+        token: "tok-test",
+        expiresAt: new Date(nowMs + 600_000).toISOString(),
+      }),
+    });
+
+    // Warm both scopedFeedCache and projectLinksCache.
+    await client.loadPinnedFeedData({
+      scope: "project",
+      projectKey: "ThomasMcFarlane/t3-infinity",
+      reuseInbox: false,
+    });
+    const issuesBefore403 = counts.issues;
+    const linksBefore403 = counts.links;
+
+    if (failingEndpoint === "projects") {
+      // Expire projectDirectory (1s) while keeping projectLinksCache (60s) warm.
+      nowMs += 1_500;
+    } else if (failingEndpoint === "links") {
+      // Expire projectLinksCache (60s) so /links is hit directly.
+      nowMs += 65_000;
+    }
+
+    // Trigger 403 on the target endpoint with reuseInbox: false.
+    shouldFail = true;
+    await assert.rejects(
+      () => client.loadPinnedFeedData({
+        scope: "project",
+        projectKey: "ThomasMcFarlane/t3-infinity",
+        reuseInbox: false,
+      }),
+      (err) => err?.status === 403,
+      `expected 403 from ${failingEndpoint}`,
+    );
+
+    // Recover and call with reuseInbox: true: caches must have been cleared.
+    shouldFail = false;
+    await client.loadPinnedFeedData({
+      scope: "project",
+      projectKey: "ThomasMcFarlane/t3-infinity",
+      reuseInbox: true,
+    });
+    assert.ok(counts.issues > issuesBefore403, `scopedFeedCache must be cleared after 403 from ${failingEndpoint}`);
+    assert.ok(counts.links > linksBefore403, `projectLinksCache must be cleared after 403 from ${failingEndpoint}`);
+  }
+});
+
+test("mo-fix20s R2 Opus blockers: desktop pill handles active error skip, first ADR apply, empty questionsLoaded, raw storage comparison, and removed queued uploads", () => {
+  const pillSrc = fs.readFileSync(path.join(root, "src/native-bottom-pill.mjs"), "utf8");
+
+  assert.match(pillSrc, /const hasActiveErrorOrOutage = Boolean\(loadErrorRef\.current \|\| outageSurfacedRef\.current\);/);
+  assert.match(pillSrc, /else if \(qOk && iOk && !canSkipQuestions && !canSkipFeed\)/);
+  assert.match(pillSrc, /const isFirstAdrLoad = !adrsLoadedRef\.current;/);
+  assert.match(pillSrc, /if \(shouldApplyAdrs && effectiveAttentionStore && typeof effectiveAttentionStore\.applyMessage === "function"\)/);
+  assert.match(pillSrc, /if \(!questionsUnchanged \|\| !pillEntryLoaded\)/);
+  assert.match(pillSrc, /if \(!questionsUnchanged \|\| !inboxEntryLoaded\)/);
+  assert.match(pillSrc, /if \(cached && cached\.raw === raw\)/);
+  assert.match(pillSrc, /removedAttachmentLocalIdsRef\.current\.has\(entry\.localId\)/);
+});

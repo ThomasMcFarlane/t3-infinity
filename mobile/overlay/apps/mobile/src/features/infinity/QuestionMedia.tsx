@@ -1,4 +1,4 @@
-import { File, Paths } from "expo-file-system";
+import { Directory, File, Paths } from "expo-file-system";
 import { VideoView, useVideoPlayer } from "expo-video";
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import {
@@ -26,7 +26,7 @@ import {
 } from "./momento-api-client.mjs";
 import { InlineAudioPlayer } from "./InlineAudioPlayer";
 import { getPillCopy } from "./pillI18n";
-import { client } from "./useMomento";
+import { client, registerMomentoAuthCacheClearer } from "./useMomento";
 
 export type ImageMeta = {
   itemKey?: string;
@@ -51,13 +51,111 @@ function Clip({ uri }: { uri: string }) {
 }
 
 const MAX_CACHED_ATTACHMENT_FILES = 24;
-const cachedAttachmentFiles = new Map<string, { file: File; uri: string }>();
+const MAX_CACHED_ATTACHMENT_TOTAL_BYTES = 50 * 1024 * 1024;
+const MEDIA_CACHE_SUBDIR = "infinity-media-cache";
+type CachedAttachmentEntry = {
+  file: File;
+  uri: string;
+  sizeBytes: number;
+  refCount: number;
+};
+type InFlightAttachmentFetch = {
+  promise: Promise<string | null>;
+  controller: AbortController;
+  subscribers: number;
+};
+const cachedAttachmentFiles = new Map<string, CachedAttachmentEntry>();
+const inFlightAttachmentFetches = new Map<string, InFlightAttachmentFetch>();
+let cachedAttachmentTotalBytes = 0;
+let mediaCacheStartupWiped = false;
+
+function getMediaCacheDirectory(): Directory {
+  return new Directory(Paths.cache, MEDIA_CACHE_SUBDIR);
+}
+
+function wipeMediaCacheDirectory(): void {
+  try {
+    const dir = getMediaCacheDirectory();
+    if (dir.exists) {
+      dir.delete();
+    }
+    dir.create({ intermediates: true, idempotent: true });
+  } catch {
+    // Best-effort cache directory wipe/init.
+  }
+}
+
+function ensureMediaCacheDirReady(): Directory {
+  const dir = getMediaCacheDirectory();
+  if (!mediaCacheStartupWiped) {
+    mediaCacheStartupWiped = true;
+    wipeMediaCacheDirectory();
+    return dir;
+  }
+  try {
+    if (!dir.exists) dir.create({ intermediates: true, idempotent: true });
+  } catch {
+    // Ignore if already created.
+  }
+  return dir;
+}
+
+export function clearAttachmentDiskCache(): void {
+  cachedAttachmentFiles.clear();
+  cachedAttachmentTotalBytes = 0;
+  mediaCacheStartupWiped = true;
+  wipeMediaCacheDirectory();
+}
+
+registerMomentoAuthCacheClearer(clearAttachmentDiskCache);
+
+function isMediaAuthError(error: unknown): boolean {
+  const status = (error as { status?: unknown } | null)?.status;
+  return status === 401 || status === 403;
+}
+
+function deleteEntryFile(entry: CachedAttachmentEntry | undefined): void {
+  if (!entry) return;
+  try {
+    if (entry.file.exists) entry.file.delete();
+  } catch {
+    // Best-effort cleanup of cache file.
+  }
+}
+
+function evictAttachmentCacheOverflow(): void {
+  for (const [key, entry] of cachedAttachmentFiles.entries()) {
+    if (
+      cachedAttachmentFiles.size <= MAX_CACHED_ATTACHMENT_FILES
+      && cachedAttachmentTotalBytes <= MAX_CACHED_ATTACHMENT_TOTAL_BYTES
+    ) {
+      break;
+    }
+    if (entry.refCount > 0) continue;
+    cachedAttachmentFiles.delete(key);
+    cachedAttachmentTotalBytes = Math.max(0, cachedAttachmentTotalBytes - entry.sizeBytes);
+    deleteEntryFile(entry);
+  }
+}
+
+function retainCachedAttachmentEntry(cacheKey: string): void {
+  const entry = cachedAttachmentFiles.get(cacheKey);
+  if (entry) entry.refCount += 1;
+}
+
+function releaseCachedAttachmentEntry(cacheKey: string): void {
+  const entry = cachedAttachmentFiles.get(cacheKey);
+  if (!entry) return;
+  entry.refCount = Math.max(0, entry.refCount - 1);
+  evictAttachmentCacheOverflow();
+}
 
 function getCachedAttachmentUri(cacheKey: string): string | null {
   const entry = cachedAttachmentFiles.get(cacheKey);
   if (!entry) return null;
   if (!entry.file.exists) {
     cachedAttachmentFiles.delete(cacheKey);
+    cachedAttachmentTotalBytes = Math.max(0, cachedAttachmentTotalBytes - entry.sizeBytes);
     return null;
   }
   // Touch LRU order.
@@ -66,29 +164,97 @@ function getCachedAttachmentUri(cacheKey: string): string | null {
   return entry.uri;
 }
 
-function storeCachedAttachmentFile(cacheKey: string, file: File): string {
+function storeCachedAttachmentFile(cacheKey: string, file: File, sizeBytes: number): string {
   const existing = cachedAttachmentFiles.get(cacheKey);
-  if (existing && existing.file !== file) {
-    try {
-      if (existing.file.exists) existing.file.delete();
-    } catch {
-      // Best-effort cleanup of replaced cache entry.
-    }
+  const carriedRefCount = existing ? existing.refCount : 0;
+  if (existing) {
     cachedAttachmentFiles.delete(cacheKey);
-  }
-  cachedAttachmentFiles.set(cacheKey, { file, uri: file.uri });
-  while (cachedAttachmentFiles.size > MAX_CACHED_ATTACHMENT_FILES) {
-    const oldestKey = cachedAttachmentFiles.keys().next().value;
-    if (oldestKey === undefined) break;
-    const evicted = cachedAttachmentFiles.get(oldestKey);
-    cachedAttachmentFiles.delete(oldestKey);
-    try {
-      if (evicted?.file.exists) evicted.file.delete();
-    } catch {
-      // Best-effort cleanup of evicted cache file.
+    cachedAttachmentTotalBytes = Math.max(0, cachedAttachmentTotalBytes - existing.sizeBytes);
+    if (existing.file !== file && existing.refCount === 0) {
+      deleteEntryFile(existing);
     }
   }
+  const safeSize = Math.max(0, Number.isFinite(sizeBytes) ? sizeBytes : 0);
+  cachedAttachmentFiles.set(cacheKey, {
+    file,
+    uri: file.uri,
+    sizeBytes: safeSize,
+    refCount: carriedRefCount,
+  });
+  cachedAttachmentTotalBytes += safeSize;
+  evictAttachmentCacheOverflow();
   return file.uri;
+}
+
+function blobToArrayBuffer(blob: Blob): Promise<ArrayBuffer> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (reader.result instanceof ArrayBuffer) {
+        resolve(reader.result);
+      } else {
+        reject(new Error("Attachment read failed."));
+      }
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("Attachment read failed."));
+    reader.onabort = () => reject(new Error("Attachment read aborted."));
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
+function fetchAndCacheAttachment(
+  cacheKey: string,
+  url: string,
+  kind: Media["kind"],
+): { promise: Promise<string | null>; release: () => void } {
+  let entry = inFlightAttachmentFetches.get(cacheKey);
+  if (!entry) {
+    const controller = new AbortController();
+    const record: InFlightAttachmentFetch = {
+      controller,
+      subscribers: 0,
+      promise: Promise.resolve(null),
+    };
+    record.promise = (async () => {
+      try {
+        const blob = await client.fetchAttachmentBlob(url, { kind, signal: controller.signal });
+        if (controller.signal.aborted || !blob) return null;
+        const bytes = await blobToArrayBuffer(blob);
+        if (controller.signal.aborted) return null;
+        const subtype = (blob.type.split("/")[1] || "bin").replace(/[^a-z0-9._-]/gi, "") || "bin";
+        const dir = ensureMediaCacheDirReady();
+        const file = new File(dir, uuidv4() + "." + subtype);
+        const payload = new Uint8Array(bytes);
+        file.write(payload);
+        return storeCachedAttachmentFile(cacheKey, file, payload.byteLength);
+      } catch (error) {
+        if (isMediaAuthError(error)) {
+          clearAttachmentDiskCache();
+        }
+        return null;
+      } finally {
+        if (inFlightAttachmentFetches.get(cacheKey) === record) {
+          inFlightAttachmentFetches.delete(cacheKey);
+        }
+      }
+    })();
+    inFlightAttachmentFetches.set(cacheKey, record);
+    entry = record;
+  }
+  entry.subscribers += 1;
+  let released = false;
+  return {
+    promise: entry.promise,
+    release: () => {
+      if (released) return;
+      released = true;
+      entry.subscribers = Math.max(0, entry.subscribers - 1);
+      if (entry.subscribers === 0 && inFlightAttachmentFetches.get(cacheKey) === entry) {
+        inFlightAttachmentFetches.delete(cacheKey);
+        entry.controller.abort();
+      }
+    },
+  };
 }
 
 export function useCachedAttachmentUri(url: string, kind: Media["kind"], retryKey: number) {
@@ -107,53 +273,44 @@ export function useCachedAttachmentUri(url: string, kind: Media["kind"], retryKe
       setUri(url);
       return;
     }
+    let active = true;
+    let retained = false;
+    const retainOnce = () => {
+      if (retained) return;
+      if (cachedAttachmentFiles.has(cacheKey)) {
+        retainCachedAttachmentEntry(cacheKey);
+        retained = true;
+      }
+    };
     if (retryKey === 0) {
       const cached = getCachedAttachmentUri(cacheKey);
       if (cached) {
+        retainOnce();
         setUri(cached);
-        return;
+        return () => {
+          active = false;
+          if (retained) releaseCachedAttachmentEntry(cacheKey);
+        };
       }
     } else {
       const stale = cachedAttachmentFiles.get(cacheKey);
-      if (stale) {
+      if (stale && stale.refCount === 0) {
         cachedAttachmentFiles.delete(cacheKey);
-        try {
-          if (stale.file.exists) stale.file.delete();
-        } catch {
-          // Best-effort cleanup on retry.
-        }
+        cachedAttachmentTotalBytes = Math.max(0, cachedAttachmentTotalBytes - stale.sizeBytes);
+        deleteEntryFile(stale);
       }
     }
-    const controller = new AbortController();
-    const reader = new FileReader();
-    const fail = () => {
-      if (!controller.signal.aborted) setUri(null);
-    };
     setUri(undefined);
-    reader.onerror = fail;
-    void client
-      .fetchAttachmentBlob(url, { kind, signal: controller.signal })
-      .then((blob) => {
-        if (controller.signal.aborted) return;
-        if (!blob) return fail();
-        reader.onload = () => {
-          if (controller.signal.aborted || !(reader.result instanceof ArrayBuffer)) return fail();
-          try {
-            const subtype = blob.type.split("/")[1] || "bin";
-            const file = new File(Paths.cache, uuidv4() + "." + subtype);
-            file.write(new Uint8Array(reader.result));
-            const storedUri = storeCachedAttachmentFile(cacheKey, file);
-            setUri(storedUri);
-          } catch {
-            fail();
-          }
-        };
-        reader.readAsArrayBuffer(blob);
-      })
-      .catch(fail);
+    const inFlight = fetchAndCacheAttachment(cacheKey, url, kind);
+    void inFlight.promise.then((storedUri) => {
+      if (!active) return;
+      if (storedUri) retainOnce();
+      setUri(storedUri);
+    });
     return () => {
-      controller.abort();
-      reader.abort();
+      active = false;
+      inFlight.release();
+      if (retained) releaseCachedAttachmentEntry(cacheKey);
     };
   }, [cacheKey, isDirectDataImage, kind, url, retryKey]);
   return uri;

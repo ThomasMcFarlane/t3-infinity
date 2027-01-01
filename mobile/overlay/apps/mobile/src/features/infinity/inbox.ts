@@ -454,7 +454,16 @@ export function createInbox(
     for (const listener of feedListeners) listener();
   }
 
+  const authCacheClearers = new Set<() => void>();
+
   function clearFeeds() {
+    for (const clearer of authCacheClearers) {
+      try {
+        clearer();
+      } catch {
+        // Best-effort auth cache cleanup.
+      }
+    }
     if (feedByKey.size === 0) return;
     feedByKey.clear();
     notifyFeeds();
@@ -465,6 +474,7 @@ export function createInbox(
     session = controller;
     const { signal } = controller;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let questionEventTimer: ReturnType<typeof setTimeout> | undefined;
     let attempt = 0;
     let streamError: string | undefined;
     let pending = false;
@@ -550,8 +560,22 @@ export function createInbox(
       }
     }
 
+    function scheduleQuestionEventRefresh() {
+      if (questionEventTimer !== undefined) {
+        clearTimeout(questionEventTimer);
+      }
+      questionEventTimer = setTimeout(() => {
+        questionEventTimer = undefined;
+        if (!signal.aborted) void readQuestions();
+      }, 150);
+    }
+
     function update(source?: RefreshSource) {
       if (signal.aborted) return;
+      if (questionEventTimer !== undefined) {
+        clearTimeout(questionEventTimer);
+        questionEventTimer = undefined;
+      }
       if (source === "poll") waitingForPoll = false;
       // Each scope coalesces its own reads, independently of question retries.
       void readQuestions();
@@ -594,7 +618,7 @@ export function createInbox(
           (typeof eventName === "string" ? eventName.trim() : "");
         const evtType = rawType.toLowerCase();
         if (evtType.startsWith("question.") || evtType === "approval.expired") {
-          void readQuestions();
+          scheduleQuestionEventRefresh();
           return true;
         }
       },
@@ -610,6 +634,10 @@ export function createInbox(
       controller.abort();
       stop();
       clearTimeout(timer);
+      if (questionEventTimer !== undefined) {
+        clearTimeout(questionEventTimer);
+        questionEventTimer = undefined;
+      }
       session = undefined;
       refresh = () => {};
       refreshAdrs = () => {};
@@ -683,8 +711,8 @@ export function createInbox(
       if (!key) return;
       const existing = feedByKey.get(key);
       if (existing && deepEqualJson(existing.data, data)) {
-        existing.updatedAt = nowMs;
-        touchFeedLru(key, existing);
+        const refreshed: FeedEntry = { ...existing, updatedAt: nowMs };
+        touchFeedLru(key, refreshed);
         return;
       }
       const entry: FeedEntry = {
@@ -697,6 +725,12 @@ export function createInbox(
       notifyFeeds();
     },
     clearFeeds,
+    registerAuthCacheClearer(clearer: () => void) {
+      authCacheClearers.add(clearer);
+      return () => {
+        authCacheClearers.delete(clearer);
+      };
+    },
     feedSize(): number {
       return feedByKey.size;
     },

@@ -1696,11 +1696,16 @@ function Editor({
   useEffect(() => {
     if (!approval) return;
     const nowMs = Date.now();
-    const candidates = [
+    const allBoundaries = [
       parseExpiryTimestampMs(q.expires_at),
       parseExpiryTimestampMs(effectiveExpiresAt),
       parseExpiryTimestampMs(secretIntakeSpec?.expires_at),
-    ].filter((ms): ms is number => ms !== null && ms > nowMs);
+    ].filter((ms): ms is number => ms !== null);
+    if (allBoundaries.some((ms) => ms <= nowMs && expiryNow < ms)) {
+      setExpiryNow(nowMs);
+      return;
+    }
+    const candidates = allBoundaries.filter((ms) => ms > nowMs);
     if (candidates.length === 0) return;
     const nextBoundaryMs = Math.min(...candidates);
     const delayMs = Math.min(2_147_483_000, Math.max(50, nextBoundaryMs - nowMs + 50));
@@ -1916,6 +1921,7 @@ function Editor({
           approvalReasonDrafts.delete(q.id);
           approvalReasonDraftTimestamps.delete(q.id);
           approvalReasonUnsyncedClears.delete(q.id);
+          cancelApprovalReasonStorageTimer(q.id);
           try {
             Storage.removeItemSync(approvalReasonDraftKeyPrefix + q.id);
           } catch {

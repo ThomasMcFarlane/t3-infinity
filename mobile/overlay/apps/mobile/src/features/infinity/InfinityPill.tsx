@@ -1171,6 +1171,7 @@ export function InfinityPill(props: Props) {
               )}
               {!selected && visible.length > 0 ? (
                 <FlatList
+                  key={current.tab}
                   data={visible}
                   keyExtractor={listKeyExtractor}
                   renderItem={renderListRow}
@@ -1184,6 +1185,7 @@ export function InfinityPill(props: Props) {
                 />
               ) : (
                 <ScrollView
+                  key={selected?.id ?? "empty"}
                   keyboardShouldPersistTaps="handled"
                   contentContainerStyle={{ gap: 2, paddingTop: 4, paddingBottom: selected ? 12 : 0 }}
                   style={{ flexGrow: 0, flexShrink: 1, minWidth: 0 }}

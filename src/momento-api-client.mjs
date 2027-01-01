@@ -7502,7 +7502,11 @@ function validateMarkdownReviewPayloadSize(answersMap) {
         } catch (err) {
           if (!transport.aborted) {
             inboxSnapshot = null;
-            if (isMomentoAuthError(err)) lastTasks.clear();
+            if (isMomentoAuthError(err)) {
+              lastTasks.clear();
+              projectLinksCache.clear();
+              scopedFeedCache.clear();
+            }
           }
           throw err;
         }
@@ -7537,9 +7541,18 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     const ctxObj = { projectKey, projectName, workspacePath };
     let resolvedProject = resolveProjectKey(ctxObj);
     if (resolvedProject) {
-      const projects = projectDirectory && now() - projectDirectory.at < (pollIntervalMs || DEFAULT_POLL_INTERVAL_MS)
-        ? projectDirectory.projects
-        : await listProjects(signal, onEarlyError);
+      let projects;
+      try {
+        projects = projectDirectory && now() - projectDirectory.at < (pollIntervalMs || DEFAULT_POLL_INTERVAL_MS)
+          ? projectDirectory.projects
+          : await listProjects(signal, onEarlyError);
+      } catch (err) {
+        if (isMomentoAuthError(err)) {
+          projectLinksCache.clear();
+          scopedFeedCache.clear();
+        }
+        throw err;
+      }
       resolvedProject = resolveProjectKey(ctxObj, projects);
       for (const proj of projects) {
         if (proj.icon_url) discoveredIcons[proj.key] = proj.icon_url;
@@ -7567,6 +7580,10 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       try {
         return await getOrchestratorStatus(key, undefined, signal, onEarlyError);
       } catch (err) {
+        if (isMomentoAuthError(err)) {
+          projectLinksCache.clear();
+          scopedFeedCache.clear();
+        }
         if (signal?.aborted || (err?.status !== 404 && !isStatusFetchFailure(err))) throw err;
         if (isStatusFetchFailure(err)) unavailable++;
         return undefined;
@@ -7575,7 +7592,17 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     let status = await readStatus(resolvedProject);
     if (status === undefined) {
       // Reconcile a rename or removal without probing any unlisted key.
-      const remapped = resolveProjectKey(ctxObj, await listProjects(signal, onEarlyError));
+      let retryProjects;
+      try {
+        retryProjects = await listProjects(signal, onEarlyError);
+      } catch (err) {
+        if (isMomentoAuthError(err)) {
+          projectLinksCache.clear();
+          scopedFeedCache.clear();
+        }
+        throw err;
+      }
+      const remapped = resolveProjectKey(ctxObj, retryProjects);
       if (!remapped) return emptyFeed();
       if (remapped !== resolvedProject) {
         resolvedProject = remapped;
@@ -7601,14 +7628,22 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       hasCompleteCounts = fullIssues.length < ISSUE_LIST_LIMIT;
     } else {
       const err = issuesResult.reason;
-      if (isMomentoAuthError(err)) throw err;
+      if (isMomentoAuthError(err)) {
+        projectLinksCache.clear();
+        scopedFeedCache.clear();
+        throw err;
+      }
       if (isTransientMomentoSyncError(err)) unavailable++;
     }
     if (linksResult.status === "fulfilled") {
       projectLinks = linksResult.value;
     } else {
       const err = linksResult.reason;
-      if (isMomentoAuthError(err)) throw err;
+      if (isMomentoAuthError(err)) {
+        projectLinksCache.clear();
+        scopedFeedCache.clear();
+        throw err;
+      }
       if (isTransientMomentoSyncError(err)) unavailable++;
     }
 
