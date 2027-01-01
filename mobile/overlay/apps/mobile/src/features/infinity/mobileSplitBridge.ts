@@ -167,6 +167,8 @@ const SPLIT_COPY: Record<
     organise: string;
     collapseSidebar: string;
     openSidebar: string;
+    resizePanes: string;
+    dragPaneEdge: string;
     edges: Record<Edge, string>;
     dragHandleLabel: (title: string) => string;
   }
@@ -177,6 +179,8 @@ const SPLIT_COPY: Record<
     organise: "Organise…",
     collapseSidebar: "Collapse sidebar",
     openSidebar: "Open sidebar",
+    resizePanes: "Resize panes",
+    dragPaneEdge: "Drag thread to a pane edge",
     edges: SPLIT_EDGE_ACTIONS,
     dragHandleLabel: (title) => `Drag ${title} to split pane`,
   },
@@ -186,6 +190,8 @@ const SPLIT_COPY: Record<
     organise: "จัดระเบียบ…",
     collapseSidebar: "ซ่อนแถบด้านข้าง",
     openSidebar: "เปิดแถบด้านข้าง",
+    resizePanes: "ปรับขนาดหน้าต่าง",
+    dragPaneEdge: "ลากเธรดไปที่ขอบหน้าต่าง",
     edges: {
       left: "เปิดทางซ้าย",
       right: "เปิดทางขวา",

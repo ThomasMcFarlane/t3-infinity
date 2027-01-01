@@ -223,6 +223,13 @@ function SidebarDragRow({
         longPressTimer = null;
       }
     };
+    const cancelPending = () => {
+      if (owningDrag) return;
+      clearTimer();
+      dragArmed = false;
+      startPoint = null;
+      lastPoint = null;
+    };
     const cancelIfOwning = () => {
       clearTimer();
       dragArmed = false;
@@ -332,6 +339,7 @@ function SidebarDragRow({
     });
     return {
       responder,
+      cancelPending,
       cancelIfOwning,
       update(nextThread: Thread, nextSplitActive: boolean) {
         latestThread = nextThread;
@@ -350,7 +358,12 @@ function SidebarDragRow({
     [pan],
   );
   return (
-    <View {...(splitActive ? pan.responder.panHandlers : undefined)} className="min-w-0 flex-1">
+    <View
+      {...(splitActive ? pan.responder.panHandlers : undefined)}
+      onTouchEnd={splitActive ? pan.cancelPending : undefined}
+      onTouchCancel={splitActive ? pan.cancelPending : undefined}
+      className="min-w-0 flex-1"
+    >
       {children}
     </View>
   );

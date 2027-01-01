@@ -27,6 +27,15 @@ index 54ebf6e..deb2e4e 100644
    type ComponentProps,
    type ReactNode,
  } from "react";
+@@ -499,7 +511,7 @@ type ThreadListShelfHeaderProps = {
+   readonly pane?: "screen" | "sidebar";
+ };
+ 
+-const TRIAGE_MENU_ACTION_IDS = new Set(["select", "settle", "snooze", "unsettle", "unsnooze"]);
++const TRIAGE_MENU_ACTION_IDS = new Set(["select", "settle", "snooze", "unsettle", "unsnooze", "organise-thread"]);
+ 
+ const SHELF_COPY = {
+   working: {
 @@ -1564,6 +1576,16 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
    const metrics = useThreadRowMetrics();
    const gt = useGT();
@@ -50,7 +59,7 @@ index 54ebf6e..deb2e4e 100644
      });
 +    const splitCopy = getSplitCopy(sidebarLocale);
 +    const organiseMenuItems: MenuAction[] =
-+      sidebarPane && !selectionMode
++      !selectionMode
 +        ? [
 +            {
 +              id: "organise-thread",
@@ -110,6 +119,55 @@ index 54ebf6e..deb2e4e 100644
        if (nativeEvent.event === "new-thread-on-branch") onNewThreadOnBranch(thread);
        if (nativeEvent.event === "group:new") addThreadToNewGroup(thread, m);
        if (nativeEvent.event === "group:remove") removeThreadFromGroup(thread, m);
+@@ -2363,7 +2429,7 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
+   const primaryAction = swipeButton(buttons.primary ?? buttons.secondary);
+   const secondaryAction = buttons.primary === null ? null : swipeButton(buttons.secondary);
+   const canUseMenu =
+-    canOperateThread || (triageOnly && TRIAGE_MENU_ACTION_IDS.has(swipeActions.primary));
++    canOperateThread || (triageOnly && TRIAGE_MENU_ACTION_IDS.has(swipeActions.primary)) || !selectionMode;
+ 
+   const projectIconFallbacks = props.projectIconFallbacks ?? [];
+   const muteTitle =
+@@ -2888,9 +2954,11 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
+         {...accessibility}
+         accessibilityLabel={rowAccessibilityLabel}
+         actions={
+-          triageOnly
+-            ? menuActions.filter((action) => TRIAGE_MENU_ACTION_IDS.has(action.id ?? ""))
+-            : menuActions
++          canOperateThread
++            ? menuActions
++            : triageOnly
++              ? menuActions.filter((action) => TRIAGE_MENU_ACTION_IDS.has(action.id ?? ""))
++              : menuActions.filter((action) => action.id === "organise-thread" || action.id === "split-pane")
+         }
+         onPressAction={handleMenuAction}
+         shouldOpenOnLongPress
+diff --git aa/apps/mobile/src/components/ui/Menu.tsx bb/apps/mobile/src/components/ui/Menu.tsx
+index 8e31d12..1f08b9a 100644
+--- aa/apps/mobile/src/components/ui/Menu.tsx
++++ bb/apps/mobile/src/components/ui/Menu.tsx
+@@ -9,6 +9,7 @@ import {
+ } from "react";
+ import type { ColorValue, PressableProps } from "react-native";
+ import { withUniwind } from "uniwind";
++import { notifySidebarRowMenuOpen } from "../../features/infinity/mobileSplitBridge";
+ import { useAppearancePreferences } from "../../features/settings/appearance/AppearancePreferencesProvider";
+ import { withMenuActionIconColors } from "../../lib/menu-action-colors";
+ import { perfProbe } from "../../features/development/perf-probe-hooks";
+@@ -78,10 +79,12 @@ export function Menu(props: MenuProps) {
+     });
+     /* oxlint-enable react/refs */
+     menuProps.onMenuInteractionStart = () => {
++      notifySidebarRowMenuOpen();
+       menuPress.current.isPreparing = true;
+       props.onMenuInteractionStart?.();
+     };
+     menuProps.onOpenMenu = () => {
++      notifySidebarRowMenuOpen();
+       menuPress.current.isPreparing = false;
+       menuPress.current.isOpen = true;
+       menuPress.current.suppressPress = true;
 diff --git aa/apps/mobile/src/components/ui/Menu.android.tsx bb/apps/mobile/src/components/ui/Menu.android.tsx
 index 1f9a66d..9524ba4 100644
 --- aa/apps/mobile/src/components/ui/Menu.android.tsx
