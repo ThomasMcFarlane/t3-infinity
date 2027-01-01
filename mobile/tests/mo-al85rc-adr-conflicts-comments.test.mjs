@@ -55,6 +55,11 @@ test("mo-al85rc Mobile: AdrDetail renders enriched conflicts, Q&A thread, compos
   assert.match(src, /questionIdempotencyRef/);
   assert.doesNotMatch(src, /borderLeftWidth\s*:\s*[34]/);
   assert.doesNotMatch(src, /border-left\s*:\s*[34]px/);
+
+  // Flattened ADR detail: Q&A comments render formatted markdown and use hairline dividers instead of stacked boxes.
+  assert.match(src, /<QuestionText>\{item\.body\}<\/QuestionText>/);
+  assert.doesNotMatch(src, /backgroundColor:\s*item\.author_is_human/);
+  assert.match(src, /borderTopWidth:\s*idx > 0 \? 1 : 0/);
 });
 
 test("mo-al85rc Mobile: momento-api-client.d.mts declares enriched conflict and comment types", () => {

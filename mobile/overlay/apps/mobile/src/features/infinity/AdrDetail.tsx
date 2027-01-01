@@ -562,10 +562,9 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
               <View
                 key={cf.adr_id || `cf-${idx}`}
                 style={{
-                  borderWidth: 1,
+                  borderTopWidth: idx > 0 ? 1 : 0,
                   borderColor: warnBorder,
-                  borderRadius: 6,
-                  padding: 6,
+                  paddingTop: idx > 0 ? 6 : 0,
                   gap: 3,
                 }}
               >
@@ -645,14 +644,22 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
               }}
             />
           ) : (
-            <View style={{ borderWidth: 1, borderColor: mutedBorder, borderRadius: 8, padding: 8 }}>
+            <View className="min-w-0" style={{ borderTopWidth: 1, borderColor: mutedBorder, paddingTop: 8 }}>
               <QuestionText>{editedMarkdown || active.summary || copy.mdrEmptyPreview}</QuestionText>
             </View>
           )}
 
-          <View className="gap-1.5">
-            {inlineComments.map((ic) => (
-              <View key={ic.id} style={{ borderWidth: 1, borderColor: mutedBorder, borderRadius: 8, padding: 8, gap: 2 }}>
+          <View className="min-w-0 gap-1.5">
+            {inlineComments.map((ic, idx) => (
+              <View
+                key={ic.id}
+                style={{
+                  borderTopWidth: idx > 0 ? 1 : 0,
+                  borderColor: mutedBorder,
+                  paddingTop: idx > 0 ? 6 : 2,
+                  gap: 2,
+                }}
+              >
                 {ic.quote ? <Text className="text-[11px] italic text-foreground-muted">{`"${ic.quote}"`}</Text> : null}
                 <View className="flex-row items-center justify-between gap-2">
                   <Text className="min-w-0 flex-1 text-xs text-foreground">{ic.comment}</Text>
@@ -715,12 +722,11 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
       )}
 
       <View
+        className="min-w-0"
         style={{
-          borderWidth: 1,
+          borderTopWidth: 1,
           borderColor: mutedBorder,
-          backgroundColor: chipBg,
-          borderRadius: 8,
-          padding: 8,
+          paddingTop: 10,
           gap: 8,
         }}
       >
@@ -740,17 +746,17 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
         {comments.length === 0 ? (
           <Text className="text-xs text-foreground-muted">{copy.adrCommentsEmpty}</Text>
         ) : (
-          <View className="gap-1.5">
+          <View className="min-w-0">
             {comments.map((item, idx) => (
               <View
                 key={item.id || `c-${idx}`}
+                className="min-w-0"
                 style={{
-                  borderWidth: 1,
-                  borderColor: item.author_is_human ? (dark ? "rgba(255,255,255,0.28)" : "rgba(0,0,0,0.24)") : mutedBorder,
-                  backgroundColor: item.author_is_human ? (dark ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.05)") : "transparent",
-                  borderRadius: 6,
-                  padding: 7,
-                  gap: 3,
+                  borderTopWidth: idx > 0 ? 1 : 0,
+                  borderColor: mutedBorder,
+                  paddingTop: idx > 0 ? 8 : 2,
+                  paddingBottom: 6,
+                  gap: 4,
                 }}
               >
                 <View className="flex-row flex-wrap items-center gap-1.5">
@@ -764,7 +770,9 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
                     <Text className="ml-auto text-[11px] text-foreground-muted">{formatAdrCommentTime(item.created_at, copy)}</Text>
                   ) : null}
                 </View>
-                <Text className="text-xs text-foreground">{item.body}</Text>
+                <View className="min-w-0">
+                  <QuestionText>{item.body}</QuestionText>
+                </View>
               </View>
             ))}
           </View>
@@ -828,7 +836,7 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
 
       {isProposed ? (
         <>
-          <View className="gap-1">
+          <View className="min-w-0 gap-1.5" style={{ borderTopWidth: 1, borderColor: mutedBorder, paddingTop: 10 }}>
             <Text className="text-xs font-t3-bold text-foreground-muted">{copy.adrCommentLabel}</Text>
             <UnifiedCardComposer
               surface="adr"

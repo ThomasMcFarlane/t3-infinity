@@ -2170,7 +2170,7 @@ function renderMarkdownReviewSection(jsx, {
             renderUnifiedCardComposer(jsx, {
               surface: "markdown_review",
               pillCopy: copy,
-              inputClassName: "mo-mdr-comment-input",
+              inputClassName: "",
               inputDataAttrs: { "data-t3-pill-mdr-comment-input": "true" },
               rows: 2,
               disabled,
@@ -2285,7 +2285,7 @@ function renderMarkdownReviewSection(jsx, {
                         renderUnifiedCardComposer(jsx, {
                           surface: "markdown_review",
                           pillCopy: copy,
-                          inputClassName: "mo-mdr-comment-input",
+                          inputClassName: "",
                           inputDataAttrs: { "data-t3-pill-mdr-comment-edit-input": item.id },
                           rows: 2,
                           disabled,
@@ -20967,7 +20967,10 @@ export function NativeBottomPill({
                           }, "meta"),
                           jsx("div", {
                             className: "mo-adr-qa-body",
-                            children: item.body,
+                            children: renderQuestionMarkdown(jsx, String(item.body ?? ""), {
+                              momentoOrigin,
+                              onOpenThread: handleOpenThread,
+                            }, "body-md"),
                           }, "body"),
                         ],
                       }, `qa-${item.id || idx}`)),
@@ -20985,7 +20988,7 @@ export function NativeBottomPill({
                         return renderUnifiedCardComposer(jsx, {
                           surface: "adr",
                           inputId: `mo-adr-ask-${adr.id}`,
-                          inputClassName: "mo-adr-comment-input mo-adr-qa-input",
+                          inputClassName: "",
                           inputDataAttrs: { "data-t3-pill-adr-ask-input": adr.id },
                           rows: 2,
                           disabled: adrQuestionSubmitting,
@@ -21085,7 +21088,7 @@ export function NativeBottomPill({
                     return renderUnifiedCardComposer(jsx, {
                       surface: "adr",
                       inputId: `mo-adr-comment-${adr.id}`,
-                      inputClassName: "mo-adr-comment-input",
+                      inputClassName: "",
                       inputDataAttrs: { "data-t3-adr-comment": adr.id },
                       rows: 2,
                       disabled: decisionDisabled,

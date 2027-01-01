@@ -447,6 +447,22 @@ test("Desktop/Web pill and Mobile AdrDetail wire conflicts, Q&A, and SSE without
   assert.match(pillCss, /\.mo-adr-qa-item/);
   assert.doesNotMatch(pillCss, /border-left\s*:\s*[34]px\s+solid/);
 
+  // Flattened ADR detail: no bordered box around Q&A section, Q&A comment items, or conflict items,
+  // and no double-bordered .mo-adr-comment-input inside .mo-unified-composer.
+  const qaBlock = pillCss.match(/\.t3-native-bottom-pill \.mo-adr-qa \{[^}]*\}/)?.[0] ?? "";
+  assert.match(qaBlock, /border:\s*0;/);
+  assert.match(qaBlock, /background:\s*transparent;/);
+  const qaItemBlock = pillCss.match(/\.t3-native-bottom-pill \.mo-adr-qa-item \{[^}]*\}/)?.[0] ?? "";
+  assert.match(qaItemBlock, /border:\s*0;/);
+  assert.match(qaItemBlock, /background:\s*transparent;/);
+  const conflictItemBlock = pillCss.match(/\.t3-native-bottom-pill \.mo-adr-conflict-item \{[^}]*\}/)?.[0] ?? "";
+  assert.match(conflictItemBlock, /border:\s*0;/);
+  assert.match(conflictItemBlock, /background:\s*transparent;/);
+  assert.match(pillCss, /\.t3-native-bottom-pill \.mo-unified-composer \.mo-composer-input \{[^}]*border:\s*0;/);
+  assert.doesNotMatch(pillSrc, /inputClassName:\s*"mo-adr-comment-input/);
+  assert.doesNotMatch(pillSrc, /inputClassName:\s*"mo-mdr-comment-input"/);
+  assert.match(pillSrc, /className:\s*"mo-adr-qa-body",\s*children:\s*renderQuestionMarkdown\(/);
+
   assert.match(mobileSrc, /normalizeAdrConflicts\(active\)/);
   assert.match(mobileSrc, /subscribeMomentoAdrRefresh\(/);
   assert.match(mobileSrc, /client\.addAdrComment/);
