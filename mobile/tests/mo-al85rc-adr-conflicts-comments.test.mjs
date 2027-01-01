@@ -195,6 +195,7 @@ test("mo-al85rc Mobile behaviour: silent refresh preserves draft & inline commen
       .replace(/from\s*["']\.\/momento-api-client\.mjs["'];?/g, `from "${momentoUrl}";`)
       .replace(/from\s*["']\.\/pillI18n["'];?/g, `from "${pillI18nUrl}";`)
       .replace(/import\s*\{[^}]*\}\s*from\s*["']\.\/QuestionText["'];?/, "")
+      .replace(/import\s*\{[^}]*\}\s*from\s*["']\.\/markdown["'];?/, "const isMdxDocument = () => false;")
       .replace(/import\s*\{[^}]*\}\s*from\s*["']\.\/UnifiedCardComposer["'];?/, "const UnifiedCardComposer = () => null;")
       .replace(/import\s*\{[^}]*\}\s*from\s*["']\.\/useMomento["'];?/, "const client=globalThis.__adrMobClient, subscribeMomentoAdrRefresh=globalThis.__adrMobSubscribe;");
 
@@ -383,6 +384,7 @@ test("mo-al85rc Mobile behaviour: silent refresh preserves draft & inline commen
     .replace(/from\s*["']\.\/momento-api-client\.mjs["'];?/g, `from "${momentoUrl}";`)
     .replace(/from\s*["']\.\/pillI18n["'];?/g, `from "${pillI18nUrl}";`)
     .replace(/import\s*\{[^}]*\}\s*from\s*["']\.\/QuestionText["'];?/, "const QuestionText='QuestionText';")
+    .replace(/import\s*\{[^}]*\}\s*from\s*["']\.\/markdown["'];?/, "const isMdxDocument = () => false;")
     .replace(/import\s*\{[^}]*\}\s*from\s*["']\.\/useMomento["'];?/, "const client=globalThis.__adrMobClient, subscribeMomentoAdrRefresh=globalThis.__adrMobSubscribe;");
 
   const tmpDir = path.join(repoRoot, "mobile/tests/.tmp-adr-mob");

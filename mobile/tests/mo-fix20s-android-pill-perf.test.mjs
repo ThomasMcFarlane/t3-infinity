@@ -263,7 +263,7 @@ test("mo-fix20s: createSeenStore merges concurrent writes from stacked pill inst
 test("mo-fix20s: QuestionText memoizes markdown parsing and Asked shares a single minute ticker", () => {
   const src = readFeature("QuestionText.tsx");
   assert.match(src, /export const QuestionText = memo\(QuestionTextInner\);/);
-  assert.match(src, /parseMarkdownBlocks\(raw\)/);
+  assert.match(src, /parseMarkdownBlocks\(raw(?:,\s*\{\s*mdx\s*\})?\)/);
   assert.match(src, /useMemo\(\s*\(\) => stripExcludedMarkdownImages/);
   assert.match(src, /let sharedMinuteTimer:/);
   assert.match(src, /function subscribeMinuteClock\(/);

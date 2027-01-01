@@ -16,7 +16,7 @@ test("Android QuestionDetail renders read-only markdown preview + Edit button by
 
   // Must render read-only formatted markdown preview via QuestionText.
   assert.match(src, /\{currentContent\.trim\(\) \? \(/);
-  assert.match(src, /<QuestionText className="text-sm leading-5 text-foreground">\s*\{currentContent\}\s*<\/QuestionText>/);
+  assert.match(src, /<QuestionText[^>]*className="text-sm leading-5 text-foreground"[^>]*>\s*\{currentContent\}\s*<\/QuestionText>/);
   assert.match(src, /\{pillCopy\.mdrEmptyPreview\}/);
 
   // Must show Edited badge only when modified from original content.
@@ -45,7 +45,7 @@ test("Android QuestionDetail opens a dedicated Modal editor with Done (commit) a
   // Cancel discards session text and closes modal without calling update().
   assert.match(
     src,
-    /const cancelMdrEditor = \(\) => \{\s*setMdrModalOpen\(false\);\s*setMdrSessionText\(""\);\s*\};/,
+    /const cancelMdrEditor = \(\) => \{\s*setMdrModalOpen\(false\);\s*(?:setMdrEditViewMode\("source"\);\s*)?setMdrSessionText\(""\);\s*\};/,
   );
 
   // Done commits session text back to draft (clearing editedContent when identical to original) and closes modal.
