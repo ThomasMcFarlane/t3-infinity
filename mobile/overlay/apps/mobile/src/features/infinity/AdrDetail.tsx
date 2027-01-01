@@ -1,21 +1,32 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type Dispatch, type SetStateAction } from "react";
 import { Pressable, ScrollView, TextInput, View } from "react-native";
+import { File } from "expo-file-system";
+import { getDocumentAsync } from "expo-document-picker";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useControlTheme } from "../../components/ui/useControlTheme";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
+import { removeDocumentPickerCacheFiles } from "../../lib/composerImages";
+import { uuidv4 } from "../../lib/uuid";
+import { useGlobalVoiceInput } from "../voice-input/VoiceInputProvider";
 import {
   GENERAL_COMMENT_QUOTE,
+  appendAttachmentsMarkdown,
   normalizeAdrDetail,
   validateAdrDecisionPayload,
   type AdrDecision,
   type AdrDetail as AdrDetailModel,
   type AdrInlineComment,
   type AdrSummary,
+  type QuestionAttachment,
 } from "./momento-api-client.mjs";
 import { getPillCopy } from "./pillI18n";
 import { QuestionText } from "./QuestionText";
-import { UnifiedCardComposer } from "./UnifiedCardComposer";
+import { UnifiedCardComposer, type UnifiedCardAttachment } from "./UnifiedCardComposer";
 import { client } from "./useMomento";
+
+type UploadedProjectAttachment = UnifiedCardAttachment & {
+  meta?: QuestionAttachment;
+};
 
 function formatAdrStatus(status: string | undefined, copy: ReturnType<typeof getPillCopy>): string {
   switch (String(status ?? "").toLowerCase()) {
@@ -62,6 +73,7 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
   const dark = colorScheme === "dark";
   const locale = useFormattingLocale();
   const copy = getPillCopy(locale);
+  const voice = useGlobalVoiceInput();
 
   const [detail, setDetail] = useState<AdrDetailModel | null>(() =>
     "body_markdown" in initialAdr && typeof initialAdr.body_markdown === "string"
@@ -75,7 +87,9 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
   const [inlineComments, setInlineComments] = useState<AdrInlineComment[]>(detail?.inline_comments ?? []);
   const [quoteDraft, setQuoteDraft] = useState("");
   const [inlineCommentDraft, setInlineCommentDraft] = useState("");
+  const [inlineAttachments, setInlineAttachments] = useState<UploadedProjectAttachment[]>([]);
   const [comment, setComment] = useState("");
+  const [decisionAttachments, setDecisionAttachments] = useState<UploadedProjectAttachment[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
@@ -130,8 +144,69 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
   const conflicts = Array.isArray(active.conflicts_with) ? active.conflicts_with : [];
   const supersedesList = Array.isArray(active.supersedes) ? active.supersedes : [];
 
+  const pickAndUploadProjectAttachment = useCallback(
+    async (
+      setter: Dispatch<SetStateAction<UploadedProjectAttachment[]>>,
+    ) => {
+      const projectSlug = active.project;
+      if (!projectSlug) {
+        setActionError("Project slug is required to upload attachments.");
+        return;
+      }
+      const picked = await getDocumentAsync({ copyToCacheDirectory: true });
+      const asset = picked.assets?.[0];
+      if (!asset) return;
+      const localId = `adr-att-${uuidv4()}`;
+      setActionError(null);
+      setter((prev) => [
+        ...prev,
+        { id: localId, filename: asset.name, status: "uploading", progress: 15 },
+      ]);
+      try {
+        const file = new File(asset.uri);
+        const uploaded = await client.uploadProjectAttachment(projectSlug, file, asset.name);
+        const id = uploaded?.id ?? uploaded?.attachment_id ?? localId;
+        const meta: QuestionAttachment = {
+          id,
+          filename: uploaded?.filename ?? asset.name,
+          content_type: uploaded?.content_type ?? asset.mimeType ?? file.type,
+          size_bytes: uploaded?.size_bytes ?? file.size,
+          url: uploaded?.url,
+        };
+        setter((prev) =>
+          prev.map((item) =>
+            item.id === localId
+              ? { id, filename: meta.filename, status: "ready", progress: 100, meta }
+              : item,
+          ),
+        );
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : "Could not upload attachment.";
+        setActionError(msg);
+        setter((prev) =>
+          prev.map((item) =>
+            item.id === localId ? { ...item, status: "error", progress: undefined, error: msg } : item,
+          ),
+        );
+      } finally {
+        await removeDocumentPickerCacheFiles([asset.uri]);
+      }
+    },
+    [active.project],
+  );
+
   const handleAddInlineComment = () => {
-    const c = inlineCommentDraft.trim();
+    if (inlineAttachments.some((a) => a.status === "uploading")) {
+      setActionError(copy.composerWaitUploads);
+      return;
+    }
+    if (inlineAttachments.some((a) => a.status === "error")) {
+      return;
+    }
+    const readyInline = inlineAttachments
+      .filter((a) => a.status === "ready" && a.meta)
+      .map((a) => a.meta!);
+    const c = appendAttachmentsMarkdown(inlineCommentDraft.trim(), readyInline, active.project ?? null).trim();
     if (!c) return;
     const q = quoteDraft.trim();
     const id = makeInlineCommentId();
@@ -141,6 +216,7 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
     ]);
     setQuoteDraft("");
     setInlineCommentDraft("");
+    setInlineAttachments([]);
     setActionError(null);
   };
 
@@ -178,6 +254,25 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
 
   const handleDecision = async (decision: AdrDecision) => {
     if (!detail || loading || loadError || submitting) return;
+    if (voice.isBusy) {
+      setActionError(copy.composerDictationActive);
+      return;
+    }
+    if (decisionAttachments.some((a) => a.status === "uploading")) {
+      setActionError(copy.composerWaitUploads);
+      return;
+    }
+    if (decisionAttachments.some((a) => a.status === "error")) {
+      return;
+    }
+    const readyDecisionAttachments = decisionAttachments
+      .filter((a) => a.status === "ready" && a.meta)
+      .map((a) => a.meta!);
+    const combinedComment = appendAttachmentsMarkdown(
+      comment.trim(),
+      readyDecisionAttachments,
+      active.project ?? null,
+    ).trim();
     const prevRevision = detail.revision;
     const sanitizedInlineComments = inlineComments.map((item) => ({
       ...item,
@@ -185,7 +280,7 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
     }));
     const payload = {
       decision,
-      comment: comment.trim() || undefined,
+      comment: combinedComment || undefined,
       inline_comments: sanitizedInlineComments,
       expected_revision: prevRevision,
       ...(isModified ? { edited_markdown: editedMarkdown } : {}),
@@ -203,6 +298,7 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
       (err) => ({ ok: false as const, err }),
     );
     if (result.ok) {
+      setDecisionAttachments([]);
       setActionNotice(copy.adrDecisionSuccess);
       onDone?.();
     } else {
@@ -396,6 +492,11 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
                     accessibilityLabel={copy.mdrInlineCommentLabel}
                     editable={isProposed && !actionsDisabled}
                     isDark={dark}
+                    attachments={inlineAttachments}
+                    onAttachFiles={() => void pickAndUploadProjectAttachment(setInlineAttachments)}
+                    onRemoveAttachment={(id) =>
+                      setInlineAttachments((prev) => prev.filter((item) => item.id !== id))
+                    }
                     voiceTargetId={`adr-inline:${active.id}`}
                     onSubmitShortcut={handleAddInlineComment}
                     minHeight={36}
@@ -432,6 +533,11 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
               placeholder={copy.adrCommentPlaceholder}
               accessibilityLabel={copy.adrCommentLabel}
               isDark={dark}
+              attachments={decisionAttachments}
+              onAttachFiles={() => void pickAndUploadProjectAttachment(setDecisionAttachments)}
+              onRemoveAttachment={(id) =>
+                setDecisionAttachments((prev) => prev.filter((item) => item.id !== id))
+              }
               voiceTargetId={`adr-decision:${active.id}`}
             />
           </View>

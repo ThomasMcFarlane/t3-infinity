@@ -362,6 +362,12 @@ export function createMomentoApiClient(options: { origin: string; fetchImpl: unk
     url: string,
     options: { kind: Media["kind"]; signal: AbortSignal },
   ): Promise<Blob | null>;
+  uploadProjectAttachment(
+    project: string,
+    file: Blob,
+    name?: string,
+    signal?: AbortSignal,
+  ): Promise<Partial<Uploaded> & { attachment_id?: string; url?: string }>;
   uploadQuestionAttachment(
     id: string,
     file: Blob,
@@ -585,6 +591,33 @@ export type ApprovalThreadLookup =
   | Record<string, ApprovalThreadLookupEntry | undefined>
   | ((id: string, envId?: string | null) => ApprovalThreadLookupEntry | null | undefined)
   | ReadonlyArray<ApprovalThreadLookupEntry>;
+export function formatAttachmentMarkdown(
+  attachment: {
+    id?: string | null;
+    attachment_id?: string | null;
+    attachmentId?: string | null;
+    url?: string | null;
+    filename?: string | null;
+    name?: string | null;
+    content_type?: string | null;
+    contentType?: string | null;
+  } | null | undefined,
+  project?: string | null,
+): string;
+export function appendAttachmentsMarkdown(
+  body: string | null | undefined,
+  attachments: ReadonlyArray<{
+    id?: string | null;
+    attachment_id?: string | null;
+    attachmentId?: string | null;
+    url?: string | null;
+    filename?: string | null;
+    name?: string | null;
+    content_type?: string | null;
+    contentType?: string | null;
+  }> | null | undefined,
+  project?: string | null,
+): string;
 export function resolveApprovalThreadLineage(
   question: Question | Record<string, unknown> | null | undefined,
   threadLookup?: ApprovalThreadLookup | null,

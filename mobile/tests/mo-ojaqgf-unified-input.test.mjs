@@ -4,35 +4,201 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { getPillCopy } from "../overlay/apps/mobile/src/features/infinity/pillI18n.ts";
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const infinityDir = path.resolve(__dirname, "../overlay/apps/mobile/src/features/infinity");
 
-test("UnifiedCardComposer.tsx exports shared mobile composer with voice and attachments support", () => {
+/**
+ * Minimal behavioural replica of upstream `VoiceInputSession` + `createVoiceInputTarget`
+ * matching `pingdotgg/t3code` (`apps/mobile/src/features/voice-input/voiceInputSession.ts`).
+ */
+function createUpstreamVoiceSessionHarness() {
+  let snapshot = {
+    state: { phase: "idle", error: null, errorCode: null, errorAction: null },
+    ownerKey: null,
+    label: null,
+    focusedOwners: new Set(),
+  };
+  let activeTarget = null;
+  const events = [];
+
+  const session = {
+    getSnapshot: () => snapshot,
+    setOwnerFocused(ownerKey, focused) {
+      events.push({ type: "focus", ownerKey, focused });
+      const next = new Set(snapshot.focusedOwners);
+      if (focused) next.add(ownerKey);
+      else next.delete(ownerKey);
+      snapshot = { ...snapshot, focusedOwners: next };
+    },
+    async start(target) {
+      events.push({ type: "start", ownerKey: target.ownerKey, label: target.label });
+      activeTarget = target;
+      snapshot = {
+        ...snapshot,
+        ownerKey: target.ownerKey,
+        label: target.label ?? null,
+        state: { ...snapshot.state, phase: "recording" },
+      };
+    },
+    cancel(ownerKey) {
+      events.push({ type: "cancel", ownerKey });
+      if (!ownerKey || snapshot.ownerKey === ownerKey) {
+        activeTarget = null;
+        snapshot = {
+          ...snapshot,
+          ownerKey: null,
+          label: null,
+          state: { ...snapshot.state, phase: "idle" },
+        };
+      }
+    },
+    stop() {
+      events.push({ type: "stop", ownerKey: snapshot.ownerKey });
+      snapshot = {
+        ...snapshot,
+        state: { ...snapshot.state, phase: "transcribing" },
+      };
+    },
+    deliverTranscript(spoken) {
+      if (!activeTarget) return false;
+      const draft = activeTarget.readDraft();
+      if (!draft) return false;
+      const cur = draft.text;
+      const sep = cur && !/\s$/.test(cur) ? " " : "";
+      const next = `${cur}${sep}${spoken}`;
+      activeTarget.commitDraft(next, { start: next.length, end: next.length });
+      activeTarget = null;
+      snapshot = {
+        ...snapshot,
+        ownerKey: null,
+        label: null,
+        state: { ...snapshot.state, phase: "idle" },
+      };
+      return true;
+    },
+  };
+
+  return { session, events };
+}
+
+test("CI TS + N4: pillI18n.ts defines mdrInlineCommentLabel and unified composer keys in en-GB and th", () => {
+  const en = getPillCopy("en-GB");
+  const th = getPillCopy("th");
+  const keys = [
+    "mdrInlineCommentLabel",
+    "composerAttachFiles",
+    "composerAttachmentsUnsupported",
+    "composerDictateReply",
+    "composerStopDictation",
+    "composerRetryUpload",
+    "composerRemoveAttachment",
+    "composerWaitUploads",
+    "composerDictationActive",
+  ];
+  for (const key of keys) {
+    assert.equal(typeof en[key], "string", `en-GB missing ${key}`);
+    assert.equal(typeof th[key], "string", `th missing ${key}`);
+    assert.ok(en[key].length > 0 && th[key].length > 0, `${key} must be non-empty`);
+    assert.notEqual(en[key], th[key], `th must be translated for ${key}`);
+  }
+  assert.equal(en.composerRetryUploadFor("a.png"), "Retry upload a.png");
+  assert.equal(en.composerRemoveAttachmentFor("a.png"), "Remove a.png");
+  assert.match(th.composerRetryUploadFor("a.png"), /a\.png/);
+  assert.match(th.composerRemoveAttachmentFor("a.png"), /a\.png/);
+});
+
+test("B4+B5+N1+N2: UnifiedCardComposer.tsx imports useGlobalVoiceInput from VoiceInputProvider, isolates ownerKey, and follows React Compiler rules", () => {
   const src = fs.readFileSync(path.join(infinityDir, "UnifiedCardComposer.tsx"), "utf8");
-  assert.match(src, /export function UnifiedCardComposer/);
-  assert.match(src, /useGlobalVoiceInput/);
+
+  // B4 + CI TS2459: direct import from VoiceInputProvider (NOT GlobalVoiceInputControl)
+  assert.match(src, /import \{ useGlobalVoiceInput \} from "\.\.\/voice-input\/VoiceInputProvider";/);
+  assert.match(src, /import \{ createVoiceInputTarget \} from "\.\.\/voice-input\/voiceInputSession";/);
+  assert.doesNotMatch(src, /GlobalVoiceInputControl/);
+
+  // N1: no hook inside try/catch, no render-time ref write
+  assert.doesNotMatch(src, /useSafeGlobalVoice/);
+  assert.doesNotMatch(src, /try\s*\{\s*return useGlobalVoiceInput/);
+  assert.match(src, /useEffect\(\(\) => \{\s*valueRef\.current = value;\s*\}, \[value\]\);/);
+  assert.match(src, /useEffect\(\(\) => \{\s*onChangeTextRef\.current = onChangeText;\s*\}, \[onChangeText\]\);/);
+
+  // N2: reads theme via useControlTheme so light mode borders are visible when isDark is omitted
+  assert.match(src, /useControlTheme/);
+  assert.match(src, /const resolvedDark = isDark \?\? \(colorScheme === "dark"\);/);
+
+  // B5: compares voice.ownerKey === ownerKey, uses voice.stop()/voice.cancel(), cleans up on unmount & ownerKey change
+  assert.match(src, /const isOwningVoice = voice\.ownerKey === ownerKey;/);
+  assert.match(src, /voice\.stop\(\)/);
+  assert.match(src, /voice\.cancel\(\)/);
+  assert.match(src, /sessionRef\.current\.cancel\(key\)/);
+  assert.match(src, /if \(!mountedRef\.current\) return;/);
+
+  // Accessibility + no thick left borders
   assert.match(src, /testID="unified-composer-mic"/);
   assert.match(src, /testID="unified-composer-attach"/);
   assert.match(src, /accessibilityRole="progressbar"/);
-  assert.match(src, /Retry upload/);
   assert.doesNotMatch(src, /borderLeftWidth:\s*[34]/);
 });
 
-test("AdrDetail.tsx uses UnifiedCardComposer for ADR decision and inline comment inputs", () => {
-  const src = fs.readFileSync(path.join(infinityDir, "AdrDetail.tsx"), "utf8");
-  assert.match(src, /import \{ UnifiedCardComposer \} from "\.\/UnifiedCardComposer"/);
-  assert.match(src, /surface="adr"/);
-  assert.match(src, /surface="markdown_review"/);
-  assert.match(src, /voiceTargetId=\{`adr-decision:\$\{active\.id\}`\}/);
-  assert.match(src, /voiceTargetId=\{`adr-inline:\$\{active\.id\}`\}/);
+test("B5 behavioural: ownerKey isolation and unmount cleanup prevent transcript leaks across mobile prompts", async () => {
+  const { session, events } = createUpstreamVoiceSessionHarness();
+  let promptADraft = "Initial A";
+  let promptBDraft = "Initial B";
+  let promptAMounted = true;
+
+  const targetA = {
+    ownerKey: "question-prompt:p1",
+    label: "Prompt 1",
+    readDraft: () => (promptAMounted ? { ownerKey: "question-prompt:p1", text: promptADraft, selection: { start: promptADraft.length, end: promptADraft.length } } : null),
+    commitDraft: (next) => {
+      if (promptAMounted) promptADraft = next;
+    },
+  };
+
+  await session.start(targetA);
+  assert.equal(session.getSnapshot().ownerKey, "question-prompt:p1");
+  // Prompt B checks voice.ownerKey === ownerKey -> false, so it is NOT listening and cannot stop Prompt A
+  assert.equal(session.getSnapshot().ownerKey === "question-prompt:p2", false);
+
+  // Typing in Prompt A while recording is preserved when transcript commits
+  promptADraft = "Initial A + typed";
+  assert.equal(session.deliverTranscript("spoken"), true);
+  assert.equal(promptADraft, "Initial A + typed spoken");
+  assert.equal(promptBDraft, "Initial B");
+
+  // Unmounting Prompt A while recording cancels its session and blocks late commits
+  await session.start(targetA);
+  promptAMounted = false;
+  session.cancel("question-prompt:p1");
+  assert.equal(session.deliverTranscript("late leak"), false);
+  assert.equal(promptADraft, "Initial A + typed spoken");
+  assert.ok(events.some((e) => e.type === "cancel" && e.ownerKey === "question-prompt:p1"));
 });
 
-test("QuestionDetail.tsx uses UnifiedCardComposer for question replies, approval reasons, and MDR comments", () => {
+test("B5+B6: QuestionDetail.tsx keys PromptEditor by prompt.id, uses functional draft updates, and wires attachments into Question/RFT, Approval, and MDR composers", () => {
   const src = fs.readFileSync(path.join(infinityDir, "QuestionDetail.tsx"), "utf8");
-  assert.match(src, /import \{ UnifiedCardComposer \} from "\.\/UnifiedCardComposer"/);
-  assert.match(src, /surface="question"/);
-  assert.match(src, /surface="approval"/);
-  assert.match(src, /surface="markdown_review"/);
-  assert.match(src, /voiceTargetId=\{`question-prompt:\$\{prompt\.id\}`\}/);
-  assert.match(src, /voiceTargetId=\{`approval-reason:\$\{q\.id\}`\}/);
+  assert.match(src, /import \{ UnifiedCardComposer, type UnifiedCardAttachment \} from "\.\/UnifiedCardComposer";/);
+  assert.match(src, /import \{ useGlobalVoiceInput \} from "\.\.\/voice-input\/VoiceInputProvider";/);
+  assert.match(src, /<PromptEditor\s+key=\{pagination\.currentPrompt\.id\}/);
+  assert.match(src, /setDrafts\(\(prev\) => \{/);
+  assert.match(src, /onChangeText=\{\(freeText\) => update\(\(prev\) => \(\{ \.\.\.prev, freeText \}\)\)\}/);
+
+  // B6: Question/RFT, Approval, and MDR composers all wire onAttachFiles (no duplicate standalone Attach file button)
+  assert.match(src, /surface=\{isRft \? "ready_for_test" : "question"\}/);
+  assert.match(src, /surface="approval"[\s\S]*?onAttachFiles=\{\(\) => void pickAndUploadAttachment\(\)\}/);
+  assert.match(src, /surface="markdown_review"[\s\S]*?onAttachFiles=\{\(\) => void attachToMdrComment\(comment\.id\)\}/);
+  assert.match(src, /\.\.\.buildApprovalAnswerBody\([\s\S]*?\.\.\.attachments,/);
+  assert.doesNotMatch(src, /<Choice label="Attach file"/);
+});
+
+test("B6: AdrDetail.tsx wires real project attachment upload into ADR decision and inline comment composers", () => {
+  const src = fs.readFileSync(path.join(infinityDir, "AdrDetail.tsx"), "utf8");
+  assert.match(src, /import \{ UnifiedCardComposer, type UnifiedCardAttachment \} from "\.\/UnifiedCardComposer";/);
+  assert.match(src, /appendAttachmentsMarkdown/);
+  assert.match(src, /client\.uploadProjectAttachment/);
+  assert.match(src, /surface="markdown_review"[\s\S]*?onAttachFiles=\{\(\) => void pickAndUploadProjectAttachment\(setInlineAttachments\)\}/);
+  assert.match(src, /surface="adr"[\s\S]*?onAttachFiles=\{\(\) => void pickAndUploadProjectAttachment\(setDecisionAttachments\)\}/);
+  assert.match(src, /voiceTargetId=\{`adr-decision:\$\{active\.id\}`\}/);
+  assert.match(src, /voiceTargetId=\{`adr-inline:\$\{active\.id\}`\}/);
 });

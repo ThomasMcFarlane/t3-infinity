@@ -6408,6 +6408,49 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     return normalizeMomentoQuestion(data);
   }
 
+  async function uploadProjectAttachment(project, file, filename = undefined, signal = undefined) {
+    if (typeof project !== "string" || !project.trim() || !/^[^/\s]+\/[^/\s]+$/.test(project.trim())) {
+      throw new Error("Project slug (owner/repo) is required.");
+    }
+    if (!file) {
+      throw new Error("Attachment file is required.");
+    }
+    const [owner, repo] = project.trim().split("/");
+    const form = new FormData();
+    form.append("file", file, filename ?? file.name ?? "attachment");
+    const response = await authedFetch(
+      `/api/v1/projects/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/attachments`,
+      {
+        method: "POST",
+        rawBody: form,
+        accept: "application/json",
+        signal,
+      },
+    );
+    const raw = await response.text();
+    let parsed = null;
+    if (raw) {
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        parsed = null;
+      }
+    }
+    if (!response.ok) {
+      const fallback = response.status === 503
+        ? "Object storage is not configured on this server."
+        : `Upload failed with status ${response.status}.`;
+      const message = parsed?.error?.message
+        ?? (typeof parsed?.error === "string" ? parsed.error : null)
+        ?? parsed?.message
+        ?? fallback;
+      const err = new Error(message);
+      err.status = response.status;
+      throw err;
+    }
+    return parsed ?? {};
+  }
+
   async function uploadQuestionAttachment(id, file, filename = undefined, signal = undefined) {
     if (typeof id !== "string" || !id.trim()) {
       throw new Error("Question ID is required.");
@@ -7340,6 +7383,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     answerQuestion,
     dismissQuestion,
     saveQuestionDraft,
+    uploadProjectAttachment,
     uploadQuestionAttachment,
     deleteQuestionAttachment,
     listAdrs,
@@ -7507,6 +7551,42 @@ export function publishHostQuestionSync(rawEvent) {
     }
   }
   return true;
+}
+
+/**
+ * Format an uploaded attachment as markdown (`![name](url)` for images, `[name](url)` otherwise).
+ */
+export function formatAttachmentMarkdown(attachment, project = null) {
+  if (!attachment || typeof attachment !== "object") return "";
+  const id = typeof attachment.id === "string" && attachment.id.trim()
+    ? attachment.id.trim()
+    : (typeof attachment.attachment_id === "string" && attachment.attachment_id.trim()
+      ? attachment.attachment_id.trim()
+      : (typeof attachment.attachmentId === "string" && attachment.attachmentId.trim()
+        ? attachment.attachmentId.trim()
+        : ""));
+  let url = typeof attachment.url === "string" && attachment.url.trim() ? attachment.url.trim() : "";
+  if (!url && id && typeof project === "string" && /^[^/\s]+\/[^/\s]+$/.test(project.trim())) {
+    const [owner, repo] = project.trim().split("/");
+    url = `/api/v1/projects/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/attachments/${encodeURIComponent(id)}`;
+  }
+  if (!url) return "";
+  const rawName = String(attachment.filename ?? attachment.name ?? id ?? "attachment").trim() || "attachment";
+  const safeName = rawName.replace(/[[\]()\r\n]/g, "_");
+  const contentType = String(attachment.content_type ?? attachment.contentType ?? "").toLowerCase();
+  const isImage = contentType.startsWith("image/") || /\.(?:png|jpe?g|gif|webp|avif|svg)$/i.test(rawName);
+  return isImage ? `![${safeName}](${url})` : `[${safeName}](${url})`;
+}
+
+/**
+ * Append formatted attachment markdown links to a text body if any ready attachments exist.
+ */
+export function appendAttachmentsMarkdown(body, attachments, project = null) {
+  const base = typeof body === "string" ? body.trim() : "";
+  const list = Array.isArray(attachments) ? attachments : [];
+  const links = list.map((att) => formatAttachmentMarkdown(att, project)).filter(Boolean);
+  if (links.length === 0) return base;
+  return base ? `${base}\n\n${links.join("\n")}` : links.join("\n");
 }
 
 /**

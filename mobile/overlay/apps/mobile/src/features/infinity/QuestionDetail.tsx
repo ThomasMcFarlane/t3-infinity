@@ -19,8 +19,9 @@ import { File } from "expo-file-system";
 import { getDocumentAsync } from "expo-document-picker";
 import Storage from "expo-sqlite/kv-store";
 import { removeDocumentPickerCacheFiles } from "../../lib/composerImages";
+import { useGlobalVoiceInput } from "../voice-input/VoiceInputProvider";
 import { QuestionText } from "./QuestionText";
-import { UnifiedCardComposer } from "./UnifiedCardComposer";
+import { UnifiedCardComposer, type UnifiedCardAttachment } from "./UnifiedCardComposer";
 import { InlineAudioPlayer } from "./InlineAudioPlayer";
 import {
   ImageGalleryLightbox,
@@ -30,6 +31,7 @@ import {
   type ResolvedImageItem,
 } from "./QuestionMedia";
 import {
+  appendAttachmentsMarkdown,
   resolveApprovalThreadLineage,
   type ApprovalThreadLineageNode,
   type ApprovalThreadLookup,
@@ -338,17 +340,33 @@ function ExpiryBadge({
 }
 
 function PromptEditor({
+  questionId,
+  projectSlug,
+  surface = "question",
   prompt,
   draft,
   locale,
   update,
   pillCopy,
+  attachments,
+  onAttachFiles,
+  onRemoveAttachment,
+  onRetryAttachment,
+  onError,
 }: {
+  questionId: string;
+  projectSlug?: string | null;
+  surface?: "question" | "ready_for_test";
   prompt: Prompt;
   draft: Draft;
   locale?: string | null;
-  update: (next: Draft) => void;
+  update: (updater: Draft | ((prev: Draft) => Draft)) => void;
   pillCopy: ReturnType<typeof getPillCopy>;
+  attachments?: readonly UnifiedCardAttachment[];
+  onAttachFiles?: () => void;
+  onRemoveAttachment?: (id: string) => void;
+  onRetryAttachment?: (att: UnifiedCardAttachment) => void;
+  onError?: (message: string) => void;
 }) {
   const insets = useSafeAreaInsets();
   const mdrModalTopInset = Math.max(
@@ -387,16 +405,78 @@ function PromptEditor({
       return;
     }
     const nextEdited = mdrSessionText === review.content ? undefined : mdrSessionText;
-    update({
-      ...draft,
+    update((prev) => ({
+      ...prev,
       markdownReview: {
-        ...draft.markdownReview,
+        ...prev.markdownReview,
         editedContent: nextEdited,
       },
-    });
+    }));
     setMdrModalOpen(false);
     setMdrSessionText("");
   };
+  const [mdrUploadingByCommentId, setMdrUploadingByCommentId] = useState<
+    Record<string, UnifiedCardAttachment[]>
+  >({});
+  const attachToMdrComment = useCallback(
+    async (commentId: string) => {
+      const picked = await getDocumentAsync({ copyToCacheDirectory: true });
+      const asset = picked.assets?.[0];
+      if (!asset) return;
+      const localId = `mdr-att-${uuidv4()}`;
+      setMdrUploadingByCommentId((prev) => ({
+        ...prev,
+        [commentId]: [
+          ...(prev[commentId] ?? []),
+          { id: localId, filename: asset.name, status: "uploading", progress: 15 },
+        ],
+      }));
+      try {
+        const file = new File(asset.uri);
+        const uploaded = projectSlug
+          ? await client.uploadProjectAttachment(projectSlug, file, asset.name)
+          : await client.uploadQuestionAttachment(questionId, file, asset.name);
+        const nextList = [
+          {
+            id: uploaded?.id ?? uploaded?.attachment_id ?? localId,
+            filename: uploaded?.filename ?? asset.name,
+            content_type: uploaded?.content_type ?? asset.mimeType ?? file.type,
+            url: uploaded?.url,
+          },
+        ];
+        update((prev) => ({
+          ...prev,
+          markdownReview: {
+            ...prev.markdownReview,
+            comments: (prev.markdownReview?.comments ?? []).map((c) =>
+              c.id === commentId
+                ? {
+                    ...c,
+                    comment: appendAttachmentsMarkdown(c.comment, nextList, projectSlug ?? null),
+                  }
+                : c,
+            ),
+          },
+        }));
+        setMdrUploadingByCommentId((prev) => ({
+          ...prev,
+          [commentId]: (prev[commentId] ?? []).filter((item) => item.id !== localId),
+        }));
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : "Could not upload attachment.";
+        onError?.(msg);
+        setMdrUploadingByCommentId((prev) => ({
+          ...prev,
+          [commentId]: (prev[commentId] ?? []).map((item) =>
+            item.id === localId ? { ...item, status: "error", error: msg } : item,
+          ),
+        }));
+      } finally {
+        await removeDocumentPickerCacheFiles([asset.uri]);
+      }
+    },
+    [onError, projectSlug, questionId, update],
+  );
   const comments = draft.markdownReview?.comments ?? [];
   const options = prompt.options ?? [];
   const selected = draft.selectedOptionIds;
@@ -587,15 +667,16 @@ function PromptEditor({
             <View className="min-w-0 gap-2 border-t border-input-border/60 px-3 py-2">
               {comments.map((comment) => {
                 const edit = (change: Partial<typeof comment>) =>
-                  update({
-                    ...draft,
+                  update((prev) => ({
+                    ...prev,
                     markdownReview: {
-                      ...draft.markdownReview,
-                      comments: comments.map((c) =>
+                      ...prev.markdownReview,
+                      comments: (prev.markdownReview?.comments ?? []).map((c) =>
                         c.id === comment.id ? { ...c, ...change } : c,
                       ),
                     },
-                  });
+                  }));
+                const commentAttachments = mdrUploadingByCommentId[comment.id] ?? [];
                 return (
                   <View key={comment.id} className="gap-1">
                     <Input
@@ -611,19 +692,27 @@ function PromptEditor({
                       accessibilityLabel={pillCopy.mdrInlineCommentLabel}
                       value={comment.comment}
                       onChangeText={(value) => edit({ comment: value })}
+                      attachments={commentAttachments}
+                      onAttachFiles={() => void attachToMdrComment(comment.id)}
+                      onRemoveAttachment={(attId) =>
+                        setMdrUploadingByCommentId((prev) => ({
+                          ...prev,
+                          [comment.id]: (prev[comment.id] ?? []).filter((a) => a.id !== attId),
+                        }))
+                      }
                       voiceTargetId={`mdr-comment:${prompt.id}:${comment.id}`}
                       minHeight={36}
                     />
                     <Choice
                       label={pillCopy.mdrRemoveComment}
                       onPress={() =>
-                        update({
-                          ...draft,
+                        update((prev) => ({
+                          ...prev,
                           markdownReview: {
-                            ...draft.markdownReview,
-                            comments: comments.filter((c) => c.id !== comment.id),
+                            ...prev.markdownReview,
+                            comments: (prev.markdownReview?.comments ?? []).filter((c) => c.id !== comment.id),
                           },
-                        })
+                        }))
                       }
                     />
                   </View>
@@ -632,13 +721,16 @@ function PromptEditor({
               <Choice
                 label={pillCopy.mdrAddComment}
                 onPress={() =>
-                  update({
-                    ...draft,
+                  update((prev) => ({
+                    ...prev,
                     markdownReview: {
-                      ...draft.markdownReview,
-                      comments: [...comments, { id: uuidv4(), quote: "", comment: "" }],
+                      ...prev.markdownReview,
+                      comments: [
+                        ...(prev.markdownReview?.comments ?? []),
+                        { id: uuidv4(), quote: "", comment: "" },
+                      ],
                     },
-                  })
+                  }))
                 }
               />
             </View>
@@ -657,12 +749,15 @@ function PromptEditor({
                 accessibilityRole="button"
                 accessibilityState={{ selected: isSelected }}
                 onPress={() => {
-                  const ids = isSelected
-                    ? selected.filter((id) => id !== option.id)
-                    : prompt.multi_select
-                      ? [...selected, option.id]
-                      : [option.id];
-                  update({ ...draft, selectedOptionIds: ids });
+                  update((prev) => {
+                    const prevSelected = prev.selectedOptionIds;
+                    const ids = prevSelected.includes(option.id)
+                      ? prevSelected.filter((id) => id !== option.id)
+                      : prompt.multi_select
+                        ? [...prevSelected, option.id]
+                        : [option.id];
+                    return { ...prev, selectedOptionIds: ids };
+                  });
                 }}
                 className={`min-w-0 rounded-xl border px-3 py-2.5 active:opacity-75 ${
                   isSelected
@@ -737,12 +832,16 @@ function PromptEditor({
       )}
       {(prompt.allow_free_text !== false || options.length > 0) && (
         <UnifiedCardComposer
-          surface="question"
+          surface={surface}
           multiline
           placeholder={options.length ? "Add a note" : "Your reply"}
           accessibilityLabel={options.length ? "Add a note" : "Your reply"}
           value={draft.freeText}
-          onChangeText={(freeText) => update({ ...draft, freeText })}
+          onChangeText={(freeText) => update((prev) => ({ ...prev, freeText }))}
+          attachments={attachments}
+          onAttachFiles={onAttachFiles}
+          onRemoveAttachment={onRemoveAttachment}
+          onRetryAttachment={onRetryAttachment}
           voiceTargetId={`question-prompt:${prompt.id}`}
           minHeight={40}
         />
@@ -1102,14 +1201,69 @@ function Editor({
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
+  const voice = useGlobalVoiceInput();
   const [files, setFiles] = useState<Uploaded[]>(() => uploads.get(q.id) ?? []);
-  async function changeFiles(remove?: Uploaded) {
+  const [pendingUploads, setPendingUploads] = useState<UnifiedCardAttachment[]>([]);
+  const composerAttachments: UnifiedCardAttachment[] = [
+    ...files.map((f) => ({ id: f.id, filename: f.filename, status: "ready" as const, progress: 100 })),
+    ...pendingUploads,
+  ];
+  const hasUploadingAttachment = pendingUploads.some((a) => a.status === "uploading");
+  const hasErroredAttachment = pendingUploads.some((a) => a.status === "error");
+
+  async function pickAndUploadAttachment() {
     if (lock.current) return;
+    setError("");
+    const picked = await getDocumentAsync({ copyToCacheDirectory: true });
+    const asset = picked.assets?.[0];
+    if (!asset) return;
+    const localId = `upload-${uuidv4()}`;
+    setPendingUploads((prev) => [
+      ...prev,
+      { id: localId, filename: asset.name, status: "uploading", progress: 15 },
+    ]);
+    try {
+      const file = new File(asset.uri);
+      const result = await client.uploadQuestionAttachment(q.id, file, asset.name);
+      const id = result.id ?? result.attachment_id;
+      if (!id) throw new Error("The server did not return an attachment ID.");
+      const uploadedItem: Uploaded = {
+        id,
+        filename: result.filename ?? asset.name,
+        content_type: result.content_type ?? asset.mimeType ?? file.type,
+        size_bytes: result.size_bytes ?? file.size,
+      };
+      setFiles((prev) => {
+        const next = [...prev, uploadedItem];
+        uploads.set(q.id, next);
+        return next;
+      });
+      setPendingUploads((prev) => prev.filter((item) => item.id !== localId));
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : "Could not upload attachment.";
+      setError(msg);
+      setPendingUploads((prev) =>
+        prev.map((item) =>
+          item.id === localId ? { ...item, status: "error", progress: undefined, error: msg } : item,
+        ),
+      );
+    } finally {
+      await removeDocumentPickerCacheFiles([asset.uri]);
+    }
+  }
+
+  async function removeAttachmentById(attachmentId: string) {
+    if (pendingUploads.some((a) => a.id === attachmentId)) {
+      setPendingUploads((prev) => prev.filter((a) => a.id !== attachmentId));
+      return;
+    }
+    const existing = files.find((f) => f.id === attachmentId);
+    if (!existing || lock.current) return;
     lock.current = true;
     setBusy(true);
     setError("");
     try {
-      const next = await updateFiles(q.id, files, remove);
+      const next = await updateFiles(q.id, files, existing);
       uploads.set(q.id, next);
       setFiles(next);
     } catch (e) {
@@ -1402,6 +1556,20 @@ function Editor({
   }
   async function submit(action: "answer" | "dismiss" | "approved" | "denied") {
     if (lock.current) return;
+    if (action !== "dismiss") {
+      if (voice.isBusy) {
+        setError(pillCopy.composerDictationActive);
+        return;
+      }
+      if (hasUploadingAttachment) {
+        setError(pillCopy.composerWaitUploads);
+        return;
+      }
+      if (hasErroredAttachment) {
+        setError("Remove or retry failed attachments before submitting.");
+        return;
+      }
+    }
     lock.current = true;
     setBusy(true);
     setError("");
@@ -1553,11 +1721,14 @@ function Editor({
         }
         await client.answerQuestion(
           q.id,
-          buildApprovalAnswerBody(q, {
-            reason: reasonRef.current,
-            decision: action,
-            ...(Object.keys(grantedOverrides).length > 0 ? { grantedOverrides } : {}),
-          }),
+          {
+            ...buildApprovalAnswerBody(q, {
+              reason: reasonRef.current,
+              decision: action,
+              ...(Object.keys(grantedOverrides).length > 0 ? { grantedOverrides } : {}),
+            }),
+            ...attachments,
+          },
         );
         if (secretIntakeSpec) {
           pendingSecretReceipts.delete(q.id);
@@ -2137,6 +2308,9 @@ function Editor({
             placeholder="Reason (optional)"
             accessibilityLabel="Reason (optional)"
             value={reason}
+            attachments={composerAttachments}
+            onAttachFiles={() => void pickAndUploadAttachment()}
+            onRemoveAttachment={(id) => void removeAttachmentById(id)}
             voiceTargetId={`approval-reason:${q.id}`}
             minHeight={40}
             onChangeText={(nextReason) => {
@@ -2489,30 +2663,36 @@ function Editor({
             <View key={pagination.currentPrompt.id} className="min-w-0 gap-2">
               <QuestionMedia question={q} index={pagination.index} locale={uiLocale} />
               <PromptEditor
+                key={pagination.currentPrompt.id}
+                questionId={q.id}
+                projectSlug={q.project ?? null}
+                surface={isRft ? "ready_for_test" : "question"}
                 prompt={pagination.currentPrompt}
                 draft={drafts[pagination.currentPrompt.id] ?? { selectedOptionIds: [], freeText: "" }}
                 pillCopy={pillCopy}
                 locale={uiLocale}
-                update={(next) => {
+                attachments={composerAttachments}
+                onAttachFiles={() => void pickAndUploadAttachment()}
+                onRemoveAttachment={(id) => void removeAttachmentById(id)}
+                onError={(msg) => setError(msg)}
+                update={(nextOrUpdater) => {
                   const prompt = pagination.currentPrompt!;
-                  const changed = { ...drafts, [prompt.id]: next };
-                  edited.set(q.id, changed);
-                  setDrafts(changed);
-                  pending.current[prompt.id] = buildPromptDraftPayload(prompt, next);
-                  clearTimeout(timer.current);
-                  timer.current = setTimeout(flush, DEFAULT_DRAFT_SAVE_DEBOUNCE_MS);
+                  setDrafts((prev) => {
+                    const currentDraft = prev[prompt.id] ?? { selectedOptionIds: [], freeText: "" };
+                    const next = typeof nextOrUpdater === "function"
+                      ? nextOrUpdater(currentDraft)
+                      : nextOrUpdater;
+                    const changed = { ...prev, [prompt.id]: next };
+                    edited.set(q.id, changed);
+                    pending.current[prompt.id] = buildPromptDraftPayload(prompt, next);
+                    clearTimeout(timer.current);
+                    timer.current = setTimeout(flush, DEFAULT_DRAFT_SAVE_DEBOUNCE_MS);
+                    return changed;
+                  });
                 }}
               />
             </View>
           )}
-          {files.map((file) => (
-            <Choice
-              key={file.id}
-              label={"Remove " + file.filename}
-              onPress={() => void changeFiles(file)}
-            />
-          ))}
-          <Choice label="Attach file" onPress={() => void changeFiles()} />
           <View className="flex-row flex-wrap items-center justify-between gap-2">
             <Choice
               label="Dismiss"

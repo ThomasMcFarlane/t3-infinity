@@ -1,8 +1,12 @@
-import { useCallback, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { Pressable, View, type TextInputProps } from "react-native";
 import { Path, Rect, Svg } from "react-native-svg";
 import { AppText as Text, AppTextInput as Input } from "../../components/ui/AppText";
-import { useGlobalVoiceInput } from "../voice-input/GlobalVoiceInputControl";
+import { useControlTheme } from "../../components/ui/useControlTheme";
+import { useFormattingLocale } from "../../i18n/formattingLocale";
+import { useGlobalVoiceInput } from "../voice-input/VoiceInputProvider";
+import { createVoiceInputTarget } from "../voice-input/voiceInputSession";
+import { getPillCopy } from "./pillI18n";
 
 export type UnifiedCardAttachment = {
   id: string;
@@ -74,14 +78,6 @@ function MicIcon({ color = "#9ca3af" }: { color?: string }) {
   );
 }
 
-function useSafeGlobalVoice() {
-  try {
-    return useGlobalVoiceInput?.() ?? null;
-  } catch {
-    return null;
-  }
-}
-
 export function UnifiedCardComposer({
   surface,
   value,
@@ -100,59 +96,124 @@ export function UnifiedCardComposer({
   onAttachFiles,
   onRemoveAttachment,
   onRetryAttachment,
-  attachLabel = "Attach files",
+  attachLabel,
   voiceLabel,
   voiceTargetId,
-  isDark = true,
+  isDark,
   className = "",
 }: UnifiedCardComposerProps) {
-  const voice = useSafeGlobalVoice();
-  const supportsAttachments = typeof onAttachFiles === "function";
-  const valueRef = useRef(value);
-  valueRef.current = value;
+  const voice = useGlobalVoiceInput();
+  const { colorScheme } = useControlTheme();
+  const locale = useFormattingLocale();
+  const copy = getPillCopy(locale);
 
-  const isListening = Boolean(
-    voice?.state?.active
-    || voice?.state?.recording
-    || voice?.state?.phase === "recording"
-    || voice?.state?.phase === "listening",
-  );
-  const resolvedVoiceLabel = voiceLabel ?? (isListening ? "Stop dictation" : "Dictate reply");
-  const iconMuted = isDark ? "#a1a1aa" : "#52525b";
+  const resolvedDark = isDark ?? (colorScheme === "dark");
+  const ownerKey = voiceTargetId ?? `unified:${surface}`;
+  const supportsAttachments = typeof onAttachFiles === "function";
+
+  const valueRef = useRef(value);
+  const onChangeTextRef = useRef(onChangeText);
+  const mountedRef = useRef(true);
+  const sessionRef = useRef(voice.session);
+  const ownerKeyRef = useRef(ownerKey);
+
+  useEffect(() => {
+    valueRef.current = value;
+  }, [value]);
+
+  useEffect(() => {
+    onChangeTextRef.current = onChangeText;
+  }, [onChangeText]);
+
+  useEffect(() => {
+    sessionRef.current = voice.session;
+  }, [voice.session]);
+
+  useEffect(() => {
+    const prevKey = ownerKeyRef.current;
+    if (prevKey !== ownerKey) {
+      if (sessionRef.current.getSnapshot().ownerKey === prevKey) {
+        sessionRef.current.cancel(prevKey);
+      }
+      sessionRef.current.setOwnerFocused(prevKey, false);
+      ownerKeyRef.current = ownerKey;
+    }
+  }, [ownerKey]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      const key = ownerKeyRef.current;
+      sessionRef.current.setOwnerFocused(key, false);
+      if (sessionRef.current.getSnapshot().ownerKey === key) {
+        sessionRef.current.cancel(key);
+      }
+    };
+  }, []);
+
+  const isOwningVoice = voice.ownerKey === ownerKey;
+  const isRecording = isOwningVoice && voice.state.phase === "recording";
+  const isListening = isOwningVoice && voice.isBusy;
+  const voiceDisabled = !editable || !voice.isAvailable || (voice.isBusy && !isOwningVoice);
+
+  const resolvedAttachLabel = attachLabel ?? copy.composerAttachFiles;
+  const resolvedVoiceLabel = voiceLabel ?? (isListening ? copy.composerStopDictation : copy.composerDictateReply);
+  const iconMuted = resolvedDark ? "#a1a1aa" : "#52525b";
   const iconActive = "#3b82f6";
-  const borderColor = isDark ? "rgba(255,255,255,0.12)" : "rgba(0,0,0,0.12)";
-  const bgColor = isDark ? "rgba(255,255,255,0.04)" : "rgba(0,0,0,0.025)";
+  const borderColor = resolvedDark ? "rgba(255,255,255,0.12)" : "rgba(0,0,0,0.16)";
+  const bgColor = resolvedDark ? "rgba(255,255,255,0.04)" : "rgba(0,0,0,0.03)";
   const readyCount = attachments.filter((a) => !a.status || a.status === "ready").length;
   const uploading = attachments.some((a) => a.status === "uploading");
 
+  const handleFocus = useCallback<NonNullable<TextInputProps["onFocus"]>>((e) => {
+    sessionRef.current.setOwnerFocused(ownerKeyRef.current, true);
+    onFocus?.(e);
+  }, [onFocus]);
+
+  const handleBlur = useCallback<NonNullable<TextInputProps["onBlur"]>>((e) => {
+    sessionRef.current.setOwnerFocused(ownerKeyRef.current, false);
+    onBlur?.(e);
+  }, [onBlur]);
+
   const handleToggleVoice = useCallback(() => {
     if (!editable) return;
-    const session = voice?.session as Record<string, unknown> | undefined;
-    if (!session) return;
-    const appendTranscript = (raw: unknown) => {
-      const text = typeof raw === "string"
-        ? raw.trim()
-        : (typeof (raw as { text?: unknown } | null)?.text === "string"
-          ? String((raw as { text: string }).text).trim()
-          : "");
-      if (!text) return;
-      const cur = valueRef.current ?? "";
-      const sep = cur && !/\s$/.test(cur) ? " " : "";
-      onChangeText(`${cur}${sep}${text}`);
-    };
-    if (isListening) {
-      if (typeof session.stop === "function") (session.stop as () => void)();
-      else if (typeof session.toggle === "function") (session.toggle as () => void)();
+    if (isRecording) {
+      voice.stop();
       return;
     }
-    const opts = {
-      targetId: voiceTargetId ?? `unified:${surface}`,
-      onTranscript: appendTranscript,
-    };
-    if (typeof session.start === "function") (session.start as (o: typeof opts) => void)(opts);
-    else if (typeof session.toggle === "function") (session.toggle as (o: typeof opts) => void)(opts);
-    else if (typeof session.openDraft === "function") (session.openDraft as () => void)();
-  }, [editable, isListening, onChangeText, surface, voice, voiceTargetId]);
+    if (isListening) {
+      voice.cancel();
+      return;
+    }
+    if (voice.isBusy || !voice.isAvailable) return;
+
+    const target = createVoiceInputTarget(
+      ownerKey,
+      () => (mountedRef.current ? valueRef.current : null),
+      (nextText) => {
+        if (!mountedRef.current) return;
+        onChangeTextRef.current(nextText);
+      },
+      () => {
+        const len = valueRef.current.length;
+        return { start: len, end: len };
+      },
+    );
+    void voice.session.start({
+      ...target,
+      label: accessibilityLabel ?? placeholder ?? copy.composerDictateReply,
+    });
+  }, [
+    accessibilityLabel,
+    copy.composerDictateReply,
+    editable,
+    isListening,
+    isRecording,
+    ownerKey,
+    placeholder,
+    voice,
+  ]);
 
   return (
     <View
@@ -212,7 +273,7 @@ export function UnifiedCardComposer({
                 {att.status === "error" && onRetryAttachment && (
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel={`Retry upload ${label}`}
+                    accessibilityLabel={copy.composerRetryUploadFor(label)}
                     onPress={() => onRetryAttachment(att)}
                   >
                     <Text className="text-[11px] text-foreground">↻</Text>
@@ -221,7 +282,7 @@ export function UnifiedCardComposer({
                 {onRemoveAttachment && (
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel={`Remove ${label}`}
+                    accessibilityLabel={copy.composerRemoveAttachmentFor(label)}
                     onPress={() => onRemoveAttachment(att.id)}
                   >
                     <Text className="text-[11px] text-foreground-muted">×</Text>
@@ -240,8 +301,8 @@ export function UnifiedCardComposer({
         accessibilityLabel={accessibilityLabel ?? placeholder}
         value={value}
         onChangeText={onChangeText}
-        onFocus={onFocus}
-        onBlur={onBlur}
+        onFocus={handleFocus}
+        onBlur={handleBlur}
         onSubmitEditing={onSubmitShortcut}
         style={{
           minHeight,
@@ -257,7 +318,7 @@ export function UnifiedCardComposer({
           <Pressable
             testID="unified-composer-attach"
             accessibilityRole="button"
-            accessibilityLabel={supportsAttachments ? attachLabel : "Attachments are not supported for this field"}
+            accessibilityLabel={supportsAttachments ? resolvedAttachLabel : copy.composerAttachmentsUnsupported}
             accessibilityState={{ disabled: !editable || !supportsAttachments }}
             disabled={!editable || !supportsAttachments}
             onPress={() => {
@@ -279,14 +340,15 @@ export function UnifiedCardComposer({
             testID="unified-composer-mic"
             accessibilityRole="button"
             accessibilityLabel={resolvedVoiceLabel}
-            accessibilityState={{ selected: isListening, disabled: !editable }}
-            disabled={!editable}
+            accessibilityState={{ selected: isListening, disabled: voiceDisabled }}
+            disabled={voiceDisabled}
             onPress={handleToggleVoice}
             className="h-7 w-7 items-center justify-center rounded-full"
             style={{
               backgroundColor: isListening ? "rgba(59,130,246,0.16)" : "transparent",
               borderWidth: isListening ? 1 : 0,
               borderColor: isListening ? iconActive : "transparent",
+              opacity: voiceDisabled ? 0.4 : 1,
             }}
           >
             <MicIcon color={isListening ? iconActive : iconMuted} />
