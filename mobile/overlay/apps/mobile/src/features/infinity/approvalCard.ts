@@ -15,6 +15,7 @@ export type ParsedApprovalCard = {
   actionBadge: string;
   scopeBadge: string | null;
   expiresAt: string | number | null;
+  projectLabel: string | null;
   threadTitle: string | null;
   threadLink: string | null;
   lineageNodes: ApprovalThreadLineageNode[];
@@ -24,6 +25,16 @@ export type ParsedApprovalCard = {
   rawJson: string | null;
   promptText: string;
 };
+
+export function stripRedundantThreadLineageLines(text: string): string {
+  if (!text) return text;
+  const lines = text.split(/\r?\n/);
+  const kept = lines.filter(
+    (line) => !/^\s*(?:[-*]\s+)?(?:\*\*)?thread\s+lineage(?:\*\*)?\s*:/i.test(line),
+  );
+  if (kept.length === lines.length) return text;
+  return kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
 
 const ACTION_LABELS = new Map<string, string>([
   ["pod_raise", "Pod raise"],
@@ -506,26 +517,35 @@ export function parseApprovalCard(
   const subject = isRecord(structured?.subject) ? structured.subject : null;
   const target = isRecord(structured?.target) ? structured.target : null;
 
+  const lineageNodes = resolveLineage
+    ? resolveLineage(question, threadLookup ?? null)
+    : [];
+
   const title =
     asNonEmptyString(structured?.title) ??
     asNonEmptyString(question.title) ??
     "Approval required";
 
-  const summary =
+  const rawSummary =
     asNonEmptyString(structured?.summary) ??
     (!parsedFromContext ? asNonEmptyString(question.context) : null) ??
     "";
+
+  const threadTitle = asNonEmptyString(subject?.thread_title);
+  const summary =
+    lineageNodes.length > 0 || threadTitle
+      ? stripRedundantThreadLineageLines(rawSummary)
+      : rawSummary;
 
   const reason = asNonEmptyString(structured?.reason) ?? "";
 
   const promptText =
     !parsedFromPrompt && !structured
       ? (asNonEmptyString(firstPrompt) ?? "")
-      : (!parsedFromPrompt && asNonEmptyString(firstPrompt) && asNonEmptyString(firstPrompt) !== title && asNonEmptyString(firstPrompt) !== summary
+      : (!parsedFromPrompt && asNonEmptyString(firstPrompt) && asNonEmptyString(firstPrompt) !== title && asNonEmptyString(firstPrompt) !== rawSummary
         ? asNonEmptyString(firstPrompt)!
         : "");
 
-  const threadTitle = asNonEmptyString(subject?.thread_title);
   const threadLink =
     asNonEmptyString(subject?.thread_link) ??
     asNonEmptyString(question.thread_link);
@@ -579,7 +599,7 @@ export function parseApprovalCard(
     normalizeProjectValue(structured?.project) ??
     null;
 
-  if (threadTitle) {
+  if (threadTitle && lineageNodes.length === 0) {
     pushMetaRow("Thread", threadTitle);
   }
 
@@ -813,10 +833,6 @@ export function parseApprovalCard(
     }
   }
 
-  const lineageNodes = resolveLineage
-    ? resolveLineage(question, threadLookup ?? null)
-    : [];
-
   // Extract technical details for collapsed-by-default disclosure
   const techSources: Array<Record<string, unknown>> = [
     ...(structured ? [structured] : []),
@@ -842,6 +858,7 @@ export function parseApprovalCard(
     actionBadge: formatActionBadge(structured?.action),
     scopeBadge: formatGrantScope(structured?.grant_scope ?? structured?.scope),
     expiresAt,
+    projectLabel: requesterProject,
     threadTitle,
     threadLink,
     lineageNodes,

@@ -2680,6 +2680,28 @@
   font-size: 11.5px;
 }
 
+.t3-native-bottom-pill .mo-ap-meta-item dd.mo-ap-meta-val-with-icon {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 5px;
+  min-width: 0;
+}
+
+.t3-native-bottom-pill .mo-ap-meta-project-icon {
+  flex: none;
+  margin-top: 1px;
+}
+
+.t3-native-bottom-pill .mo-ap-meta-val-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.t3-native-bottom-pill .mo-ap-lineage-crumbs {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .t3-native-bottom-pill .mo-ap-thread-link {
   color: var(--ast-text);
   text-decoration: underline;
@@ -2712,7 +2734,6 @@
 }
 
 .t3-native-bottom-pill .mo-ap-lineage-chain {
-  display: inline;
   min-width: 0;
   overflow-wrap: anywhere;
 }

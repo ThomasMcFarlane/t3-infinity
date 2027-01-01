@@ -995,6 +995,24 @@ export function InfinityPill(props: Props) {
                       <QuestionDetail
                         question={selected.question}
                         threadLookup={threadShells}
+                        projectLabel={selected.project.trim() || approvalMeta?.projectLabel || null}
+                        projectIcon={
+                          (selected.project.trim() || approvalMeta?.projectLabel) ? (
+                            <RowProjectAvatar
+                              projectKey={selected.project.trim() || approvalMeta?.projectLabel || ""}
+                              directIconUrl={
+                                selected.question?.project_icon_url ??
+                                selected.question?.icon_url ??
+                                null
+                              }
+                              iconSources={mergedIconSources}
+                              canonicalProjectGroupIndex={canonicalProjectGroupIndex}
+                              resolveMobileIconUrl={resolveMobileIconUrl}
+                              dark={dark}
+                              size={14}
+                            />
+                          ) : null
+                        }
                         onOpenThread={(params) => {
                           setPinnedDeepLinkTarget(null);
                           setDrawer(null);
