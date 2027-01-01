@@ -270,7 +270,8 @@ test("SidebarControls.tsx contains no removed Needs input filter or inputLevel t
 
 test("status order follows the desktop comparator across completion, edits and transitions", async () => {
   const { applySectionSortMode } = await import("../../src/sidebar-sections.js");
-  const observe = createStatusObserver();
+  const { isThreadShellActive } = await import("../../src/thread-running-state.mjs");
+  const observe = createStatusObserver(isThreadShellActive);
   const statusChangedMap = new Map();
   const prefs = { ...defaults(), mode: "status" };
   const chats = [

@@ -2601,8 +2601,8 @@ function safePostToEmbed(iframeWindow, widgetOrigin, message) {
   }
 }
 
-export { isThreadShellActive } from "./thread-running-state.mjs";
-import { isThreadShellActive } from "./thread-running-state.mjs";
+export { isThreadForegroundActive, isThreadShellActive } from "./thread-running-state.mjs";
+import { isThreadForegroundActive, isThreadShellActive } from "./thread-running-state.mjs";
 
 const THREAD_LINEAGE_ROW_CACHE = new WeakMap();
 const THREAD_LINEAGE_GRAPH_CACHE = new WeakMap();
@@ -2902,7 +2902,7 @@ function resolveCurrentThreadShell(threadShells, { chatKey = null, threadId = nu
 
 export function resolveCurrentThreadRunning(threadShells, identity) {
   const matched = resolveCurrentThreadShell(threadShells, identity);
-  return matched ? isThreadShellActive(matched) : null;
+  return matched ? isThreadForegroundActive(matched) : null;
 }
 
 const lastEmbedNeedsInputByKey = new Map();
@@ -6036,7 +6036,7 @@ export function ComposerWidgetSlot({
   }
   const resolvedIsThreadRunning = typeof isThreadRunning === "boolean"
     ? isThreadRunning
-    : isWorking || (currentShell ? isThreadShellActive(currentShell) : null);
+    : isWorking || (currentShell ? isThreadForegroundActive(currentShell) : null);
 
   const threadChainKeys = useMemoHook(
     () => collectThreadChainKeys(latestRenderDataRef.current.threadShells, { chatKey, threadId, environmentId }),

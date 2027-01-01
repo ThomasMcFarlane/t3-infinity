@@ -42,7 +42,13 @@ import {
   subscribePendingNotificationTarget,
 } from "./useNotifications";
 import { parseApprovalCard } from "./approvalCard";
-import { formatHostApprovalTitle, hostApprovalRowId } from "./hostApprovals";
+import {
+  formatHostApprovalTitle,
+  hostApprovalRowId,
+  isHostApprovalThreadArchived,
+  isHostApprovalThreadSettled,
+  type HostApprovalThreadCandidate,
+} from "./hostApprovals";
 import { InboxHostApprovalCard, useInboxHostApprovals } from "./useInboxHostApprovals";
 import {
   resolveApprovalThreadLineage,
@@ -419,12 +425,17 @@ export function InfinityPill(props: Props) {
     ) ?? null;
   }, [threadShells, props.threadId, props.environmentId]);
   const derivedChildSubagentShells = useMemo(() => {
+    const isVisibleChild = (shell: unknown): boolean => {
+      const candidate = shell as unknown as HostApprovalThreadCandidate;
+      return !isHostApprovalThreadArchived(candidate) && !isHostApprovalThreadSettled(candidate);
+    };
     if (Array.isArray(props.childSubagentShells) && props.childSubagentShells.length > 0) {
-      return props.childSubagentShells;
+      return props.childSubagentShells.filter(isVisibleChild);
     }
     if (!props.threadId) return [];
     return threadShells.filter((shell) => {
       if (shell.id === props.threadId && shell.environmentId === props.environmentId) return false;
+      if (!isVisibleChild(shell)) return false;
       const delegatedParent =
         shell.delegatedFrom &&
         shell.delegatedFrom.threadId === props.threadId &&

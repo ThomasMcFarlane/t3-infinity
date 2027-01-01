@@ -959,22 +959,11 @@ function status(
   ];
   if (states.some((s) => s === "failed" || s === "error")) return 1;
   if (isThreadShellActiveFn) {
-    if (isThreadShellActiveFn(t as unknown as Record<string, unknown>)) return 2;
-    return 3;
+    return isThreadShellActiveFn(t as unknown as Record<string, unknown>) ? 2 : 3;
   }
-  const pendingBg = Array.isArray((t as Record<string, unknown>).pendingBackgroundTasks)
-    ? ((t as Record<string, unknown>).pendingBackgroundTasks as unknown[]).length > 0
-    : false;
-  const runningSubagents =
-    Number((t as Record<string, unknown>).runningSubagentCount ?? 0) > 0;
   if (
     states.some((s) => s === "running" || s === "starting" || s === "pending") ||
-    Boolean(t.activeRunId ?? t.runtime?.activeRunId) ||
-    Boolean((t as Record<string, unknown>).isWorking) ||
-    Boolean((t as Record<string, unknown>).remoteWorking) ||
-    Boolean((t as Record<string, unknown>).hasPendingChildRuns) ||
-    pendingBg ||
-    runningSubagents
+    Boolean(t.activeRunId ?? t.runtime?.activeRunId)
   ) {
     return 2;
   }

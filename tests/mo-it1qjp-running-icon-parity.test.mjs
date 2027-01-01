@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
 import test from "node:test";
 import {
   HOST_WORK_STATUSES,
@@ -11,7 +12,10 @@ import {
   resolveThreadBackgroundStatus,
 } from "../src/thread-running-state.mjs";
 import { getThreadStatusBucket } from "../src/sidebar-sections.js";
-import { isThreadShellActive as composerIsThreadShellActive } from "../src/composer-widget-slot.mjs";
+import {
+  isThreadShellActive as composerIsThreadShellActive,
+  resolveCurrentThreadRunning,
+} from "../src/composer-widget-slot.mjs";
 import { collectHostWork as pillCollectHostWork } from "../src/native-bottom-pill.mjs";
 
 test("mo-it1qjp: desktop modules reuse the single shared thread-running-state helper", () => {
@@ -153,4 +157,85 @@ test("mo-it1qjp: mobile/shared.json exports thread-running-state.mjs", () => {
         entry.to === "apps/mobile/src/features/infinity/thread-running-state.mjs",
     ),
   );
+});
+
+test("mo-it1qjp: build-assets.py ships thread-running-state and every relative import of shipped modules", () => {
+  const srcDir = path.resolve("src");
+  const buildAssets = readFileSync(path.join(srcDir, "build-assets.py"), "utf8");
+  const shippedTupleMatch = buildAssets.match(/for module in \(([^)]+)\):/);
+  assert.ok(shippedTupleMatch, "expected shipped modules tuple in src/build-assets.py");
+  const shippedTuple = [...shippedTupleMatch[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  assert.ok(
+    shippedTuple.includes("thread-running-state"),
+    "thread-running-state must be in the shipped modules tuple in src/build-assets.py",
+  );
+
+  const shipped = new Set(shippedTuple.map((name) => `${name}.mjs`));
+  const pyFiles = [
+    "build-assets.py",
+    "chat_splits.py",
+    ...readdirSync(srcDir).filter((f) => f.startsWith("patch-") && f.endsWith(".py")),
+  ];
+  for (const py of pyFiles) {
+    const txt = readFileSync(path.join(srcDir, py), "utf8");
+    for (const m of txt.matchAll(/add_module\("([^"]+)"/g)) shipped.add(m[1]);
+    for (const m of txt.matchAll(/"([a-z0-9_-]+\.(?:mjs|js))"/g)) {
+      if (existsSync(path.join(srcDir, m[1]))) shipped.add(m[1]);
+    }
+  }
+  const legacyDir = path.join(srcDir, "legacy");
+  if (existsSync(legacyDir)) {
+    for (const f of readdirSync(legacyDir).filter((name) => name.endsWith(".mjs"))) {
+      shipped.add(`legacy/${f}`);
+    }
+  }
+
+  const missing = [];
+  for (const mod of shipped) {
+    if (!mod.endsWith(".mjs") && !mod.endsWith(".js")) continue;
+    const full = path.join(srcDir, mod);
+    if (!existsSync(full)) continue;
+    const txt = readFileSync(full, "utf8");
+    for (const m of txt.matchAll(/from\s+["']\.\/([^"']+\.(?:mjs|js))["']/g)) {
+      if (!shipped.has(m[1])) missing.push(`${mod} -> ${m[1]}`);
+    }
+  }
+  assert.deepEqual(missing, [], `Unshipped relative imports found: ${missing.join(", ")}`);
+});
+
+test("mo-it1qjp: resolveCurrentThreadRunning is false when only background work exists while pill stays active", () => {
+  const completedWithBg = {
+    environmentId: "hq0",
+    id: "t-bg-only",
+    runtime: { status: "completed" },
+    pendingBackgroundTasks: [
+      { taskId: "bg-1", kind: "command", description: "Watching tests" },
+    ],
+  };
+  assert.equal(
+    resolveCurrentThreadRunning([completedWithBg], { environmentId: "hq0", threadId: "t-bg-only" }),
+    false,
+  );
+  assert.equal(isThreadShellActive(completedWithBg), true);
+  assert.ok(collectHostWork(completedWithBg).length > 0);
+  const pillState = resolvePillRunningState({
+    isThreadRunning: false,
+    context: completedWithBg,
+    activeTasksCount: 0,
+  });
+  assert.equal(pillState.isCurrentThreadActive, true);
+  assert.equal(pillState.hasRunning, true);
+
+  const waitingForUser = {
+    environmentId: "hq0",
+    id: "t-wait-only",
+    runtime: { status: "waiting" },
+    blockedOnThreadWait: true,
+    runningSubagentCount: 1,
+  };
+  assert.equal(
+    resolveCurrentThreadRunning([waitingForUser], { environmentId: "hq0", threadId: "t-wait-only" }),
+    false,
+  );
+  assert.ok(collectHostWork(waitingForUser).length > 0);
 });
