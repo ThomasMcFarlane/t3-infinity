@@ -82,6 +82,7 @@ export type PillCopy = {
   questionOf: (index: number, total: number) => string;
   questionNumber: (index: number) => string;
   mdrDefaultTitle: string;
+  mdrMdxBadge: string;
   mdrEdit: string;
   mdrEdited: string;
   mdrDone: string;
@@ -200,6 +201,7 @@ const COPY: Record<PillLocale, PillCopy> = {
     questionOf: (index, total) => `Question ${index} of ${total}`,
     questionNumber: (index) => `Question ${index}`,
     mdrDefaultTitle: "Markdown document",
+    mdrMdxBadge: "MDX",
     mdrEdit: "Edit",
     mdrEdited: "Edited",
     mdrDone: "Done",
@@ -316,6 +318,7 @@ const COPY: Record<PillLocale, PillCopy> = {
     questionOf: (index, total) => `คำถามที่ ${index} จาก ${total}`,
     questionNumber: (index) => `คำถามที่ ${index}`,
     mdrDefaultTitle: "เอกสาร Markdown",
+    mdrMdxBadge: "MDX",
     mdrEdit: "แก้ไข",
     mdrEdited: "แก้ไขแล้ว",
     mdrDone: "เสร็จสิ้น",

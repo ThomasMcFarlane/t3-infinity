@@ -35,6 +35,7 @@ import {
   type QuestionAttachmentItem,
 } from "./attachmentState";
 import { QuestionText } from "./QuestionText";
+import { isMdxDocument } from "./markdown";
 import { InlineAudioPlayer } from "./InlineAudioPlayer";
 import {
   ImageGalleryLightbox,
@@ -383,6 +384,9 @@ function PromptEditor({
     review?.title && review.title.trim() ? review.title.trim() : pillCopy.mdrDefaultTitle;
   const reviewFilename =
     review?.filename && review.filename.trim() ? review.filename.trim() : null;
+  const isMdxReview = Boolean(
+    review && (isMdxDocument(currentContent, reviewFilename) || (typeof review.content_type === "string" && review.content_type.toLowerCase().includes("mdx"))),
+  );
   const [mdrModalOpen, setMdrModalOpen] = useState(false);
   const [mdrSessionText, setMdrSessionText] = useState("");
   const openMdrEditor = () => {
@@ -495,6 +499,13 @@ function PromptEditor({
                 <Text className="min-w-0 shrink rounded bg-card px-1.5 py-0.5 font-mono text-[10.5px] text-foreground-muted">
                   {reviewFilename}
                 </Text>
+              )}
+              {isMdxReview && (
+                <View className="shrink-0 rounded-full border border-input-border/70 bg-card px-2 py-0.5">
+                  <Text className="text-[10.5px] font-t3-medium uppercase text-foreground-muted">
+                    {pillCopy.mdrMdxBadge}
+                  </Text>
+                </View>
               )}
               {isEdited && (
                 <View className="shrink-0 rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5">

@@ -1588,6 +1588,128 @@
   color: var(--qm-muted);
 }
 
+/* MDX preview blocks — strictly zero thick left accent borders */
+.t3-native-bottom-pill .question-markdown .qm-mdx-frontmatter,
+.t3-native-bottom-pill .question-markdown .qm-mdx-imports {
+  min-width: 0;
+  border: 1px solid var(--qm-border);
+  border-radius: 8px;
+  background: var(--qm-surface);
+  overflow: hidden;
+}
+
+.t3-native-bottom-pill .question-markdown .qm-mdx-frontmatter-summary,
+.t3-native-bottom-pill .question-markdown .qm-mdx-imports-summary {
+  padding: 0.3rem 0.55rem;
+  font-size: 0.78em;
+  font-weight: 600;
+  color: var(--qm-muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.t3-native-bottom-pill .question-markdown .qm-mdx-frontmatter-list {
+  margin: 0;
+  padding: 0.25rem 0.55rem 0.45rem;
+  border-top: 1px solid var(--qm-border);
+  display: grid;
+  gap: 0.2rem;
+  font-size: 0.85em;
+}
+
+.t3-native-bottom-pill .question-markdown .qm-mdx-frontmatter-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.5rem;
+  min-width: 0;
+}
+
+.t3-native-bottom-pill .question-markdown .qm-mdx-frontmatter-row dt {
+  font-weight: 600;
+  color: var(--qm-muted);
+  margin: 0;
+}
+
+.t3-native-bottom-pill .question-markdown .qm-mdx-frontmatter-row dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.t3-native-bottom-pill .question-markdown .qm-mdx-imports-code {
+  margin: 0;
+  padding: 0.45rem 0.55rem;
+  border-top: 1px solid var(--qm-border);
+  border-radius: 0;
+  font-size: 0.82em;
+  overflow-x: auto;
+}
+
+.t3-native-bottom-pill .question-markdown .qm-mdx-callout,
+.t3-native-bottom-pill .question-markdown .qm-mdx-card,
+.t3-native-bottom-pill .question-markdown .qm-mdx-accordion,
+.t3-native-bottom-pill .question-markdown .qm-mdx-tabs,
+.t3-native-bottom-pill .question-markdown .qm-mdx-steps,
+.t3-native-bottom-pill .question-markdown .qm-mdx-cardgroup,
+.t3-native-bottom-pill .question-markdown .qm-mdx-tab {
+  min-width: 0;
+  border: 1px solid var(--qm-border);
+  border-radius: 8px;
+  background: var(--qm-surface);
+  padding: 0.45rem 0.65rem;
+  overflow-wrap: anywhere;
+}
+
+.t3-native-bottom-pill .question-markdown .qm-mdx-callout.is-warning,
+.t3-native-bottom-pill .question-markdown .qm-mdx-callout.is-caution {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.t3-native-bottom-pill .question-markdown .qm-mdx-callout.is-tip {
+  border-color: rgba(16, 185, 129, 0.42);
+  background: rgba(16, 185, 129, 0.08);
+}
+
+.t3-native-bottom-pill .question-markdown .qm-mdx-callout.is-info,
+.t3-native-bottom-pill .question-markdown .qm-mdx-callout.is-note {
+  border-color: rgba(59, 130, 246, 0.35);
+  background: rgba(59, 130, 246, 0.07);
+}
+
+.t3-native-bottom-pill .question-markdown .qm-mdx-callout-title,
+.t3-native-bottom-pill .question-markdown .qm-mdx-card-title,
+.t3-native-bottom-pill .question-markdown .qm-mdx-group-title,
+.t3-native-bottom-pill .question-markdown .qm-mdx-accordion-summary {
+  font-size: 0.85em;
+  font-weight: 600;
+  margin-bottom: 0.2rem;
+}
+
+.t3-native-bottom-pill .question-markdown .qm-mdx-card-meta {
+  font-size: 0.78em;
+  font-weight: 600;
+  color: var(--qm-muted);
+  margin-bottom: 0.2rem;
+}
+
+.t3-native-bottom-pill .question-markdown .qm-mdx-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.08rem 0.42rem;
+  border-radius: 999px;
+  border: 1px solid var(--qm-border);
+  background: var(--qm-surface);
+  font-size: 0.78em;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.t3-native-bottom-pill .mo-mdr-badge.is-mdx {
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
 .t3-native-bottom-pill .ast-qcontext {
   flex: 0 0 auto;
   font-size: 12px;

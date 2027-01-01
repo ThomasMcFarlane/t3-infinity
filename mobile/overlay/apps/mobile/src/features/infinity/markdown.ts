@@ -24,6 +24,16 @@ export type MarkdownBlock =
       headers: InlineNode[][];
       rows: InlineNode[][][];
     }
+  | { type: "frontmatter"; entries: Array<{ key: string; value: string }> }
+  | { type: "mdx_imports"; lines: string[] }
+  | {
+      type: "mdx_component";
+      tagName: string;
+      variant?: string;
+      title?: string;
+      href?: string;
+      children: MarkdownBlock[];
+    }
   | { type: "hr" };
 
 type LinkPart = { text: string; href?: string };
@@ -295,6 +305,182 @@ function isTableStartAt(lines: string[], idx: number): TableAlign[] | null {
   return alignments;
 }
 
+const MDX_BLOCKED_HTML_TAGS = new Set([
+  "script",
+  "style",
+  "iframe",
+  "object",
+  "embed",
+  "svg",
+  "math",
+  "link",
+  "meta",
+  "form",
+]);
+
+function sanitizeMdxAttrUrl(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const lower = trimmed.toLowerCase();
+  if (
+    lower.startsWith("javascript:") ||
+    lower.startsWith("vbscript:") ||
+    lower.startsWith("data:") ||
+    lower.startsWith("file:")
+  ) {
+    return undefined;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const proto = parsed.protocol.toLowerCase();
+    if (proto !== "https:" && proto !== "http:" && proto !== "t3-thread:") return undefined;
+    if (parsed.username || parsed.password) return undefined;
+    return parsed.href;
+  } catch {
+    return undefined;
+  }
+}
+
+export function stripMdxJsxComments(source: string): string {
+  if (!source || !source.includes("{/*")) return source;
+  const out: string[] = [];
+  let i = 0;
+  const len = source.length;
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+
+  while (i < len) {
+    const atLineStart = i === 0 || source[i - 1] === "\n";
+    if (atLineStart) {
+      let ws = i;
+      while (ws < len && (source[ws] === " " || source[ws] === "\t")) ws += 1;
+      if (!inFence && (source[ws] === "`" || source[ws] === "~")) {
+        let run = ws;
+        while (run < len && source[run] === source[ws]) run += 1;
+        if (run - ws >= 3) {
+          inFence = true;
+          fenceChar = source[ws] ?? "`";
+          fenceLen = run - ws;
+          let lineEnd = source.indexOf("\n", run);
+          if (lineEnd < 0) lineEnd = len;
+          out.push(source.slice(i, lineEnd));
+          i = lineEnd;
+          continue;
+        }
+      } else if (inFence && source[ws] === fenceChar) {
+        let run = ws;
+        while (run < len && source[run] === fenceChar) run += 1;
+        if (run - ws >= fenceLen) {
+          let lineEnd = source.indexOf("\n", run);
+          if (lineEnd < 0) lineEnd = len;
+          const tail = source.slice(run, lineEnd).trim();
+          if (!tail) {
+            inFence = false;
+            out.push(source.slice(i, lineEnd));
+            i = lineEnd;
+            continue;
+          }
+        }
+      }
+    }
+    if (!inFence && source[i] === "`") {
+      let tickEnd = i;
+      while (tickEnd < len && source[tickEnd] === "`") tickEnd += 1;
+      const fence = source.slice(i, tickEnd);
+      const closeTick = source.indexOf(fence, tickEnd);
+      if (closeTick !== -1) {
+        out.push(source.slice(i, closeTick + fence.length));
+        i = closeTick + fence.length;
+        continue;
+      }
+    }
+    if (!inFence && source.startsWith("{/*", i)) {
+      const end = source.indexOf("*/}", i + 3);
+      if (end !== -1) {
+        i = end + 3;
+        continue;
+      }
+    }
+    out.push(source[i] ?? "");
+    i += 1;
+  }
+  return out.join("");
+}
+
+export function parseMdxFrontmatter(source: string): {
+  entries: Array<{ key: string; value: string }>;
+  body: string;
+} {
+  const normalized = source.replace(/\r\n?/g, "\n");
+  if (!normalized.startsWith("---\n")) return { entries: [], body: normalized };
+  const closeMatch = normalized.slice(4).match(/(?:^|\n)---[ \t]*(?:\n|$)/);
+  if (!closeMatch || typeof closeMatch.index !== "number") {
+    return { entries: [], body: normalized };
+  }
+  const rawMeta = normalized.slice(4, 4 + closeMatch.index);
+  const body = normalized.slice(4 + closeMatch.index + closeMatch[0].length);
+  const entries: Array<{ key: string; value: string }> = [];
+  for (const line of rawMeta.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const colonIdx = trimmed.indexOf(":");
+    if (colonIdx <= 0) continue;
+    const key = trimmed.slice(0, colonIdx).trim();
+    let value = trimmed.slice(colonIdx + 1).trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    if (key) entries.push({ key, value });
+  }
+  if (entries.length === 0) return { entries: [], body: normalized };
+  return { entries, body };
+}
+
+function isMdxImportExportLine(trimmed: string): boolean {
+  return /^(?:import\s+(?:[\w*{}\s,]+\s+from\s+)?["'][^"']+["']|export\s+(?:const|let|var|default|function|class|\{))/.test(
+    trimmed,
+  );
+}
+
+export function parseMdxJsxAttributes(attrString: string): Record<string, string | boolean | number> {
+  const attrs: Record<string, string | boolean | number> = {};
+  if (!attrString || !attrString.trim()) return attrs;
+  const re = /([A-Za-z_][\w-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|\{([^{}]*)\}))?/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(attrString)) !== null) {
+    const name = match[1];
+    if (!name) continue;
+    const lowerName = name.toLowerCase();
+    if (lowerName.startsWith("on") || lowerName === "dangerouslysetinnerhtml") continue;
+    if (match[2] !== undefined) attrs[name] = match[2];
+    else if (match[3] !== undefined) attrs[name] = match[3];
+    else if (match[4] !== undefined) {
+      const expr = match[4].trim();
+      if (expr === "true") attrs[name] = true;
+      else if (expr === "false") attrs[name] = false;
+      else if (/^-?\d+(?:\.\d+)?$/.test(expr)) attrs[name] = Number(expr);
+      else attrs[name] = expr;
+    } else {
+      attrs[name] = true;
+    }
+  }
+  return attrs;
+}
+
+export function isMdxDocument(content?: string | null, filename?: string | null): boolean {
+  if (typeof filename === "string" && filename.trim().toLowerCase().endsWith(".mdx")) return true;
+  if (typeof content !== "string" || !content) return false;
+  if (/^---\n[\s\S]*?\n---(?:\n|$)/.test(content.replace(/\r\n?/g, "\n"))) return true;
+  if (/^\s*(?:import|export)\s+/m.test(content)) return true;
+  if (/\{\/\*[\s\S]*?\*\/\}/.test(content)) return true;
+  if (/<[A-Z][A-Za-z0-9_]*[\s/>]/.test(content)) return true;
+  return false;
+}
+
 function isBlockBoundary(lines: string[], idx: number): boolean {
   const line = lines[idx] ?? "";
   const trimmed = line.trim();
@@ -303,20 +489,28 @@ function isBlockBoundary(lines: string[], idx: number): boolean {
   if (HEADING_RE.test(trimmed)) return true;
   if (HR_RE.test(trimmed)) return true;
   if (/^>\s?/.test(trimmed)) return true;
+  if (isMdxImportExportLine(trimmed)) return true;
+  if (/^<(?:[A-Z][A-Za-z0-9_]*|script|style|iframe|object|embed)\b/i.test(trimmed)) return true;
   if (UNORDERED_LIST_RE.test(line) || ORDERED_LIST_RE.test(line)) return true;
   if (isTableStartAt(lines, idx)) return true;
   return false;
 }
 
-export function parseMarkdownBlocks(source: string): MarkdownBlock[] {
-  const normalized = typeof source === "string" ? source.replace(/\r\n?/g, "\n") : "";
-  if (!normalized.trim()) return [];
+export function parseMarkdownBlocks(source: string, depth = 0): MarkdownBlock[] {
+  const rawNormalized = typeof source === "string" ? source.replace(/\r\n?/g, "\n") : "";
+  if (!rawNormalized.trim()) return [];
+  const frontmatter = depth === 0 ? parseMdxFrontmatter(rawNormalized) : { entries: [], body: rawNormalized };
+  const normalized = stripMdxJsxComments(frontmatter.body);
   const lines =
     !normalized.includes("\n") && !normalized.includes("```") && /\\n(?:\d+[.)]|[-*])\s/.test(normalized)
       ? normalized.split("\\n")
       : normalized.split("\n");
 
   const blocks: MarkdownBlock[] = [];
+  if (frontmatter.entries.length > 0) {
+    blocks.push({ type: "frontmatter", entries: frontmatter.entries });
+  }
+  const importLines: string[] = [];
   let remainingTableCells = MAX_TABLE_CELLS;
   let i = 0;
 
@@ -325,6 +519,119 @@ export function parseMarkdownBlocks(source: string): MarkdownBlock[] {
     const trimmed = line.trim();
     if (!trimmed) {
       i += 1;
+      continue;
+    }
+
+    if (isMdxImportExportLine(trimmed)) {
+      importLines.push(trimmed);
+      i += 1;
+      continue;
+    }
+
+    const blockedOpenMatch = trimmed.match(/^<(script|style|iframe|object|embed|svg|math|form)\b[^>]*>/i);
+    if (blockedOpenMatch && blockedOpenMatch[1]) {
+      const blockedTag = blockedOpenMatch[1].toLowerCase();
+      const closeRe = new RegExp(`</${blockedTag}\\s*>`, "i");
+      if (trimmed.endsWith("/>") || closeRe.test(trimmed)) {
+        i += 1;
+        continue;
+      }
+      i += 1;
+      while (i < lines.length && !closeRe.test(lines[i] ?? "")) {
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      continue;
+    }
+
+    const jsxSelfClosingMatch = trimmed.match(
+      /^<([A-Z][A-Za-z0-9_]*)\b((?:[^>"']|"[^"]*"|'[^']*')*)\/>$/,
+    );
+    if (jsxSelfClosingMatch && jsxSelfClosingMatch[1]) {
+      const tagName = jsxSelfClosingMatch[1];
+      if (!MDX_BLOCKED_HTML_TAGS.has(tagName.toLowerCase())) {
+        const attrs = parseMdxJsxAttributes(jsxSelfClosingMatch[2] ?? "");
+        const title =
+          typeof attrs.title === "string"
+            ? attrs.title.trim()
+            : typeof attrs.label === "string"
+              ? attrs.label.trim()
+              : typeof attrs.text === "string"
+                ? attrs.text.trim()
+                : undefined;
+        const variant =
+          typeof attrs.type === "string"
+            ? attrs.type.trim().toLowerCase()
+            : typeof attrs.variant === "string"
+              ? attrs.variant.trim().toLowerCase()
+              : undefined;
+        const href = typeof attrs.href === "string" ? sanitizeMdxAttrUrl(attrs.href) : undefined;
+        blocks.push({ type: "mdx_component", tagName, variant, title, href, children: [] });
+      }
+      i += 1;
+      continue;
+    }
+
+    const jsxOpenMatch = trimmed.match(
+      /^<([A-Z][A-Za-z0-9_]*)\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*)$/,
+    );
+    if (jsxOpenMatch && jsxOpenMatch[1]) {
+      const tagName = jsxOpenMatch[1];
+      const attrs = parseMdxJsxAttributes(jsxOpenMatch[2] ?? "");
+      const rest = jsxOpenMatch[3] ?? "";
+      const singleCloseRe = new RegExp(`^(.*)</${tagName}\\s*>$`);
+      const singleClose = rest.match(singleCloseRe);
+      let bodyText = "";
+      if (singleClose) {
+        bodyText = (singleClose[1] ?? "").trim();
+        i += 1;
+      } else {
+        const innerLines: string[] = rest.trim() ? [rest] : [];
+        const openRe = new RegExp(`<${tagName}\\b(?![^>]*/>)`);
+        const closeRe = new RegExp(`</${tagName}\\s*>`);
+        let depthCount = 1;
+        i += 1;
+        while (i < lines.length && depthCount > 0) {
+          const curLine = lines[i] ?? "";
+          const curTrim = curLine.trim();
+          if (openRe.test(curTrim) && !closeRe.test(curTrim)) depthCount += 1;
+          if (closeRe.test(curTrim)) {
+            depthCount -= 1;
+            if (depthCount === 0) {
+              const beforeClose = curLine.replace(closeRe, "").trim();
+              if (beforeClose) innerLines.push(beforeClose);
+              i += 1;
+              break;
+            }
+          }
+          innerLines.push(curLine);
+          i += 1;
+        }
+        bodyText = innerLines.join("\n").trim();
+      }
+      if (!MDX_BLOCKED_HTML_TAGS.has(tagName.toLowerCase())) {
+        const title =
+          typeof attrs.title === "string"
+            ? attrs.title.trim()
+            : typeof attrs.label === "string"
+              ? attrs.label.trim()
+              : undefined;
+        const variant =
+          typeof attrs.type === "string"
+            ? attrs.type.trim().toLowerCase()
+            : typeof attrs.variant === "string"
+              ? attrs.variant.trim().toLowerCase()
+              : undefined;
+        const href = typeof attrs.href === "string" ? sanitizeMdxAttrUrl(attrs.href) : undefined;
+        blocks.push({
+          type: "mdx_component",
+          tagName,
+          variant,
+          title,
+          href,
+          children: depth < 6 && bodyText ? parseMarkdownBlocks(bodyText, depth + 1) : [],
+        });
+      }
       continue;
     }
 
@@ -472,6 +779,11 @@ export function parseMarkdownBlocks(source: string): MarkdownBlock[] {
       type: "paragraph",
       children: parseInlineMarkdown(paraLines.join("\n")),
     });
+  }
+
+  if (importLines.length > 0 && depth === 0) {
+    const insertIdx = blocks[0]?.type === "frontmatter" ? 1 : 0;
+    blocks.splice(insertIdx, 0, { type: "mdx_imports", lines: importLines });
   }
 
   return blocks;
