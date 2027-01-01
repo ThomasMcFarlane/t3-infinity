@@ -141,6 +141,9 @@ test("mo-al85rc Mobile behaviour: silent refresh preserves draft & inline commen
         if (!(i in reactRefs)) reactRefs[i] = { current: init };
         return reactRefs[i];
       },
+      useCallback(fn) {
+        return fn;
+      },
       useEffect(fn, deps) {
         const i = eIdx++;
         const prev = effects[i];
@@ -179,14 +182,20 @@ test("mo-al85rc Mobile behaviour: silent refresh preserves draft & inline commen
     const momentoUrl = pathToFileURL(path.join(repoRoot, "src/momento-api-client.mjs")).href;
     const pillI18nUrl = pathToFileURL(path.join(infinityDir, "pillI18n.ts")).href;
     const code = stripped
-      .replace(/import\s*\{[^}]*\}\s*from\s*["']react["'];?/, "const { useEffect, useRef, useState } = globalThis.__adrMobReact;")
+      .replace(/import\s*\{[^}]*\}\s*from\s*["']react["'];?/, "const { useCallback, useEffect, useRef, useState } = globalThis.__adrMobReact;")
       .replace(/import\s*\{[^}]*\}\s*from\s*["']react-native["'];?/, "")
+      .replace(/import\s*\{[^}]*\}\s*from\s*["']expo-file-system["'];?/, "class File { constructor() { this.type = ''; this.size = 0; } }")
+      .replace(/import\s*\{[^}]*\}\s*from\s*["']expo-document-picker["'];?/, "const getDocumentAsync = async () => ({ canceled: true, assets: [] });")
       .replace(/import\s*\{[^}]*\}\s*from\s*["']\.\.\/\.\.\/components\/ui\/AppText["'];?/, "")
       .replace(/import\s*\{[^}]*\}\s*from\s*["']\.\.\/\.\.\/components\/ui\/useControlTheme["'];?/, "const useControlTheme=()=>({colors:{'--color-foreground':'#111','--color-card':'#fff'},colorScheme:'light'});")
       .replace(/import\s*\{[^}]*\}\s*from\s*["']\.\.\/\.\.\/i18n\/formattingLocale["'];?/, "const useFormattingLocale=()=>'en-GB';")
+      .replace(/import\s*\{[^}]*\}\s*from\s*["']\.\.\/\.\.\/lib\/composerImages["'];?/, "const removeDocumentPickerCacheFiles = async () => {};")
+      .replace(/import\s*\{[^}]*\}\s*from\s*["']\.\.\/\.\.\/lib\/uuid["'];?/, "const uuidv4 = () => '00000000-0000-4000-8000-000000000000';")
+      .replace(/import\s*\{[^}]*\}\s*from\s*["']\.\.\/voice-input\/VoiceInputProvider["'];?/, "const useGlobalVoiceInput = () => ({ isBusy: false, session: { getSnapshot: () => ({ ownerKey: null, state: { phase: 'idle' } }), cancel() {} } });")
       .replace(/from\s*["']\.\/momento-api-client\.mjs["'];?/g, `from "${momentoUrl}";`)
       .replace(/from\s*["']\.\/pillI18n["'];?/g, `from "${pillI18nUrl}";`)
       .replace(/import\s*\{[^}]*\}\s*from\s*["']\.\/QuestionText["'];?/, "")
+      .replace(/import\s*\{[^}]*\}\s*from\s*["']\.\/UnifiedCardComposer["'];?/, "const UnifiedCardComposer = () => null;")
       .replace(/import\s*\{[^}]*\}\s*from\s*["']\.\/useMomento["'];?/, "const client=globalThis.__adrMobClient, subscribeMomentoAdrRefresh=globalThis.__adrMobSubscribe;");
 
     const tmpDir = path.join(repoRoot, "mobile/tests/.tmp-adr-mob-strip");
