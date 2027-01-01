@@ -528,3 +528,258 @@ test("mo-8jalpq R2: multiple host approvals sum cleanly with Momento approvals w
   // worker-b has 1 host approval.
   assert.equal(rowMap.get("env-b:worker-b")?.totalApproval, 1);
 });
+
+test("mo-8jalpq R3: parent pendingSubagentRequest copied from subagent is NOT double-counted, never adds false Input, and respects expiry & settlement", () => {
+  const now = Date.parse("2027-01-01T12:00:00.000Z");
+  const sub = { parentThreadId: "parent-1", relationshipToParent: "subagent" };
+  const connected = new Set(["env-a"]);
+  const emptyMomento = new Map();
+
+  // 1. Bridged SSH user_input on subagent; idle parent carries upstream pendingSubagentRequest="user_input".
+  {
+    const inbox = makeThread("env-a", "inbox-1", { title: "Inbox" });
+    const parent = makeThread("env-a", "parent-1", { pendingSubagentRequest: "user_input" });
+    const child = makeThread("env-a", "child-1", { hasPendingUserInput: true, lineage: sub });
+    const allThreads = makeMap([inbox, parent, child]);
+    const hostPendingRequests = summarizeHostPendingRequests(
+      {
+        loadedThreadKeys: new Set(["env-a:child-1"]),
+        approvals: [
+          {
+            thread: { environmentId: "env-a", threadId: "child-1" },
+            approval: { requestId: "req-ssh", requestKind: "permission" },
+            expiresAtMs: now + 60_000,
+          },
+        ],
+        userInputs: [],
+      },
+      now,
+    );
+    const rowMap = buildSidebarRowAttentionMap(allThreads, emptyMomento, {
+      connectedEnvironmentIds: connected,
+      hostPendingRequests,
+    });
+    const attnMap = buildSidebarAttentionMap(allThreads, emptyMomento, {
+      connectedEnvironmentIds: connected,
+      hostPendingRequests,
+    });
+    for (const k of ["env-a:inbox-1", "env-a:parent-1", "env-a:child-1"]) {
+      assert.equal(rowMap.get(k)?.totalApproval, 1, `${k} must have 1 approval`);
+      assert.equal(rowMap.get(k)?.totalInput, 0, `${k} must NOT get false blue Input`);
+      assert.equal(attentionStatus(attnMap.get(k)), "approval", `${k} status must be approval`);
+    }
+  }
+
+  // 2. Expired subagent approval; parent still carries pendingSubagentRequest="approval".
+  {
+    const inbox = makeThread("env-a", "inbox-1", { title: "Inbox" });
+    const parent = makeThread("env-a", "parent-1", { pendingSubagentRequest: "approval" });
+    const child = makeThread("env-a", "child-1", { hasPendingApprovals: true, lineage: sub });
+    const allThreads = makeMap([inbox, parent, child]);
+    const hostPendingRequests = summarizeHostPendingRequests(
+      {
+        loadedThreadKeys: new Set(["env-a:child-1"]),
+        approvals: [
+          {
+            thread: { environmentId: "env-a", threadId: "child-1" },
+            approval: { requestId: "req-exp", requestKind: "permission" },
+            expiresAtMs: now - 1,
+          },
+        ],
+        userInputs: [],
+      },
+      now,
+    );
+    const rowMap = buildSidebarRowAttentionMap(allThreads, emptyMomento, {
+      connectedEnvironmentIds: connected,
+      hostPendingRequests,
+    });
+    const attnMap = buildSidebarAttentionMap(allThreads, emptyMomento, {
+      connectedEnvironmentIds: connected,
+      hostPendingRequests,
+    });
+    for (const k of ["env-a:inbox-1", "env-a:parent-1", "env-a:child-1"]) {
+      assert.equal(rowMap.has(k), false, `${k} must clear on expiry`);
+      assert.equal(attnMap.has(k), false, `${k} attention must clear on expiry`);
+    }
+  }
+
+  // 3. Settled subagent; parent still carries pendingSubagentRequest="approval".
+  {
+    const inbox = makeThread("env-a", "inbox-1", { title: "Inbox" });
+    const parent = makeThread("env-a", "parent-1", { pendingSubagentRequest: "approval" });
+    const child = makeThread("env-a", "child-1", {
+      hasPendingApprovals: true,
+      settledOverride: "settled",
+      lineage: sub,
+    });
+    const allThreads = makeMap([inbox, parent, child]);
+    const rowMap = buildSidebarRowAttentionMap(allThreads, emptyMomento, {
+      connectedEnvironmentIds: connected,
+    });
+    const attnMap = buildSidebarAttentionMap(allThreads, emptyMomento, {
+      connectedEnvironmentIds: connected,
+    });
+    for (const k of ["env-a:inbox-1", "env-a:parent-1", "env-a:child-1"]) {
+      assert.equal(rowMap.has(k), false, `${k} must stay clear for settled subagent`);
+      assert.equal(attnMap.has(k), false, `${k} attention must stay clear for settled subagent`);
+    }
+  }
+
+  // 4. Normal approval 1 level deep; parent carries derived pendingSubagentRequest="approval".
+  {
+    const inbox = makeThread("env-a", "inbox-1", { title: "Inbox" });
+    const parent = makeThread("env-a", "parent-1", { pendingSubagentRequest: "approval" });
+    const child = makeThread("env-a", "child-1", { hasPendingApprovals: true, lineage: sub });
+    const allThreads = makeMap([inbox, parent, child]);
+    const hostPendingRequests = summarizeHostPendingRequests(
+      {
+        loadedThreadKeys: new Set(["env-a:child-1"]),
+        approvals: [
+          {
+            thread: { environmentId: "env-a", threadId: "child-1" },
+            approval: { requestId: "req-1", requestKind: "permission" },
+          },
+        ],
+        userInputs: [],
+      },
+      now,
+    );
+    const rowMap = buildSidebarRowAttentionMap(allThreads, emptyMomento, {
+      connectedEnvironmentIds: connected,
+      hostPendingRequests,
+    });
+    assert.equal(rowMap.get("env-a:inbox-1")?.totalApproval, 1);
+    assert.equal(rowMap.get("env-a:parent-1")?.totalApproval, 1);
+    assert.equal(rowMap.get("env-a:child-1")?.totalApproval, 1);
+  }
+
+  // 5. Normal approval 2 levels deep; mid & parent both carry pendingSubagentRequest="approval".
+  {
+    const inbox = makeThread("env-a", "inbox-1", { title: "Inbox" });
+    const parent = makeThread("env-a", "parent-1", { pendingSubagentRequest: "approval" });
+    const mid = makeThread("env-a", "mid-1", {
+      pendingSubagentRequest: "approval",
+      lineage: sub,
+    });
+    const child = makeThread("env-a", "child-1", {
+      hasPendingApprovals: true,
+      lineage: { parentThreadId: "mid-1", relationshipToParent: "subagent" },
+    });
+    const allThreads = makeMap([inbox, parent, mid, child]);
+    const hostPendingRequests = summarizeHostPendingRequests(
+      {
+        loadedThreadKeys: new Set(["env-a:child-1"]),
+        approvals: [
+          {
+            thread: { environmentId: "env-a", threadId: "child-1" },
+            approval: { requestId: "req-2", requestKind: "permission" },
+          },
+        ],
+        userInputs: [],
+      },
+      now,
+    );
+    const rowMap = buildSidebarRowAttentionMap(allThreads, emptyMomento, {
+      connectedEnvironmentIds: connected,
+      hostPendingRequests,
+    });
+    assert.equal(rowMap.get("env-a:inbox-1")?.totalApproval, 1);
+    assert.equal(rowMap.get("env-a:parent-1")?.totalApproval, 1);
+    assert.equal(rowMap.get("env-a:mid-1")?.totalApproval, 1);
+    assert.equal(rowMap.get("env-a:child-1")?.totalApproval, 1);
+  }
+});
+
+test("mo-8jalpq R3: side chat approvals roll up to parent and Inbox without double counting", () => {
+  const inbox = makeThread("env-a", "inbox-1", { title: "Inbox" });
+  const parent = makeThread("env-a", "parent-1", { pendingSubagentRequest: "approval" });
+  const sideChat = makeThread("env-a", "side-1", {
+    hasPendingApprovals: true,
+    lineage: { parentThreadId: "parent-1", relationshipToParent: null, sideChat: true },
+  });
+  const allThreads = makeMap([inbox, parent, sideChat]);
+  const connected = new Set(["env-a"]);
+
+  const rowMap = buildSidebarRowAttentionMap(allThreads, new Map(), {
+    connectedEnvironmentIds: connected,
+  });
+  const attnMap = buildSidebarAttentionMap(allThreads, new Map(), {
+    connectedEnvironmentIds: connected,
+  });
+
+  assert.equal(rowMap.get("env-a:parent-1")?.totalApproval, 1);
+  assert.equal(rowMap.get("env-a:inbox-1")?.totalApproval, 1);
+  assert.equal(attentionStatus(attnMap.get("env-a:parent-1")), "approval");
+  assert.equal(attentionStatus(attnMap.get("env-a:inbox-1")), "approval");
+});
+
+test("mo-8jalpq R3: needsUserAction background wait preserves Input badge and status even after detail loads empty", () => {
+  const now = Date.parse("2027-01-01T12:00:00.000Z");
+  const inbox = makeThread("env-a", "inbox-1", { title: "Inbox" });
+  const worker = makeThread("env-a", "worker-wait", {
+    hasPendingUserInput: true,
+    source: {
+      pendingBackgroundTasks: [{ id: "bg-1", needsUserAction: true }],
+    },
+  });
+  const allThreads = makeMap([inbox, worker]);
+  const connected = new Set(["env-a"]);
+
+  const hostPendingRequests = summarizeHostPendingRequests(
+    {
+      loadedThreadKeys: new Set(["env-a:worker-wait"]),
+      approvals: [],
+      userInputs: [],
+    },
+    now,
+  );
+
+  const rowMap = buildSidebarRowAttentionMap(allThreads, new Map(), {
+    connectedEnvironmentIds: connected,
+    hostPendingRequests,
+  });
+  const attnMap = buildSidebarAttentionMap(allThreads, new Map(), {
+    connectedEnvironmentIds: connected,
+    hostPendingRequests,
+  });
+
+  assert.equal(rowMap.get("env-a:worker-wait")?.totalInput, 1);
+  assert.equal(rowMap.get("env-a:inbox-1")?.totalInput, 1);
+  assert.equal(attentionStatus(attnMap.get("env-a:worker-wait")), "input");
+  assert.equal(attentionStatus(attnMap.get("env-a:inbox-1")), "input");
+});
+
+test("mo-8jalpq R3: stale cached/synchronizing empty detail does NOT hide a pending shell approval", () => {
+  const now = Date.parse("2027-01-01T12:00:00.000Z");
+  const inbox = makeThread("env-a", "inbox-1", { title: "Inbox" });
+  const worker = makeThread("env-a", "worker-sync", {
+    hasPendingApprovals: true,
+  });
+  const allThreads = makeMap([inbox, worker]);
+  const connected = new Set(["env-a"]);
+
+  // Detail is cached/synchronizing and empty -> NOT in loadedThreadKeys.
+  const hostPendingRequests = summarizeHostPendingRequests(
+    {
+      loadedThreadKeys: new Set(),
+      approvals: [],
+      userInputs: [],
+    },
+    now,
+  );
+
+  const rowMap = buildSidebarRowAttentionMap(allThreads, new Map(), {
+    connectedEnvironmentIds: connected,
+    hostPendingRequests,
+  });
+  const attnMap = buildSidebarAttentionMap(allThreads, new Map(), {
+    connectedEnvironmentIds: connected,
+    hostPendingRequests,
+  });
+
+  assert.equal(rowMap.get("env-a:worker-sync")?.totalApproval, 1);
+  assert.equal(rowMap.get("env-a:inbox-1")?.totalApproval, 1);
+  assert.equal(attentionStatus(attnMap.get("env-a:worker-sync")), "approval");
+  assert.equal(attentionStatus(attnMap.get("env-a:inbox-1")), "approval");
+});

@@ -94,7 +94,15 @@ const allThreadsHostPendingSnapshotAtom = Atom.make((get): HostPendingSnapshot =
     // Only threads actively asking for approval or user input trigger a detail subscription.
     const pendingRequests = get(environmentThreadDetails.pendingRequestsAtom(ref));
     if (!pendingRequests) continue;
-    loadedThreadKeys.add(`${thread.environmentId}:${thread.id}`);
+    const detailStatus = get(environmentThreadDetails.statusAtom(ref));
+    const hasAnyRequest =
+      (pendingRequests.approvals?.length ?? 0) > 0 ||
+      (pendingRequests.userInputs?.length ?? 0) > 0;
+    // Treat empty pendingRequests as authoritative only when the detail subscription is live,
+    // so a stale cached/synchronizing detail cannot hide a newly arrived approval.
+    if (detailStatus === "live" || hasAnyRequest) {
+      loadedThreadKeys.add(`${thread.environmentId}:${thread.id}`);
+    }
     const summary = thread.source?.pendingRuntimeRequest ?? null;
     for (const approval of pendingRequests.approvals ?? []) {
       nextApprovals.push({

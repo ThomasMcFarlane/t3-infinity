@@ -347,30 +347,99 @@ function collectLiveInboxKeys(allThreads: ReadonlyMap<string, Thread>): string[]
   return keys;
 }
 
-function hasNativeHostApproval(thread: Thread): boolean {
-  return thread.hasPendingApprovals === true || thread.pendingSubagentRequest === "approval";
+function hasOwnNativeHostApproval(thread: Thread): boolean {
+  return thread.hasPendingApprovals === true;
 }
 
-function hasNativeHostUserInput(thread: Thread): boolean {
-  return thread.hasPendingUserInput === true || thread.pendingSubagentRequest === "user_input";
+function hasOwnNativeHostUserInput(thread: Thread): boolean {
+  return thread.hasPendingUserInput === true;
+}
+
+function hasUserActionBackgroundWait(thread: Thread): boolean {
+  const raw = thread as unknown as {
+    readonly pendingBackgroundTasks?: ReadonlyArray<{
+      readonly needsUserAction?: boolean | null;
+    }> | null;
+    readonly source?: {
+      readonly pendingBackgroundTasks?: ReadonlyArray<{
+        readonly needsUserAction?: boolean | null;
+      }> | null;
+    } | null;
+  };
+  const tasks = raw.pendingBackgroundTasks ?? raw.source?.pendingBackgroundTasks;
+  return Array.isArray(tasks) && tasks.some((task) => task?.needsUserAction === true);
+}
+
+function directParentKeysOf(thread: Thread): string[] {
+  const parents: string[] = [];
+  const remote = thread.delegatedFrom;
+  if (remote?.environmentId && remote.threadId) {
+    parents.push(`${remote.environmentId}:${remote.threadId}`);
+  }
+  const lineage = thread.lineage as
+    | {
+        readonly parentThreadId?: string | null;
+        readonly relationshipToParent?: string | null;
+        readonly sideChat?: boolean | null;
+      }
+    | null
+    | undefined;
+  if (
+    lineage?.parentThreadId &&
+    (lineage.relationshipToParent === "subagent" || lineage.sideChat === true)
+  ) {
+    parents.push(`${thread.environmentId}:${lineage.parentThreadId}`);
+  }
+  return parents;
+}
+
+/**
+ * Collects every thread key that has at least one direct child (subagent, side chat, or
+ * delegated thread) present in `allThreads` — including settled, archived, or expired children.
+ * For those parents, upstream's derived `pendingSubagentRequest` is already explained by the
+ * children in `allThreads`, so we must NOT count `pendingSubagentRequest` as a separate request.
+ */
+function collectParentKeysWithChildren(allThreads: ReadonlyMap<string, Thread>): Set<string> {
+  const parents = new Set<string>();
+  for (const [, thread] of allThreads) {
+    if (!thread) continue;
+    for (const parentKey of directParentKeysOf(thread)) {
+      parents.add(parentKey);
+    }
+  }
+  return parents;
 }
 
 function resolveNativeHostCounts(
   key: string,
   thread: Thread,
-  resolved?: ResolvedHostPendingRequests | null,
+  resolved: ResolvedHostPendingRequests | null | undefined,
+  parentKeysWithChildren: ReadonlySet<string>,
 ): { approval: number; input: number } {
+  const hasUserActionWait = hasUserActionBackgroundWait(thread);
   if (resolved?.loadedThreadKeys?.has(key)) {
+    const approval = Math.max(0, resolved.approvalCountsByThread?.get(key) ?? 0);
+    const resolvedInput = Math.max(0, resolved.userInputCountsByThread?.get(key) ?? 0);
     return {
-      approval: Math.max(0, resolved.approvalCountsByThread?.get(key) ?? 0),
-      input: Math.max(0, resolved.userInputCountsByThread?.get(key) ?? 0),
+      approval,
+      input: resolvedInput > 0 ? resolvedInput : hasUserActionWait ? 1 : 0,
     };
   }
   const directApproval = Math.max(0, resolved?.approvalCountsByThread?.get(key) ?? 0);
   const directInput = Math.max(0, resolved?.userInputCountsByThread?.get(key) ?? 0);
+  // Only fall back to upstream's derived `pendingSubagentRequest` when no descendant in
+  // `allThreads` explains it; otherwise the ancestor walk carries the child's real request up.
+  const allowDerivedSubagentFlag = !parentKeysWithChildren.has(key);
+  const fallbackApproval =
+    hasOwnNativeHostApproval(thread) ||
+    (allowDerivedSubagentFlag && thread.pendingSubagentRequest === "approval");
+  const fallbackInput =
+    hasOwnNativeHostUserInput(thread) ||
+    hasUserActionWait ||
+    (allowDerivedSubagentFlag && thread.pendingSubagentRequest === "user_input");
   return {
-    approval: directApproval > 0 ? directApproval : hasNativeHostApproval(thread) ? 1 : 0,
-    input: directInput > 0 ? directInput : hasNativeHostUserInput(thread) ? 1 : 0,
+    approval: directApproval > 0 ? directApproval : fallbackApproval ? 1 : 0,
+    input: directInput > 0 ? directInput : fallbackInput ? 1 : 0,
   };
 }
 
@@ -388,11 +457,12 @@ export function buildSidebarRowAttentionMap(
   const connectedIds = options?.connectedEnvironmentIds ?? null;
   const hostPendingRequests = options?.hostPendingRequests ?? null;
   const inboxKeys = collectLiveInboxKeys(allThreads);
+  const parentKeysWithChildren = collectParentKeysWithChildren(allThreads);
   const directNative = new Map<string, { approval: number; input: number }>();
 
   for (const [key, thread] of allThreads) {
     if (!isLiveHostApprovalCandidate(thread, connectedIds)) continue;
-    const counts = resolveNativeHostCounts(key, thread, hostPendingRequests);
+    const counts = resolveNativeHostCounts(key, thread, hostPendingRequests, parentKeysWithChildren);
     if (counts.approval === 0 && counts.input === 0) continue;
     directNative.set(key, counts);
   }
@@ -418,28 +488,13 @@ export function buildSidebarRowAttentionMap(
     for (const currentKey of queue) {
       const thread = allThreads.get(currentKey);
       if (!thread) continue;
-      const remote = thread.delegatedFrom;
-      if (remote) {
-        const parentKey = `${remote.environmentId}:${remote.threadId}`;
-        if (!visited.has(parentKey)) {
-          visited.add(parentKey);
-          const parentThread = allThreads.get(parentKey);
-          if (isLiveHostApprovalCandidate(parentThread, connectedIds)) {
-            addChildCounts(parentKey, counts);
-            queue.push(parentKey);
-          }
-        }
-      }
-      const lineage = thread.lineage;
-      if (lineage?.relationshipToParent === "subagent" && lineage.parentThreadId) {
-        const parentKey = `${thread.environmentId}:${lineage.parentThreadId}`;
-        if (!visited.has(parentKey)) {
-          visited.add(parentKey);
-          const parentThread = allThreads.get(parentKey);
-          if (isLiveHostApprovalCandidate(parentThread, connectedIds)) {
-            addChildCounts(parentKey, counts);
-            queue.push(parentKey);
-          }
+      for (const parentKey of directParentKeysOf(thread)) {
+        if (visited.has(parentKey)) continue;
+        visited.add(parentKey);
+        const parentThread = allThreads.get(parentKey);
+        if (isLiveHostApprovalCandidate(parentThread, connectedIds)) {
+          addChildCounts(parentKey, counts);
+          queue.push(parentKey);
         }
       }
     }
@@ -497,6 +552,7 @@ export function buildSidebarAttentionMap(
   const queue: string[] = [];
   const connectedIds = options?.connectedEnvironmentIds ?? null;
   const hostPendingRequests = options?.hostPendingRequests ?? null;
+  const parentKeysWithChildren = collectParentKeysWithChildren(allThreads);
   function merge(key: string, incoming: Attention, enqueue: boolean, requireLiveCandidate = false) {
     const thread = allThreads.get(key);
     if (!thread || thread.archivedAt) return;
@@ -522,12 +578,12 @@ export function buildSidebarAttentionMap(
     alerts.set(key, flags);
     if (enqueue) queue.push(key);
   }
-  // 1. Seed and roll up live native T3 prompt flags across delegated/subagent parents.
+  // 1. Seed and roll up live native T3 prompt flags across delegated/subagent/side-chat parents.
   //    Uses the same live-candidate filter and resolved bridged-approval classification as
   //    the Inbox pill so settled/deleted/disconnected threads never leak onto parents/Inbox.
   for (const [key, thread] of allThreads) {
     if (!isLiveHostApprovalCandidate(thread, connectedIds)) continue;
-    const counts = resolveNativeHostCounts(key, thread, hostPendingRequests);
+    const counts = resolveNativeHostCounts(key, thread, hostPendingRequests, parentKeysWithChildren);
     if (counts.approval > 0 || counts.input > 0) {
       merge(key, { approval: counts.approval > 0, input: counts.input > 0 }, true, true);
     }
@@ -537,11 +593,8 @@ export function buildSidebarAttentionMap(
     if (!thread) continue;
     const current = alerts.get(key);
     if (!current) continue;
-    const remote = thread.delegatedFrom;
-    if (remote) merge(`${remote.environmentId}:${remote.threadId}`, current, true, true);
-    const lineage = thread.lineage;
-    if (lineage?.relationshipToParent === "subagent" && lineage.parentThreadId) {
-      merge(`${thread.environmentId}:${lineage.parentThreadId}`, current, true, true);
+    for (const parentKey of directParentKeysOf(thread)) {
+      merge(parentKey, current, true, true);
     }
   }
   // 1b. Roll up live native T3 host approvals and user input across all non-archived,
@@ -554,7 +607,7 @@ export function buildSidebarAttentionMap(
     let inboxHasInput = false;
     for (const [key, thread] of allThreads) {
       if (!isLiveHostApprovalCandidate(thread, connectedIds)) continue;
-      const counts = resolveNativeHostCounts(key, thread, hostPendingRequests);
+      const counts = resolveNativeHostCounts(key, thread, hostPendingRequests, parentKeysWithChildren);
       if (counts.approval > 0) inboxHasApproval = true;
       if (counts.input > 0) inboxHasInput = true;
       if (inboxHasApproval && inboxHasInput) break;
