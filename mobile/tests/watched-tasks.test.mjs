@@ -138,6 +138,7 @@ describe("Android Watched Tasks helpers and parity (mo-aenf56)", () => {
     assert.match(panel, /expandedParentIds/);
     assert.match(panel, /setExpandedParentIds\(new Set\(\)\)/);
     assert.match(panel, /formatWatchedTaskIconTooltip/);
+    assert.match(panel, /className="min-w-0 w-full gap-1 overflow-hidden rounded-2xl border border-input-border\/60 bg-card\/80 p-3"/);
     assert.match(panel, /backgroundColor: pressed \? hoverBg : "transparent"/);
     assert.match(panel, /borderTopWidth: showDivider \? 1 : 0/);
     assert.match(panel, /copy\.subtaskCount/);

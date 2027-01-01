@@ -1,5 +1,6 @@
-/* Live Watched Tasks list directly below Thread Info (mo-aenf56, mo-7gxpyg, mo-ln1rgf, mo-qawcbq).
- * Flat GitHub PRs row style (transparent rows, subtle hairline dividers, hover tint only),
+/* Live Watched Tasks card directly below Thread Info / Runtime (mo-aenf56, mo-7gxpyg, mo-ln1rgf, mo-qawcbq, mo-mo5vsw).
+ * Single outer container box matching Runtime & Thread details (dropdown-glass rounded-2xl + .t3-rt-card padding),
+ * flat GitHub PRs rows inside (transparent rows, subtle hairline dividers, hover tint only),
  * collapsible Epic -> Subtasks tree (collapsed by default), circular SVG status-progress ring
  * with tooltip, top-right priority pill only, and ETA left / ref right second row.
  * Enforces strict overflow protection (min-width: 0, clip-x, ellipsis, wrap).
@@ -14,10 +15,6 @@
   max-width: 100%;
   overflow-x: clip;
   overflow-y: auto;
-  padding: 0.5rem 0;
-  background: transparent;
-  border: 0;
-  border-top: 1px solid color-mix(in srgb, var(--foreground, currentColor) 10%, transparent);
   font-family: inherit;
   font-size: 0.75rem;
   line-height: 1.35;
