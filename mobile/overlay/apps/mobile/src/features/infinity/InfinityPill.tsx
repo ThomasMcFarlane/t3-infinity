@@ -43,6 +43,7 @@ import {
 } from "./useNotifications";
 import { parseApprovalCard } from "./approvalCard";
 import {
+  resolveApprovalThreadLineage,
   resolveProjectKey,
   isApprovalQuestion,
   isReadyForTestQuestion,
@@ -717,7 +718,7 @@ export function InfinityPill(props: Props) {
   const task = selected?.task;
   const approvalMeta =
     selected?.question && isApprovalQuestion(selected.question)
-      ? parseApprovalCard(selected.question, threadShells)
+      ? parseApprovalCard(selected.question, threadShells, resolveApprovalThreadLineage)
       : null;
   const link =
     task?.leaseThreadLink ??

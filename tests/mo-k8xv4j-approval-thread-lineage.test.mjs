@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { resolveApprovalThreadLineage } from "../src/momento-api-client.mjs";
+import { parseThreadRef, resolveApprovalThreadLineage } from "../src/momento-api-client.mjs";
 import { resolveApprovalMetadata } from "../src/native-bottom-pill.mjs";
 
 test("mo-k8xv4j: canonical approval.subject.lineage_links in root-first order with subject.thread_id", () => {
@@ -230,4 +230,144 @@ test("mo-k8xv4j: desktop pill renders threadLineage label with en-GB and th i18n
   const lineageIdx = src.indexOf('data-t3-approval-lineage": "true"');
   const detailsIdx = src.indexOf('data-t3-approval-technical-details": "true"');
   assert.ok(lineageIdx > 0 && detailsIdx > 0 && lineageIdx < detailsIdx, "lineage must render above collapsed technical details");
+});
+
+test("mo-k8xv4j B2: parseThreadRef, resolveApprovalThreadLineage, and resolveApprovalMetadata handle file:///etc and vbscript://x without recursion", () => {
+  for (const crafted of ["file:///etc", "vbscript://x", "javascript://alert(1)", "data://text/html,hi"]) {
+    assert.equal(parseThreadRef(crafted), null, `parseThreadRef(${crafted}) must return null`);
+  }
+
+  const question = {
+    id: "moq-b2",
+    thread_link: "file:///etc",
+    approval: {
+      action: "pod_raise",
+      subject: {
+        thread: "hq0:leaf-1",
+        thread_link: "vbscript://x",
+        lineage_links: [
+          { id: "hq0:leaf-1", title: "Leaf", link: "file:///etc" },
+          { id: "hq0:parent-1", title: "Parent", link: "vbscript://x" },
+          { id: "vbscript://x", title: "Crafted ID", link: "file:///etc" },
+        ],
+      },
+    },
+  };
+
+  const androidNodes = resolveApprovalThreadLineage(question);
+  assert.equal(androidNodes.length, 3);
+  for (const node of androidNodes) {
+    assert.equal(node.link, null, `unsafe link must be dropped for ${node.id}`);
+  }
+
+  const desktopMeta = resolveApprovalMetadata(question);
+  for (const node of desktopMeta.lineage) {
+    assert.equal(node.href, null, `desktop unsafe href must be dropped for ${node.rawId}`);
+  }
+});
+
+test("mo-k8xv4j B3: root-first object lineage arrays are NOT reversed on Desktop or Android", () => {
+  const question = {
+    id: "moq-b3",
+    approval: {
+      action: "pod_raise",
+      subject: {
+        lineage: [
+          { id: "hq0:root-1", title: "Root Coordinator" },
+          { id: "hq0:parent-1", title: "Parent Orchestrator" },
+          { id: "hq0:leaf-1", title: "Leaf Worker" },
+        ],
+      },
+    },
+  };
+
+  const androidNodes = resolveApprovalThreadLineage(question);
+  assert.deepEqual(
+    androidNodes.map((n) => n.id),
+    ["hq0:root-1", "hq0:parent-1", "hq0:leaf-1"],
+  );
+
+  const desktopMeta = resolveApprovalMetadata(question);
+  assert.deepEqual(
+    desktopMeta.lineage.map((n) => n.rawId),
+    ["hq0:root-1", "hq0:parent-1", "hq0:leaf-1"],
+  );
+});
+
+test("mo-k8xv4j S1: conflicting t3-thread:// link vs node id is dropped on Desktop and Android", () => {
+  const question = {
+    id: "moq-s1",
+    approval: {
+      action: "pod_raise",
+      subject: {
+        thread: "hq0:leaf",
+        lineage_links: [
+          { id: "hq0:leaf", title: "Leaf", link: "t3-thread://v2/hq0/leaf" },
+          { id: "hq0:parent", title: "Trusted Parent", link: "t3-thread://v2/hq0/evil" },
+        ],
+      },
+    },
+  };
+
+  const androidNodes = resolveApprovalThreadLineage(question);
+  const androidParent = androidNodes.find((n) => n.id === "hq0:parent");
+  assert.ok(androidParent);
+  assert.equal(androidParent.link, null, "Android must drop conflicting t3-thread:// link");
+
+  const desktopMeta = resolveApprovalMetadata(question);
+  const desktopParent = desktopMeta.lineage.find((n) => n.rawId === "hq0:parent");
+  assert.ok(desktopParent);
+  assert.equal(desktopParent.href, null, "Desktop must drop conflicting t3-thread:// link");
+});
+
+test("mo-k8xv4j S2: lineage_entries beats raw lineage and Desktop walks upward from partial lineage", () => {
+  const priorityQuestion = {
+    id: "moq-s2-priority",
+    approval: {
+      action: "pod_raise",
+      subject: {
+        thread: "hq0:leaf",
+        lineage: ["hq0:leaf", "hq0:raw-parent"],
+        lineage_entries: [
+          { id: "hq0:root", title: "Titled Root" },
+          { id: "hq0:parent", title: "Titled Parent" },
+          { id: "hq0:leaf", title: "Titled Leaf" },
+        ],
+      },
+    },
+  };
+
+  assert.deepEqual(
+    resolveApprovalThreadLineage(priorityQuestion).map((n) => n.title),
+    ["Titled Root", "Titled Parent", "Titled Leaf"],
+  );
+  assert.deepEqual(
+    resolveApprovalMetadata(priorityQuestion).lineage.map((n) => n.label),
+    ["Titled Root", "Titled Parent"],
+  );
+
+  const partialQuestion = {
+    id: "moq-s2-partial",
+    approval: {
+      action: "pod_raise",
+      subject: {
+        thread: "hq0:leaf",
+        lineage: ["hq0:leaf", "hq0:parent"],
+      },
+    },
+  };
+  const threadShells = [
+    { environmentId: "hq0", threadId: "root", title: "Root Thread" },
+    { environmentId: "hq0", threadId: "parent", title: "Parent Thread", parentThreadId: "root" },
+    { environmentId: "hq0", threadId: "leaf", title: "Leaf Thread", parentThreadId: "parent" },
+  ];
+
+  assert.deepEqual(
+    resolveApprovalThreadLineage(partialQuestion, threadShells).map((n) => n.title),
+    ["Root Thread", "Parent Thread", "Leaf Thread"],
+  );
+  assert.deepEqual(
+    resolveApprovalMetadata(partialQuestion, { threadShells }).lineage.map((n) => n.label),
+    ["Root Thread", "Parent Thread"],
+  );
 });

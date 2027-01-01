@@ -28,7 +28,11 @@ import {
   type ImageMeta,
   type ResolvedImageItem,
 } from "./QuestionMedia";
-import type { ApprovalThreadLineageNode, ApprovalThreadLookup } from "./momento-api-client.mjs";
+import {
+  resolveApprovalThreadLineage,
+  type ApprovalThreadLineageNode,
+  type ApprovalThreadLookup,
+} from "./momento-api-client.mjs";
 import { parseT3ThreadHref } from "./t3-composer-bridge.mjs";
 import {
   formatBytes,
@@ -1088,7 +1092,9 @@ function Editor({ question: q, onResolved, threadLookup, onOpenThread }: DetailP
     setBusy(false);
   }
   const approval = isApprovalQuestion(q);
-  const parsedApproval = approval ? parseApprovalCard(q, threadLookup) : null;
+  const parsedApproval = approval
+    ? parseApprovalCard(q, threadLookup, resolveApprovalThreadLineage)
+    : null;
   const openLineageNode = useCallback(
     (node: ApprovalThreadLineageNode) => {
       if (node.link && /^t3-thread:\/\//i.test(node.link)) {
@@ -1103,7 +1109,10 @@ function Editor({ question: q, onResolved, threadLookup, onOpenThread }: DetailP
         return;
       }
       if (node.link && /^https?:\/\//i.test(node.link)) {
-        void Linking.openURL(node.link);
+        const href = node.link;
+        void Linking.openURL(href).catch(() =>
+          Alert.alert("Could not open link", href),
+        );
       }
     },
     [onOpenThread],
@@ -1625,7 +1634,6 @@ function Editor({ question: q, onResolved, threadLookup, onOpenThread }: DetailP
                       className="min-w-0 rounded px-1 py-0.5 active:opacity-70"
                     >
                       <Text
-                        selectable
                         className={`min-w-0 text-xs underline ${node.isCurrent ? "font-t3-semibold text-foreground" : "text-primary"}`}
                       >
                         {node.title}

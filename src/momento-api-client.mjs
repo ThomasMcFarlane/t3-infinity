@@ -726,14 +726,22 @@ export function parseThreadRef(raw, defaultEnv = null) {
 
   if (decoded.includes("://")) {
     const linkExtracted = extractThreadIdFromLink(decoded);
-    if (linkExtracted) {
+    if (
+      linkExtracted
+      && linkExtracted !== decoded
+      && linkExtracted !== trimmed
+      && !linkExtracted.includes("://")
+    ) {
       return parseThreadRef(linkExtracted, cleanDefaultEnv);
     }
     const pathMatch = decoded.match(/\/threads\/([^/?#]+)/);
     if (pathMatch) {
       const seg = safeDecodeThreadId(pathMatch[1]);
-      if (seg) return parseThreadRef(seg, cleanDefaultEnv);
+      if (seg && seg !== decoded && seg !== trimmed && !seg.includes("://")) {
+        return parseThreadRef(seg, cleanDefaultEnv);
+      }
     }
+    return null;
   }
 
   const colonIdx = decoded.indexOf(":");
@@ -1161,7 +1169,7 @@ export function resolveApprovalThreadLineage(question, threadLookup = null) {
     ?? asTrimmedNonEmpty(hostContext?.threadLink ?? hostContext?.thread_link)
     ?? null;
   const safeLeafLink = sanitizeApprovalThreadLink(rawLeafLink);
-  const leafLinkRef = rawLeafLink ? parseThreadRef(rawLeafLink, defaultEnvId) : null;
+  const leafLinkRef = safeLeafLink ? parseThreadRef(safeLeafLink, defaultEnvId) : null;
 
   const leafId =
     asTrimmedNonEmpty(subject?.thread ?? subject?.thread_id ?? subject?.thread_key ?? subject?.chat_key)
@@ -1183,7 +1191,9 @@ export function resolveApprovalThreadLineage(question, threadLookup = null) {
   const lineageLinksMap =
     subject?.lineage_links ?? approval?.lineage_links ?? question.lineage_links ?? hostContext?.lineage_links ?? null;
 
-  // Pick raw source array: Source 1 (lineage_links array) > Source 2 (lineage / lineage_entries array)
+  // Pick raw source array: Source 1 (lineage_links array) > Source 2 (lineage_entries array > lineage array)
+  // Align broker-order rule with Desktop: lineage_links is leaf-first; lineage_entries is root-first;
+  // lineage is leaf-first only when every entry is a string.
   let rawEntries = null;
   let sourceIsBrokerOrder = false;
   for (const candidate of [
@@ -1200,20 +1210,6 @@ export function resolveApprovalThreadLineage(question, threadLookup = null) {
   }
   if (!rawEntries) {
     for (const candidate of [
-      subject?.lineage,
-      approval?.lineage,
-      question.lineage,
-      hostContext?.lineage,
-    ]) {
-      if (Array.isArray(candidate) && candidate.length > 0) {
-        rawEntries = candidate;
-        sourceIsBrokerOrder = true;
-        break;
-      }
-    }
-  }
-  if (!rawEntries) {
-    for (const candidate of [
       subject?.lineage_entries,
       approval?.lineage_entries,
       question.lineage_entries,
@@ -1226,11 +1222,38 @@ export function resolveApprovalThreadLineage(question, threadLookup = null) {
       }
     }
   }
+  if (!rawEntries) {
+    for (const candidate of [
+      subject?.lineage,
+      approval?.lineage,
+      question.lineage,
+      hostContext?.lineage,
+    ]) {
+      if (Array.isArray(candidate) && candidate.length > 0) {
+        rawEntries = candidate;
+        sourceIsBrokerOrder = candidate.every((item) => typeof item === "string");
+        break;
+      }
+    }
+  }
 
   const buildNode = ({ id, title, link, envId, index = -1 }) => {
     const rawLink = asTrimmedNonEmpty(link) ?? (index >= 0 ? resolveLookupMapValue(lineageLinksMap, id ?? "", index) : null);
-    const safeLink = sanitizeApprovalThreadLink(rawLink);
-    const linkRef = rawLink ? parseThreadRef(rawLink, envId ?? defaultEnvId) : null;
+    const rawSafeLink = sanitizeApprovalThreadLink(rawLink);
+    const rawLinkRef = rawSafeLink ? parseThreadRef(rawSafeLink, envId ?? defaultEnvId) : null;
+    const rawIdRef = id ? parseThreadRef(id, envId ?? defaultEnvId) : null;
+    const explicitNodeEnv = rawIdRef?.env ?? asTrimmedNonEmpty(envId) ?? defaultEnvId ?? null;
+    const isThreadScopedLink = Boolean(
+      rawSafeLink && (rawSafeLink.toLowerCase().startsWith("t3-thread://") || parseScopedThreadId(rawSafeLink)),
+    );
+    const isLinkEnvConflict = Boolean(
+      isThreadScopedLink && explicitNodeEnv && rawLinkRef?.env && rawLinkRef.env !== explicitNodeEnv,
+    );
+    const isLinkIdConflict = Boolean(
+      isThreadScopedLink && rawIdRef?.bare && rawLinkRef?.bare && rawLinkRef.bare !== rawIdRef.bare,
+    );
+    const safeLink = (isLinkEnvConflict || isLinkIdConflict) ? null : rawSafeLink;
+    const linkRef = safeLink ? rawLinkRef : null;
     const rawRef = id ? parseThreadRef(id, envId ?? linkRef?.env ?? defaultEnvId) : linkRef;
     const resolvedEnv = rawRef?.env ?? linkRef?.env ?? envId ?? defaultEnvId ?? null;
     const resolvedThreadId = rawRef?.bare ?? linkRef?.bare ?? null;

@@ -1,8 +1,7 @@
-import {
-  resolveApprovalThreadLineage,
-  type ApprovalThreadLineageNode,
-  type ApprovalThreadLookup,
-  type Question,
+import type {
+  ApprovalThreadLineageNode,
+  ApprovalThreadLookup,
+  Question,
 } from "./momento-api-client.mjs";
 import { getPillCopy } from "./pillI18n.ts";
 
@@ -487,9 +486,15 @@ function pushUniqueRow(rows: ApprovalDetailRow[], seen: Set<string>, label: stri
   rows.push({ label, value });
 }
 
+export type ApprovalLineageResolver = (
+  question: Question,
+  threadLookup?: ApprovalThreadLookup | null,
+) => ApprovalThreadLineageNode[];
+
 export function parseApprovalCard(
   question: Question,
   threadLookup?: ApprovalThreadLookup | null,
+  resolveLineage?: ApprovalLineageResolver,
 ): ParsedApprovalCard {
   const firstPrompt = question.prompts?.[0]?.prompt;
   const parsedFromPrompt = tryParseApprovalJson(firstPrompt);
@@ -808,7 +813,9 @@ export function parseApprovalCard(
     }
   }
 
-  const lineageNodes = resolveApprovalThreadLineage(question, threadLookup ?? null);
+  const lineageNodes = resolveLineage
+    ? resolveLineage(question, threadLookup ?? null)
+    : [];
 
   // Extract technical details for collapsed-by-default disclosure
   const techSources: Array<Record<string, unknown>> = [

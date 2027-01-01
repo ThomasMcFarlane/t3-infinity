@@ -6563,7 +6563,7 @@ export function resolveApprovalMetadata(question, context = {}) {
     ? orderedLineage.filter((item) => !isSameLeafItem(item))
     : orderedLineage;
 
-  // Source 3 fallback: if no ancestor chain was supplied in the payload, walk parent threads via
+  // Source 3 fallback & partial lineage parent walk: walk parent threads via
   // context.threadLookup / context.threadShells using the shared resolveApprovalThreadLineage helper.
   const threadLookup = context?.threadLookup ?? context?.threadShells ?? null;
   if (filteredLineage.length === 0 && threadLookup) {
@@ -6585,6 +6585,58 @@ export function resolveApprovalMetadata(question, context = {}) {
         ? walkedMapped.filter((item) => !isSameLeafItem(item))
         : walkedMapped;
     }
+  } else if (filteredLineage.length > 0 && threadLookup) {
+    const topNode = filteredLineage[0];
+    if (topNode?.rawId) {
+      const walkedFromTop = resolveApprovalThreadLineage(
+        {
+          thread_key: topNode.rawId,
+          environment_id: topNode.target?.environmentId ?? approvalExplicitEnvId ?? null,
+        },
+        threadLookup,
+      );
+      const walkedTop = walkedFromTop[walkedFromTop.length - 1];
+      if (topNode.isFallback && walkedTop?.title && !isOpaqueThreadId(walkedTop.title)) {
+        topNode.label = walkedTop.title;
+        topNode.isFallback = false;
+        if (!topNode.href && walkedTop.link) {
+          topNode.href = walkedTop.link;
+          topNode.target = normalizeThreadNavigationTarget(topNode.rawId, walkedTop.link, { fallbackEnvId: walkedTop.environmentId });
+        }
+      }
+      if (walkedFromTop.length > 1) {
+        const existingKeys = new Set(
+          filteredLineage
+            .map((item) => lineageDedupeKey(item.rawId))
+            .filter(Boolean),
+        );
+        const topKey = lineageDedupeKey(topNode.rawId);
+        const extraAncestors = [];
+        for (const node of walkedFromTop) {
+          const nodeKey = lineageDedupeKey(node.id);
+          if (nodeKey && (nodeKey === topKey || existingKeys.has(nodeKey))) continue;
+          const mapped = {
+            rawId: node.id,
+            label: node.title,
+            isFallback: isOpaqueThreadId(node.title),
+            href: node.link,
+            target: normalizeThreadNavigationTarget(node.id, node.link, { fallbackEnvId: node.environmentId }),
+          };
+          if (rawThreadId && isSameLeafItem(mapped)) continue;
+          extraAncestors.push(mapped);
+          if (nodeKey) existingKeys.add(nodeKey);
+        }
+        if (extraAncestors.length > 0) {
+          filteredLineage = [...extraAncestors, ...filteredLineage];
+        }
+      }
+    }
+  }
+
+  // Keep max lineage depth consistent with Android (16 nodes including the primary Thread row).
+  const maxAncestorNodes = threadEntry ? 15 : 16;
+  if (filteredLineage.length > maxAncestorNodes) {
+    filteredLineage = filteredLineage.slice(filteredLineage.length - maxAncestorNodes);
   }
 
   const technicalDetails = extractTechnicalApprovalDetails(approval, question);
