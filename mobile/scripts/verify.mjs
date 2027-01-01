@@ -46,7 +46,9 @@ assert.doesNotMatch(source("src/features/home/HomeRouteScreen.tsx"), /<InfinityP
 assert.match(source("src/features/settings/SettingsAboutRouteScreen.tsx"), /<UnofficialNotice/);
 assert.match(source("src/features/threads/ThreadDetailScreen.tsx"), /<InfinityPill\b/);
 assert.match(source("src/features/infinity/InfinityPill.tsx"), /useInboxHostApprovals\(/);
-assert.match(source("src/features/infinity/useInboxHostApprovals.tsx"), /environmentThreadShells\.liveNavigationThreadShellsAtom/);
+assert.match(source("src/features/infinity/useInboxHostApprovals.tsx"), /environmentThreadShells\.threadShellsAtom/);
+assert.doesNotMatch(source("src/features/infinity/useInboxHostApprovals.tsx"), /liveNavigationThreadShellsAtom/);
+assert.match(source("src/features/infinity/useInboxHostApprovals.tsx"), /connectedEnvironmentIdsAtom/);
 assert.match(source("src/features/home/HomeScreen.tsx"), /sidebar\.rowAttentionMap\.get\(threadKey\)/);
 assert.match(source("src/features/infinity/useSidebarList.ts"), /useMomentoThreadAttentionMap/);
 assert.match(source("src/features/threads/thread-list-items.tsx"), /<ThreadRowAttentionBadges/);
