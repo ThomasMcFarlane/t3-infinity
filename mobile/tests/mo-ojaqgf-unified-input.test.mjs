@@ -201,6 +201,10 @@ test("B5+B6: QuestionDetail.tsx keys PromptEditor by prompt.id, uses functional 
   assert.match(src, /const prev = draftsRef\.current;/);
   assert.match(src, /draftsRef\.current = changed;/);
   assert.match(src, /setDrafts\(changed\);/);
+  // R4: draftsRef must not be overwritten back by a useEffect on drafts, and cancelledMdrAttachmentsRef lives in Editor across step changes
+  assert.doesNotMatch(src, /useEffect\(\(\) => \{\s*draftsRef\.current = drafts;\s*\}, \[drafts\]\);/);
+  assert.match(src, /cancelledMdrAttachmentsRef=\{cancelledMdrAttachmentsRef\}/);
+  assert.match(src, /if \(cancelledMdrAttachmentsRef\.current\.delete\(localId\)\)/);
   assert.match(src, /onChangeText=\{\(freeText\) => update\(\(prev\) => \(\{ \.\.\.prev, freeText \}\)\)\}/);
 
   // B6 + R2: Question/RFT, Approval, and MDR composers all wire onAttachFiles, retry, and MDR submit guards

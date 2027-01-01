@@ -369,6 +369,7 @@ function PromptEditor({
   onError,
   mdrUploadingByCommentId,
   setMdrUploadingByCommentId,
+  cancelledMdrAttachmentsRef,
 }: {
   questionId: string;
   projectSlug?: string | null;
@@ -387,6 +388,7 @@ function PromptEditor({
   setMdrUploadingByCommentId: Dispatch<
     SetStateAction<Record<string, UnifiedCardAttachment[]>>
   >;
+  cancelledMdrAttachmentsRef: { current: Set<string> };
 }) {
   const insets = useSafeAreaInsets();
   const mdrModalTopInset = Math.max(
@@ -435,7 +437,6 @@ function PromptEditor({
     setMdrModalOpen(false);
     setMdrSessionText("");
   };
-  const cancelledMdrAttachmentsRef = useRef<Set<string>>(new Set());
   const attachToMdrComment = useCallback(
     async (commentId: string) => {
       const picked = await getDocumentAsync({ copyToCacheDirectory: true });
@@ -499,7 +500,7 @@ function PromptEditor({
         await removeDocumentPickerCacheFiles([asset.uri]);
       }
     },
-    [onError, projectSlug, questionId, setMdrUploadingByCommentId, update],
+    [cancelledMdrAttachmentsRef, onError, projectSlug, questionId, setMdrUploadingByCommentId, update],
   );
   const comments = draft.markdownReview?.comments ?? [];
   const options = prompt.options ?? [];
@@ -1285,9 +1286,6 @@ function Editor({
     () => edited.get(q.id) ?? hydrateDraftsFromQuestion(q),
   );
   const draftsRef = useRef<Drafts>(drafts);
-  useEffect(() => {
-    draftsRef.current = drafts;
-  }, [drafts]);
   const [stepIndex, setStepIndex] = useState(0);
   const [showTechDetails, setShowTechDetails] = useState(false);
   const pending = useRef<Record<string, unknown>>({});
@@ -1420,6 +1418,7 @@ function Editor({
   const [mdrUploadingByCommentId, setMdrUploadingByCommentId] = useState<
     Record<string, UnifiedCardAttachment[]>
   >({});
+  const cancelledMdrAttachmentsRef = useRef<Set<string>>(new Set());
   const allMdrCommentAttachments = Object.values(mdrUploadingByCommentId).flat();
   const hasMdrUploadingAttachment = allMdrCommentAttachments.some((a) => a.status === "uploading");
   const hasMdrErroredAttachment = allMdrCommentAttachments.some((a) => a.status === "error");
@@ -2855,6 +2854,7 @@ function Editor({
                 onError={(msg) => setError(msg)}
                 mdrUploadingByCommentId={mdrUploadingByCommentId}
                 setMdrUploadingByCommentId={setMdrUploadingByCommentId}
+                cancelledMdrAttachmentsRef={cancelledMdrAttachmentsRef}
                 update={(nextOrUpdater) => {
                   const prompt = pagination.currentPrompt!;
                   const prev = draftsRef.current;
