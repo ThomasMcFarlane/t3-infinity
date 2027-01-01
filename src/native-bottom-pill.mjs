@@ -15330,10 +15330,34 @@ export function NativeBottomPill({
   }, [client, pillCopy.adrLoadError, pillCopy.adrUpdatedRemotely]);
   loadAdrDetailRef.current = loadAdrDetail;
 
+  const clearVoiceTargetIfActive = useCallback((matcher, reason = "closed") => {
+    const activeId = voiceTargetIdRef.current;
+    if (!activeId) return;
+    const matches = typeof matcher === "function" ? Boolean(matcher(activeId)) : activeId === matcher;
+    if (!matches) return;
+    effectiveVoiceDockStore?.clearNativeVoiceTarget?.(activeId, { reason });
+    voiceTargetIdRef.current = null;
+    setVoiceRecordingTargetId((cur) => (cur === activeId ? null : cur));
+    setVoicePendingId((cur) => (cur === activeId ? null : cur));
+  }, [effectiveVoiceDockStore]);
+
   const handleOpenAdr = useCallback((adrId, event) => {
     stopEvent(event);
     const cleanId = typeof adrId === "string" ? adrId.trim() : "";
     if (!cleanId) return;
+    const nextAdrKey = `adr:${cleanId}`;
+    clearVoiceTargetIfActive((id) => (
+      (
+        id.startsWith("native-adr:")
+        || id.startsWith("native-adr-qa:")
+        || id.startsWith("native-adr-mdr-comment:")
+        || id.startsWith("native-adr-mdr-edit:")
+      )
+      && id !== `native-adr:${cleanId}`
+      && id !== `native-adr-qa:${cleanId}`
+      && id !== `native-adr-mdr-comment:${nextAdrKey}`
+      && !id.startsWith(`native-adr-mdr-edit:${nextAdrKey}:`)
+    ), "adr-switched");
     setAdrActionError(null);
     setAdrActionNotice(null);
     setAdrHydrationError(null);
@@ -15357,7 +15381,7 @@ export function NativeBottomPill({
         };
       });
     }
-  }, [adrDetailById, loadAdrDetail, rawAdrs, markAttentionSeen]);
+  }, [adrDetailById, clearVoiceTargetIfActive, loadAdrDetail, rawAdrs, markAttentionSeen]);
 
   const handleAdrReviewChange = useCallback((_synthQuestion, synthPrompt, nextReviewValue) => {
     const adrId = typeof synthPrompt?.__adrId === "string" ? synthPrompt.__adrId : null;
@@ -15516,17 +15540,6 @@ export function NativeBottomPill({
     }
   }, [adrReviewDraftById, adrSubmitting, client, loadAdrDetail, pillCopy.adrEditSaveError, pillCopy.adrEditSaved, pillCopy.adrEditUnavailable]);
 
-  const clearVoiceTargetIfActive = useCallback((matcher, reason = "closed") => {
-    const activeId = voiceTargetIdRef.current;
-    if (!activeId) return;
-    const matches = typeof matcher === "function" ? Boolean(matcher(activeId)) : activeId === matcher;
-    if (!matches) return;
-    effectiveVoiceDockStore?.clearNativeVoiceTarget?.(activeId, { reason });
-    voiceTargetIdRef.current = null;
-    setVoiceRecordingTargetId((cur) => (cur === activeId ? null : cur));
-    setVoicePendingId((cur) => (cur === activeId ? null : cur));
-  }, [effectiveVoiceDockStore]);
-
   useEffect(() => {
     if (!effectiveExpanded) {
       clearVoiceTargetIfActive((id) => (
@@ -15552,6 +15565,7 @@ export function NativeBottomPill({
     const adrKey = `adr:${adr.id}`;
     const isAdrVoiceTarget = (id) => (
       id === `native-adr:${adr.id}`
+      || id === `native-adr-qa:${adr.id}`
       || id === `native-adr-mdr-comment:${adrKey}`
       || id.startsWith(`native-adr-mdr-edit:${adrKey}:`)
     );
@@ -20518,6 +20532,7 @@ export function NativeBottomPill({
                   const pendingAdrKey = `adr:${expandedAdrId}`;
                   clearVoiceTargetIfActive((id) => (
                     id === `native-adr:${expandedAdrId}`
+                    || id === `native-adr-qa:${expandedAdrId}`
                     || id === `native-adr-mdr-comment:${pendingAdrKey}`
                     || id.startsWith(`native-adr-mdr-edit:${pendingAdrKey}:`)
                   ), "adr-closed");
@@ -20703,6 +20718,7 @@ export function NativeBottomPill({
                   stopEvent(event);
                   clearVoiceTargetIfActive((id) => (
                     id === `native-adr:${adr.id}`
+                    || id === `native-adr-qa:${adr.id}`
                     || id === `native-adr-mdr-comment:${adrKey}`
                     || id.startsWith(`native-adr-mdr-edit:${adrKey}:`)
                   ), "adr-closed");

@@ -353,6 +353,85 @@ function ExpiryBadge({
   );
 }
 
+async function pickAndAttachToMdrComment({
+  commentId,
+  questionId,
+  projectSlug,
+  cancelledMdrAttachmentsRef,
+  setMdrUploadingByCommentId,
+  update,
+  onError,
+}: {
+  commentId: string;
+  questionId: string;
+  projectSlug?: string | null;
+  cancelledMdrAttachmentsRef: { current: Set<string> };
+  setMdrUploadingByCommentId: Dispatch<SetStateAction<Record<string, UnifiedCardAttachment[]>>>;
+  update: (updater: Draft | ((prev: Draft) => Draft)) => void;
+  onError?: (message: string) => void;
+}): Promise<void> {
+  const picked = await getDocumentAsync({ copyToCacheDirectory: true });
+  const asset = picked.assets?.[0];
+  if (!asset) return;
+  const localId = `mdr-att-${uuidv4()}`;
+  setMdrUploadingByCommentId((prev) => ({
+    ...prev,
+    [commentId]: [
+      ...(prev[commentId] ?? []),
+      { id: localId, filename: asset.name, status: "uploading", progress: 15 },
+    ],
+  }));
+  try {
+    const file = new File(asset.uri);
+    const uploaded = projectSlug
+      ? await client.uploadProjectAttachment(projectSlug, file, asset.name)
+      : await client.uploadQuestionAttachment(questionId, file, asset.name);
+    if (cancelledMdrAttachmentsRef.current.delete(localId)) {
+      return;
+    }
+    const nextList = [
+      {
+        id: uploaded?.id ?? uploaded?.attachment_id ?? localId,
+        filename: uploaded?.filename ?? asset.name,
+        content_type: uploaded?.content_type ?? asset.mimeType ?? file.type,
+        url: uploaded?.url,
+      },
+    ];
+    update((prev) => ({
+      ...prev,
+      markdownReview: {
+        ...prev.markdownReview,
+        comments: (prev.markdownReview?.comments ?? []).map((c) =>
+          c.id === commentId
+            ? {
+                ...c,
+                comment: appendAttachmentsMarkdown(c.comment, nextList, projectSlug ?? null),
+              }
+            : c,
+        ),
+      },
+    }));
+    setMdrUploadingByCommentId((prev) => ({
+      ...prev,
+      [commentId]: (prev[commentId] ?? []).filter((item) => item.id !== localId),
+    }));
+  } catch (e) {
+    if (cancelledMdrAttachmentsRef.current.delete(localId)) {
+      return;
+    }
+    const msg = e instanceof Error ? e.message : "Could not upload attachment.";
+    onError?.(msg);
+    setMdrUploadingByCommentId((prev) => ({
+      ...prev,
+      [commentId]: (prev[commentId] ?? []).map((item) =>
+        item.id === localId ? { ...item, status: "error", error: msg } : item,
+      ),
+    }));
+  } finally {
+    await removeDocumentPickerCacheFiles([asset.uri]);
+  }
+}
+
 function PromptEditor({
   questionId,
   projectSlug,
@@ -438,68 +517,16 @@ function PromptEditor({
     setMdrSessionText("");
   };
   const attachToMdrComment = useCallback(
-    async (commentId: string) => {
-      const picked = await getDocumentAsync({ copyToCacheDirectory: true });
-      const asset = picked.assets?.[0];
-      if (!asset) return;
-      const localId = `mdr-att-${uuidv4()}`;
-      setMdrUploadingByCommentId((prev) => ({
-        ...prev,
-        [commentId]: [
-          ...(prev[commentId] ?? []),
-          { id: localId, filename: asset.name, status: "uploading", progress: 15 },
-        ],
-      }));
-      try {
-        const file = new File(asset.uri);
-        const uploaded = projectSlug
-          ? await client.uploadProjectAttachment(projectSlug, file, asset.name)
-          : await client.uploadQuestionAttachment(questionId, file, asset.name);
-        if (cancelledMdrAttachmentsRef.current.delete(localId)) {
-          return;
-        }
-        const nextList = [
-          {
-            id: uploaded?.id ?? uploaded?.attachment_id ?? localId,
-            filename: uploaded?.filename ?? asset.name,
-            content_type: uploaded?.content_type ?? asset.mimeType ?? file.type,
-            url: uploaded?.url,
-          },
-        ];
-        update((prev) => ({
-          ...prev,
-          markdownReview: {
-            ...prev.markdownReview,
-            comments: (prev.markdownReview?.comments ?? []).map((c) =>
-              c.id === commentId
-                ? {
-                    ...c,
-                    comment: appendAttachmentsMarkdown(c.comment, nextList, projectSlug ?? null),
-                  }
-                : c,
-            ),
-          },
-        }));
-        setMdrUploadingByCommentId((prev) => ({
-          ...prev,
-          [commentId]: (prev[commentId] ?? []).filter((item) => item.id !== localId),
-        }));
-      } catch (e) {
-        if (cancelledMdrAttachmentsRef.current.delete(localId)) {
-          return;
-        }
-        const msg = e instanceof Error ? e.message : "Could not upload attachment.";
-        onError?.(msg);
-        setMdrUploadingByCommentId((prev) => ({
-          ...prev,
-          [commentId]: (prev[commentId] ?? []).map((item) =>
-            item.id === localId ? { ...item, status: "error", error: msg } : item,
-          ),
-        }));
-      } finally {
-        await removeDocumentPickerCacheFiles([asset.uri]);
-      }
-    },
+    (commentId: string) =>
+      pickAndAttachToMdrComment({
+        commentId,
+        questionId,
+        projectSlug,
+        cancelledMdrAttachmentsRef,
+        setMdrUploadingByCommentId,
+        update,
+        onError,
+      }),
     [cancelledMdrAttachmentsRef, onError, projectSlug, questionId, setMdrUploadingByCommentId, update],
   );
   const comments = draft.markdownReview?.comments ?? [];

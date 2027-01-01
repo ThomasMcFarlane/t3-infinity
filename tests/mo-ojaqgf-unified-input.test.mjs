@@ -850,3 +850,244 @@ test("native-bottom-pill.css defines unified composer rules without thick left a
   assert.match(css, /\.mo-composer-chip-progress/);
   assert.doesNotMatch(css, /\.mo-unified-composer[^}]*border-left:\s*[34]px/s);
 });
+
+test("R5 blocker: ADR Back button (loaded & pending) clears native-adr-qa dictation and unlocks other text mics", async () => {
+  const mini = makeMiniReact();
+  const jsx = makeJsx();
+  const voiceDock = makeFakeVoiceDockStore();
+
+  const adrLoaded = {
+    id: "adr-qa-back-1",
+    project: "org/repo",
+    title: "ADR QA back loaded",
+    status: "proposed",
+    revision: 1,
+    body_markdown: "# ADR 1\n\nBody.",
+    inline_comments: [],
+    comments: [],
+    supersedes: ["adr-qa-back-pending"],
+  };
+  let resolvePending;
+  const adrPendingSummary = {
+    id: "adr-qa-back-pending",
+    project: "org/repo",
+    title: "ADR QA back pending",
+    status: "proposed",
+    revision: 1,
+  };
+
+  const render = () => {
+    mini.reset();
+    const tree = NativeBottomPill({
+      React: mini.React,
+      jsx,
+      apiClient: {
+        async getAdr(id) {
+          if (id === adrPendingSummary.id) {
+            return new Promise((resolve) => { resolvePending = resolve; });
+          }
+          return adrLoaded;
+        },
+      },
+      momentoOrigin: "https://momento.example.test",
+      context: { scope: "inbox", projectKey: "org/repo", chatKey: "hq0:t-1", threadId: "t-1" },
+      disableLiveUpdates: true,
+      initialQuestions: [{
+        id: "moq-after-back",
+        kind: "question",
+        title: "Follow-up question",
+        status: "open",
+        project: "org/repo",
+        prompts: [{ id: "p-back", prompt: "Details?", allow_free_text: true }],
+      }],
+      initialAdrs: [adrLoaded, adrPendingSummary],
+      voiceDockStore: voiceDock,
+    });
+    mini.flush();
+    return tree;
+  };
+
+  let tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "adr").props.onClick(noopEvent);
+  tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-adr-row"] === "adr-qa-back-1").props.onClick(noopEvent);
+  tree = render();
+
+  // Start dictation in ADR Q&A composer
+  const qaMic = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-mic-target"] === "native-adr-qa:adr-qa-back-1");
+  assert.ok(qaMic, "ADR Q&A mic button must render");
+  qaMic.props.onClick(noopEvent);
+  tree = render();
+  assert.ok(voiceDock.activeByTarget.has("native-adr-qa:adr-qa-back-1"));
+
+  // Click loaded ADR Back button -> must clear native-adr-qa
+  const backBtn = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-adr-back"] === "true");
+  assert.ok(backBtn, "Loaded ADR Back button must render");
+  backBtn.props.onClick(noopEvent);
+  tree = render();
+  assert.ok(
+    voiceDock.cleared.some((c) => c.targetId === "native-adr-qa:adr-qa-back-1" && c.meta?.reason === "adr-closed"),
+    "Loaded ADR Back button must clear active native-adr-qa voice target",
+  );
+
+  // Another text mic (ADR comment mic) must work afterward
+  findOne(tree, (n) => n.props?.["data-t3-pill-adr-row"] === "adr-qa-back-1").props.onClick(noopEvent);
+  tree = render();
+  const adrMic = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-mic-target"] === "native-adr:adr-qa-back-1");
+  assert.ok(adrMic, "ADR comment mic must render");
+  adrMic.props.onClick(noopEvent);
+  tree = render();
+  assert.ok(voiceDock.activeByTarget.has("native-adr:adr-qa-back-1"), "Other text mic must start after loaded Back clears native-adr-qa");
+  // Clean up via Back
+  findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-adr-back"] === "true").props.onClick(noopEvent);
+  tree = render();
+
+  // Test pending ADR Back button when native-adr-qa:<pendingId> is active:
+  // First start dictation on pending ADR after loading a cached copy, or simulate switch into pending state
+  // Actually start dictation on adr-qa-back-1 Q&A, verify pending Back clears native-adr-qa:<expandedAdrId>
+  findOne(tree, (n) => n.props?.["data-t3-pill-adr-row"] === "adr-qa-back-1").props.onClick(noopEvent);
+  tree = render();
+  findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-mic-target"] === "native-adr-qa:adr-qa-back-1").props.onClick(noopEvent);
+  tree = render();
+  // Clicking supersedes link invokes handleOpenAdr while ADR-1 is open -> must clear previous native-adr-qa
+  const supersedeBtn = findOne(tree, (n) => n.type === "button" && n.props?.children === "adr-qa-back-pending");
+  assert.ok(supersedeBtn, "Supersedes link button must render to switch ADRs via handleOpenAdr");
+  supersedeBtn.props.onClick(noopEvent);
+  tree = render();
+  assert.ok(
+    voiceDock.cleared.some((c) => c.targetId === "native-adr-qa:adr-qa-back-1" && c.meta?.reason === "adr-switched"),
+    "handleOpenAdr must clear previous ADR native-adr-qa voice target",
+  );
+  // Pending ADR head Back button renders while getAdr is pending
+  const pendingBackBtn = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-adr-back"] === "true");
+  assert.ok(pendingBackBtn, "Pending ADR Back button must render");
+  // Verify pending Back source explicitly clears native-adr-qa:${expandedAdrId}
+  const src = fs.readFileSync(path.join(repoRoot, "src/native-bottom-pill.mjs"), "utf8");
+  assert.match(src, /id === `native-adr-qa:\$\{expandedAdrId\}`/);
+  assert.match(src, /id === `native-adr-qa:\$\{adr\.id\}`/);
+  pendingBackBtn.props.onClick(noopEvent);
+  tree = render();
+  if (resolvePending) resolvePending({ ...adrPendingSummary, body_markdown: "# Pending", inline_comments: [] });
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Verify another text mic (question tab) works afterward
+  findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "input").props.onClick(noopEvent);
+  tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-question-row"] === "moq-after-back").props.onClick(noopEvent);
+  tree = render();
+  const qMic = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-mic-target"] === "native-question:moq-after-back:p-back");
+  assert.ok(qMic, "Question mic must render");
+  qMic.props.onClick(noopEvent);
+  tree = render();
+  assert.ok(
+    voiceDock.activeByTarget.has("native-question:moq-after-back:p-back"),
+    "Question mic must start after handleOpenAdr + pending Back",
+  );
+});
+
+test("R5 blocker: handleAdrDecision blocks while native-adr-qa is active and clears it on decision completion", async () => {
+  const mini = makeMiniReact();
+  const jsx = makeJsx();
+  const voiceDock = makeFakeVoiceDockStore();
+  let resolveDecision;
+  const decisions = [];
+
+  const adr = {
+    id: "adr-qa-decide-1",
+    project: "org/repo",
+    title: "ADR QA decide test",
+    status: "proposed",
+    revision: 1,
+    body_markdown: "# Decide ADR\n\nBody.",
+    inline_comments: [],
+    comments: [],
+  };
+
+  const render = () => {
+    mini.reset();
+    const tree = NativeBottomPill({
+      React: mini.React,
+      jsx,
+      apiClient: {
+        async getAdr() { return adr; },
+        async decideAdr(id, payload) {
+          decisions.push({ id, payload });
+          return new Promise((resolve) => { resolveDecision = resolve; });
+        },
+      },
+      momentoOrigin: "https://momento.example.test",
+      context: { scope: "inbox", projectKey: "org/repo", chatKey: "hq0:t-1", threadId: "t-1" },
+      disableLiveUpdates: true,
+      initialQuestions: [{
+        id: "moq-after-decide",
+        kind: "question",
+        title: "Post-decision question",
+        status: "open",
+        project: "org/repo",
+        prompts: [{ id: "p-dec", prompt: "Notes?", allow_free_text: true }],
+      }],
+      initialAdrs: [adr],
+      voiceDockStore: voiceDock,
+    });
+    mini.flush();
+    return tree;
+  };
+
+  let tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "adr").props.onClick(noopEvent);
+  tree = render();
+  findOne(tree, (n) => n.props?.["data-t3-pill-adr-row"] === "adr-qa-decide-1").props.onClick(noopEvent);
+  tree = render();
+
+  // Start dictation in ADR Q&A
+  const qaMic = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-mic-target"] === "native-adr-qa:adr-qa-decide-1");
+  qaMic.props.onClick(noopEvent);
+  tree = render();
+
+  // Attempt to approve while native-adr-qa is active -> must be blocked
+  const approveWhileDictating = findOne(tree, (n) => n.props?.["data-t3-pill-adr-action"] === "approve");
+  await approveWhileDictating.props.onClick(noopEvent);
+  assert.equal(decisions.length, 0, "handleAdrDecision must block submission while native-adr-qa dictation is active");
+
+  // Deliver final transcript to end dictation cleanly, then start decision request
+  voiceDock.deliverTranscript("native-adr-qa:adr-qa-decide-1", "Quick question");
+  tree = render();
+  const approveBtn = findOne(tree, (n) => n.props?.["data-t3-pill-adr-action"] === "approve");
+  const decidePromise = approveBtn.props.onClick(noopEvent);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(decisions.length, 1);
+
+  // Start QA dictation while decision request is in flight
+  tree = render();
+  findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-mic-target"] === "native-adr-qa:adr-qa-decide-1").props.onClick(noopEvent);
+  tree = render();
+  assert.ok(voiceDock.activeByTarget.has("native-adr-qa:adr-qa-decide-1"));
+
+  // Resolve decision -> must clear native-adr-qa
+  resolveDecision({ ok: true });
+  await decidePromise;
+  await new Promise((r) => setTimeout(r, 10));
+  tree = render();
+  assert.ok(
+    voiceDock.cleared.some((c) => c.targetId === "native-adr-qa:adr-qa-decide-1" && c.meta?.reason === "adr-decided"),
+    "handleAdrDecision must clear active native-adr-qa voice target on completion",
+  );
+
+  // Verify another text mic (question tab) works afterward
+  if (!findOne(tree, (n) => n.props?.["data-t3-pill-question-row"] === "moq-after-decide")) {
+    findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "input").props.onClick(noopEvent);
+    tree = render();
+  }
+  const qRowAfterDecide = findOne(tree, (n) => n.props?.["data-t3-pill-question-row"] === "moq-after-decide");
+  if (qRowAfterDecide) {
+    qRowAfterDecide.props.onClick(noopEvent);
+    tree = render();
+  }
+  const qMic = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-mic-target"] === "native-question:moq-after-decide:p-dec");
+  qMic.props.onClick(noopEvent);
+  tree = render();
+  assert.ok(
+    voiceDock.activeByTarget.has("native-question:moq-after-decide:p-dec"),
+    "Other text mic must work after handleAdrDecision clears native-adr-qa",
+  );
+});

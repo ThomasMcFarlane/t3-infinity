@@ -105,6 +105,55 @@ async function fetchAdrDetailRequest(
   );
 }
 
+async function pickAndUploadProjectAttachmentFile(
+  projectSlug: string | undefined,
+  setter: Dispatch<SetStateAction<UploadedProjectAttachment[]>>,
+  setActionError: Dispatch<SetStateAction<string | null>>,
+): Promise<void> {
+  if (!projectSlug) {
+    setActionError("Project slug is required to upload attachments.");
+    return;
+  }
+  const picked = await getDocumentAsync({ copyToCacheDirectory: true });
+  const asset = picked.assets?.[0];
+  if (!asset) return;
+  const localId = `adr-att-${uuidv4()}`;
+  setActionError(null);
+  setter((prev) => [
+    ...prev,
+    { id: localId, filename: asset.name, status: "uploading", progress: 15 },
+  ]);
+  try {
+    const file = new File(asset.uri);
+    const uploaded = await client.uploadProjectAttachment(projectSlug, file, asset.name);
+    const id = uploaded?.id ?? uploaded?.attachment_id ?? localId;
+    const meta: QuestionAttachment = {
+      id,
+      filename: uploaded?.filename ?? asset.name,
+      content_type: uploaded?.content_type ?? asset.mimeType ?? file.type,
+      size_bytes: uploaded?.size_bytes ?? file.size,
+      url: uploaded?.url,
+    };
+    setter((prev) =>
+      prev.map((item) =>
+        item.id === localId
+          ? { id, filename: meta.filename ?? asset.name ?? undefined, status: "ready", progress: 100, meta }
+          : item,
+      ),
+    );
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : "Could not upload attachment.";
+    setActionError(msg);
+    setter((prev) =>
+      prev.map((item) =>
+        item.id === localId ? { ...item, status: "error", progress: undefined, error: msg } : item,
+      ),
+    );
+  } finally {
+    await removeDocumentPickerCacheFiles([asset.uri]);
+  }
+}
+
 export type AdrDetailProps = {
   adr: AdrSummary | AdrDetailModel;
   onSelectAdr?: (adrId: string) => void;
@@ -237,53 +286,8 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
   const supersedesList = Array.isArray(active.supersedes) ? active.supersedes : [];
 
   const pickAndUploadProjectAttachment = useCallback(
-    async (
-      setter: Dispatch<SetStateAction<UploadedProjectAttachment[]>>,
-    ) => {
-      const projectSlug = active.project;
-      if (!projectSlug) {
-        setActionError("Project slug is required to upload attachments.");
-        return;
-      }
-      const picked = await getDocumentAsync({ copyToCacheDirectory: true });
-      const asset = picked.assets?.[0];
-      if (!asset) return;
-      const localId = `adr-att-${uuidv4()}`;
-      setActionError(null);
-      setter((prev) => [
-        ...prev,
-        { id: localId, filename: asset.name, status: "uploading", progress: 15 },
-      ]);
-      try {
-        const file = new File(asset.uri);
-        const uploaded = await client.uploadProjectAttachment(projectSlug, file, asset.name);
-        const id = uploaded?.id ?? uploaded?.attachment_id ?? localId;
-        const meta: QuestionAttachment = {
-          id,
-          filename: uploaded?.filename ?? asset.name,
-          content_type: uploaded?.content_type ?? asset.mimeType ?? file.type,
-          size_bytes: uploaded?.size_bytes ?? file.size,
-          url: uploaded?.url,
-        };
-        setter((prev) =>
-          prev.map((item) =>
-            item.id === localId
-              ? { id, filename: meta.filename ?? asset.name ?? undefined, status: "ready", progress: 100, meta }
-              : item,
-          ),
-        );
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : "Could not upload attachment.";
-        setActionError(msg);
-        setter((prev) =>
-          prev.map((item) =>
-            item.id === localId ? { ...item, status: "error", progress: undefined, error: msg } : item,
-          ),
-        );
-      } finally {
-        await removeDocumentPickerCacheFiles([asset.uri]);
-      }
-    },
+    (setter: Dispatch<SetStateAction<UploadedProjectAttachment[]>>) =>
+      pickAndUploadProjectAttachmentFile(active.project, setter, setActionError),
     [active.project],
   );
 
