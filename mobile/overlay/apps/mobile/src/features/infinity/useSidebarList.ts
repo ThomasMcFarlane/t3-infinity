@@ -14,6 +14,7 @@ import { useThreadShells, useVisibleThreadShells } from "../../state/entities";
 import { connectedEnvironmentIdsAtom } from "../../state/presentation";
 import { useThreadList } from "../threads/useThreadList";
 import { useMomento, useMomentoThreadAttentionMap } from "./useMomento";
+import { useSidebarHostPendingRequests } from "./useInboxHostApprovals";
 import { resolveProjectNameForAttention } from "./projectIconMatch";
 import type { ThreadAttentionCandidate } from "./rowAttention";
 import {
@@ -158,19 +159,22 @@ export function useSidebarList(
     return Number.isFinite(parsed) ? parsed : Date.now();
   }, [now]);
   const momentoRowAttentionMap = useMomentoThreadAttentionMap(attentionCandidates, nowMs);
+  const hostPendingRequests = useSidebarHostPendingRequests(nowMs);
   const rowAttentionMap = useMemo(
     () =>
       buildSidebarRowAttentionMap(allThreadsByKey, momentoRowAttentionMap, {
         connectedEnvironmentIds: connectedEnvSet,
+        hostPendingRequests,
       }),
-    [allThreadsByKey, momentoRowAttentionMap, connectedEnvSet],
+    [allThreadsByKey, momentoRowAttentionMap, connectedEnvSet, hostPendingRequests],
   );
   const attention = useMemo(
     () =>
       buildSidebarAttentionMap(allThreadsByKey, momentoRowAttentionMap, {
         connectedEnvironmentIds: connectedEnvSet,
+        hostPendingRequests,
       }),
-    [allThreadsByKey, momentoRowAttentionMap, connectedEnvSet],
+    [allThreadsByKey, momentoRowAttentionMap, connectedEnvSet, hostPendingRequests],
   );
   const view = prefs.view ?? (options.projectFolders ? "native" : "groups");
   const searching = !!searchQuery.trim();

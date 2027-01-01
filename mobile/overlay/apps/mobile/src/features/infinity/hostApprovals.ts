@@ -408,3 +408,90 @@ export function filterExternalInboxHostApprovals<
 export function formatHostApprovalTitle(approval: HostApprovalSummary): string {
   return clean(approval.appName) || clean(approval.requestKind) || "Approval required";
 }
+
+export type HostPendingRequestItem = {
+  readonly thread: HostApprovalThreadRef;
+  readonly requestId: string;
+  readonly status?: string | null;
+  readonly expiresAtMs?: number | null;
+};
+
+export type HostPendingSnapshotInput = {
+  readonly loadedThreadKeys: ReadonlySet<string>;
+  readonly approvals: ReadonlyArray<{
+    readonly thread: HostApprovalThreadRef;
+    readonly approval: HostApprovalSummary;
+    readonly expiresAtMs?: number | null;
+  }>;
+  readonly userInputs: ReadonlyArray<HostPendingRequestItem>;
+};
+
+export type ResolvedHostPendingCounts = {
+  readonly loadedThreadKeys: ReadonlySet<string>;
+  readonly approvalCountsByThread: ReadonlyMap<string, number>;
+  readonly userInputCountsByThread: ReadonlyMap<string, number>;
+};
+
+/**
+ * Computes active (non-expired, deduplicated) per-thread host approval and ordinary
+ * user_input counts from the same resolved snapshot that powers the Inbox bottom pill.
+ */
+export function summarizeHostPendingRequests(
+  snapshot: HostPendingSnapshotInput | null | undefined,
+  nowMs: number = Date.now(),
+): ResolvedHostPendingCounts {
+  const loadedThreadKeys = snapshot?.loadedThreadKeys ?? new Set<string>();
+  const approvalCountsByThread = new Map<string, number>();
+  const userInputCountsByThread = new Map<string, number>();
+  if (!snapshot) {
+    return { loadedThreadKeys, approvalCountsByThread, userInputCountsByThread };
+  }
+
+  const seenApprovalByThread = new Map<string, Set<string>>();
+  for (const entry of snapshot.approvals) {
+    const reqId = clean(entry?.approval?.requestId);
+    const key = threadKey(entry?.thread?.environmentId ?? "", entry?.thread?.threadId ?? "");
+    if (!reqId || key === ":") continue;
+    if (isHostApprovalExpired(entry.approval, nowMs)) continue;
+    if (
+      typeof entry.expiresAtMs === "number" &&
+      Number.isFinite(entry.expiresAtMs) &&
+      entry.expiresAtMs <= nowMs
+    ) {
+      continue;
+    }
+    let seen = seenApprovalByThread.get(key);
+    if (!seen) {
+      seen = new Set<string>();
+      seenApprovalByThread.set(key, seen);
+    }
+    if (seen.has(reqId)) continue;
+    seen.add(reqId);
+    approvalCountsByThread.set(key, (approvalCountsByThread.get(key) ?? 0) + 1);
+  }
+
+  const seenInputByThread = new Map<string, Set<string>>();
+  for (const entry of snapshot.userInputs) {
+    const reqId = clean(entry?.requestId);
+    const key = threadKey(entry?.thread?.environmentId ?? "", entry?.thread?.threadId ?? "");
+    if (!reqId || key === ":") continue;
+    if (clean(entry.status).toLowerCase() === "expired") continue;
+    if (
+      typeof entry.expiresAtMs === "number" &&
+      Number.isFinite(entry.expiresAtMs) &&
+      entry.expiresAtMs <= nowMs
+    ) {
+      continue;
+    }
+    let seen = seenInputByThread.get(key);
+    if (!seen) {
+      seen = new Set<string>();
+      seenInputByThread.set(key, seen);
+    }
+    if (seen.has(reqId)) continue;
+    seen.add(reqId);
+    userInputCountsByThread.set(key, (userInputCountsByThread.get(key) ?? 0) + 1);
+  }
+
+  return { loadedThreadKeys, approvalCountsByThread, userInputCountsByThread };
+}

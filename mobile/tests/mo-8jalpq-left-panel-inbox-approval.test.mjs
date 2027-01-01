@@ -7,6 +7,11 @@ import {
   buildSidebarRowAttentionMap,
 } from "../overlay/apps/mobile/src/features/infinity/sidebar.ts";
 import {
+  bridgeApprovalUserInput,
+  summarizeHostPendingRequests,
+} from "../overlay/apps/mobile/src/features/infinity/hostApprovals.ts";
+import { serialiseApprovalUserInput } from "../../src/host-approvals.mjs";
+import {
   extractThreadIdFromLink,
   hasConflictingQuestionEnvs,
   isApprovalQuestion,
@@ -142,7 +147,7 @@ test("mo-8jalpq: pendingSubagentRequest approval and delegated child approvals r
     connectedEnvironmentIds: connected,
   });
 
-  assert.equal(rowMap.get("env-a:inbox-1")?.totalApproval, 1);
+  assert.equal(rowMap.get("env-a:inbox-1")?.totalApproval, 2);
   assert.equal(rowMap.get("env-a:inbox-1")?.fromChild, true);
   assert.equal(attentionStatus(attnMap.get("env-a:inbox-1")), "approval");
 
@@ -252,4 +257,274 @@ test("mo-8jalpq: native host approval rolled up onto Inbox clears completely whe
   const attnMap = buildSidebarAttentionMap(allThreads, emptyMomento);
   assert.equal(rowMap.has("env-a:inbox-1"), false);
   assert.equal(attnMap.has("env-a:inbox-1"), false);
+});
+
+test("mo-8jalpq R2: bridged approval-style user_input (SSH / secret_request / resource raise) lights up yellow Approval on source and Inbox without false blue Input", () => {
+  const now = Date.parse("2027-01-01T12:00:00.000Z");
+  const inbox = makeThread("env-a", "inbox-1", { title: "Inbox" });
+  const worker = makeThread("env-a", "worker-ssh", {
+    title: "Infra Worker",
+    hasPendingApprovals: false,
+    hasPendingUserInput: true,
+  });
+  const allThreads = makeMap([inbox, worker]);
+  const emptyMomento = new Map();
+  const connected = new Set(["env-a"]);
+
+  const sshUserInput = {
+    requestId: "req-ssh-1",
+    createdAt: "2027-01-01T11:59:00.000Z",
+    responseCapability: "live",
+    questions: [
+      {
+        id: "ssh_approval",
+        header: "Keywarden SSH Approval",
+        question: "Allow SSH access to node-1.example.test as alice?",
+        options: [
+          { label: "Approve once", description: "Allow this SSH session" },
+          { label: "Deny", description: "Reject this SSH request" },
+        ],
+      },
+    ],
+  };
+
+  const bridged = bridgeApprovalUserInput(sshUserInput, serialiseApprovalUserInput, {
+    environmentId: "env-a",
+    threadId: "worker-ssh",
+    threadTitle: "Infra Worker",
+  });
+  assert.ok(bridged, "SSH approval user_input must bridge into an approval");
+
+  const hostPendingRequests = summarizeHostPendingRequests(
+    {
+      loadedThreadKeys: new Set(["env-a:worker-ssh"]),
+      approvals: [
+        {
+          thread: { environmentId: "env-a", threadId: "worker-ssh" },
+          approval: bridged.approval,
+          expiresAtMs: bridged.expiresAtMs,
+        },
+      ],
+      userInputs: [],
+    },
+    now,
+  );
+
+  const rowMap = buildSidebarRowAttentionMap(allThreads, emptyMomento, {
+    connectedEnvironmentIds: connected,
+    hostPendingRequests,
+  });
+  const attnMap = buildSidebarAttentionMap(allThreads, emptyMomento, {
+    connectedEnvironmentIds: connected,
+    hostPendingRequests,
+  });
+
+  // Inbox gets yellow Approval badge + approval status, NOT blue Input.
+  assert.equal(rowMap.get("env-a:inbox-1")?.totalApproval, 1);
+  assert.equal(rowMap.get("env-a:inbox-1")?.totalInput, 0);
+  assert.equal(rowMap.get("env-a:inbox-1")?.kind, "approval");
+  assert.equal(rowMap.get("env-a:inbox-1")?.fromChild, true);
+  assert.equal(attnMap.get("env-a:inbox-1")?.approval, true);
+  assert.equal(attnMap.get("env-a:inbox-1")?.input, false);
+  assert.equal(attentionStatus(attnMap.get("env-a:inbox-1")), "approval");
+
+  // Source worker also gets yellow Approval badge + approval status.
+  assert.equal(rowMap.get("env-a:worker-ssh")?.totalApproval, 1);
+  assert.equal(rowMap.get("env-a:worker-ssh")?.totalInput, 0);
+  assert.equal(rowMap.get("env-a:worker-ssh")?.fromChild, false);
+  assert.equal(attentionStatus(attnMap.get("env-a:worker-ssh")), "approval");
+});
+
+test("mo-8jalpq R2: ordinary native user_input question adds blue Input badge and input status on source and Inbox", () => {
+  const now = Date.parse("2027-01-01T12:00:00.000Z");
+  const inbox = makeThread("env-a", "inbox-1", { title: "Inbox" });
+  const worker = makeThread("env-a", "worker-q", {
+    title: "Feature Worker",
+    hasPendingApprovals: false,
+    hasPendingUserInput: true,
+  });
+  const allThreads = makeMap([inbox, worker]);
+  const emptyMomento = new Map();
+  const connected = new Set(["env-a"]);
+
+  const hostPendingRequests = summarizeHostPendingRequests(
+    {
+      loadedThreadKeys: new Set(["env-a:worker-q"]),
+      approvals: [],
+      userInputs: [
+        {
+          thread: { environmentId: "env-a", threadId: "worker-q" },
+          requestId: "req-q-1",
+          expiresAtMs: now + 60_000,
+        },
+      ],
+    },
+    now,
+  );
+
+  const rowMap = buildSidebarRowAttentionMap(allThreads, emptyMomento, {
+    connectedEnvironmentIds: connected,
+    hostPendingRequests,
+  });
+  const attnMap = buildSidebarAttentionMap(allThreads, emptyMomento, {
+    connectedEnvironmentIds: connected,
+    hostPendingRequests,
+  });
+
+  assert.equal(rowMap.get("env-a:inbox-1")?.totalInput, 1);
+  assert.equal(rowMap.get("env-a:inbox-1")?.totalApproval, 0);
+  assert.equal(rowMap.get("env-a:inbox-1")?.kind, "input");
+  assert.equal(attentionStatus(attnMap.get("env-a:inbox-1")), "input");
+
+  assert.equal(rowMap.get("env-a:worker-q")?.totalInput, 1);
+  assert.equal(rowMap.get("env-a:worker-q")?.kind, "input");
+  assert.equal(attentionStatus(attnMap.get("env-a:worker-q")), "input");
+});
+
+test("mo-8jalpq R2: expired host approvals and user inputs clear from both badge and status", () => {
+  const now = Date.parse("2027-01-01T12:00:00.000Z");
+  const inbox = makeThread("env-a", "inbox-1", { title: "Inbox" });
+  const worker = makeThread("env-a", "worker-exp", {
+    title: "Expired Worker",
+    hasPendingApprovals: true,
+    hasPendingUserInput: true,
+  });
+  const allThreads = makeMap([inbox, worker]);
+  const emptyMomento = new Map();
+  const connected = new Set(["env-a"]);
+
+  const hostPendingRequests = summarizeHostPendingRequests(
+    {
+      loadedThreadKeys: new Set(["env-a:worker-exp"]),
+      approvals: [
+        {
+          thread: { environmentId: "env-a", threadId: "worker-exp" },
+          approval: { requestId: "req-exp-1", requestKind: "permission" },
+          expiresAtMs: now - 1000,
+        },
+      ],
+      userInputs: [
+        {
+          thread: { environmentId: "env-a", threadId: "worker-exp" },
+          requestId: "req-exp-2",
+          expiresAtMs: now - 500,
+        },
+      ],
+    },
+    now,
+  );
+
+  const rowMap = buildSidebarRowAttentionMap(allThreads, emptyMomento, {
+    connectedEnvironmentIds: connected,
+    hostPendingRequests,
+  });
+  const attnMap = buildSidebarAttentionMap(allThreads, emptyMomento, {
+    connectedEnvironmentIds: connected,
+    hostPendingRequests,
+  });
+
+  assert.equal(rowMap.has("env-a:inbox-1"), false);
+  assert.equal(rowMap.has("env-a:worker-exp"), false);
+  assert.equal(attnMap.has("env-a:inbox-1"), false);
+  assert.equal(attnMap.has("env-a:worker-exp"), false);
+});
+
+test("mo-8jalpq R2: settled, deleted, and disconnected threads delegatedFrom or subagent of Inbox do NOT set Inbox status or badge", () => {
+  const inbox = makeThread("env-a", "inbox-1", { title: "Inbox" });
+  const settledDelegated = makeThread("env-a", "settled-del", {
+    settledAt: "2027-01-01T01:00:00.000Z",
+    settledOverride: "settled",
+    hasPendingApprovals: true,
+    delegatedFrom: { environmentId: "env-a", threadId: "inbox-1" },
+  });
+  const deletedSubagent = makeThread("env-a", "deleted-sub", {
+    deletedAt: "2027-01-01T01:00:00.000Z",
+    hasPendingApprovals: true,
+    lineage: { parentThreadId: "inbox-1", relationshipToParent: "subagent" },
+  });
+  const disconnectedDelegated = makeThread("env-offline", "offline-del", {
+    hasPendingApprovals: true,
+    delegatedFrom: { environmentId: "env-a", threadId: "inbox-1" },
+  });
+  const allThreads = makeMap([inbox, settledDelegated, deletedSubagent, disconnectedDelegated]);
+  const emptyMomento = new Map();
+  const connected = new Set(["env-a"]);
+
+  const rowMap = buildSidebarRowAttentionMap(allThreads, emptyMomento, {
+    connectedEnvironmentIds: connected,
+  });
+  const attnMap = buildSidebarAttentionMap(allThreads, emptyMomento, {
+    connectedEnvironmentIds: connected,
+  });
+
+  assert.equal(rowMap.has("env-a:inbox-1"), false, "Inbox row badge must stay clear");
+  assert.equal(attnMap.has("env-a:inbox-1"), false, "Inbox attentionStatus must stay clear");
+  assert.equal(attentionStatus(attnMap.get("env-a:inbox-1")), undefined);
+});
+
+test("mo-8jalpq R2: multiple host approvals sum cleanly with Momento approvals without double-counting Inbox ancestors", () => {
+  const now = Date.parse("2027-01-01T12:00:00.000Z");
+  const inbox = makeThread("env-a", "inbox-1", { title: "Inbox" });
+  const workerA = makeThread("env-a", "worker-a", {
+    title: "Worker A",
+    hasPendingApprovals: true,
+    delegatedFrom: { environmentId: "env-a", threadId: "inbox-1" },
+  });
+  const workerB = makeThread("env-b", "worker-b", {
+    title: "Worker B",
+    hasPendingApprovals: true,
+  });
+  const threads = [inbox, workerA, workerB];
+  const allThreads = makeMap(threads);
+  const connected = new Set(["env-a", "env-b"]);
+
+  const momentoMap = buildThreadAttentionMap(
+    [
+      {
+        id: "moq-ap-1",
+        status: "open",
+        kind: "approval",
+        thread_key: "env-a:worker-a",
+        approval: { action: "ssh_lease" },
+      },
+    ],
+    threads,
+    deps,
+    now,
+  );
+
+  const hostPendingRequests = summarizeHostPendingRequests(
+    {
+      loadedThreadKeys: new Set(["env-a:worker-a", "env-b:worker-b"]),
+      approvals: [
+        {
+          thread: { environmentId: "env-a", threadId: "worker-a" },
+          approval: { requestId: "req-a-1", requestKind: "permission" },
+        },
+        {
+          thread: { environmentId: "env-a", threadId: "worker-a" },
+          approval: { requestId: "req-a-2", requestKind: "permission" },
+        },
+        {
+          thread: { environmentId: "env-b", threadId: "worker-b" },
+          approval: { requestId: "req-b-1", requestKind: "permission" },
+        },
+      ],
+      userInputs: [],
+    },
+    now,
+  );
+
+  const rowMap = buildSidebarRowAttentionMap(allThreads, momentoMap, {
+    connectedEnvironmentIds: connected,
+    hostPendingRequests,
+  });
+
+  // 1 Momento approval + 2 host approvals on worker-a + 1 host approval on worker-b = 4 total on Inbox (no double-count!).
+  assert.equal(rowMap.get("env-a:inbox-1")?.totalApproval, 4);
+  // worker-a has 1 Momento approval + 2 host approvals = 3.
+  assert.equal(rowMap.get("env-a:worker-a")?.totalApproval, 3);
+  assert.equal(rowMap.get("env-a:worker-a")?.approvalCount, 3);
+  // worker-b has 1 host approval.
+  assert.equal(rowMap.get("env-b:worker-b")?.totalApproval, 1);
 });
