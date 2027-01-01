@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { View } from "react-native";
 import { Circle, Path, Svg } from "react-native-svg";
 import { useControlTheme } from "../../components/ui/useControlTheme";
@@ -22,7 +23,7 @@ export function ThreadRowAttentionBadges({
   if (!attention || attention.kind === "none") return null;
 
   const cutoutBorder = selected ? "rgba(255,255,255,0.28)" : dark ? "#18181b" : "#f4f4f5";
-  const badges: Array<{ key: string; zIndex: number; color: string; bg: string; icon: JSX.Element }> = [];
+  const badges: Array<{ key: string; zIndex: number; color: string; bg: string; icon: ReactNode }> = [];
 
   if (attention.totalReadyForTest > 0) {
     const color = selected ? "#ffffff" : dark ? "#4ade80" : "#15803d";

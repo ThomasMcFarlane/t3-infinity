@@ -587,4 +587,26 @@ test("mo-18klbe R2 Blocker 3, 4, 6 & Should-Fix 3: Android sidebar organise, 4-b
     now,
   );
   assert.equal(noOrchMap.has("h:random"), false, "must not fall back to unrelated non-orchestrator thread");
+
+  // (f) R3 Finding 1: Leaf-first broker lineage [child, worker, orch, root] picks nearest ancestor (worker)
+  const leafFirstMap = buildThreadAttentionMap(
+    [ap({ lineage: ["h:child", "h:worker", "h:orch", "h:root"] })],
+    [t("worker"), t("orch"), t("root")],
+    deps,
+    now,
+  );
+  assert.equal(leafFirstMap.get("h:worker")?.totalApproval, 1, "nearest live ancestor (worker) must receive badge");
+  assert.equal(leafFirstMap.has("h:root"), false, "root must not shadow nearest live ancestor");
+
+  // (g) R3 Finding 3: Opaque projectId on shell (no projectName) does not drop parent badge when question has org/repo project
+  const opaqueParentMap = buildThreadAttentionMap(
+    [ap({}, "DynacomSolutions/HoardDB")],
+    [
+      t("worker", { projectId: "550e8400-e29b-41d4-a716-446655440000" }),
+      t("child", { projectId: "550e8400-e29b-41d4-a716-446655440000", lineage: { parentThreadId: "worker", relationshipToParent: "subagent" } }),
+    ],
+    deps,
+    now,
+  );
+  assert.equal(opaqueParentMap.get("h:worker")?.totalApproval, 1, "parent with opaque projectId must keep its approval badge");
 });

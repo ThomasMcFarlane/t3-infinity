@@ -11,23 +11,15 @@ import { useMessages } from "gt-react-native";
 import { scopedProjectKey } from "../../lib/scopedEntities";
 import { useThreadShells, useVisibleThreadShells } from "../../state/entities";
 import { useThreadList } from "../threads/useThreadList";
-import { useMomento } from "./useMomento";
-import {
-  extractQuestionDeclaredEnvs,
-  extractQuestionThreadCandidates,
-  isApprovalQuestion,
-  isReadyForTestQuestion,
-  parseThreadRef,
-} from "./momento-api-client.mjs";
+import { useMomento, useMomentoThreadAttentionMap } from "./useMomento";
+import type { ThreadAttentionCandidate } from "./rowAttention";
 import {
   readPersistedInboxFilterLocale,
   writePersistedInboxFilterLocale,
   type InboxFilterLocale,
 } from "./inbox-project-filter.mjs";
 import { getMobileSidebarStrings } from "./mobile-sidebar-parity.mjs";
-import { expired } from "./QuestionDetail";
 import {
-  attentionIndex,
   createStatusObserver,
   defaults,
   filterNativeThreads,
@@ -41,6 +33,7 @@ import {
   projectKeyOf,
   selectFallbackInboxThread,
   usesCustomLayout,
+  type Attention,
   type Preferences,
   type Project,
   type Section,
@@ -121,7 +114,7 @@ export function useSidebarList(
   const locale = useSyncExternalStore(subscribeSidebarLocale, readSidebarLocale);
   const strings = useMemo(() => getMobileSidebarStrings(locale), [locale]);
   const [menu, open] = useState<Menu | null>(null);
-  const { questions, adrs } = useMomento({});
+  useMomento({});
   const { threads, now, selectedThreadKey, searchQuery } = options;
   const [observe] = useState(createStatusObserver);
   const shells = useThreadShells();
@@ -136,41 +129,33 @@ export function useSidebarList(
     return map;
   }, [allProjects]);
   const groups = useMemo(() => groupsFor(prefs, threads), [prefs, threads]);
-  const attention = useMemo(() => {
-    const refs = [];
-    const at = Date.parse(now);
-    for (const q of questions) {
-      if ((q.status && q.status !== "open") || expired(q, at)) continue;
-      const environments = extractQuestionDeclaredEnvs(q);
-      if (environments.size > 1) continue;
-      const [env] = environments;
-      const approval = isApprovalQuestion(q);
-      const readyForTest = !approval && isReadyForTestQuestion(q);
-      const input = !approval && !readyForTest;
-      for (const candidate of extractQuestionThreadCandidates(q)) {
-        const ref = parseThreadRef(candidate, env);
-        if (!ref || (env && ref.env && env !== ref.env)) continue;
-        refs.push({ ...ref, approval, input, readyForTest });
-      }
-    }
-    for (const adr of adrs ?? []) {
-      if (!adr || typeof adr !== "object") continue;
-      const adrStatus = String(adr.status ?? "").toLowerCase();
-      if (adrStatus && adrStatus !== "proposed" && adrStatus !== "open") continue;
-      const environments = extractQuestionDeclaredEnvs(adr as never);
-      if (environments.size > 1) continue;
-      const [env] = environments;
-      for (const candidate of extractQuestionThreadCandidates(adr as never)) {
-        const ref = parseThreadRef(candidate, env);
-        if (!ref || (env && ref.env && env !== ref.env)) continue;
-        refs.push({ ...ref, approval: false, input: false, adr: true, readyForTest: false });
-      }
-    }
-    // Navigation omits delegated shells. Resolve questions before restricting rows to navigation.
-    const all = new Map(shells.map((thread) => [keyOf(thread), thread]));
+  const attentionCandidates = useMemo<ThreadAttentionCandidate[]>(() => {
+    const all = new Map<string, Thread>();
+    for (const thread of shells) all.set(keyOf(thread), thread);
     for (const [key, thread] of byKey) if (!all.has(key)) all.set(key, thread);
-    return attentionIndex(all, refs);
-  }, [shells, byKey, questions, adrs, now]);
+    return [...all.values()].map((thread) => {
+      const proj = projectByKey.get(`${thread.environmentId}:${thread.projectId}`);
+      return {
+        ...thread,
+        projectName: proj?.name ?? null,
+      };
+    });
+  }, [shells, byKey, projectByKey]);
+  const rowAttentionMap = useMomentoThreadAttentionMap(attentionCandidates);
+  const attention = useMemo(() => {
+    const map = new Map<string, Attention>();
+    for (const [key, summary] of rowAttentionMap) {
+      if (summary.kind === "none") continue;
+      map.set(key, {
+        question: summary.totalInput > 0,
+        approval: summary.totalApproval > 0,
+        adr: summary.totalAdr > 0,
+        readyForTest: summary.totalReadyForTest > 0,
+        fromChild: summary.fromChild,
+      });
+    }
+    return map;
+  }, [rowAttentionMap]);
   const view = prefs.view ?? (options.projectFolders ? "native" : "groups");
   const searching = !!searchQuery.trim();
   const totalHidden = hiddenCount(prefs);

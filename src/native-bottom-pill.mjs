@@ -8250,14 +8250,24 @@ function extractQuestionLineageKeys(question) {
     seen.add(val);
     out.push(val);
   };
+  const pushListNearestFirst = (list, isLeafFirst) => {
+    if (!Array.isArray(list) || list.length === 0) return;
+    if (isLeafFirst) {
+      for (let i = 0; i < list.length; i += 1) push(list[i]);
+    } else {
+      for (let i = list.length - 1; i >= 0; i -= 1) push(list[i]);
+    }
+  };
   const subjects = [question?.approval?.subject, question?.subject].filter(Boolean);
   for (const subject of subjects) {
-    if (Array.isArray(subject.lineage_links)) {
-      for (const item of subject.lineage_links) push(item);
-    }
+    // Broker order: lineage_links is leaf-first; all-string lineage is leaf-first;
+    // object lineage / lineage_entries / thread_lineage are root-first.
+    pushListNearestFirst(subject.lineage_links, true);
     if (Array.isArray(subject.lineage)) {
-      for (const item of subject.lineage) push(item);
+      const allStrings = subject.lineage.every((item) => typeof item === "string");
+      pushListNearestFirst(subject.lineage, allStrings);
     }
+    pushListNearestFirst(subject.lineage_entries, false);
     push(subject.parent_thread_id);
     push(subject.parentThreadId);
     push(subject.root_thread_id);
@@ -8265,9 +8275,8 @@ function extractQuestionLineageKeys(question) {
     push(subject.owner_thread);
     push(subject.ownerThread);
   }
-  if (Array.isArray(question.thread_lineage)) {
-    for (const item of question.thread_lineage) push(item);
-  }
+  pushListNearestFirst(question.thread_lineage, false);
+  pushListNearestFirst(question.lineage_entries, false);
   push(question.parent_thread_id);
   push(question.parentThreadId);
   push(question.root_thread_id);

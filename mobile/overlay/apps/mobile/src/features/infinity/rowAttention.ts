@@ -154,14 +154,33 @@ function projectTokensFromString(raw: string | null | undefined): Set<string> {
   return tokens;
 }
 
+function looksOpaqueProjectId(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("/") || /\s/.test(trimmed)) return false;
+  // UUID / hex hash / prefixed opaque IDs like proj-123, prj_abc, 0192..., etc.
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(trimmed)) return true;
+  if (/^[0-9a-f]{16,}$/i.test(trimmed)) return true;
+  if (/^(?:proj|project|prj)[-_][a-z0-9_-]+$/i.test(trimmed)) return true;
+  return false;
+}
+
 function collectThreadProjectTokens(thread: ThreadAttentionCandidate): Set<string> {
   const tokens = new Set<string>();
   const add = (val: string | null | undefined) => {
     for (const token of projectTokensFromString(val)) tokens.add(token);
   };
-  add(thread.projectId);
+  const hasNamedProject = Boolean(
+    nonEmptyString(thread.projectName)
+    || nonEmptyString(thread.project?.name)
+    || nonEmptyString(thread.project?.title),
+  );
+  if (hasNamedProject || (thread.projectId && !looksOpaqueProjectId(thread.projectId))) {
+    add(thread.projectId);
+  }
   add(thread.projectName);
-  add(thread.project?.id);
+  if (hasNamedProject || (thread.project?.id && !looksOpaqueProjectId(thread.project.id))) {
+    add(thread.project?.id);
+  }
   add(thread.project?.name);
   add(thread.project?.title);
   const title = nonEmptyString(thread.title);
@@ -287,38 +306,39 @@ function collectQuestionThreadRefs(
   if (subject?.thread) {
     addDirect(subject.thread, fallbackEnv);
   }
+  const addLineageList = (list: unknown, isLeafFirst: boolean, envOverride: string | null = fallbackEnv) => {
+    if (!Array.isArray(list) || list.length === 0) return;
+    const pushItem = (item: unknown) => {
+      if (typeof item === "string") addLineage(item, envOverride);
+      else if (item && typeof item === "object") {
+        const rec = item as Record<string, unknown>;
+        addLineage(rec.id ?? rec.thread_id ?? rec.threadId ?? rec.link, envOverride);
+      }
+    };
+    if (isLeafFirst) {
+      for (let i = 0; i < list.length; i += 1) pushItem(list[i]);
+    } else {
+      for (let i = list.length - 1; i >= 0; i -= 1) pushItem(list[i]);
+    }
+  };
   if (subject) {
     for (const key of ["thread_id", "threadId", "thread_key", "threadKey"]) {
       addDirect(subject[key], fallbackEnv);
     }
+    // Broker order: lineage_links is leaf-first; all-string lineage is leaf-first;
+    // object lineage / lineage_entries / thread_lineage are root-first.
+    addLineageList(subject.lineage_links, true, fallbackEnv);
+    if (Array.isArray(subject.lineage)) {
+      const allStrings = subject.lineage.every((item) => typeof item === "string");
+      addLineageList(subject.lineage, allStrings, fallbackEnv);
+    }
+    addLineageList(subject.lineage_entries, false, fallbackEnv);
     for (const key of ["parent_thread_id", "parentThreadId", "root_thread_id", "rootThreadId", "owner_thread", "ownerThread"]) {
       addLineage(subject[key], fallbackEnv);
     }
-    // Lineage arrays are root-first ([root, ..., parent, child]); walk from end backwards
-    // so nearest ancestors appear first in `lineage`.
-    for (const listKey of ["lineage_links", "lineage"]) {
-      const list = subject[listKey];
-      if (!Array.isArray(list)) continue;
-      for (let i = list.length - 1; i >= 0; i -= 1) {
-        const item = list[i];
-        if (typeof item === "string") addLineage(item, fallbackEnv);
-        else if (item && typeof item === "object") {
-          const rec = item as Record<string, unknown>;
-          addLineage(rec.id ?? rec.thread_id ?? rec.threadId ?? rec.link, fallbackEnv);
-        }
-      }
-    }
   }
-  if (Array.isArray(q.thread_lineage)) {
-    for (let i = q.thread_lineage.length - 1; i >= 0; i -= 1) {
-      const item = q.thread_lineage[i];
-      if (typeof item === "string") addLineage(item, fallbackEnv);
-      else if (item && typeof item === "object") {
-        const rec = item as Record<string, unknown>;
-        addLineage(rec.id ?? rec.thread_id ?? rec.threadId ?? rec.link, fallbackEnv);
-      }
-    }
-  }
+  addLineageList(q.thread_lineage, false, fallbackEnv);
+  addLineageList(q.lineage_entries, false, fallbackEnv);
   for (const key of ["parent_thread_id", "parentThreadId", "root_thread_id", "rootThreadId", "owner_thread", "ownerThread"]) {
     addLineage(q[key], fallbackEnv);
   }
@@ -382,7 +402,7 @@ export function buildThreadAttentionIndex(
   deps: RowAttentionDeps,
   threads?: ReadonlyArray<ThreadAttentionCandidate>,
   now = Date.now(),
-  adrs?: ReadonlyArray<Record<string, unknown>>,
+  adrs?: ReadonlyArray<object>,
 ): ThreadAttentionIndex {
   const byExactKey = new Map<string, MutableCounts>();
   const byBareId = new Map<string, MutableCounts>();
@@ -541,15 +561,16 @@ export function buildThreadAttentionIndex(
       }
       let fallbackTarget: ThreadAttentionCandidate | null = null;
       if (matchingOrchestrators.length > 0) {
+        const firstOrchestrator = matchingOrchestrators[0]!;
         if (queryHasOrg) {
-          fallbackTarget = matchingOrchestrators[0].candidate;
+          fallbackTarget = firstOrchestrator.candidate;
         } else {
           const distinctOrgRepos = new Set<string>();
           for (const m of matchingOrchestrators) {
             for (const o of m.orgRepos) distinctOrgRepos.add(o);
           }
           if (distinctOrgRepos.size <= 1) {
-            fallbackTarget = matchingOrchestrators[0].candidate;
+            fallbackTarget = firstOrchestrator.candidate;
           }
         }
       }
@@ -638,7 +659,7 @@ export function buildThreadAttentionMap(
   threads: ReadonlyArray<ThreadAttentionCandidate>,
   deps: RowAttentionDeps,
   now = Date.now(),
-  adrs?: ReadonlyArray<Record<string, unknown>>,
+  adrs?: ReadonlyArray<object>,
 ): ReadonlyMap<string, RowAttentionSummary> {
   if ((!questions.length && (!adrs || !adrs.length)) || !threads.length) return new Map();
   const index = buildThreadAttentionIndex(questions, deps, threads, now, adrs);

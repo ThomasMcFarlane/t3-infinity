@@ -1303,9 +1303,8 @@ export function createTrialPendingAtom(
         ? entry.project.trim()
         : null;
       const seen = new Set();
-      // Lineage lists are root-first (e.g. [Inbox, orchestrator, child]); walk from the
-      // end backwards so we pick the nearest live ancestor rather than the root.
-      for (let i = rawList.length - 1; i >= 0; i -= 1) {
+      // lineageKeys is normalised to nearest-ancestor-first order (by extractQuestionLineageKeys).
+      for (let i = 0; i < rawList.length; i += 1) {
         const raw = rawList[i];
         if (typeof raw !== "string" || !raw.trim()) continue;
         const trimmed = raw.trim();

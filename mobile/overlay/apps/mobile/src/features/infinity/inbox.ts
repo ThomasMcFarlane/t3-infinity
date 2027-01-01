@@ -487,10 +487,7 @@ export function createInbox(
       onOpen() {
         if (signal.aborted) return;
         streamError = undefined;
-        refreshAdrs = () => {
-      void readAdrs();
-    };
-    update();
+        update();
       },
       onRefresh: update,
       onEvent(evt, _id, eventName) {

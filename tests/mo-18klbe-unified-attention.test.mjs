@@ -427,8 +427,16 @@ test("mo-18klbe R2 Blocker 6: nearest ancestor, no cross-org leakage, no unrelat
     assert.deepEqual([...keys.approval], ["h:orch"]);
   }
 
-  // (e) Root-first lineage [Inbox, orch, child] picks nearest live ancestor (orch), not Inbox
+  // (e) Leaf-first broker lineage [child, worker, orch, inbox] (with or without project) picks nearest live ancestor (worker)
   {
+    const worker = {
+      environmentId: "h",
+      id: "worker",
+      title: "HoardDB Worker",
+      projectId: "ph",
+      projectName: "DynacomSolutions/HoardDB",
+      updatedAt: 2000,
+    };
     const inbox = {
       environmentId: "h",
       id: "inbox",
@@ -437,12 +445,34 @@ test("mo-18klbe R2 Blocker 6: nearest ancestor, no cross-org leakage, no unrelat
       projectName: "DynacomSolutions/inbox",
       updatedAt: 5,
     };
-    const f = createPendingFixture(t, [orch, inbox], ["h"]);
-    f.send("momento-questions", buildQuestionAttentionItems([
-      q("HoardDB", { lineage: ["h:inbox", "h:orch", "h:agent-run-8444a4dcef"] }),
+    const fNoProj = createPendingFixture(t, [worker, orch, inbox], ["h"]);
+    fNoProj.send("momento-questions", buildQuestionAttentionItems([
+      q(undefined, { lineage: ["h:agent-run-8444a4dcef", "h:worker", "h:orch", "h:inbox"] }),
     ]));
-    const keys = sidebarRequestKeys(f.read(), keyOf);
-    assert.deepEqual([...keys.approval], ["h:orch"]);
+    assert.deepEqual([...sidebarRequestKeys(fNoProj.read(), keyOf).approval], ["h:worker"]);
+
+    const fWithProj = createPendingFixture(t, [worker, orch, inbox], ["h"]);
+    fWithProj.send("momento-questions", buildQuestionAttentionItems([
+      q("DynacomSolutions/HoardDB", {
+        lineage_links: [
+          { thread_id: "h:agent-run-8444a4dcef", title: "Child" },
+          { thread_id: "h:worker", title: "Worker" },
+          { thread_id: "h:orch", title: "HoardDB Orchestrator" },
+          { thread_id: "h:inbox", title: "Inbox" },
+        ],
+      }),
+    ]));
+    assert.deepEqual([...sidebarRequestKeys(fWithProj.read(), keyOf).approval], ["h:worker"]);
+
+    // (f) parent_thread_id + root_thread_id picks nearest ancestor (worker), not root (orch)
+    const fParentRoot = createPendingFixture(t, [worker, orch], ["h"]);
+    fParentRoot.send("momento-questions", buildQuestionAttentionItems([
+      q("DynacomSolutions/HoardDB", {
+        parent_thread_id: "h:worker",
+        root_thread_id: "h:orch",
+      }),
+    ]));
+    assert.deepEqual([...sidebarRequestKeys(fParentRoot.read(), keyOf).approval], ["h:worker"]);
   }
 });
 
