@@ -1,12 +1,15 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Pressable, ScrollView, TextInput, View } from "react-native";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useControlTheme } from "../../components/ui/useControlTheme";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import {
   GENERAL_COMMENT_QUOTE,
+  normalizeAdrComment,
+  normalizeAdrConflicts,
   normalizeAdrDetail,
   validateAdrDecisionPayload,
+  type AdrComment,
   type AdrDecision,
   type AdrDetail as AdrDetailModel,
   type AdrInlineComment,
@@ -14,7 +17,7 @@ import {
 } from "./momento-api-client.mjs";
 import { getPillCopy } from "./pillI18n";
 import { QuestionText } from "./QuestionText";
-import { client } from "./useMomento";
+import { client, subscribeMomentoAdrRefresh } from "./useMomento";
 
 function formatAdrStatus(status: string | undefined, copy: ReturnType<typeof getPillCopy>): string {
   switch (String(status ?? "").toLowerCase()) {
@@ -50,6 +53,46 @@ function makeInlineCommentId(): string {
   return `c-${Date.now().toString(36)}-${inlineCommentSeq}`;
 }
 
+function formatAdrCommentTime(iso: string, copy: ReturnType<typeof getPillCopy>): string {
+  if (!iso.trim()) return "";
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return iso;
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return copy.adrJustNow;
+  if (diffSec < 3600) return copy.adrMinutesAgo(Math.floor(diffSec / 60));
+  if (diffSec < 86400) return copy.adrHoursAgo(Math.floor(diffSec / 3600));
+  return new Date(ts).toISOString().slice(0, 10);
+}
+
+function formatAdrCommentKind(kind: string, copy: ReturnType<typeof getPillCopy>): string {
+  switch (kind.toLowerCase()) {
+    case "question": return copy.adrCommentKindQuestion;
+    case "reply": return copy.adrCommentKindReply;
+    default: return copy.adrCommentKindComment;
+  }
+}
+
+async function submitAdrQuestionRequest(
+  adrId: string,
+  body: string,
+  idempotencyKey?: string,
+): Promise<{ ok: true; comment: AdrComment | null } | { ok: false; error: unknown }> {
+  return client.addAdrComment(adrId, { body, kind: "question" }, idempotencyKey ? { idempotencyKey } : undefined).then(
+    (res) => ({ ok: true as const, comment: normalizeAdrComment(res?.comment ?? res) }),
+    (err) => ({ ok: false as const, error: err }),
+  );
+}
+
+async function fetchAdrDetailRequest(
+  adrId: string,
+  signal?: AbortSignal,
+): Promise<{ ok: true; detail: AdrDetailModel | null } | { ok: false; error: unknown }> {
+  return client.getAdr(adrId, signal).then(
+    (res) => ({ ok: true as const, detail: normalizeAdrDetail(res) }),
+    (err) => ({ ok: false as const, error: err }),
+  );
+}
+
 export type AdrDetailProps = {
   adr: AdrSummary | AdrDetailModel;
   onSelectAdr?: (adrId: string) => void;
@@ -78,36 +121,69 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
   const [submitting, setSubmitting] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [questionDraft, setQuestionDraft] = useState("");
+  const [questionSubmitting, setQuestionSubmitting] = useState(false);
+  const [questionError, setQuestionError] = useState<string | null>(null);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+  const detailRef = useRef<AdrDetailModel | null>(detail);
+  const questionIdempotencyRef = useRef<{ adrId: string; text: string; key: string } | null>(null);
 
-  const fetchDetail = async (adrId: string, signal?: AbortSignal, options?: { notifyRevisionReset?: boolean; previousRevision?: number }) => {
-    setLoading(true);
-    setLoadError(null);
-    const result = await client.getAdr(adrId, signal).then(
-      (res) => ({ ok: true as const, res }),
-      (err) => ({ ok: false as const, err }),
-    );
+  const fetchDetail = async (adrId: string, signal?: AbortSignal, options?: { notifyRevisionReset?: boolean; previousRevision?: number; silent?: boolean; manual?: boolean }) => {
+    if (!options?.silent) {
+      setLoading(true);
+      setLoadError(null);
+    }
+    if (options?.manual) {
+      setRefreshError(null);
+    }
+    const result = await fetchAdrDetailRequest(adrId, signal);
     if (signal?.aborted) return;
     if (result.ok) {
-      const norm = normalizeAdrDetail(result.res);
+      const norm = result.detail;
       if (norm) {
-        setDetail(norm);
-        setEditedMarkdown(norm.body_markdown);
-        setInlineComments(norm.inline_comments ?? []);
-        if (options?.notifyRevisionReset && options.previousRevision !== undefined && norm.revision !== options.previousRevision) {
-          setEditing(false);
-          setActionNotice(copy.adrUpdatedRemotely);
+        const prev = detailRef.current;
+        const previousRevision = options?.previousRevision ?? prev?.revision;
+        const isStaleRefresh =
+          (options?.silent || options?.manual) &&
+          previousRevision !== undefined &&
+          norm.revision < previousRevision;
+        if (!isStaleRefresh) {
+          const revisionChanged = previousRevision !== undefined && norm.revision !== previousRevision;
+          detailRef.current = norm;
+          setDetail(norm);
+          setLoadError(null);
+          if (!options?.silent || revisionChanged || !prev) {
+            setEditedMarkdown(norm.body_markdown);
+            setInlineComments(norm.inline_comments ?? []);
+          }
+          if (revisionChanged && (options?.silent || options?.notifyRevisionReset)) {
+            setEditing(false);
+            setActionNotice(copy.adrUpdatedRemotely);
+          }
+        }
+        if (options?.manual) {
+          setRefreshError(null);
         }
       }
-    } else {
-      setLoadError(result.err instanceof Error ? result.err.message : copy.adrLoadError);
+    } else if (options?.manual) {
+      setRefreshError(result.error instanceof Error ? result.error.message : copy.adrLoadError);
+    } else if (!options?.silent) {
+      setLoadError(result.error instanceof Error ? result.error.message : copy.adrLoadError);
     }
-    setLoading(false);
+    if (!options?.silent) {
+      setLoading(false);
+    }
   };
 
   useEffect(() => {
+    setQuestionDraft("");
+    setQuestionError(null);
+    setRefreshError(null);
+    questionIdempotencyRef.current = null;
     if ("body_markdown" in initialAdr && typeof initialAdr.body_markdown === "string") {
       const norm = normalizeAdrDetail(initialAdr);
       if (norm) {
+        detailRef.current = norm;
         setDetail(norm);
         setEditedMarkdown(norm.body_markdown);
         setInlineComments(norm.inline_comments ?? []);
@@ -120,14 +196,62 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
     return () => ac.abort();
   }, [initialAdr.id]);
 
+  useEffect(() => {
+    const ac = new AbortController();
+    const unsubscribe = subscribeMomentoAdrRefresh(() => {
+      void fetchDetail(initialAdr.id, ac.signal, { silent: true });
+    });
+    return () => {
+      ac.abort();
+      unsubscribe();
+    };
+  }, [initialAdr.id]);
+
   const active = detail ?? initialAdr;
   const bodyMarkdown = detail?.body_markdown ?? "";
   const detailLoaded = Boolean(detail) && !loading && !loadError;
   const isProposed = String(active.status ?? "").toLowerCase() === "proposed";
   const isModified = Boolean(detail && editedMarkdown !== bodyMarkdown);
   const actionsDisabled = submitting || !detailLoaded;
-  const conflicts = Array.isArray(active.conflicts_with) ? active.conflicts_with : [];
+  const normalizedConflicts = normalizeAdrConflicts(active);
+  const comments: AdrComment[] = Array.isArray((active as AdrDetailModel).comments)
+    ? ((active as AdrDetailModel).comments as AdrComment[])
+    : [];
   const supersedesList = Array.isArray(active.supersedes) ? active.supersedes : [];
+
+  const handleAskQuestion = async () => {
+    const text = questionDraft.trim();
+    if (!text || questionSubmitting) return;
+    const existing = questionIdempotencyRef.current;
+    const idempotencyKey = existing && existing.adrId === active.id && existing.text === text
+      ? existing.key
+      : `adr-comment-${active.id}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    questionIdempotencyRef.current = { adrId: active.id, text, key: idempotencyKey };
+    setQuestionSubmitting(true);
+    setQuestionError(null);
+    const result = await submitAdrQuestionRequest(active.id, text, idempotencyKey);
+    if (result.ok) {
+      questionIdempotencyRef.current = null;
+      const created = result.comment;
+      if (created) {
+        setDetail((prev) => {
+          if (!prev) return prev;
+          const prevComments = Array.isArray(prev.comments) ? prev.comments : [];
+          if (prevComments.some((c) => c.id === created.id)) return prev;
+          const nextComments = [...prevComments, created];
+          return {
+            ...prev,
+            comments: nextComments,
+            comment_count: nextComments.length,
+          };
+        });
+      }
+      setQuestionDraft("");
+    } else {
+      setQuestionError(result.error instanceof Error ? result.error.message : copy.adrAskError);
+    }
+    setQuestionSubmitting(false);
+  };
 
   const handleAddInlineComment = () => {
     const c = inlineCommentDraft.trim();
@@ -150,18 +274,20 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
   const handleSaveEdit = async () => {
     if (!detail || submitting) return;
     const prevRevision = detail.revision;
+    const markdownToSave = editedMarkdown;
     setSubmitting(true);
     setActionError(null);
     setActionNotice(null);
     const result = await client.patchAdr(detail.id, {
-      body_markdown: editedMarkdown,
+      body_markdown: markdownToSave,
       expected_revision: prevRevision,
     }).then(
       (res) => ({ ok: true as const, res }),
       (err) => ({ ok: false as const, err }),
     );
     if (result.ok) {
-      const norm = normalizeAdrDetail(result.res) ?? { ...detail, body_markdown: editedMarkdown, revision: prevRevision + 1 };
+      const norm = normalizeAdrDetail(result.res) ?? { ...detail, body_markdown: markdownToSave, revision: prevRevision + 1 };
+      detailRef.current = norm;
       setDetail(norm);
       setEditedMarkdown(norm.body_markdown);
       setEditing(false);
@@ -280,28 +406,60 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
             </Pressable>
           </View>
         ) : null}
-        {conflicts.length > 0 ? (
+        {normalizedConflicts.length > 0 ? (
           <View
+            accessibilityRole="alert"
             style={{
               borderWidth: 1,
               borderColor: warnBorder,
               backgroundColor: warnBg,
               borderRadius: 8,
               padding: 8,
-              gap: 4,
+              gap: 6,
             }}
           >
-            <Text style={{ color: warnText, fontSize: 12, fontWeight: "600" }}>{copy.adrConflictsTitle}</Text>
-            {conflicts.map((c, idx) => {
-              const label = typeof c === "string"
-                ? c
-                : [String((c as { adr_id?: unknown }).adr_id ?? (c as { id?: unknown }).id ?? ""), String((c as { reason?: unknown }).reason ?? (c as { message?: unknown }).message ?? "")].filter(Boolean).join(": ");
-              return (
-                <Text key={idx} style={{ color: warnText, fontSize: 12 }}>
-                  {`• ${label}`}
-                </Text>
-              );
-            })}
+            <Text style={{ color: warnText, fontSize: 12, fontWeight: "600" }}>
+              {`${copy.adrConflictsTitle} (${normalizedConflicts.length})`}
+            </Text>
+            {normalizedConflicts.map((cf, idx) => (
+              <View
+                key={cf.adr_id || `cf-${idx}`}
+                style={{
+                  borderWidth: 1,
+                  borderColor: warnBorder,
+                  borderRadius: 6,
+                  padding: 6,
+                  gap: 3,
+                }}
+              >
+                <View className="flex-row flex-wrap items-center gap-1.5">
+                  {cf.adr_id && onSelectAdr ? (
+                    <Pressable onPress={() => onSelectAdr(cf.adr_id)}>
+                      <Text style={{ color: warnText, fontSize: 12, fontWeight: "600", textDecorationLine: "underline" }}>
+                        {cf.label || cf.adr_id}
+                      </Text>
+                    </Pressable>
+                  ) : (
+                    <Text style={{ color: warnText, fontSize: 12, fontWeight: "600" }}>
+                      {cf.label || cf.adr_id || String(idx + 1)}
+                    </Text>
+                  )}
+                  {cf.status ? (
+                    <View style={{ backgroundColor: chipBg, borderColor: mutedBorder, borderWidth: 1, borderRadius: 999, paddingHorizontal: 6, paddingVertical: 1 }}>
+                      <Text className="text-[10px] text-foreground-muted">{formatAdrStatus(cf.status, copy)}</Text>
+                    </View>
+                  ) : null}
+                  {cf.cross_project && cf.project ? (
+                    <View style={{ backgroundColor: chipBg, borderColor: mutedBorder, borderWidth: 1, borderRadius: 999, paddingHorizontal: 6, paddingVertical: 1 }}>
+                      <Text className="text-[10px] text-foreground-muted">{cf.project}</Text>
+                    </View>
+                  ) : null}
+                </View>
+                {cf.reason ? (
+                  <Text className="text-xs text-foreground">{cf.reason}</Text>
+                ) : null}
+              </View>
+            ))}
           </View>
         ) : null}
       </View>
@@ -415,6 +573,107 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
           </View>
         </View>
       )}
+
+      <View
+        style={{
+          borderWidth: 1,
+          borderColor: mutedBorder,
+          backgroundColor: chipBg,
+          borderRadius: 8,
+          padding: 8,
+          gap: 8,
+        }}
+      >
+        <View className="flex-row items-center justify-between gap-2">
+          <Text className="text-xs font-t3-bold text-foreground">
+            {`${copy.adrCommentsTitle} (${comments.length})`}
+          </Text>
+          <Pressable
+            disabled={loading}
+            onPress={() => void fetchDetail(active.id, undefined, { silent: true, manual: true })}
+            style={{ paddingHorizontal: 6, paddingVertical: 2, opacity: loading ? 0.5 : 1 }}
+          >
+            <Text className="text-[11px] text-foreground-muted">{copy.adrCommentsRefresh}</Text>
+          </Pressable>
+        </View>
+        {refreshError ? <Text className="text-xs text-red-500">{refreshError}</Text> : null}
+        {comments.length === 0 ? (
+          <Text className="text-xs text-foreground-muted">{copy.adrCommentsEmpty}</Text>
+        ) : (
+          <View className="gap-1.5">
+            {comments.map((item, idx) => (
+              <View
+                key={item.id || `c-${idx}`}
+                style={{
+                  borderWidth: 1,
+                  borderColor: item.author_is_human ? (dark ? "rgba(255,255,255,0.28)" : "rgba(0,0,0,0.24)") : mutedBorder,
+                  backgroundColor: item.author_is_human ? (dark ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.05)") : "transparent",
+                  borderRadius: 6,
+                  padding: 7,
+                  gap: 3,
+                }}
+              >
+                <View className="flex-row flex-wrap items-center gap-1.5">
+                  <Text className="text-[11px] font-t3-bold text-foreground">
+                    {item.author || (item.author_is_human ? copy.adrCommentHumanRole : copy.adrCommentAgentRole)}
+                  </Text>
+                  <View style={{ backgroundColor: chipBg, borderColor: mutedBorder, borderWidth: 1, borderRadius: 999, paddingHorizontal: 6, paddingVertical: 1 }}>
+                    <Text className="text-[10px] text-foreground-muted">{formatAdrCommentKind(item.kind, copy)}</Text>
+                  </View>
+                  {item.created_at ? (
+                    <Text className="ml-auto text-[11px] text-foreground-muted">{formatAdrCommentTime(item.created_at, copy)}</Text>
+                  ) : null}
+                </View>
+                <Text className="text-xs text-foreground">{item.body}</Text>
+              </View>
+            ))}
+          </View>
+        )}
+        <View className="gap-1.5">
+          <TextInput
+            value={questionDraft}
+            onChangeText={(val) => {
+              if (questionIdempotencyRef.current && questionIdempotencyRef.current.text !== val.trim()) {
+                questionIdempotencyRef.current = null;
+              }
+              setQuestionDraft(val);
+              if (questionError) setQuestionError(null);
+            }}
+            editable={!questionSubmitting}
+            multiline
+            placeholder={copy.adrAskPlaceholder}
+            placeholderTextColor={dark ? "#71717a" : "#a1a1aa"}
+            style={{
+              minHeight: 48,
+              borderWidth: 1,
+              borderColor: mutedBorder,
+              borderRadius: 8,
+              padding: 8,
+              fontSize: 12,
+              color: dark ? "#f4f4f5" : "#18181b",
+              textAlignVertical: "top",
+            }}
+          />
+          {questionError ? <Text className="text-xs text-red-500">{questionError}</Text> : null}
+          <View className="flex-row justify-end">
+            <Pressable
+              disabled={questionSubmitting || !questionDraft.trim()}
+              onPress={() => void handleAskQuestion()}
+              style={{
+                backgroundColor: primaryBg,
+                borderRadius: 8,
+                paddingHorizontal: 12,
+                paddingVertical: 6,
+                opacity: questionSubmitting || !questionDraft.trim() ? 0.45 : 1,
+              }}
+            >
+              <Text style={{ color: primaryFg, fontSize: 12, fontWeight: "600" }}>
+                {questionSubmitting ? copy.adrAskSubmitting : copy.adrAskSubmit}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      </View>
 
       {isProposed ? (
         <>

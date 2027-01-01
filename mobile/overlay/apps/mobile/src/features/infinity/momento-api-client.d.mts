@@ -317,6 +317,34 @@ export interface AdrSource {
   path?: string | null;
   [key: string]: unknown;
 }
+export interface AdrConflictDetail {
+  adr_id: string;
+  adr_number: number | null;
+  title: string;
+  status: AdrStatus | string | null;
+  project: string;
+  reason: string;
+}
+export interface NormalizedAdrConflict extends AdrConflictDetail {
+  label: string;
+  cross_project: boolean;
+}
+export type AdrCommentKind = "question" | "reply" | "comment";
+export interface AdrComment {
+  id: number;
+  adr_id: string;
+  author: string;
+  author_kind: string;
+  author_is_human: boolean;
+  kind: AdrCommentKind | string;
+  reply_to: number | null;
+  body: string;
+  created_at: string;
+}
+export interface AdrCommentsResponse {
+  comments: AdrComment[];
+  next_cursor: string | null;
+}
 export interface AdrSummary {
   id: string;
   project: string;
@@ -340,6 +368,8 @@ export interface AdrSummary {
   supersedes: string[];
   superseded_by: string | null;
   conflicts_with: Array<string | Record<string, unknown>>;
+  conflict_details?: AdrConflictDetail[];
+  comment_count?: number;
   inline_comments_count: number;
   created_at: string | null;
   updated_at: string | null;
@@ -349,6 +379,7 @@ export interface AdrDetail extends AdrSummary {
   body_sha256: string | null;
   size_bytes: number;
   inline_comments: AdrInlineComment[];
+  comments?: AdrComment[];
 }
 export interface AdrListResponse {
   adrs: AdrSummary[];
@@ -364,6 +395,10 @@ export const GENERAL_COMMENT_QUOTE: string;
 export function createEmptyAdrCounts(): Record<AdrStatus, number>;
 export function isAdrRefreshEvent(evt: unknown, eventName?: string | null): boolean;
 export function buildAdrIdempotencyKey(prefix?: string): string;
+export function normalizeAdrConflictDetail(raw: unknown): AdrConflictDetail | null;
+export function formatAdrConflictLabel(conflict: Partial<AdrConflictDetail>): string;
+export function normalizeAdrConflicts(adr: Pick<AdrSummary, "project" | "conflicts_with" | "conflict_details"> | null | undefined): NormalizedAdrConflict[];
+export function normalizeAdrComment(raw: unknown): AdrComment | null;
 export function normalizeAdrSummary(raw: unknown): AdrSummary | null;
 export function normalizeAdrDetail(raw: unknown): AdrDetail | null;
 export function validateAdrDecisionPayload(payload: unknown): { valid: boolean; code?: string; error?: string };
@@ -453,6 +488,16 @@ export function createMomentoApiClient(options: { origin: string; fetchImpl: unk
     body: { body_markdown: string; expected_revision?: number },
     options?: { idempotencyKey?: string | null; signal?: AbortSignal },
   ): Promise<unknown>;
+  listAdrComments(
+    adrId: string,
+    options?: { limit?: number | null; cursor?: string | null },
+    signal?: AbortSignal,
+  ): Promise<AdrCommentsResponse>;
+  addAdrComment(
+    adrId: string,
+    body: { body: string; kind?: AdrCommentKind; reply_to?: number },
+    options?: { idempotencyKey?: string | null; signal?: AbortSignal },
+  ): Promise<{ comment: AdrComment }>;
   resetAuthBackoff(): void;
 };
 export function resolveProjectKey(context: Context): string | null;
