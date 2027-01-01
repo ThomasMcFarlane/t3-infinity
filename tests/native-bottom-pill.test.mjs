@@ -9949,16 +9949,16 @@ test("mo-plsitt: optional note input renders on single-choice and multi-choice p
   tree = openQuestionRow(tree, render1, "moq-plsitt-1");
   let noteInput = findOne(tree, (n) => n.props?.["data-t3-pill-free-text"] === "true");
   assert.ok(noteInput, "note textarea must render even when allow_free_text is false");
-  assert.equal(noteInput.props.placeholder, "Optional note (sent with your selection)…");
+  assert.equal(noteInput.props.placeholder, "Add a note or custom answer…");
   let composer = findOne(tree, (n) => n.props?.["data-t3-pill-composer"] === "true");
   assert.equal(composer.props["data-t3-pill-note-mode"], "note-only");
 
-  // Type a note WITHOUT selecting any option -> submit MUST remain disabled and validation invalid
+  // Type a note WITHOUT selecting any option -> submit MUST be enabled and validation valid (mo-f9e78y)
   noteInput.props.onChange({ target: { value: "deploy after QA" } });
   tree = render1();
   let submitBtn = findOne(tree, (n) => n.props?.["data-t3-pill-action"] === "submit");
-  assert.equal(submitBtn.props.disabled, true, "note-only submit must be blocked when allow_free_text is false");
-  assert.equal(validateQuestionDrafts(singleNoFree, { "p-single": { selectedOptionIds: [], freeText: "deploy after QA" } }).valid, false);
+  assert.equal(submitBtn.props.disabled, false, "comment-only submit must be enabled even when allow_free_text is false");
+  assert.equal(validateQuestionDrafts(singleNoFree, { "p-single": { selectedOptionIds: [], freeText: "deploy after QA" } }).valid, true);
 
   // Select an option -> note MUST NOT be wiped, submit becomes enabled
   const stagingBtn = findOne(tree, (n) => n.props?.["data-t3-pill-option-id"] === "staging");

@@ -747,7 +747,7 @@ function PromptEditor({
       {(prompt.allow_free_text !== false || options.length > 0) && (
         <Input
           multiline
-          placeholder={options.length ? "Add a note" : "Your reply"}
+          placeholder={options.length ? "Add a note or custom answer…" : "Your reply"}
           value={draft.freeText}
           onChangeText={(freeText) => update({ ...draft, freeText })}
         />
@@ -1556,10 +1556,10 @@ function Editor({
       const gate = getAttachmentSubmitGate(filesRef.current);
       if (!gate.canSubmit) throw new Error(gate.reason || "Attachments are not ready.");
       const readyAttachments = toUploadedAttachmentsPayload(filesRef.current);
-      const validation = validateQuestionDrafts(q, drafts);
-      const attachmentOnly =
-        readyAttachments.length > 0 && q.prompts?.length === 1 && q.prompts[0]?.allow_free_text !== false;
-      if (!validation.valid && !attachmentOnly) throw new Error(validation.error);
+      const validation = validateQuestionDrafts(q, drafts, {
+        hasAttachments: readyAttachments.length > 0,
+      });
+      if (!validation.valid) throw new Error(validation.error);
     }
     if (action === "approved") {
       const expiredNow =
