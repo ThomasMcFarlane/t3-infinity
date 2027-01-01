@@ -10,6 +10,7 @@
     { "from": "src/lightbox-zoom.mjs", "to": "apps/mobile/src/features/infinity/lightbox-zoom.mjs" },
     { "from": "src/provider-error-dedup.mjs", "to": "apps/mobile/src/features/infinity/provider-error-dedup.mjs" },
     { "from": "src/secret-intake.mjs", "to": "apps/mobile/src/features/infinity/secret-intake.mjs" },
-    { "from": "src/host-approvals.mjs", "to": "apps/mobile/src/features/infinity/host-approvals.mjs" }
+    { "from": "src/host-approvals.mjs", "to": "apps/mobile/src/features/infinity/host-approvals.mjs" },
+    { "from": "src/thread-running-state.mjs", "to": "apps/mobile/src/features/infinity/thread-running-state.mjs" }
   ]
 }

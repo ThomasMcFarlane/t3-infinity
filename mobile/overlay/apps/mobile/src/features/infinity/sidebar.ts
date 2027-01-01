@@ -884,18 +884,100 @@ function timestamp(value?: string | number | null) {
   const ms = typeof value === "number" ? value : Date.parse(value ?? "");
   return Number.isFinite(ms) ? ms : 0;
 }
-function status(t: StatusThread, attention: Map<string, Attention>) {
+/**
+ * Builds a map of threadKey -> "working" | "waiting" matching Desktop's
+ * running / active-in-background / paused-waiting semantics, including
+ * rolling up active child delegates (subagents / side chats / delegatedFrom)
+ * onto non-archived, non-settled parent threads.
+ */
+export type ThreadRunningStateDeps = {
+  readonly isThreadShellActive: (thread: Record<string, unknown> | null | undefined) => boolean;
+  readonly resolveThreadBackgroundStatus: (
+    thread: Record<string, unknown> | null | undefined,
+  ) => "working" | "waiting" | null;
+};
+
+/**
+ * Builds a map of threadKey -> "working" | "waiting" matching Desktop's
+ * running / active-in-background / paused-waiting semantics, including
+ * rolling up active child delegates (subagents / side chats / delegatedFrom)
+ * onto non-archived, non-settled parent threads.
+ */
+export function buildSidebarBackgroundStatusMap(
+  allThreads: ReadonlyMap<string, Thread>,
+  deps: Pick<ThreadRunningStateDeps, "resolveThreadBackgroundStatus">,
+): Map<string, "working" | "waiting"> {
+  const result = new Map<string, "working" | "waiting">();
+  const queue: string[] = [];
+
+  for (const [key, thread] of allThreads) {
+    if (!thread) continue;
+    const candidate = thread as unknown as HostApprovalThreadCandidate;
+    if (isHostApprovalThreadArchived(candidate)) continue;
+    const derived = deps.resolveThreadBackgroundStatus(thread as unknown as Record<string, unknown>);
+    if (derived) {
+      result.set(key, derived);
+      if (derived === "working") {
+        queue.push(key);
+      }
+    }
+  }
+
+  const visited = new Set<string>(queue);
+  for (const childKey of queue) {
+    const child = allThreads.get(childKey);
+    if (!child) continue;
+    for (const parentKey of directParentKeysOf(child)) {
+      const parent = allThreads.get(parentKey);
+      if (!parent) continue;
+      const parentCandidate = parent as unknown as HostApprovalThreadCandidate;
+      if (isHostApprovalThreadArchived(parentCandidate) || isHostApprovalThreadSettled(parentCandidate)) {
+        continue;
+      }
+      if (result.get(parentKey) !== "working") {
+        result.set(parentKey, "working");
+      }
+      if (!visited.has(parentKey)) {
+        visited.add(parentKey);
+        queue.push(parentKey);
+      }
+    }
+  }
+
+  return result;
+}
+
+function status(
+  t: StatusThread,
+  attention: Map<string, Attention>,
+  isThreadShellActiveFn?: (thread: Record<string, unknown> | null | undefined) => boolean,
+) {
   if (attention.has(keyOf(t)) || t.hasPendingApprovals || t.hasPendingUserInput) return 0;
   const states = [
     String(t.latestRun?.status ?? t.runtime?.latestRun?.status ?? "").toLowerCase(),
     String(t.status ?? t.runtime?.status ?? "").toLowerCase(),
   ];
   if (states.some((s) => s === "failed" || s === "error")) return 1;
+  if (isThreadShellActiveFn) {
+    if (isThreadShellActiveFn(t as unknown as Record<string, unknown>)) return 2;
+    return 3;
+  }
+  const pendingBg = Array.isArray((t as Record<string, unknown>).pendingBackgroundTasks)
+    ? ((t as Record<string, unknown>).pendingBackgroundTasks as unknown[]).length > 0
+    : false;
+  const runningSubagents =
+    Number((t as Record<string, unknown>).runningSubagentCount ?? 0) > 0;
   if (
-    (t.activeRunId ?? t.runtime?.activeRunId) != null ||
-    states.some((s) => s === "running" || s === "working" || s === "in_progress")
-  )
+    states.some((s) => s === "running" || s === "starting" || s === "pending") ||
+    Boolean(t.activeRunId ?? t.runtime?.activeRunId) ||
+    Boolean((t as Record<string, unknown>).isWorking) ||
+    Boolean((t as Record<string, unknown>).remoteWorking) ||
+    Boolean((t as Record<string, unknown>).hasPendingChildRuns) ||
+    pendingBg ||
+    runningSubagents
+  ) {
     return 2;
+  }
   return 3;
 }
 
@@ -906,11 +988,12 @@ function statusTimes(
   threads: readonly StatusThread[],
   attention: Map<string, Attention>,
   previous: StatusTimes = new Map(),
+  isThreadShellActiveFn?: (thread: Record<string, unknown> | null | undefined) => boolean,
 ) {
   const next: StatusTimes = new Map();
   for (const thread of threads) {
     const key = keyOf(thread);
-    const bucket = status(thread, attention);
+    const bucket = status(thread, attention, isThreadShellActiveFn);
     const last = previous.get(key);
     const changedAt =
       timestamp(thread.statusChangedAt) ||
@@ -925,10 +1008,12 @@ function statusTimes(
   return next;
 }
 
-export function createStatusObserver() {
+export function createStatusObserver(
+  isThreadShellActiveFn?: (thread: Record<string, unknown> | null | undefined) => boolean,
+) {
   let previous: StatusTimes | undefined;
   return (threads: readonly StatusThread[], attention: Map<string, Attention>) => {
-    previous = statusTimes(threads, attention, previous);
+    previous = statusTimes(threads, attention, previous, isThreadShellActiveFn);
     return previous;
   };
 }
