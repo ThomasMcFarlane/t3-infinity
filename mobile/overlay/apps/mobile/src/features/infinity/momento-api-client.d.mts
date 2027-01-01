@@ -541,3 +541,51 @@ export function resolveApprovalOptions(
   denyOption: NonNullable<Prompt["options"]>[number];
 } | null;
 export function extractQuestionDeclaredEnvs(question: Question): Set<string>;
+export interface ApprovalThreadLineageNode {
+  id: string;
+  title: string;
+  link: string | null;
+  environmentId: string | null;
+  threadId: string | null;
+  isCurrent: boolean;
+}
+export interface ApprovalThreadLookupEntry {
+  id?: string | null;
+  threadId?: string | null;
+  thread_id?: string | null;
+  chatKey?: string | null;
+  chat_key?: string | null;
+  environmentId?: string | null;
+  environment_id?: string | null;
+  title?: string | null;
+  link?: string | null;
+  thread_link?: string | null;
+  parentThreadId?: string | null;
+  parent_thread_id?: string | null;
+  parentEnvironmentId?: string | null;
+  lineage?: {
+    parentThreadId?: string | null;
+    parent_thread_id?: string | null;
+    parentEnvironmentId?: string | null;
+    parent_environment_id?: string | null;
+  } | null;
+  delegatedFrom?:
+    | string
+    | {
+        threadId?: string | null;
+        parentThreadId?: string | null;
+        id?: string | null;
+        environmentId?: string | null;
+        parentEnvironmentId?: string | null;
+      }
+    | null;
+}
+export type ApprovalThreadLookup =
+  | ReadonlyMap<string, ApprovalThreadLookupEntry>
+  | Record<string, ApprovalThreadLookupEntry | undefined>
+  | ((id: string, envId?: string | null) => ApprovalThreadLookupEntry | null | undefined)
+  | ReadonlyArray<ApprovalThreadLookupEntry>;
+export function resolveApprovalThreadLineage(
+  question: Question | Record<string, unknown> | null | undefined,
+  threadLookup?: ApprovalThreadLookup | null,
+): ApprovalThreadLineageNode[];

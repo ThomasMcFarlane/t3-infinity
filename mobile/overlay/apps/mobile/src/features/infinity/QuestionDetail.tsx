@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Alert,
   KeyboardAvoidingView,
+  Linking,
   Modal,
   PanResponder,
   Platform,
@@ -27,6 +28,8 @@ import {
   type ImageMeta,
   type ResolvedImageItem,
 } from "./QuestionMedia";
+import type { ApprovalThreadLineageNode, ApprovalThreadLookup } from "./momento-api-client.mjs";
+import { parseT3ThreadHref } from "./t3-composer-bridge.mjs";
 import {
   formatBytes,
   formatDurationShort,
@@ -989,7 +992,13 @@ export function pruneApprovalReasonDrafts(
     }
   }
 }
-type DetailProps = { question: Question; onResolved: () => void };
+type OpenThreadParams = { environmentId: string; threadId: string };
+type DetailProps = {
+  question: Question;
+  onResolved: () => void;
+  threadLookup?: ApprovalThreadLookup | null;
+  onOpenThread?: (params: OpenThreadParams) => void;
+};
 
 export function QuestionDetail(props: DetailProps) {
   const { question } = props;
@@ -997,7 +1006,7 @@ export function QuestionDetail(props: DetailProps) {
   return <LoadQuestion key={question.id} {...props} />;
 }
 
-function LoadQuestion({ question, onResolved }: DetailProps) {
+function LoadQuestion({ question, onResolved, threadLookup, onOpenThread }: DetailProps) {
   const [loaded, setLoaded] = useState<Question>();
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -1024,7 +1033,14 @@ function LoadQuestion({ question, onResolved }: DetailProps) {
   // Recheck the combined props before any editor hooks or nested render paths run.
   const detail = loaded && { ...question, ...loaded };
   if (detail && isQuestionDetail(detail, question.id))
-    return <Editor question={detail} onResolved={onResolved} />;
+    return (
+      <Editor
+        question={detail}
+        onResolved={onResolved}
+        threadLookup={threadLookup}
+        onOpenThread={onOpenThread}
+      />
+    );
   if (failed || loaded)
     return (
       <Choice
@@ -1039,7 +1055,7 @@ function LoadQuestion({ question, onResolved }: DetailProps) {
   return <Text>Loading question…</Text>;
 }
 
-function Editor({ question: q, onResolved }: { question: Question; onResolved: () => void }) {
+function Editor({ question: q, onResolved, threadLookup, onOpenThread }: DetailProps) {
   const [drafts, setDrafts] = useState<Drafts>(
     () => edited.get(q.id) ?? hydrateDraftsFromQuestion(q),
   );
@@ -1072,7 +1088,26 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
     setBusy(false);
   }
   const approval = isApprovalQuestion(q);
-  const parsedApproval = approval ? parseApprovalCard(q) : null;
+  const parsedApproval = approval ? parseApprovalCard(q, threadLookup) : null;
+  const openLineageNode = useCallback(
+    (node: ApprovalThreadLineageNode) => {
+      if (node.link && /^t3-thread:\/\//i.test(node.link)) {
+        const parsed = parseT3ThreadHref(node.link);
+        if (parsed?.ok && onOpenThread) {
+          onOpenThread({ environmentId: parsed.environmentId, threadId: parsed.threadId });
+          return;
+        }
+      }
+      if (node.environmentId && node.threadId && onOpenThread) {
+        onOpenThread({ environmentId: node.environmentId, threadId: node.threadId });
+        return;
+      }
+      if (node.link && /^https?:\/\//i.test(node.link)) {
+        void Linking.openURL(node.link);
+      }
+    },
+    [onOpenThread],
+  );
   const labels = resolveApprovalOptions(q);
   const controls = resolveEffectiveApprovalControls(q);
   const effectiveExpiresAt = parsedApproval?.expiresAt ?? null;
@@ -1562,6 +1597,67 @@ function Editor({ question: q, onResolved }: { question: Question; onResolved: (
               dedupOptionPreviews={false}
             />
           ))}
+
+          {parsedApproval.lineageNodes.length > 0 && (
+            <View
+              testID="approval-thread-lineage"
+              accessibilityLabel={pillCopy.threadLineage}
+              className="min-w-0 gap-1 rounded-xl border border-input-border/60 bg-subtle/50 px-3 py-2"
+            >
+              <Text className="text-[11px] font-t3-medium text-foreground-muted">
+                {pillCopy.threadLineage}
+              </Text>
+              <View className="min-w-0 flex-row flex-wrap items-center gap-1">
+                {parsedApproval.lineageNodes.flatMap((node, idx) => {
+                  const canOpenT3 = Boolean(
+                    onOpenThread &&
+                      ((node.link && /^t3-thread:\/\//i.test(node.link) && parseT3ThreadHref(node.link)?.ok) ||
+                        (node.environmentId && node.threadId)),
+                  );
+                  const canOpenHttp = Boolean(node.link && /^https?:\/\//i.test(node.link));
+                  const clickable = canOpenT3 || canOpenHttp;
+                  const nodeEl = clickable ? (
+                    <Pressable
+                      key={`lin-${idx}-${node.id}`}
+                      accessibilityRole="link"
+                      accessibilityLabel={node.title}
+                      onPress={() => openLineageNode(node)}
+                      className="min-w-0 rounded px-1 py-0.5 active:opacity-70"
+                    >
+                      <Text
+                        selectable
+                        className={`min-w-0 text-xs underline ${node.isCurrent ? "font-t3-semibold text-foreground" : "text-primary"}`}
+                      >
+                        {node.title}
+                      </Text>
+                    </Pressable>
+                  ) : (
+                    <Text
+                      key={`lin-${idx}-${node.id}`}
+                      selectable
+                      className={`min-w-0 text-xs ${node.isCurrent ? "font-t3-semibold text-foreground" : "text-foreground-muted"}`}
+                    >
+                      {node.title}
+                    </Text>
+                  );
+                  if (idx < parsedApproval.lineageNodes.length - 1) {
+                    return [
+                      nodeEl,
+                      <Text
+                        key={`lin-sep-${idx}`}
+                        accessibilityElementsHidden
+                        importantForAccessibility="no"
+                        className="text-xs text-foreground-muted"
+                      >
+                        ›
+                      </Text>,
+                    ];
+                  }
+                  return [nodeEl];
+                })}
+              </View>
+            </View>
+          )}
 
           {parsedApproval.metadataRows.length > 0 && (
             <View className="min-w-0 gap-1.5 rounded-xl border border-input-border/60 bg-subtle/50 px-3 py-2">

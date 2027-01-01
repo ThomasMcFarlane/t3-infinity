@@ -15,7 +15,7 @@ import { Circle, Path, Svg } from "react-native-svg";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useControlTheme } from "../../components/ui/useControlTheme";
 import { ProviderIcon } from "../../components/ProviderIcon";
-import { useProjects } from "../../state/entities";
+import { useProjects, useThreadShells } from "../../state/entities";
 import { PillOverlay, useReduceMotion, type Anchor } from "./PillOverlay";
 import { resolveScaledPillHeaderClearancePx } from "./keyboardOffset";
 import {
@@ -203,6 +203,7 @@ export function InfinityPill(props: Props) {
     pruneApprovalReasonDrafts(openIds);
   }, [globalMomentoSnapshot.questions]);
   const t3Projects = useProjects();
+  const threadShells = useThreadShells();
   const canonicalProjectGroupIndex = useMemo(
     () => buildCanonicalProjectIconGroupIndex(t3Projects),
     [t3Projects],
@@ -716,7 +717,7 @@ export function InfinityPill(props: Props) {
   const task = selected?.task;
   const approvalMeta =
     selected?.question && isApprovalQuestion(selected.question)
-      ? parseApprovalCard(selected.question)
+      ? parseApprovalCard(selected.question, threadShells)
       : null;
   const link =
     task?.leaseThreadLink ??
@@ -989,6 +990,12 @@ export function InfinityPill(props: Props) {
                     {selected.question && (
                       <QuestionDetail
                         question={selected.question}
+                        threadLookup={threadShells}
+                        onOpenThread={(params) => {
+                          setPinnedDeepLinkTarget(null);
+                          setDrawer(null);
+                          props.onOpenThread(params);
+                        }}
                         onResolved={() => {
                           resolve(selected.question!.id);
                           setPinnedDeepLinkTarget(null);

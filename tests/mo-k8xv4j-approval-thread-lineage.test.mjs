@@ -1,0 +1,233 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { resolveApprovalThreadLineage } from "../src/momento-api-client.mjs";
+import { resolveApprovalMetadata } from "../src/native-bottom-pill.mjs";
+
+test("mo-k8xv4j: canonical approval.subject.lineage_links in root-first order with subject.thread_id", () => {
+  const question = {
+    id: "moq-root-first",
+    approval: {
+      action: "pod_raise",
+      subject: {
+        thread_id: "leaf-1",
+        thread_title: "Leaf Worker",
+        thread_link: "t3-thread://v2/hq0/leaf-1",
+        lineage_links: [
+          { id: "root-1", title: "Root Coordinator", link: "t3-thread://v2/hq0/root-1" },
+          { id: "parent-1", title: "Parent Orchestrator", link: "t3-thread://v2/hq0/parent-1" },
+          { id: "leaf-1", title: "Leaf Worker", link: "t3-thread://v2/hq0/leaf-1" },
+        ],
+      },
+    },
+  };
+
+  const nodes = resolveApprovalThreadLineage(question);
+  assert.deepEqual(
+    nodes.map((n) => ({ id: n.id, title: n.title, link: n.link, isCurrent: n.isCurrent })),
+    [
+      { id: "root-1", title: "Root Coordinator", link: "t3-thread://v2/hq0/root-1", isCurrent: false },
+      { id: "parent-1", title: "Parent Orchestrator", link: "t3-thread://v2/hq0/parent-1", isCurrent: false },
+      { id: "leaf-1", title: "Leaf Worker", link: "t3-thread://v2/hq0/leaf-1", isCurrent: true },
+    ],
+  );
+});
+
+test("mo-k8xv4j: live broker leaf-first lineage_links with subject.thread normalises to Root -> Parent -> Requesting", () => {
+  const question = {
+    id: "moq-sszly68c",
+    approval: {
+      action: "pod_raise",
+      subject: {
+        thread: "hq0:leaf-1",
+        thread_title: "Leaf Worker",
+        thread_link: "t3-thread://v2/hq0/leaf-1",
+        lineage_links: [
+          { id: "hq0:leaf-1", title: "Leaf Worker", link: "t3-thread://v2/hq0/leaf-1" },
+          { id: "hq0:parent-1", title: "Parent Orchestrator", link: "t3-thread://v2/hq0/parent-1" },
+          { id: "hq0:root-1", title: "Root Coordinator", link: "t3-thread://v2/hq0/root-1" },
+        ],
+      },
+    },
+  };
+
+  const nodes = resolveApprovalThreadLineage(question);
+  assert.deepEqual(
+    nodes.map((n) => n.id),
+    ["hq0:root-1", "hq0:parent-1", "hq0:leaf-1"],
+  );
+  assert.equal(nodes[0].isCurrent, false);
+  assert.equal(nodes[2].isCurrent, true);
+});
+
+test("mo-k8xv4j: leaf-first lineage_links without explicit requesting thread still reverses to root-first", () => {
+  const question = {
+    id: "moq-no-leaf-field",
+    approval: {
+      action: "pod_raise",
+      subject: {
+        lineage_links: [
+          { id: "leaf-1", title: "Leaf Worker" },
+          { id: "parent-1", title: "Parent Orchestrator" },
+          { id: "root-1", title: "Root Coordinator" },
+        ],
+      },
+    },
+  };
+
+  const nodes = resolveApprovalThreadLineage(question);
+  assert.deepEqual(
+    nodes.map((n) => n.title),
+    ["Root Coordinator", "Parent Orchestrator", "Leaf Worker"],
+  );
+  assert.equal(nodes[2].isCurrent, true);
+});
+
+test("mo-k8xv4j: titleless approval.subject.lineage string[] is enriched from threadLookup and never dropped", () => {
+  const question = {
+    id: "moq-raw-lineage",
+    approval: {
+      action: "pod_raise",
+      subject: {
+        thread: "hq0:leaf-1",
+        lineage: ["hq0:leaf-1", "hq0:parent-1", "hq0:unknown-root"],
+      },
+    },
+  };
+
+  const threadLookup = new Map([
+    ["hq0:leaf-1", { environmentId: "hq0", threadId: "leaf-1", title: "Raise pod worker" }],
+    ["hq0:parent-1", { environmentId: "hq0", threadId: "parent-1", title: "Cluster Orchestrator" }],
+  ]);
+
+  const nodes = resolveApprovalThreadLineage(question, threadLookup);
+  assert.equal(nodes.length, 3);
+  assert.equal(nodes[0].id, "hq0:unknown-root");
+  assert.ok(nodes[0].title.length > 0, "unmatched raw ID must remain visible");
+  assert.equal(nodes[1].title, "Cluster Orchestrator");
+  assert.equal(nodes[2].title, "Raise pod worker");
+  assert.equal(nodes[2].isCurrent, true);
+});
+
+test("mo-k8xv4j: single thread_key walks parentThreadId upward (cycle-safe, 16-hop cap)", () => {
+  const question = {
+    id: "moq-single-leaf",
+    thread_key: "hq0:leaf-1",
+    approval: { action: "pod_raise" },
+  };
+
+  const store = [
+    { environmentId: "hq0", threadId: "root-1", title: "Root Thread" },
+    {
+      environmentId: "hq0",
+      threadId: "parent-1",
+      title: "Parent Thread",
+      lineage: { parentThreadId: "root-1", parentEnvironmentId: "hq0" },
+    },
+    {
+      environmentId: "hq0",
+      threadId: "leaf-1",
+      title: "Leaf Thread",
+      parentThreadId: "parent-1",
+    },
+  ];
+
+  const nodes = resolveApprovalThreadLineage(question, store);
+  assert.deepEqual(
+    nodes.map((n) => n.title),
+    ["Root Thread", "Parent Thread", "Leaf Thread"],
+  );
+
+  // Cycle protection + 16-hop cap
+  const cyclic = new Map();
+  for (let i = 0; i < 25; i += 1) {
+    cyclic.set(`hq0:t-${i}`, {
+      environmentId: "hq0",
+      threadId: `t-${i}`,
+      title: `Thread ${i}`,
+      parentThreadId: i === 24 ? "t-0" : `t-${i + 1}`,
+    });
+  }
+  const capped = resolveApprovalThreadLineage(
+    { id: "moq-cap", thread_key: "hq0:t-0", approval: { action: "pod_raise" } },
+    cyclic,
+  );
+  assert.equal(capped.length, 16, "must cap lineage walk at 16 nodes");
+  assert.equal(capped[capped.length - 1].threadId, "t-0");
+});
+
+test("mo-k8xv4j: security rejects javascript:, data:, and arbitrary schemes in lineage_links", () => {
+  const question = {
+    id: "moq-sec",
+    approval: {
+      action: "pod_raise",
+      subject: {
+        thread: "hq0:leaf-1",
+        thread_link: "javascript:alert(1)",
+        lineage_links: [
+          { id: "hq0:leaf-1", title: "Leaf", link: "data:text/html,<script>alert(1)</script>" },
+          { id: "hq0:parent-1", title: "Parent", link: "vbscript:msgbox(1)" },
+          { id: "hq0:root-1", title: "Root", link: "https://t3.dynacom.dev/threads/v2/hq0/root-1" },
+        ],
+      },
+    },
+  };
+
+  const nodes = resolveApprovalThreadLineage(question);
+  assert.equal(nodes[0].link, "https://t3.dynacom.dev/threads/v2/hq0/root-1");
+  assert.equal(nodes[1].link, null);
+  assert.equal(nodes[2].link, null);
+});
+
+test("mo-k8xv4j: desktop resolveApprovalMetadata normalises leaf-first lineage_links and walks threadShells", () => {
+  const metaBroker = resolveApprovalMetadata({
+    id: "moq-desktop-broker",
+    approval: {
+      action: "pod_raise",
+      subject: {
+        thread: "hq0:leaf-1",
+        thread_title: "Leaf Worker",
+        lineage_links: [
+          { id: "hq0:leaf-1", title: "Leaf Worker", link: "t3-thread://v2/hq0/leaf-1" },
+          { id: "hq0:parent-1", title: "Parent Orchestrator", link: "t3-thread://v2/hq0/parent-1" },
+          { id: "hq0:root-1", title: "Root Coordinator", link: "t3-thread://v2/hq0/root-1" },
+        ],
+      },
+    },
+  });
+
+  assert.equal(metaBroker.thread?.label, "Leaf Worker");
+  assert.deepEqual(
+    metaBroker.lineage.map((n) => n.label),
+    ["Root Coordinator", "Parent Orchestrator"],
+  );
+
+  const metaWalked = resolveApprovalMetadata(
+    {
+      id: "moq-desktop-walk",
+      thread_key: "hq0:leaf-1",
+      approval: { action: "pod_raise" },
+    },
+    {
+      threadTitles: { "hq0:leaf-1": "Leaf Worker" },
+      threadShells: [
+        { environmentId: "hq0", threadId: "root-1", title: "Root Thread" },
+        { environmentId: "hq0", threadId: "parent-1", title: "Parent Thread", parentThreadId: "root-1" },
+        { environmentId: "hq0", threadId: "leaf-1", title: "Leaf Worker", parentThreadId: "parent-1" },
+      ],
+    },
+  );
+  assert.deepEqual(
+    metaWalked.lineage.map((n) => n.label),
+    ["Root Thread", "Parent Thread"],
+  );
+});
+
+test("mo-k8xv4j: desktop pill renders threadLineage label with en-GB and th i18n outside collapsed details", () => {
+  const src = fs.readFileSync(new URL("../src/native-bottom-pill.mjs", import.meta.url), "utf8");
+  assert.match(src, /threadLineage:\s*"Thread lineage"/);
+  assert.match(src, /threadLineage:\s*"สายลำดับเธรด"/);
+  const lineageIdx = src.indexOf('data-t3-approval-lineage": "true"');
+  const detailsIdx = src.indexOf('data-t3-approval-technical-details": "true"');
+  assert.ok(lineageIdx > 0 && detailsIdx > 0 && lineageIdx < detailsIdx, "lineage must render above collapsed technical details");
+});

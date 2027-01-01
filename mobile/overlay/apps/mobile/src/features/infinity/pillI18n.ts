@@ -29,6 +29,7 @@ export type PillCopy = {
   decrease: (label: string) => string;
   increase: (label: string) => string;
   currentTurn: string;
+  threadLineage: string;
   openThread: string;
   showDetails: string;
   hideDetails: string;
@@ -146,6 +147,7 @@ const COPY: Record<PillLocale, PillCopy> = {
     decrease: (label) => `Decrease ${label}`,
     increase: (label) => `Increase ${label}`,
     currentTurn: "Current turn",
+    threadLineage: "Thread lineage",
     openThread: "Open thread",
     showDetails: "▸ Details",
     hideDetails: "▾ Hide details",
@@ -261,6 +263,7 @@ const COPY: Record<PillLocale, PillCopy> = {
     decrease: (label) => `ลด${label}`,
     increase: (label) => `เพิ่ม${label}`,
     currentTurn: "รอบปัจจุบัน",
+    threadLineage: "สายลำดับเธรด",
     openThread: "เปิดเธรด",
     showDetails: "▸ รายละเอียด",
     hideDetails: "▾ ซ่อนรายละเอียด",
