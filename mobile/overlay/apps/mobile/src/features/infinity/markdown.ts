@@ -4,7 +4,14 @@ export type InlineNode =
   | { type: "bold"; children: InlineNode[] }
   | { type: "italic"; children: InlineNode[] }
   | { type: "strike"; children: InlineNode[] }
-  | { type: "link"; text: string; href: string };
+  | { type: "link"; text: string; href: string }
+  | { type: "mdx_blocked"; tag: string }
+  | {
+      type: "mdx_badge";
+      tagName: string;
+      variant?: string;
+      label: string;
+    };
 
 export type TableAlign = "left" | "center" | "right";
 
@@ -166,6 +173,12 @@ function inlineNodesToPlainText(nodes: InlineNode[]): string {
       case "link":
         out += node.text;
         break;
+      case "mdx_badge":
+        out += node.label;
+        break;
+      case "mdx_blocked":
+        out += "[Blocked HTML element]";
+        break;
       case "bold":
       case "italic":
       case "strike":
@@ -318,9 +331,11 @@ const MDX_BLOCKED_HTML_TAGS = new Set([
   "form",
 ]);
 
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
 function sanitizeMdxAttrUrl(raw: string): string | undefined {
   const trimmed = raw.trim();
-  if (!trimmed) return undefined;
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return undefined;
   const lower = trimmed.toLowerCase();
   if (
     lower.startsWith("javascript:") ||
@@ -349,6 +364,8 @@ export function stripMdxJsxComments(source: string): string {
   let inFence = false;
   let fenceChar = "";
   let fenceLen = 0;
+  let lastCloseSearch = -1;
+  let nextCloseIdx = -1;
 
   while (i < len) {
     const atLineStart = i === 0 || source[i - 1] === "\n";
@@ -396,16 +413,53 @@ export function stripMdxJsxComments(source: string): string {
       }
     }
     if (!inFence && source.startsWith("{/*", i)) {
-      const end = source.indexOf("*/}", i + 3);
-      if (end !== -1) {
-        i = end + 3;
+      const searchFrom = i + 3;
+      if (lastCloseSearch === -1 || (nextCloseIdx !== -1 && nextCloseIdx < searchFrom)) {
+        nextCloseIdx = source.indexOf("*/}", searchFrom);
+        lastCloseSearch = searchFrom;
+      }
+      if (nextCloseIdx !== -1) {
+        i = nextCloseIdx + 3;
         continue;
       }
+      // Unclosed `{/*`: preserve literal token and subsequent text.
+      out.push("{/*");
+      i += 3;
+      continue;
     }
     out.push(source[i] ?? "");
     i += 1;
   }
   return out.join("");
+}
+
+function isFrontmatterFenceLine(line: string): boolean {
+  if (!line.startsWith("---")) return false;
+  for (let i = 3; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch !== " " && ch !== "\t") return false;
+  }
+  return true;
+}
+
+function parseYamlKeyValueLine(line: string): { key: string; value: string } | null {
+  if (!line) return null;
+  if (line[0] === " " || line[0] === "\t" || line[0] === "-" || line[0] === "#") return null;
+  const colonIdx = line.indexOf(":");
+  if (colonIdx <= 0) return null;
+  if (colonIdx + 1 < line.length && line[colonIdx + 1] !== " " && line[colonIdx + 1] !== "\t") {
+    return null;
+  }
+  const key = line.slice(0, colonIdx).trim();
+  if (!key || !/^[A-Za-z_][A-Za-z0-9_.-]*$/.test(key)) return null;
+  let value = line.slice(colonIdx + 1).trim();
+  if (
+    (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
+    (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
+  ) {
+    value = value.slice(1, -1);
+  }
+  return { key, value };
 }
 
 export function parseMdxFrontmatter(source: string): {
@@ -414,74 +468,590 @@ export function parseMdxFrontmatter(source: string): {
 } {
   const normalized = source.replace(/\r\n?/g, "\n");
   if (!normalized.startsWith("---\n")) return { entries: [], body: normalized };
-  const closeMatch = normalized.slice(4).match(/(?:^|\n)---[ \t]*(?:\n|$)/);
-  if (!closeMatch || typeof closeMatch.index !== "number") {
-    return { entries: [], body: normalized };
-  }
-  const rawMeta = normalized.slice(4, 4 + closeMatch.index);
-  const body = normalized.slice(4 + closeMatch.index + closeMatch[0].length);
-  const entries: Array<{ key: string; value: string }> = [];
-  for (const line of rawMeta.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const colonIdx = trimmed.indexOf(":");
-    if (colonIdx <= 0) continue;
-    const key = trimmed.slice(0, colonIdx).trim();
-    let value = trimmed.slice(colonIdx + 1).trim();
-    if (
-      (value.startsWith('"') && value.endsWith('"')) ||
-      (value.startsWith("'") && value.endsWith("'"))
-    ) {
-      value = value.slice(1, -1);
+  const lines = normalized.split("\n");
+  let closeLineIdx = -1;
+  for (let idx = 1; idx < lines.length; idx += 1) {
+    if (isFrontmatterFenceLine(lines[idx] ?? "")) {
+      closeLineIdx = idx;
+      break;
     }
-    if (key) entries.push({ key, value });
   }
-  if (entries.length === 0) return { entries: [], body: normalized };
-  return { entries, body };
+  if (closeLineIdx === -1) return { entries: [], body: normalized };
+  const entries: Array<{ key: string; value: string }> = [];
+  let hasValidKeyValue = false;
+  let currentEntry: { key: string; value: string } | null = null;
+  for (let idx = 1; idx < closeLineIdx; idx += 1) {
+    const rawLine = lines[idx] ?? "";
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const kv = parseYamlKeyValueLine(rawLine);
+    if (kv) {
+      hasValidKeyValue = true;
+      currentEntry = { key: kv.key, value: kv.value };
+      entries.push(currentEntry);
+      continue;
+    }
+    if (currentEntry) {
+      const extra = rawLine.trimStart();
+      currentEntry.value = currentEntry.value ? `${currentEntry.value}\n${extra}` : extra;
+    }
+  }
+  if (!hasValidKeyValue || entries.length === 0) return { entries: [], body: normalized };
+  return { entries, body: lines.slice(closeLineIdx + 1).join("\n") };
 }
 
 function isMdxImportExportLine(trimmed: string): boolean {
-  return /^(?:import\s+(?:[\w*{}\s,]+\s+from\s+)?["'][^"']+["']|export\s+(?:const|let|var|default|function|class|\{))/.test(
-    trimmed,
-  );
+  if (!trimmed) return false;
+  if (trimmed.startsWith("import")) {
+    const after = trimmed[6];
+    if (after !== " " && after !== "\t" && after !== '"' && after !== "'" && after !== "{" && after !== "*") {
+      return false;
+    }
+    const rest = trimmed.slice(6).trimStart();
+    if (rest.startsWith('"') || rest.startsWith("'")) {
+      const quote = rest[0] ?? '"';
+      return rest.indexOf(quote, 1) > 1;
+    }
+    const fromIdx = rest.indexOf(" from ");
+    if (fromIdx !== -1) {
+      const afterFrom = rest.slice(fromIdx + 6).trimStart();
+      if (afterFrom.startsWith('"') || afterFrom.startsWith("'")) {
+        const quote = afterFrom[0] ?? '"';
+        return afterFrom.indexOf(quote, 1) > 1;
+      }
+      return false;
+    }
+    if (rest.startsWith("{") || rest.startsWith("type {") || rest.startsWith("type\t{")) return true;
+    return false;
+  }
+  if (trimmed.startsWith("export")) {
+    const after = trimmed[6];
+    if (after !== " " && after !== "\t") return false;
+    const rest = trimmed.slice(6).trimStart();
+    const keywords = ["const ", "let ", "var ", "default ", "function ", "function(", "async function ", "class ", "type ", "interface ", "{"];
+    for (const kw of keywords) {
+      if (rest.startsWith(kw)) return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+function consumeMdxImportExportBlock(lines: string[], startIdx: number): { text: string; nextIdx: number } {
+  const firstLine = lines[startIdx] ?? "";
+  const collected: string[] = [firstLine];
+  const firstTrim = firstLine.trim();
+  const isImport = firstTrim.startsWith("import");
+  let braceDepth = 0;
+  const countBraces = (s: string) => {
+    let quote = "";
+    for (let k = 0; k < s.length; k += 1) {
+      const ch = s[k];
+      if (quote) {
+        if (ch === "\\" && k + 1 < s.length) {
+          k += 1;
+          continue;
+        }
+        if (ch === quote) quote = "";
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === "`") quote = ch ?? "";
+      else if (ch === "{") braceDepth += 1;
+      else if (ch === "}" && braceDepth > 0) braceDepth -= 1;
+    }
+  };
+  countBraces(firstTrim);
+  const needsMoreImport = isImport && braceDepth === 0 && !firstTrim.includes(" from ") && !/^import\s+["']/.test(firstTrim);
+  let i = startIdx + 1;
+  while (i < lines.length && (braceDepth > 0 || needsMoreImport)) {
+    const cur = lines[i] ?? "";
+    collected.push(cur);
+    countBraces(cur);
+    i += 1;
+    if (braceDepth === 0) {
+      if (!isImport || cur.includes(" from ") || /^\s*from\s+["']/.test(cur)) break;
+    }
+  }
+  return { text: collected.join("\n"), nextIdx: i };
+}
+
+type ScannedJsxTag = {
+  tagName: string;
+  attrString: string;
+  selfClosing: boolean;
+  endIndex: number;
+};
+
+function scanJsxOpenTag(source: string, startIdx: number): ScannedJsxTag | null {
+  if (source[startIdx] !== "<") return null;
+  const len = source.length;
+  const posStart = startIdx + 1;
+  if (posStart >= len) return null;
+  const firstCh = source.charCodeAt(posStart);
+  if (firstCh < 65 || firstCh > 90) return null;
+  let nameEnd = posStart + 1;
+  while (nameEnd < len) {
+    const code = source.charCodeAt(nameEnd);
+    const isValid =
+      (code >= 65 && code <= 90) ||
+      (code >= 97 && code <= 122) ||
+      (code >= 48 && code <= 57) ||
+      code === 95;
+    if (!isValid) break;
+    nameEnd += 1;
+  }
+  const tagName = source.slice(posStart, nameEnd);
+  if (nameEnd < len) {
+    const nextCh = source[nameEnd];
+    if (nextCh !== " " && nextCh !== "\t" && nextCh !== "\n" && nextCh !== "\r" && nextCh !== "/" && nextCh !== ">") {
+      return null;
+    }
+  }
+  let pos = nameEnd;
+  let braceDepth = 0;
+  let quote = "";
+  while (pos < len) {
+    const ch = source[pos] ?? "";
+    if (quote) {
+      if (ch === "\\" && pos + 1 < len) {
+        pos += 2;
+        continue;
+      }
+      if (ch === quote) quote = "";
+      pos += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      pos += 1;
+      continue;
+    }
+    if (ch === "{") {
+      braceDepth += 1;
+      pos += 1;
+      continue;
+    }
+    if (ch === "}" && braceDepth > 0) {
+      braceDepth -= 1;
+      pos += 1;
+      continue;
+    }
+    if (braceDepth === 0) {
+      if (ch === "/" && source[pos + 1] === ">") {
+        return {
+          tagName,
+          attrString: source.slice(nameEnd, pos),
+          selfClosing: true,
+          endIndex: pos + 2,
+        };
+      }
+      if (ch === ">") {
+        return {
+          tagName,
+          attrString: source.slice(nameEnd, pos),
+          selfClosing: false,
+          endIndex: pos + 1,
+        };
+      }
+    }
+    pos += 1;
+  }
+  return null;
+}
+
+function findJsxCloseTag(
+  source: string,
+  tagName: string,
+  startIdx: number,
+): { start: number; end: number } | null {
+  const len = source.length;
+  const openPrefix = `<${tagName}`;
+  const closePrefix = `</${tagName}`;
+  let pos = startIdx;
+  let depth = 1;
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+
+  while (pos < len) {
+    const atLineStart = pos === 0 || source[pos - 1] === "\n";
+    if (atLineStart) {
+      let ws = pos;
+      while (ws < len && (source[ws] === " " || source[ws] === "\t")) ws += 1;
+      if (!inFence && (source[ws] === "`" || source[ws] === "~")) {
+        let run = ws;
+        while (run < len && source[run] === source[ws]) run += 1;
+        if (run - ws >= 3) {
+          inFence = true;
+          fenceChar = source[ws] ?? "`";
+          fenceLen = run - ws;
+          const nl = source.indexOf("\n", run);
+          pos = nl === -1 ? len : nl + 1;
+          continue;
+        }
+      } else if (inFence && source[ws] === fenceChar) {
+        let run = ws;
+        while (run < len && source[run] === fenceChar) run += 1;
+        if (run - ws >= fenceLen) {
+          const nl = source.indexOf("\n", run);
+          const lineEnd = nl === -1 ? len : nl;
+          if (!source.slice(run, lineEnd).trim()) {
+            inFence = false;
+            pos = nl === -1 ? len : nl + 1;
+            continue;
+          }
+        }
+      }
+    }
+    if (!inFence && source[pos] === "<") {
+      if (source.startsWith(closePrefix, pos)) {
+        let cPos = pos + closePrefix.length;
+        while (cPos < len && (source[cPos] === " " || source[cPos] === "\t")) cPos += 1;
+        if (source[cPos] === ">") {
+          depth -= 1;
+          if (depth === 0) return { start: pos, end: cPos + 1 };
+          pos = cPos + 1;
+          continue;
+        }
+      }
+      if (source.startsWith(openPrefix, pos)) {
+        const scanned = scanJsxOpenTag(source, pos);
+        if (scanned && scanned.tagName === tagName) {
+          if (!scanned.selfClosing) depth += 1;
+          pos = scanned.endIndex;
+          continue;
+        }
+      }
+    }
+    pos += 1;
+  }
+  return null;
+}
+
+function scanBlockedHtmlTag(
+  source: string,
+  startIdx: number,
+): { tag: string; endIndex: number; closed: boolean; selfClosing: boolean } | null {
+  if (source[startIdx] !== "<") return null;
+  const len = source.length;
+  const pos = startIdx + 1;
+  let nameEnd = pos;
+  while (nameEnd < len) {
+    const code = source.charCodeAt(nameEnd);
+    const isAlpha = (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+    if (!isAlpha) break;
+    nameEnd += 1;
+  }
+  if (nameEnd === pos) return null;
+  const lowerTag = source.slice(pos, nameEnd).toLowerCase();
+  if (!MDX_BLOCKED_HTML_TAGS.has(lowerTag)) return null;
+  if (nameEnd < len) {
+    const nextCh = source[nameEnd];
+    if (nextCh !== " " && nextCh !== "\t" && nextCh !== "\n" && nextCh !== "\r" && nextCh !== "/" && nextCh !== ">") {
+      return null;
+    }
+  }
+  let quote = "";
+  let closeAngle = -1;
+  let selfClosing = false;
+  for (let k = nameEnd; k < len; k += 1) {
+    const ch = source[k] ?? "";
+    if (quote) {
+      if (ch === "\\" && k + 1 < len) {
+        k += 1;
+        continue;
+      }
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === ">") {
+      closeAngle = k;
+      if (k > nameEnd && source[k - 1] === "/") selfClosing = true;
+      break;
+    }
+  }
+  if (closeAngle === -1) {
+    return { tag: lowerTag, endIndex: nameEnd, closed: false, selfClosing: false };
+  }
+  if (selfClosing) {
+    return { tag: lowerTag, endIndex: closeAngle + 1, closed: true, selfClosing: true };
+  }
+  const lowerSource = source.toLowerCase();
+  const closeNeedle = `</${lowerTag}`;
+  let searchPos = closeAngle + 1;
+  while (searchPos < len) {
+    const found = lowerSource.indexOf(closeNeedle, searchPos);
+    if (found === -1) break;
+    let cPos = found + closeNeedle.length;
+    while (cPos < len && (source[cPos] === " " || source[cPos] === "\t" || source[cPos] === "\n" || source[cPos] === "\r")) {
+      cPos += 1;
+    }
+    if (source[cPos] === ">") {
+      return { tag: lowerTag, endIndex: cPos + 1, closed: true, selfClosing: false };
+    }
+    searchPos = found + closeNeedle.length;
+  }
+  return { tag: lowerTag, endIndex: closeAngle + 1, closed: false, selfClosing: false };
 }
 
 export function parseMdxJsxAttributes(attrString: string): Record<string, string | boolean | number> {
   const attrs: Record<string, string | boolean | number> = {};
   if (!attrString || !attrString.trim()) return attrs;
-  const re = /([A-Za-z_][\w-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|\{([^{}]*)\}))?/g;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(attrString)) !== null) {
-    const name = match[1];
-    if (!name) continue;
+  let i = 0;
+  const len = attrString.length;
+  while (i < len) {
+    while (i < len && /\s/.test(attrString[i] ?? "")) i += 1;
+    if (i >= len) break;
+    const nameStart = i;
+    const first = attrString[i] ?? "";
+    if (!/[A-Za-z_]/.test(first)) {
+      i += 1;
+      continue;
+    }
+    i += 1;
+    while (i < len && /[\w-]/.test(attrString[i] ?? "")) i += 1;
+    const name = attrString.slice(nameStart, i);
+    while (i < len && /\s/.test(attrString[i] ?? "")) i += 1;
+    let hasValue = false;
+    let value: string | boolean | number = true;
+    if (i < len && attrString[i] === "=") {
+      hasValue = true;
+      i += 1;
+      while (i < len && /\s/.test(attrString[i] ?? "")) i += 1;
+      if (i < len && (attrString[i] === '"' || attrString[i] === "'")) {
+        const quote = attrString[i];
+        i += 1;
+        const valStart = i;
+        while (i < len && attrString[i] !== quote) {
+          if (attrString[i] === "\\" && i + 1 < len) i += 2;
+          else i += 1;
+        }
+        value = attrString.slice(valStart, i);
+        if (i < len) i += 1;
+      } else if (i < len && attrString[i] === "{") {
+        let depth = 1;
+        let quote = "";
+        i += 1;
+        const exprStart = i;
+        while (i < len && depth > 0) {
+          const ch = attrString[i] ?? "";
+          if (quote) {
+            if (ch === "\\" && i + 1 < len) {
+              i += 2;
+              continue;
+            }
+            if (ch === quote) quote = "";
+          } else if (ch === '"' || ch === "'" || ch === "`") {
+            quote = ch;
+          } else if (ch === "{") {
+            depth += 1;
+          } else if (ch === "}") {
+            depth -= 1;
+          }
+          i += 1;
+        }
+        const expr = attrString.slice(exprStart, Math.max(exprStart, i - 1)).trim();
+        if (expr === "true") value = true;
+        else if (expr === "false") value = false;
+        else if (/^-?\d+(?:\.\d+)?$/.test(expr)) value = Number(expr);
+        else value = expr;
+      } else {
+        const valStart = i;
+        while (i < len && !/\s/.test(attrString[i] ?? "")) i += 1;
+        value = attrString.slice(valStart, i);
+      }
+    }
     const lowerName = name.toLowerCase();
     if (lowerName.startsWith("on") || lowerName === "dangerouslysetinnerhtml") continue;
-    if (match[2] !== undefined) attrs[name] = match[2];
-    else if (match[3] !== undefined) attrs[name] = match[3];
-    else if (match[4] !== undefined) {
-      const expr = match[4].trim();
-      if (expr === "true") attrs[name] = true;
-      else if (expr === "false") attrs[name] = false;
-      else if (/^-?\d+(?:\.\d+)?$/.test(expr)) attrs[name] = Number(expr);
-      else attrs[name] = expr;
-    } else {
-      attrs[name] = true;
-    }
+    attrs[name] = hasValue ? value : true;
   }
   return attrs;
 }
 
+const isMdxDocumentCache = new Map<string, boolean>();
+const MAX_MDX_CACHE_ENTRIES = 200;
+
 export function isMdxDocument(content?: string | null, filename?: string | null): boolean {
   if (typeof filename === "string" && filename.trim().toLowerCase().endsWith(".mdx")) return true;
   if (typeof content !== "string" || !content) return false;
-  if (/^---\n[\s\S]*?\n---(?:\n|$)/.test(content.replace(/\r\n?/g, "\n"))) return true;
-  if (/^\s*(?:import|export)\s+/m.test(content)) return true;
-  if (/\{\/\*[\s\S]*?\*\/\}/.test(content)) return true;
-  if (/<[A-Z][A-Za-z0-9_]*[\s/>]/.test(content)) return true;
-  return false;
+  if (content.length <= 200_000 && isMdxDocumentCache.has(content)) {
+    return isMdxDocumentCache.get(content) ?? false;
+  }
+  const normalized = content.replace(/\r\n?/g, "\n");
+  let result = false;
+  if (parseMdxFrontmatter(normalized).entries.length > 0) {
+    result = true;
+  } else {
+    const lines = normalized.split("\n");
+    let inFence = false;
+    let fenceChar = "";
+    let fenceLen = 0;
+    for (let idx = 0; idx < lines.length && !result; idx += 1) {
+      const line = lines[idx] ?? "";
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      if (!inFence && (trimmed.startsWith("```") || trimmed.startsWith("~~~"))) {
+        let run = 0;
+        const ch = trimmed[0] ?? "`";
+        while (run < trimmed.length && trimmed[run] === ch) run += 1;
+        if (run >= 3) {
+          inFence = true;
+          fenceChar = ch;
+          fenceLen = run;
+          continue;
+        }
+      } else if (inFence && trimmed[0] === fenceChar) {
+        let run = 0;
+        while (run < trimmed.length && trimmed[run] === fenceChar) run += 1;
+        if (run >= fenceLen && !trimmed.slice(run).trim()) {
+          inFence = false;
+          continue;
+        }
+      }
+      if (inFence) continue;
+      if (isMdxImportExportLine(trimmed)) {
+        result = true;
+        break;
+      }
+      const commentStart = line.indexOf("{/*");
+      if (commentStart !== -1 && line.indexOf("*/}", commentStart + 3) !== -1) {
+        result = true;
+        break;
+      }
+      let inCode = false;
+      for (let c = 0; c < line.length; c += 1) {
+        const ch = line[c];
+        if (ch === "`") {
+          inCode = !inCode;
+          continue;
+        }
+        if (inCode) continue;
+        if (ch === "<") {
+          if (c > 0) {
+            const prev = line.charCodeAt(c - 1);
+            const isIdentChar =
+              (prev >= 65 && prev <= 90) ||
+              (prev >= 97 && prev <= 122) ||
+              (prev >= 48 && prev <= 57) ||
+              prev === 95;
+            if (isIdentChar) continue;
+          }
+          if (scanJsxOpenTag(line, c)) {
+            result = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!result && normalized.includes("{/*") && normalized.includes("*/}")) {
+      if (stripMdxJsxComments(normalized) !== normalized) result = true;
+    }
+  }
+  if (content.length <= 200_000) {
+    if (isMdxDocumentCache.size >= MAX_MDX_CACHE_ENTRIES) {
+      const firstKey = isMdxDocumentCache.keys().next().value;
+      if (firstKey !== undefined) isMdxDocumentCache.delete(firstKey);
+    }
+    isMdxDocumentCache.set(content, result);
+  }
+  return result;
 }
 
-function isBlockBoundary(lines: string[], idx: number): boolean {
+function parseInlineWithMdx(source: string): InlineNode[] {
+  if (!source || !source.includes("<")) return parseInlineMarkdown(source);
+  const out: InlineNode[] = [];
+  let cursor = 0;
+  let inCode = false;
+  let i = 0;
+  const len = source.length;
+  while (i < len) {
+    const ch = source[i];
+    if (ch === "`") {
+      inCode = !inCode;
+      i += 1;
+      continue;
+    }
+    if (inCode || ch !== "<") {
+      i += 1;
+      continue;
+    }
+    const blocked = scanBlockedHtmlTag(source, i);
+    if (blocked) {
+      if (i > cursor) out.push(...parseInlineMarkdown(source.slice(cursor, i)));
+      out.push({ type: "mdx_blocked", tag: blocked.tag });
+      i = blocked.endIndex;
+      cursor = i;
+      continue;
+    }
+    if (i > 0) {
+      const prev = source.charCodeAt(i - 1);
+      const isIdent =
+        (prev >= 65 && prev <= 90) ||
+        (prev >= 97 && prev <= 122) ||
+        (prev >= 48 && prev <= 57) ||
+        prev === 95;
+      if (isIdent) {
+        i += 1;
+        continue;
+      }
+    }
+    const open = scanJsxOpenTag(source, i);
+    if (!open) {
+      i += 1;
+      continue;
+    }
+    if (open.selfClosing) {
+      if (i > cursor) out.push(...parseInlineMarkdown(source.slice(cursor, i)));
+      const attrs = parseMdxJsxAttributes(open.attrString);
+      const label =
+        (typeof attrs.label === "string" && attrs.label.trim()) ||
+        (typeof attrs.title === "string" && attrs.title.trim()) ||
+        (typeof attrs.text === "string" && attrs.text.trim()) ||
+        open.tagName;
+      const variant =
+        typeof attrs.type === "string"
+          ? attrs.type.trim().toLowerCase()
+          : typeof attrs.variant === "string"
+            ? attrs.variant.trim().toLowerCase()
+            : undefined;
+      out.push({ type: "mdx_badge", tagName: open.tagName, variant, label });
+      i = open.endIndex;
+      cursor = i;
+      continue;
+    }
+    const close = findJsxCloseTag(source, open.tagName, open.endIndex);
+    if (close) {
+      if (i > cursor) out.push(...parseInlineMarkdown(source.slice(cursor, i)));
+      const attrs = parseMdxJsxAttributes(open.attrString);
+      const bodyLabel = source.slice(open.endIndex, close.start).trim();
+      const label =
+        bodyLabel ||
+        (typeof attrs.label === "string" && attrs.label.trim()) ||
+        (typeof attrs.title === "string" && attrs.title.trim()) ||
+        (typeof attrs.text === "string" && attrs.text.trim()) ||
+        open.tagName;
+      const variant =
+        typeof attrs.type === "string"
+          ? attrs.type.trim().toLowerCase()
+          : typeof attrs.variant === "string"
+            ? attrs.variant.trim().toLowerCase()
+            : undefined;
+      out.push({ type: "mdx_badge", tagName: open.tagName, variant, label });
+      i = close.end;
+      cursor = i;
+      continue;
+    }
+    i += 1;
+  }
+  if (cursor < len) out.push(...parseInlineMarkdown(source.slice(cursor)));
+  return out;
+}
+
+function isBlockBoundary(lines: string[], idx: number, mdx: boolean): boolean {
   const line = lines[idx] ?? "";
   const trimmed = line.trim();
   if (!trimmed) return true;
@@ -489,25 +1059,37 @@ function isBlockBoundary(lines: string[], idx: number): boolean {
   if (HEADING_RE.test(trimmed)) return true;
   if (HR_RE.test(trimmed)) return true;
   if (/^>\s?/.test(trimmed)) return true;
-  if (isMdxImportExportLine(trimmed)) return true;
-  if (/^<(?:[A-Z][A-Za-z0-9_]*|script|style|iframe|object|embed)\b/i.test(trimmed)) return true;
+  if (mdx && isMdxImportExportLine(trimmed)) return true;
+  if (mdx && trimmed.startsWith("<") && (scanJsxOpenTag(trimmed, 0) || scanBlockedHtmlTag(trimmed, 0))) {
+    return true;
+  }
   if (UNORDERED_LIST_RE.test(line) || ORDERED_LIST_RE.test(line)) return true;
   if (isTableStartAt(lines, idx)) return true;
   return false;
 }
 
-export function parseMarkdownBlocks(source: string, depth = 0): MarkdownBlock[] {
+export type ParseMarkdownBlocksOptions = {
+  mdx?: boolean;
+  depth?: number;
+};
+
+export function parseMarkdownBlocks(
+  source: string,
+  optionsOrDepth: ParseMarkdownBlocksOptions | number = {},
+): MarkdownBlock[] {
+  const mdx = typeof optionsOrDepth === "number" ? false : Boolean(optionsOrDepth.mdx);
+  const depth = typeof optionsOrDepth === "number" ? optionsOrDepth : (optionsOrDepth.depth ?? 0);
   const rawNormalized = typeof source === "string" ? source.replace(/\r\n?/g, "\n") : "";
   if (!rawNormalized.trim()) return [];
-  const frontmatter = depth === 0 ? parseMdxFrontmatter(rawNormalized) : { entries: [], body: rawNormalized };
-  const normalized = stripMdxJsxComments(frontmatter.body);
+  const frontmatter = mdx && depth === 0 ? parseMdxFrontmatter(rawNormalized) : { entries: [], body: rawNormalized };
+  const normalized = mdx ? stripMdxJsxComments(frontmatter.body) : frontmatter.body;
   const lines =
     !normalized.includes("\n") && !normalized.includes("```") && /\\n(?:\d+[.)]|[-*])\s/.test(normalized)
       ? normalized.split("\\n")
       : normalized.split("\n");
 
   const blocks: MarkdownBlock[] = [];
-  if (frontmatter.entries.length > 0) {
+  if (mdx && frontmatter.entries.length > 0) {
     blocks.push({ type: "frontmatter", entries: frontmatter.entries });
   }
   const importLines: string[] = [];
@@ -522,117 +1104,153 @@ export function parseMarkdownBlocks(source: string, depth = 0): MarkdownBlock[] 
       continue;
     }
 
-    if (isMdxImportExportLine(trimmed)) {
-      importLines.push(trimmed);
-      i += 1;
+    if (mdx && isMdxImportExportLine(trimmed)) {
+      const impBlock = consumeMdxImportExportBlock(lines, i);
+      importLines.push(impBlock.text);
+      i = impBlock.nextIdx;
       continue;
     }
 
-    const blockedOpenMatch = trimmed.match(/^<(script|style|iframe|object|embed|svg|math|form)\b[^>]*>/i);
-    if (blockedOpenMatch && blockedOpenMatch[1]) {
-      const blockedTag = blockedOpenMatch[1].toLowerCase();
-      const closeRe = new RegExp(`</${blockedTag}\\s*>`, "i");
-      if (trimmed.endsWith("/>") || closeRe.test(trimmed)) {
-        i += 1;
+    if (mdx && trimmed.startsWith("<")) {
+      const remainingFromLine = lines.slice(i).join("\n");
+      const leadingWsLen = line.length - line.trimStart().length;
+      const blocked = scanBlockedHtmlTag(remainingFromLine, leadingWsLen);
+      if (blocked) {
+        const afterText = remainingFromLine.slice(blocked.endIndex);
+        const consumedPrefix = remainingFromLine.slice(0, blocked.endIndex);
+        const consumedNewlines = consumedPrefix.split("\n").length - 1;
+        if (!blocked.closed) {
+          blocks.push({
+            type: "paragraph",
+            children: [{ type: "mdx_blocked", tag: blocked.tag }],
+          });
+        }
+        if (afterText.trim() && consumedNewlines === 0) {
+          blocks.push({
+            type: "paragraph",
+            children: parseInlineWithMdx(afterText.trim()),
+          });
+          i += 1;
+        } else if (afterText.trim() && !remainingFromLine.slice(0, blocked.endIndex).endsWith("\n")) {
+          const firstNl = afterText.indexOf("\n");
+          const sameLineTail = (firstNl === -1 ? afterText : afterText.slice(0, firstNl)).trim();
+          if (sameLineTail) {
+            blocks.push({
+              type: "paragraph",
+              children: parseInlineWithMdx(sameLineTail),
+            });
+          }
+          i += consumedNewlines + 1;
+        } else {
+          i += consumedNewlines + 1;
+        }
         continue;
       }
-      i += 1;
-      while (i < lines.length && !closeRe.test(lines[i] ?? "")) {
-        i += 1;
-      }
-      if (i < lines.length) i += 1;
-      continue;
-    }
 
-    const jsxSelfClosingMatch = trimmed.match(
-      /^<([A-Z][A-Za-z0-9_]*)\b((?:[^>"']|"[^"]*"|'[^']*')*)\/>$/,
-    );
-    if (jsxSelfClosingMatch && jsxSelfClosingMatch[1]) {
-      const tagName = jsxSelfClosingMatch[1];
-      if (!MDX_BLOCKED_HTML_TAGS.has(tagName.toLowerCase())) {
-        const attrs = parseMdxJsxAttributes(jsxSelfClosingMatch[2] ?? "");
-        const title =
-          typeof attrs.title === "string"
-            ? attrs.title.trim()
-            : typeof attrs.label === "string"
-              ? attrs.label.trim()
-              : typeof attrs.text === "string"
-                ? attrs.text.trim()
-                : undefined;
-        const variant =
-          typeof attrs.type === "string"
-            ? attrs.type.trim().toLowerCase()
-            : typeof attrs.variant === "string"
-              ? attrs.variant.trim().toLowerCase()
-              : undefined;
-        const href = typeof attrs.href === "string" ? sanitizeMdxAttrUrl(attrs.href) : undefined;
-        blocks.push({ type: "mdx_component", tagName, variant, title, href, children: [] });
-      }
-      i += 1;
-      continue;
-    }
-
-    const jsxOpenMatch = trimmed.match(
-      /^<([A-Z][A-Za-z0-9_]*)\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*)$/,
-    );
-    if (jsxOpenMatch && jsxOpenMatch[1]) {
-      const tagName = jsxOpenMatch[1];
-      const attrs = parseMdxJsxAttributes(jsxOpenMatch[2] ?? "");
-      const rest = jsxOpenMatch[3] ?? "";
-      const singleCloseRe = new RegExp(`^(.*)</${tagName}\\s*>$`);
-      const singleClose = rest.match(singleCloseRe);
-      let bodyText = "";
-      if (singleClose) {
-        bodyText = (singleClose[1] ?? "").trim();
-        i += 1;
-      } else {
-        const innerLines: string[] = rest.trim() ? [rest] : [];
-        const openRe = new RegExp(`<${tagName}\\b(?![^>]*/>)`);
-        const closeRe = new RegExp(`</${tagName}\\s*>`);
-        let depthCount = 1;
-        i += 1;
-        while (i < lines.length && depthCount > 0) {
-          const curLine = lines[i] ?? "";
-          const curTrim = curLine.trim();
-          if (openRe.test(curTrim) && !closeRe.test(curTrim)) depthCount += 1;
-          if (closeRe.test(curTrim)) {
-            depthCount -= 1;
-            if (depthCount === 0) {
-              const beforeClose = curLine.replace(closeRe, "").trim();
-              if (beforeClose) innerLines.push(beforeClose);
-              i += 1;
-              break;
-            }
+      const openScan = scanJsxOpenTag(remainingFromLine, leadingWsLen);
+      if (openScan) {
+        if (openScan.selfClosing) {
+          const consumedPrefix = remainingFromLine.slice(0, openScan.endIndex);
+          const consumedNewlines = consumedPrefix.split("\n").length - 1;
+          const afterOnSameLineEnd = remainingFromLine.indexOf("\n", openScan.endIndex);
+          const tailSameLine = (
+            afterOnSameLineEnd === -1
+              ? remainingFromLine.slice(openScan.endIndex)
+              : remainingFromLine.slice(openScan.endIndex, afterOnSameLineEnd)
+          ).trim();
+          if (tailSameLine) {
+            const fullLine = (
+              afterOnSameLineEnd === -1
+                ? remainingFromLine.slice(leadingWsLen)
+                : remainingFromLine.slice(leadingWsLen, afterOnSameLineEnd)
+            ).trim();
+            blocks.push({ type: "paragraph", children: parseInlineWithMdx(fullLine) });
+            i += consumedNewlines + 1;
+            continue;
           }
-          innerLines.push(curLine);
-          i += 1;
+          const tagName = openScan.tagName;
+          if (!MDX_BLOCKED_HTML_TAGS.has(tagName.toLowerCase())) {
+            const attrs = parseMdxJsxAttributes(openScan.attrString);
+            const title =
+              typeof attrs.title === "string"
+                ? attrs.title.trim()
+                : typeof attrs.label === "string"
+                  ? attrs.label.trim()
+                  : typeof attrs.text === "string"
+                    ? attrs.text.trim()
+                    : undefined;
+            const variant =
+              typeof attrs.type === "string"
+                ? attrs.type.trim().toLowerCase()
+                : typeof attrs.variant === "string"
+                  ? attrs.variant.trim().toLowerCase()
+                  : undefined;
+            const href = typeof attrs.href === "string" ? sanitizeMdxAttrUrl(attrs.href) : undefined;
+            blocks.push({ type: "mdx_component", tagName, variant, title, href, children: [] });
+          }
+          i += consumedNewlines + 1;
+          continue;
         }
-        bodyText = innerLines.join("\n").trim();
+
+        const closeMatch = findJsxCloseTag(remainingFromLine, openScan.tagName, openScan.endIndex);
+        if (closeMatch) {
+          const afterCloseNl = remainingFromLine.indexOf("\n", closeMatch.end);
+          const tailAfterClose = (
+            afterCloseNl === -1
+              ? remainingFromLine.slice(closeMatch.end)
+              : remainingFromLine.slice(closeMatch.end, afterCloseNl)
+          ).trim();
+          const consumedPrefix = remainingFromLine.slice(0, closeMatch.end);
+          const consumedNewlines = consumedPrefix.split("\n").length - 1;
+          const openNewlines = remainingFromLine.slice(0, openScan.endIndex).split("\n").length - 1;
+          const closeIsSameLine = openNewlines === consumedNewlines;
+          if (closeIsSameLine && tailAfterClose) {
+            const fullLine = (
+              afterCloseNl === -1
+                ? remainingFromLine.slice(leadingWsLen)
+                : remainingFromLine.slice(leadingWsLen, afterCloseNl)
+            ).trim();
+            blocks.push({ type: "paragraph", children: parseInlineWithMdx(fullLine) });
+            i += consumedNewlines + 1;
+            continue;
+          }
+          const tagName = openScan.tagName;
+          const bodyText = remainingFromLine.slice(openScan.endIndex, closeMatch.start).trim();
+          if (!MDX_BLOCKED_HTML_TAGS.has(tagName.toLowerCase())) {
+            const attrs = parseMdxJsxAttributes(openScan.attrString);
+            const lowerTag = tagName.toLowerCase();
+            const isBadge = lowerTag === "badge" || lowerTag === "pill" || lowerTag === "tag";
+            const title = isBadge
+              ? (bodyText || (typeof attrs.label === "string" ? attrs.label.trim() : undefined) || (typeof attrs.title === "string" ? attrs.title.trim() : undefined) || (typeof attrs.text === "string" ? attrs.text.trim() : undefined))
+              : (typeof attrs.title === "string" ? attrs.title.trim() : typeof attrs.label === "string" ? attrs.label.trim() : undefined);
+            const variant =
+              typeof attrs.type === "string"
+                ? attrs.type.trim().toLowerCase()
+                : typeof attrs.variant === "string"
+                  ? attrs.variant.trim().toLowerCase()
+                  : undefined;
+            const href = typeof attrs.href === "string" ? sanitizeMdxAttrUrl(attrs.href) : undefined;
+            const children: MarkdownBlock[] = isBadge || !bodyText
+              ? []
+              : depth < 6
+                ? parseMarkdownBlocks(bodyText, { mdx: true, depth: depth + 1 })
+                : [{ type: "paragraph", children: parseInlineMarkdown(bodyText) }];
+            blocks.push({
+              type: "mdx_component",
+              tagName,
+              variant,
+              title,
+              href,
+              children,
+            });
+          }
+          if (tailAfterClose) {
+            blocks.push({ type: "paragraph", children: parseInlineWithMdx(tailAfterClose) });
+          }
+          i += consumedNewlines + 1;
+          continue;
+        }
       }
-      if (!MDX_BLOCKED_HTML_TAGS.has(tagName.toLowerCase())) {
-        const title =
-          typeof attrs.title === "string"
-            ? attrs.title.trim()
-            : typeof attrs.label === "string"
-              ? attrs.label.trim()
-              : undefined;
-        const variant =
-          typeof attrs.type === "string"
-            ? attrs.type.trim().toLowerCase()
-            : typeof attrs.variant === "string"
-              ? attrs.variant.trim().toLowerCase()
-              : undefined;
-        const href = typeof attrs.href === "string" ? sanitizeMdxAttrUrl(attrs.href) : undefined;
-        blocks.push({
-          type: "mdx_component",
-          tagName,
-          variant,
-          title,
-          href,
-          children: depth < 6 && bodyText ? parseMarkdownBlocks(bodyText, depth + 1) : [],
-        });
-      }
-      continue;
     }
 
     const fenceMatch = trimmed.match(FENCE_RE);
@@ -771,17 +1389,17 @@ export function parseMarkdownBlocks(source: string, depth = 0): MarkdownBlock[] 
 
     const paraLines: string[] = [line];
     i += 1;
-    while (i < lines.length && !isBlockBoundary(lines, i)) {
+    while (i < lines.length && !isBlockBoundary(lines, i, mdx)) {
       paraLines.push(lines[i] ?? "");
       i += 1;
     }
     blocks.push({
       type: "paragraph",
-      children: parseInlineMarkdown(paraLines.join("\n")),
+      children: mdx ? parseInlineWithMdx(paraLines.join("\n")) : parseInlineMarkdown(paraLines.join("\n")),
     });
   }
 
-  if (importLines.length > 0 && depth === 0) {
+  if (mdx && importLines.length > 0 && depth === 0) {
     const insertIdx = blocks[0]?.type === "frontmatter" ? 1 : 0;
     blocks.splice(insertIdx, 0, { type: "mdx_imports", lines: importLines });
   }

@@ -11,6 +11,7 @@ import {
   type InlineNode,
   type MarkdownBlock,
 } from "./markdown";
+import { getPillCopy, type PillCopy } from "./pillI18n";
 
 export const ThreadLink = createContext<
   (params: { environmentId: string; threadId: string }) => void
@@ -78,6 +79,24 @@ function renderInlineNodes(
           </Text>
         );
       }
+      case "mdx_badge":
+        return (
+          <Text
+            key={key}
+            className="rounded-full bg-subtle px-1.5 py-0.5 text-[11px] font-t3-medium text-foreground"
+          >
+            {` ${node.label} `}
+          </Text>
+        );
+      case "mdx_blocked":
+        return (
+          <Text
+            key={key}
+            className="rounded bg-subtle px-1 text-[11px] italic text-foreground-muted"
+          >
+            {"[Blocked HTML element]"}
+          </Text>
+        );
     }
   });
 }
@@ -267,6 +286,7 @@ function renderMarkdownBlockList(
   blocks: MarkdownBlock[],
   navigate: (params: { environmentId: string; threadId: string }) => void,
   className: string | undefined,
+  copy: PillCopy,
   keyPrefix: string,
 ): ReactNode[] {
   return blocks.map((block, bIdx) => {
@@ -274,7 +294,7 @@ function renderMarkdownBlockList(
     switch (block.type) {
       case "frontmatter":
         return (
-          <MdxFoldBlock key={key} label={`Metadata (${block.entries.length})`}>
+          <MdxFoldBlock key={key} label={`${copy.mdxMetadata} (${block.entries.length})`}>
             <View className="min-w-0 gap-1">
               {block.entries.map((entry, idx) => (
                 <View key={`${key}-fm-${idx}`} className="min-w-0 flex-row flex-wrap gap-1.5">
@@ -289,7 +309,7 @@ function renderMarkdownBlockList(
         );
       case "mdx_imports":
         return (
-          <MdxFoldBlock key={key} label={`Imports / Exports (${block.lines.length})`}>
+          <MdxFoldBlock key={key} label={`${copy.mdxImportsExports} (${block.lines.length})`}>
             <Text selectable className="font-mono text-[11px] leading-4 text-foreground-muted">
               {block.lines.join("\n")}
             </Text>
@@ -313,7 +333,7 @@ function renderMarkdownBlockList(
           return (
             <MdxFoldBlock key={key} label={block.title ?? block.tagName}>
               <View className="min-w-0 gap-1.5">
-                {renderMarkdownBlockList(block.children, navigate, className, `${key}-acc`)}
+                {renderMarkdownBlockList(block.children, navigate, className, copy, `${key}-acc`)}
               </View>
             </MdxFoldBlock>
           );
@@ -328,7 +348,7 @@ function renderMarkdownBlockList(
             : isInfo
               ? "border-blue-500/35 bg-blue-500/10"
               : "border-input-border/70 bg-subtle/40";
-        const headerLabel = block.title ?? (isWarning ? "Warning" : isTip ? "Tip" : isInfo ? "Note" : block.tagName);
+        const headerLabel = block.title ?? (isWarning ? copy.mdxWarning : isTip ? copy.mdxTip : isInfo ? copy.mdxNote : block.tagName);
         return (
           <View key={key} className={`min-w-0 gap-1.5 rounded-xl border px-3 py-2 ${boxClass}`}>
             {block.href ? (
@@ -349,7 +369,7 @@ function renderMarkdownBlockList(
             )}
             {block.children.length > 0 && (
               <View className="min-w-0 gap-1.5">
-                {renderMarkdownBlockList(block.children, navigate, className, `${key}-c`)}
+                {renderMarkdownBlockList(block.children, navigate, className, copy, `${key}-c`)}
               </View>
             )}
           </View>
@@ -533,28 +553,33 @@ function QuestionTextInner({
   children,
   className,
   inline = false,
+  mdx = false,
+  locale = null,
   excludeImageKeys = null,
   allowedOrigin = null,
 }: {
   children?: string;
   className?: string;
   inline?: boolean;
+  mdx?: boolean;
+  locale?: string | null;
   excludeImageKeys?: ReadonlySet<string> | null;
   allowedOrigin?: string | null;
 }) {
   const navigate = useContext(ThreadLink);
+  const copy = useMemo(() => getPillCopy(locale), [locale]);
   const rawInput = typeof children === "string" ? children : "";
   const raw = useMemo(
     () => stripExcludedMarkdownImages(rawInput, excludeImageKeys, allowedOrigin),
     [rawInput, excludeImageKeys, allowedOrigin],
   );
   const inlineNodes = useMemo(
-    () => (inline && raw.trim() ? parseInlineMarkdown(stripMdxJsxComments(raw)) : null),
-    [inline, raw],
+    () => (inline && raw.trim() ? parseInlineMarkdown(mdx ? stripMdxJsxComments(raw) : raw) : null),
+    [inline, mdx, raw],
   );
   const blocks = useMemo(
-    () => (!inline && raw.trim() ? parseMarkdownBlocks(raw) : null),
-    [inline, raw],
+    () => (!inline && raw.trim() ? parseMarkdownBlocks(raw, { mdx }) : null),
+    [inline, mdx, raw],
   );
   if (!raw.trim()) return null;
 
@@ -577,7 +602,7 @@ function QuestionTextInner({
 
   return (
     <View className="min-w-0 gap-1.5">
-      {renderMarkdownBlockList(blocks, navigate, className, "qt")}
+      {renderMarkdownBlockList(blocks, navigate, className, copy, "qt")}
     </View>
   );
 }
