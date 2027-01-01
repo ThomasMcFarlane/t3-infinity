@@ -286,7 +286,6 @@ export function ImageGalleryLightbox({
   const isZoomedShared = useSharedValue(false);
 
   const stageHeight = Math.max(200, height - topInset - bottomInset - 140);
-  const stageWidth = Math.max(100, width - 24);
 
   const handleClose = useCallback(() => {
     isZoomedShared.set(false);
@@ -384,14 +383,15 @@ export function ImageGalleryLightbox({
                 return (
                   <View
                     style={{ width, height: stageHeight }}
-                    className="items-center justify-center overflow-hidden px-3"
+                    className="items-center justify-center overflow-hidden"
                   >
                     {item.uri ? (
                       <ZoomableLightboxImage
                         uri={item.uri}
                         accessibilityLabel={item.alt || item.label || pillCopy.galleryLabel}
-                        width={stageWidth}
+                        width={width}
                         height={stageHeight}
+                        contentPaddingHorizontal={12}
                         active={isActiveSlide}
                         resetKey={safeIndex}
                         zoomedShared={isActiveSlide ? isZoomedShared : undefined}
@@ -410,14 +410,15 @@ export function ImageGalleryLightbox({
           ) : (
             <View
               style={{ width, height: stageHeight }}
-              className="items-center justify-center overflow-hidden px-3"
+              className="items-center justify-center overflow-hidden"
             >
               {current.uri ? (
                 <ZoomableLightboxImage
                   uri={current.uri}
                   accessibilityLabel={current.alt || current.label || pillCopy.galleryLabel}
-                  width={stageWidth}
+                  width={width}
                   height={stageHeight}
+                  contentPaddingHorizontal={12}
                   active
                   resetKey={safeIndex}
                   zoomedShared={isZoomedShared}

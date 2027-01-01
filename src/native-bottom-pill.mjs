@@ -15400,6 +15400,22 @@ export function NativeBottomPill({
     setVoicePendingId((cur) => (cur === activeId ? null : cur));
   }, [effectiveVoiceDockStore]);
 
+  useEffect(() => {
+    if (!effectiveExpanded) {
+      clearVoiceTargetIfActive((id) => (
+        id.startsWith("native-adr:")
+        || id.startsWith("native-adr-mdr-comment:")
+        || id.startsWith("native-adr-mdr-edit:")
+      ), "pill-collapsed");
+    } else if (effectiveTab !== "adr") {
+      clearVoiceTargetIfActive((id) => (
+        id.startsWith("native-adr:")
+        || id.startsWith("native-adr-mdr-comment:")
+        || id.startsWith("native-adr-mdr-edit:")
+      ), "tab-switched");
+    }
+  }, [effectiveExpanded, effectiveTab, clearVoiceTargetIfActive]);
+
   const handleAdrDecision = useCallback(async (adr, decision) => {
     if (!adr?.id || adrSubmitting) return;
     const hasLoadedBody = typeof adr.body_markdown === "string";
@@ -17965,20 +17981,27 @@ export function NativeBottomPill({
                                 }),
                                 clearVoiceTarget: clearVoiceTargetIfActive,
                               },
-                              attachmentProps: {
-                                projectSlug: question.project || effectiveProjectKey || null,
-                                getAttachments: (attKey) => projectAttachmentsByKey[attKey] ?? EMPTY_LIST,
-                                onAttachFiles: (attKey, files) => handleAttachProjectFiles(attKey, files, {
+                              attachmentProps: (() => {
+                                const mdrNewAttKey = `${mdrKey}:new`;
+                                const mdrEditAttKey = (commentId) => `${mdrKey}:edit:${commentId}`;
+                                const mdrUploadTarget = {
                                   projectSlug: question.project || effectiveProjectKey || null,
                                   questionId: question.id,
-                                }),
-                                onRetryAttachment: (attKey, att) => void uploadProjectAttachmentEntry(attKey, att.localId, att.file, {
-                                  projectSlug: question.project || effectiveProjectKey || null,
-                                  questionId: question.id,
-                                }),
-                                onRemoveAttachment: (attKey, localId, ev) => handleRemoveProjectAttachment(attKey, localId, ev),
-                                clearAttachments: clearProjectAttachments,
-                              },
+                                };
+                                return {
+                                  projectSlug: mdrUploadTarget.projectSlug,
+                                  newCommentAttachments: projectAttachmentsByKey[mdrNewAttKey] ?? EMPTY_LIST,
+                                  onAttachNewCommentFiles: (files) => handleAttachProjectFiles(mdrNewAttKey, files, mdrUploadTarget),
+                                  onRetryNewCommentAttachment: (att) => void uploadProjectAttachmentEntry(mdrNewAttKey, att.localId, att.file, mdrUploadTarget),
+                                  onRemoveNewCommentAttachment: (localId, ev) => handleRemoveProjectAttachment(mdrNewAttKey, localId, ev),
+                                  clearNewCommentAttachments: () => clearProjectAttachments(mdrNewAttKey),
+                                  getEditAttachments: (commentId) => projectAttachmentsByKey[mdrEditAttKey(commentId)] ?? EMPTY_LIST,
+                                  onAttachEditFiles: (commentId, files) => handleAttachProjectFiles(mdrEditAttKey(commentId), files, mdrUploadTarget),
+                                  onRetryEditAttachment: (commentId, att) => void uploadProjectAttachmentEntry(mdrEditAttKey(commentId), att.localId, att.file, mdrUploadTarget),
+                                  onRemoveEditAttachment: (commentId, localId, ev) => handleRemoveProjectAttachment(mdrEditAttKey(commentId), localId, ev),
+                                  clearEditAttachments: (commentId) => clearProjectAttachments(mdrEditAttKey(commentId)),
+                                };
+                              })(),
                             })];
                           })()
                           : []),
@@ -20363,6 +20386,12 @@ export function NativeBottomPill({
                 "data-t3-pill-adr-back": "true",
                 onClick: (event) => {
                   stopEvent(event);
+                  const pendingAdrKey = `adr:${expandedAdrId}`;
+                  clearVoiceTargetIfActive((id) => (
+                    id === `native-adr:${expandedAdrId}`
+                    || id === `native-adr-mdr-comment:${pendingAdrKey}`
+                    || id.startsWith(`native-adr-mdr-edit:${pendingAdrKey}:`)
+                  ), "adr-closed");
                   setExpandedAdrId(null);
                   setAdrHydrationError(null);
                   setAdrActionError(null);
@@ -20726,18 +20755,26 @@ export function NativeBottomPill({
                       onError: (msg) => setAdrActionError(msg || null),
                       clearVoiceTarget: clearVoiceTargetIfActive,
                     },
-                    attachmentProps: {
-                      projectSlug: adr.project || effectiveProjectKey || null,
-                      getAttachments: (attKey) => projectAttachmentsByKey[attKey] ?? EMPTY_LIST,
-                      onAttachFiles: (attKey, files) => handleAttachProjectFiles(attKey, files, {
+                    attachmentProps: (() => {
+                      const adrMdrNewAttKey = `${adrKey}:mdr:new`;
+                      const adrMdrEditAttKey = (commentId) => `${adrKey}:mdr:edit:${commentId}`;
+                      const adrUploadTarget = {
                         projectSlug: adr.project || effectiveProjectKey || null,
-                      }),
-                      onRetryAttachment: (attKey, att) => void uploadProjectAttachmentEntry(attKey, att.localId, att.file, {
-                        projectSlug: adr.project || effectiveProjectKey || null,
-                      }),
-                      onRemoveAttachment: (attKey, localId, ev) => handleRemoveProjectAttachment(attKey, localId, ev),
-                      clearAttachments: clearProjectAttachments,
-                    },
+                      };
+                      return {
+                        projectSlug: adrUploadTarget.projectSlug,
+                        newCommentAttachments: projectAttachmentsByKey[adrMdrNewAttKey] ?? EMPTY_LIST,
+                        onAttachNewCommentFiles: (files) => handleAttachProjectFiles(adrMdrNewAttKey, files, adrUploadTarget),
+                        onRetryNewCommentAttachment: (att) => void uploadProjectAttachmentEntry(adrMdrNewAttKey, att.localId, att.file, adrUploadTarget),
+                        onRemoveNewCommentAttachment: (localId, ev) => handleRemoveProjectAttachment(adrMdrNewAttKey, localId, ev),
+                        clearNewCommentAttachments: () => clearProjectAttachments(adrMdrNewAttKey),
+                        getEditAttachments: (commentId) => projectAttachmentsByKey[adrMdrEditAttKey(commentId)] ?? EMPTY_LIST,
+                        onAttachEditFiles: (commentId, files) => handleAttachProjectFiles(adrMdrEditAttKey(commentId), files, adrUploadTarget),
+                        onRetryEditAttachment: (commentId, att) => void uploadProjectAttachmentEntry(adrMdrEditAttKey(commentId), att.localId, att.file, adrUploadTarget),
+                        onRemoveEditAttachment: (commentId, localId, ev) => handleRemoveProjectAttachment(adrMdrEditAttKey(commentId), localId, ev),
+                        clearEditAttachments: (commentId) => clearProjectAttachments(adrMdrEditAttKey(commentId)),
+                      };
+                    })(),
                   })),
               isProposed ? jsx("div", {
                 className: "mo-adr-comment-box",

@@ -21,6 +21,7 @@ function createUpstreamVoiceSessionHarness() {
     focusedOwners: new Set(),
   };
   let activeTarget = null;
+  let startRevision = null;
   const events = [];
 
   const session = {
@@ -35,6 +36,8 @@ function createUpstreamVoiceSessionHarness() {
     async start(target) {
       events.push({ type: "start", ownerKey: target.ownerKey, label: target.label });
       activeTarget = target;
+      const initialDraft = target.readDraft();
+      startRevision = target.readResetGeneration?.() ?? initialDraft?.text ?? null;
       snapshot = {
         ...snapshot,
         ownerKey: target.ownerKey,
@@ -46,6 +49,7 @@ function createUpstreamVoiceSessionHarness() {
       events.push({ type: "cancel", ownerKey });
       if (!ownerKey || snapshot.ownerKey === ownerKey) {
         activeTarget = null;
+        startRevision = null;
         snapshot = {
           ...snapshot,
           ownerKey: null,
@@ -64,12 +68,14 @@ function createUpstreamVoiceSessionHarness() {
     deliverTranscript(spoken) {
       if (!activeTarget) return false;
       const draft = activeTarget.readDraft();
-      if (!draft) return false;
+      const revision = activeTarget.readResetGeneration?.() ?? draft?.text ?? null;
+      if (!draft || revision !== startRevision) return false;
       const cur = draft.text;
       const sep = cur && !/\s$/.test(cur) ? " " : "";
       const next = `${cur}${sep}${spoken}`;
       activeTarget.commitDraft(next, { start: next.length, end: next.length });
       activeTarget = null;
+      startRevision = null;
       snapshot = {
         ...snapshot,
         ownerKey: null,
@@ -120,19 +126,21 @@ test("B4+B5+N1+N2: UnifiedCardComposer.tsx imports useGlobalVoiceInput from Voic
   // N1: no hook inside try/catch, no render-time ref write
   assert.doesNotMatch(src, /useSafeGlobalVoice/);
   assert.doesNotMatch(src, /try\s*\{\s*return useGlobalVoiceInput/);
-  assert.match(src, /useEffect\(\(\) => \{\s*valueRef\.current = value;\s*\}, \[value\]\);/);
+  assert.match(src, /useEffect\(\(\) => \{[\s\S]*?valueRef\.current = value;[\s\S]*?\}, \[value\]\);/);
   assert.match(src, /useEffect\(\(\) => \{\s*onChangeTextRef\.current = onChangeText;\s*\}, \[onChangeText\]\);/);
 
   // N2: reads theme via useControlTheme so light mode borders are visible when isDark is omitted
   assert.match(src, /useControlTheme/);
   assert.match(src, /const resolvedDark = isDark \?\? \(colorScheme === "dark"\);/);
 
-  // B5: compares voice.ownerKey === ownerKey, uses voice.stop()/voice.cancel(), cleans up on unmount & ownerKey change
+  // B5: compares voice.ownerKey === ownerKey, uses voice.stop()/voice.cancel(), cleans up on unmount & ownerKey change,
+  // and passes readResetGeneration so typing while dictating appends instead of returning stale
   assert.match(src, /const isOwningVoice = voice\.ownerKey === ownerKey;/);
   assert.match(src, /voice\.stop\(\)/);
   assert.match(src, /voice\.cancel\(\)/);
   assert.match(src, /sessionRef\.current\.cancel\(key\)/);
   assert.match(src, /if \(!mountedRef\.current\) return;/);
+  assert.match(src, /readResetGeneration:\s*\(\)\s*=>\s*resetGenerationRef\.current/);
 
   // Accessibility + no thick left borders
   assert.match(src, /testID="unified-composer-mic"/);
@@ -146,11 +154,13 @@ test("B5 behavioural: ownerKey isolation and unmount cleanup prevent transcript 
   let promptADraft = "Initial A";
   let promptBDraft = "Initial B";
   let promptAMounted = true;
+  let resetGenA = 0;
 
   const targetA = {
     ownerKey: "question-prompt:p1",
     label: "Prompt 1",
     readDraft: () => (promptAMounted ? { ownerKey: "question-prompt:p1", text: promptADraft, selection: { start: promptADraft.length, end: promptADraft.length } } : null),
+    readResetGeneration: () => resetGenA,
     commitDraft: (next) => {
       if (promptAMounted) promptADraft = next;
     },
@@ -161,18 +171,25 @@ test("B5 behavioural: ownerKey isolation and unmount cleanup prevent transcript 
   // Prompt B checks voice.ownerKey === ownerKey -> false, so it is NOT listening and cannot stop Prompt A
   assert.equal(session.getSnapshot().ownerKey === "question-prompt:p2", false);
 
-  // Typing in Prompt A while recording is preserved when transcript commits
+  // Typing in Prompt A while recording is preserved when transcript commits (readResetGeneration prevents stale drop)
   promptADraft = "Initial A + typed";
   assert.equal(session.deliverTranscript("spoken"), true);
   assert.equal(promptADraft, "Initial A + typed spoken");
   assert.equal(promptBDraft, "Initial B");
+
+  // Programmatic reset increments resetGenA, invalidating an in-flight dictation
+  await session.start(targetA);
+  promptADraft = "";
+  resetGenA += 1;
+  assert.equal(session.deliverTranscript("stale after reset"), false);
+  assert.equal(promptADraft, "");
 
   // Unmounting Prompt A while recording cancels its session and blocks late commits
   await session.start(targetA);
   promptAMounted = false;
   session.cancel("question-prompt:p1");
   assert.equal(session.deliverTranscript("late leak"), false);
-  assert.equal(promptADraft, "Initial A + typed spoken");
+  assert.equal(promptADraft, "");
   assert.ok(events.some((e) => e.type === "cancel" && e.ownerKey === "question-prompt:p1"));
 });
 
@@ -184,15 +201,18 @@ test("B5+B6: QuestionDetail.tsx keys PromptEditor by prompt.id, uses functional 
   assert.match(src, /setDrafts\(\(prev\) => \{/);
   assert.match(src, /onChangeText=\{\(freeText\) => update\(\(prev\) => \(\{ \.\.\.prev, freeText \}\)\)\}/);
 
-  // B6: Question/RFT, Approval, and MDR composers all wire onAttachFiles (no duplicate standalone Attach file button)
+  // B6 + R2: Question/RFT, Approval, and MDR composers all wire onAttachFiles, retry, and MDR submit guards
   assert.match(src, /surface=\{isRft \? "ready_for_test" : "question"\}/);
-  assert.match(src, /surface="approval"[\s\S]*?onAttachFiles=\{\(\) => void pickAndUploadAttachment\(\)\}/);
+  assert.match(src, /surface="approval"[\s\S]*?onAttachFiles=\{\(\) => void handlePickAttachments\(\)\}/);
+  assert.match(src, /surface="approval"[\s\S]*?onRetryAttachment=\{\(att\) => handleRetryAttachment\(att\.id\)\}/);
   assert.match(src, /surface="markdown_review"[\s\S]*?onAttachFiles=\{\(\) => void attachToMdrComment\(comment\.id\)\}/);
+  assert.match(src, /hasMdrUploadingAttachment/);
+  assert.match(src, /hasMdrErroredAttachment/);
   assert.match(src, /\.\.\.buildApprovalAnswerBody\([\s\S]*?\.\.\.attachments,/);
   assert.doesNotMatch(src, /<Choice label="Attach file"/);
 });
 
-test("B6: AdrDetail.tsx wires real project attachment upload into ADR decision and inline comment composers", () => {
+test("B6 + R2 Blocker 6: AdrDetail.tsx wires project attachments and guards handleAddInlineComment against active voice", () => {
   const src = fs.readFileSync(path.join(infinityDir, "AdrDetail.tsx"), "utf8");
   assert.match(src, /import \{ UnifiedCardComposer, type UnifiedCardAttachment \} from "\.\/UnifiedCardComposer";/);
   assert.match(src, /appendAttachmentsMarkdown/);
@@ -201,4 +221,6 @@ test("B6: AdrDetail.tsx wires real project attachment upload into ADR decision a
   assert.match(src, /surface="adr"[\s\S]*?onAttachFiles=\{\(\) => void pickAndUploadProjectAttachment\(setDecisionAttachments\)\}/);
   assert.match(src, /voiceTargetId=\{`adr-decision:\$\{active\.id\}`\}/);
   assert.match(src, /voiceTargetId=\{`adr-inline:\$\{active\.id\}`\}/);
+  assert.match(src, /const handleAddInlineComment = \(\) => \{[\s\S]*?if \(voice\.isBusy\)/);
+  assert.match(src, /voice\.session\.cancel\(inlineVoiceOwnerKey\)/);
 });

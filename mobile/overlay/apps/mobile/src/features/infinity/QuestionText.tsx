@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
+import { createContext, memo, useContext, useMemo, useSyncExternalStore, type ReactNode } from "react";
 import { Alert, Linking, ScrollView, View } from "react-native";
 import { AppText as Text } from "../../components/ui/AppText";
 import { parseT3ThreadHref } from "./t3-composer-bridge.mjs";
@@ -233,7 +233,9 @@ export function stripExcludedMarkdownImages(
   return strippedAny ? out.join("\n") : source;
 }
 
-export function QuestionText({
+export const QuestionText = memo(QuestionTextInner);
+
+function QuestionTextInner({
   children,
   className,
   inline = false,
@@ -248,18 +250,29 @@ export function QuestionText({
 }) {
   const navigate = useContext(ThreadLink);
   const rawInput = typeof children === "string" ? children : "";
-  const raw = stripExcludedMarkdownImages(rawInput, excludeImageKeys, allowedOrigin);
+  const raw = useMemo(
+    () => stripExcludedMarkdownImages(rawInput, excludeImageKeys, allowedOrigin),
+    [rawInput, excludeImageKeys, allowedOrigin],
+  );
+  const inlineNodes = useMemo(
+    () => (inline && raw.trim() ? parseInlineMarkdown(raw) : null),
+    [inline, raw],
+  );
+  const blocks = useMemo(
+    () => (!inline && raw.trim() ? parseMarkdownBlocks(raw) : null),
+    [inline, raw],
+  );
   if (!raw.trim()) return null;
 
   if (inline) {
     return (
       <Text className={`min-w-0 shrink ${className ?? "text-sm leading-5 text-foreground"}`} selectable>
-        {renderInlineNodes(parseInlineMarkdown(raw), navigate, "il")}
+        {renderInlineNodes(inlineNodes ?? [], navigate, "il")}
       </Text>
     );
   }
 
-  const blocks = parseMarkdownBlocks(raw);
+  if (!blocks) return null;
   if (blocks.length === 1 && blocks[0]?.type === "paragraph") {
     return (
       <Text className={`min-w-0 shrink ${className ?? "text-sm leading-5 text-foreground"}`} selectable>
@@ -449,12 +462,34 @@ export function QuestionText({
   );
 }
 
-export function Asked({ at, exact = false }: { at?: string; exact?: boolean }) {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 60_000);
-    return () => clearInterval(timer);
-  }, []);
+let sharedMinuteNow = Date.now();
+let sharedMinuteTimer: ReturnType<typeof setInterval> | null = null;
+const sharedMinuteListeners = new Set<() => void>();
+
+function subscribeMinuteClock(listener: () => void): () => void {
+  sharedMinuteListeners.add(listener);
+  if (sharedMinuteTimer === null) {
+    sharedMinuteNow = Date.now();
+    sharedMinuteTimer = setInterval(() => {
+      sharedMinuteNow = Date.now();
+      for (const l of sharedMinuteListeners) l();
+    }, 60_000);
+  }
+  return () => {
+    sharedMinuteListeners.delete(listener);
+    if (sharedMinuteListeners.size === 0 && sharedMinuteTimer !== null) {
+      clearInterval(sharedMinuteTimer);
+      sharedMinuteTimer = null;
+    }
+  };
+}
+
+function getMinuteClockSnapshot(): number {
+  return sharedMinuteNow;
+}
+
+export const Asked = memo(function Asked({ at, exact = false }: { at?: string; exact?: boolean }) {
+  const now = useSyncExternalStore(subscribeMinuteClock, getMinuteClockSnapshot, getMinuteClockSnapshot);
   if (!at || !Number.isFinite(Date.parse(at))) return null;
   const date = new Date(at);
   const label = date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "long" });
@@ -465,4 +500,4 @@ export function Asked({ at, exact = false }: { at?: string; exact?: boolean }) {
       {exact ? " · " + label : ""}
     </Text>
   );
-}
+});

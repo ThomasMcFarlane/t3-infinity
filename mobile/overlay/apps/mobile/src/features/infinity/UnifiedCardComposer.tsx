@@ -116,8 +116,16 @@ export function UnifiedCardComposer({
   const mountedRef = useRef(true);
   const sessionRef = useRef(voice.session);
   const ownerKeyRef = useRef(ownerKey);
+  const resetGenerationRef = useRef(0);
+  const prevValueRef = useRef(value);
 
   useEffect(() => {
+    // Increment reset generation when the composer is programmatically cleared
+    // (non-empty -> empty while not actively recording) so stale recordings cannot refill it.
+    if (prevValueRef.current.length > 0 && value.length === 0) {
+      resetGenerationRef.current += 1;
+    }
+    prevValueRef.current = value;
     valueRef.current = value;
   }, [value]);
 
@@ -132,6 +140,7 @@ export function UnifiedCardComposer({
   useEffect(() => {
     const prevKey = ownerKeyRef.current;
     if (prevKey !== ownerKey) {
+      resetGenerationRef.current += 1;
       if (sessionRef.current.getSnapshot().ownerKey === prevKey) {
         sessionRef.current.cancel(prevKey);
       }
@@ -202,6 +211,7 @@ export function UnifiedCardComposer({
     );
     void voice.session.start({
       ...target,
+      readResetGeneration: () => resetGenerationRef.current,
       label: accessibilityLabel ?? placeholder ?? copy.composerDictateReply,
     });
   }, [

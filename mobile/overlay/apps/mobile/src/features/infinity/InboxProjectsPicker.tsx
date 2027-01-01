@@ -308,11 +308,7 @@ export function InboxProjectsPicker({
         overflow: "hidden",
         backgroundColor: surfaceBg,
         borderColor: strongBorder,
-        shadowColor: "#000",
-        shadowOpacity: dark ? 0.4 : 0.14,
-        shadowRadius: 12,
-        shadowOffset: { width: 0, height: 6 },
-        elevation: 6,
+        elevation: 3,
       }}
     >
       <View className="min-w-0 flex-row items-center justify-between" style={{ gap: 6 }}>

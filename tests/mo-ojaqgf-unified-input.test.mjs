@@ -257,10 +257,10 @@ test("formatAttachmentMarkdown and appendAttachmentsMarkdown format images and f
   );
   assert.equal(
     formatAttachmentMarkdown(
-      { id: "att-2", filename: "trace.log", content_type: "text/plain", url: "https://momento.example/a/2" },
+      { id: "att-2", filename: "trace.log", content_type: "text/plain", url: "/api/v1/projects/org/repo/attachments/att-2" },
       "org/repo",
     ),
-    "[trace.log](https://momento.example/a/2)",
+    "[trace.log](/api/v1/projects/org/repo/attachments/att-2)",
   );
   const combined = appendAttachmentsMarkdown(
     "Looks good",
@@ -433,7 +433,14 @@ test("B2+B3+B6 behavioural: Web ADR dictation uses live ref, blocks submit while
       momentoOrigin: "https://momento.example.test",
       context: { scope: "inbox", projectKey: "org/repo", chatKey: "hq0:t-1", threadId: "t-1" },
       disableLiveUpdates: true,
-      initialQuestions: [],
+      initialQuestions: [{
+        id: "moq-other-1",
+        kind: "question",
+        title: "Other question",
+        status: "open",
+        project: "org/repo",
+        prompts: [{ id: "p1", prompt: "Hi", allow_free_text: true }],
+      }],
       initialAdrs: [adr],
       voiceDockStore: voiceDock,
     });
@@ -592,6 +599,217 @@ test("B2+N3 behavioural: Web Markdown Review dictation uses live ref, surfaces o
   assert.ok(
     voiceDock.cleared.some((c) => c.targetId === mdrTargetId),
     "B3: cancelling MDR comment must clear active voice target",
+  );
+});
+
+test("R2 Blocker 3 behavioural: Web Question MDR and ADR MDR inline comments have enabled attach button, upload, and submit markdown", async () => {
+  const mini = makeMiniReact();
+  const jsx = makeJsx();
+  const voiceDock = makeFakeVoiceDockStore();
+  const uploadedFiles = [];
+  const submittedAnswers = [];
+
+  const mdrQuestion = {
+    id: "moq-mdr-att-1",
+    kind: "question",
+    title: "Review design doc with attachments",
+    status: "open",
+    project: "org/repo",
+    prompts: [
+      {
+        id: "p-mdr-att-1",
+        prompt: "Review this document",
+        markdown_review: {
+          title: "Spec",
+          content: "# Spec\n\nLine one.",
+          allow_comments: true,
+          allow_edit: true,
+        },
+      },
+    ],
+  };
+
+  const client = {
+    async uploadProjectAttachment(project, file, filename) {
+      uploadedFiles.push({ project, name: filename || file.name });
+      return {
+        id: `patt-mdr-${uploadedFiles.length}`,
+        filename: filename || file.name,
+        content_type: file.type || "image/png",
+        size_bytes: file.size || 42,
+      };
+    },
+    async answerQuestion(id, body) {
+      submittedAnswers.push({ id, body });
+      return { ok: true };
+    },
+  };
+
+  const render = () => {
+    mini.reset();
+    const tree = NativeBottomPill({
+      React: mini.React,
+      jsx,
+      apiClient: client,
+      momentoOrigin: "https://momento.example.test",
+      context: { scope: "inbox", projectKey: "org/repo", chatKey: "hq0:t-1", threadId: "t-1" },
+      disableLiveUpdates: true,
+      initialQuestions: [mdrQuestion],
+      voiceDockStore: voiceDock,
+    });
+    mini.flush();
+    return tree;
+  };
+
+  let tree = render();
+  const qTab = findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "input");
+  qTab.props.onClick(noopEvent);
+  tree = render();
+  const qRow = findOne(tree, (n) => n.props?.["data-t3-pill-question-row"] === "moq-mdr-att-1");
+  qRow.props.onClick(noopEvent);
+  tree = render();
+
+  // Open new MDR comment composer
+  const addGeneralBtn = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-mdr-add-comment"] === "true");
+  addGeneralBtn.props.onClick(noopEvent);
+  tree = render();
+
+  const mdrComposer = findOne(tree, (n) => n.props?.["data-unified-composer-surface"] === "markdown_review");
+  assert.ok(mdrComposer, "MDR new-comment composer must render");
+  const attachBtn = findOne(mdrComposer, (n) => n.type === "button" && n.props?.["data-t3-pill-attach"] === "true");
+  assert.ok(attachBtn, "MDR attach button must render");
+  assert.equal(Boolean(attachBtn.props.disabled), false, "R2 Blocker 3: MDR attach button must be enabled");
+  const fileInput = findOne(mdrComposer, (n) => n.type === "input" && n.props?.type === "file");
+  assert.ok(fileInput, "R2 Blocker 3: MDR composer must render a real file input");
+
+  // Upload attachment into new MDR comment
+  fileInput.props.onChange({
+    target: { files: [{ name: "wireframe.png", type: "image/png", size: 42 }], value: "" },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  tree = render();
+  assert.equal(uploadedFiles.length, 1, "MDR new comment upload must call uploadProjectAttachment");
+
+  // Save new MDR comment (attachment-only comment is valid!)
+  const saveCommentBtn = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-mdr-comment-save"] === "true");
+  assert.equal(Boolean(saveCommentBtn.props.disabled), false, "Save button must enable with ready attachment");
+  saveCommentBtn.props.onClick(noopEvent);
+  tree = render();
+
+  // Edit the saved comment and attach a second file
+  const editBtn = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-mdr-comment-edit"]);
+  assert.ok(editBtn, "Saved MDR comment must have Edit button");
+  const savedCommentId = editBtn.props["data-t3-pill-mdr-comment-edit"];
+  editBtn.props.onClick(noopEvent);
+  tree = render();
+
+  const editComposer = findOne(tree, (n) => n.props?.["data-unified-composer-surface"] === "markdown_review");
+  const editAttachBtn = findOne(editComposer, (n) => n.type === "button" && n.props?.["data-t3-pill-attach"] === "true");
+  assert.equal(Boolean(editAttachBtn.props.disabled), false, "R2 Blocker 3: MDR edit attach button must be enabled");
+  const editFileInput = findOne(editComposer, (n) => n.type === "input" && n.props?.type === "file");
+  assert.ok(editFileInput, "MDR edit composer must render a real file input");
+  editFileInput.props.onChange({
+    target: { files: [{ name: "logs.txt", type: "text/plain", size: 12 }], value: "" },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  tree = render();
+  assert.equal(uploadedFiles.length, 2, "MDR edit comment upload must call uploadProjectAttachment");
+
+  const saveEditBtn = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-mdr-comment-edit-save"] === savedCommentId);
+  saveEditBtn.props.onClick(noopEvent);
+  tree = render();
+
+  // Submit the question form and verify both attachments are persisted in the comment markdown
+  const qForm = findOne(tree, (n) => n.type === "form" && typeof n.props?.onSubmit === "function");
+  assert.ok(qForm, "Question form must render");
+  await qForm.props.onSubmit(noopEvent);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(submittedAnswers.length, 1);
+  const savedCommentText = submittedAnswers[0].body?.answers?.["p-mdr-att-1"]?.markdown_review?.comments?.[0]?.comment ?? "";
+  assert.match(savedCommentText, /!\[wireframe\.png\]\(\/api\/v1\/projects\/org\/repo\/attachments\/patt-mdr-1\)/);
+  assert.match(savedCommentText, /\[logs\.txt\]\(\/api\/v1\/projects\/org\/repo\/attachments\/patt-mdr-2\)/);
+});
+
+test("R2 cleanup: formatAttachmentMarkdown validates URL and escapes markdown/HTML characters in filenames", () => {
+  // Rejects javascript: and breakout parentheses when no project fallback exists
+  assert.equal(
+    formatAttachmentMarkdown({ id: "a1", filename: "evil.png", url: "javascript:alert(1)" }),
+    "",
+  );
+  assert.equal(
+    formatAttachmentMarkdown({ id: "a1", filename: "evil.png", url: "/api/v1/projects/org/repo/attachments/a1)(injected)" }),
+    "",
+  );
+  // Falls back to canonical project attachment URL when attachment.url is invalid
+  assert.equal(
+    formatAttachmentMarkdown({ id: "a1", filename: "shot\\`<img>|a[1](2).png", url: "javascript:alert(1)" }, "org/repo"),
+    "![shot___img__a_1__2_.png](/api/v1/projects/org/repo/attachments/a1)",
+  );
+  // Accepts valid Momento attachment URL
+  assert.equal(
+    formatAttachmentMarkdown({ id: "a2", filename: "spec.pdf", url: "/api/v1/projects/org/repo/attachments/a2" }),
+    "[spec.pdf](/api/v1/projects/org/repo/attachments/a2)",
+  );
+});
+
+test("R2 cleanup: Web ADR voice target clears on pill collapse and tab switch", () => {
+  const mini = makeMiniReact();
+  const jsx = makeJsx();
+  const voiceDock = makeFakeVoiceDockStore();
+
+  const adr = {
+    id: "adr-voice-clean-1",
+    project: "org/repo",
+    title: "ADR voice cleanup test",
+    status: "proposed",
+    revision: 1,
+    body_markdown: "# ADR\n\nBody.",
+    inline_comments: [],
+  };
+
+  const render = () => {
+    mini.reset();
+    const tree = NativeBottomPill({
+      React: mini.React,
+      jsx,
+      apiClient: { async getAdr() { return adr; } },
+      momentoOrigin: "https://momento.example.test",
+      context: { scope: "inbox", projectKey: "org/repo", chatKey: "hq0:t-1", threadId: "t-1" },
+      disableLiveUpdates: true,
+      initialQuestions: [{
+        id: "moq-other-1",
+        kind: "question",
+        title: "Other question",
+        status: "open",
+        project: "org/repo",
+        prompts: [{ id: "p1", prompt: "Hi", allow_free_text: true }],
+      }],
+      initialAdrs: [adr],
+      voiceDockStore: voiceDock,
+    });
+    mini.flush();
+    return tree;
+  };
+
+  let tree = render();
+  const adrTab = findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "adr");
+  adrTab.props.onClick(noopEvent);
+  tree = render();
+  const adrRow = findOne(tree, (n) => n.props?.["data-t3-pill-adr-row"] === "adr-voice-clean-1");
+  adrRow.props.onClick(noopEvent);
+  tree = render();
+
+  const adrMic = findOne(tree, (n) => n.type === "button" && n.props?.["data-t3-pill-mic-target"] === "native-adr:adr-voice-clean-1");
+  adrMic.props.onClick(noopEvent);
+  tree = render();
+
+  // Switch to another tab -> must clear native-adr voice target
+  const qTab = findOne(tree, (n) => n.props?.["data-t3-pill-tab"] === "input");
+  qTab.props.onClick(noopEvent);
+  tree = render();
+  assert.ok(
+    voiceDock.cleared.some((c) => c.targetId === "native-adr:adr-voice-clean-1"),
+    "Switching tab must clear active native-adr voice target",
   );
 });
 

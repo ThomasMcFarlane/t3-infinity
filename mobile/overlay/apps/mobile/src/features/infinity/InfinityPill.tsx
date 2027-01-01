@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/models";
 import {
   Keyboard,
@@ -56,6 +56,7 @@ import {
   type Question,
 } from "./momento-api-client.mjs";
 import {
+  createSeenStore,
   latchWorkingIdentity,
   nextPillChoreographyStage,
   PILL_STAGE_DURATION_MS,
@@ -64,7 +65,6 @@ import {
   selectTab,
   type Drawer,
   type Row,
-  type Seen,
   type Tab,
   type ThreadWorkingLatch,
 } from "./attention";
@@ -123,6 +123,7 @@ type Item = Row & {
   threadTitle?: string;
 };
 const seenKey = "infinity.attention.seen";
+const seenStore = createSeenStore(Storage, seenKey);
 
 function CompactChip({
   label,
@@ -165,7 +166,7 @@ function RowStatusDot({ color }: { color: string }) {
   );
 }
 
-function RowProjectAvatar({
+const RowProjectAvatar = memo(function RowProjectAvatar({
   projectKey,
   directIconUrl,
   iconSources,
@@ -197,7 +198,110 @@ function RowProjectAvatar({
       size={size}
     />
   );
-}
+});
+
+type PillListRowProps = {
+  row: Item;
+  isOwnLive: boolean;
+  isProjectIconRow: boolean;
+  isRftRow: boolean;
+  isCurrentTurn: boolean;
+  isUnread: boolean;
+  showDivider: boolean;
+  accentColor: string;
+  activeProvider?: string;
+  currentTurnLabel: string;
+  readyForTestLabel: string;
+  iconSources: ReadonlyArray<Record<string, string | null | undefined>>;
+  canonicalProjectGroupIndex: ReadonlyMap<string, ReadonlyArray<EnvironmentProject>>;
+  resolveMobileIconUrl: (url: unknown) => string | null;
+  dark: boolean;
+  onOpen: (row: Item) => void;
+};
+
+const PillListRow = memo(function PillListRow({
+  row,
+  isOwnLive,
+  isProjectIconRow,
+  isRftRow,
+  isCurrentTurn,
+  isUnread,
+  showDivider,
+  accentColor,
+  activeProvider,
+  currentTurnLabel,
+  readyForTestLabel,
+  iconSources,
+  canonicalProjectGroupIndex,
+  resolveMobileIconUrl,
+  dark,
+  onOpen,
+}: PillListRowProps) {
+  const rowProjectKey = row.project.trim();
+  const rowDirectIconUrl =
+    row.question?.project_icon_url ??
+    row.question?.icon_url ??
+    row.task?.project_icon_url ??
+    row.task?.icon_url ??
+    null;
+  const metaParts = isCurrentTurn
+    ? [row.project, currentTurnLabel]
+    : [
+        row.project,
+        row.threadTitle,
+        ...(isRftRow ? [readyForTestLabel] : []),
+        ...(row.severity && row.severity !== "Normal" ? [row.severity] : []),
+      ];
+  const metaText = metaParts.filter(Boolean).join(" · ");
+  return (
+    <Pressable
+      onPress={() => onOpen(row)}
+      accessibilityRole="button"
+      className={`min-w-0 flex-row items-center gap-2.5 rounded-xl px-2 py-2.5 active:bg-subtle ${showDivider ? "border-b border-input-border/40" : ""}`}
+    >
+      {isOwnLive ? (
+        <View className="size-6 shrink-0 items-center justify-center rounded-full border border-emerald-500">
+          <ProviderIcon provider={activeProvider} size={13} />
+        </View>
+      ) : (
+        <View className="w-2.5 shrink-0 items-center justify-center">
+          {isUnread && <RowStatusDot color={accentColor} />}
+        </View>
+      )}
+      <View className="min-w-0 flex-1 gap-0.5">
+        <Text
+          className={`text-sm ${isOwnLive || isUnread ? "font-t3-bold" : "font-t3-medium"}`}
+          numberOfLines={2}
+        >
+          {row.title}
+        </Text>
+        {metaText.length > 0 ? (
+          <View className="min-w-0 flex-row items-center gap-1.5">
+            {isProjectIconRow && rowProjectKey ? (
+              <RowProjectAvatar
+                projectKey={rowProjectKey}
+                directIconUrl={rowDirectIconUrl}
+                iconSources={iconSources}
+                canonicalProjectGroupIndex={canonicalProjectGroupIndex}
+                resolveMobileIconUrl={resolveMobileIconUrl}
+                dark={dark}
+                size={14}
+              />
+            ) : null}
+            <Text className="min-w-0 flex-1 text-xs text-foreground-muted" numberOfLines={1}>
+              {metaText}
+            </Text>
+          </View>
+        ) : null}
+      </View>
+      {row.question && (
+        <View className="shrink-0 items-end">
+          <Asked at={row.question.created_at} />
+        </View>
+      )}
+    </Pressable>
+  );
+});
 
 function isPendingTargetExpired(expiresAt: number): boolean {
   return Date.now() >= expiresAt;
@@ -251,7 +355,16 @@ export function InfinityPill(props: Props) {
     readonly questionId: string;
     readonly approvalId: string | null;
   } | null>(null);
-  const [seen, setSeen] = useState<Seen>(() => JSON.parse(Storage.getItemSync(seenKey) ?? "{}"));
+  const seen = useSyncExternalStore(
+    seenStore.subscribe,
+    seenStore.getSnapshot,
+    seenStore.getSnapshot,
+  );
+  const open = useCallback((row: Item) => {
+    seenStore.markSeen(row.id, row.revision);
+    setPinnedDeepLinkTarget(null);
+    setDrawer({ tab: row.tab, selected: row.id });
+  }, []);
   const { height, width, fontScale } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const { colors, colorScheme } = useControlTheme();
@@ -315,87 +428,105 @@ export function InfinityPill(props: Props) {
     ownApprovals: props.approvals,
     projects: t3Projects,
   });
-  const rows: Item[] = [];
-  function card(tab: Tab, request: RequestCard) {
-    rows.push({
-      ...request,
-      id: JSON.stringify([props.environmentId, props.threadId, tab, request.id]),
-      severity: tab === "approval" ? "High" : "Normal",
-      project,
-      tab,
-      revision: request.id,
-    });
-  }
-  for (const approval of props.approvals ?? []) card("approval", approval);
-  for (const entry of inboxHostApprovals) {
-    rows.push({
-      id: hostApprovalRowId(entry.approval.requestId),
-      title: formatHostApprovalTitle(entry.approval),
-      project: entry.projectLabel,
-      tab: "approval",
-      severity: "High",
-      revision: entry.approval.createdAt || entry.approval.requestId,
-      threadRef: entry.thread,
-      threadTitle: entry.title,
-      detail: <InboxHostApprovalCard entry={entry} />,
-    });
-  }
-  if (props.input) card("input", props.input);
-  for (const q of questions) {
-    if ((q.status && q.status !== "open") || expired(q)) continue;
-    const approval = isApprovalQuestion(q);
-    const rft = !approval && isReadyForTestQuestion(q);
-    const tab: Tab = approval ? "approval" : rft ? "ready_for_test" : "input";
-    rows.push({
-      id: "question:" + q.id,
-      title: q.title || q.prompts?.[0]?.prompt || q.id,
-      project: q.project_key ?? q.project ?? "",
-      tab,
-      question: q,
-      severity: q.severity || (approval ? "High" : "Normal"),
-      revision: q.updated_at ?? q.created_at ?? q.id,
-    });
-  }
-  for (const adr of adrs ?? []) {
-    if (String(adr.status ?? "").toLowerCase() !== "proposed") continue;
-    rows.push({
-      id: "adr:" + adr.id,
-      title: adr.adr_number ? `ADR-${adr.adr_number}: ${adr.title}` : (adr.title || adr.id),
-      project: adr.project ?? "",
-      tab: "adr",
-      adr,
-      severity: Array.isArray(adr.conflicts_with) && adr.conflicts_with.length > 0 ? "High" : "Normal",
-      revision: String(adr.revision ?? adr.updated_at ?? adr.id),
-    });
-  }
-  function taskRow(task: Task, tab: Tab) {
-    rows.push({
-      id: "task:" + task.id,
-      task,
-      title: task.title,
-      tab,
-      project: task.project_key ?? task.project ?? project,
-      severity: task.priority == null ? "Normal" : "P" + task.priority,
-      revision: task.updated_at ?? task.id,
-    });
-  }
-  for (const task of feed?.waitingTasks ?? []) taskRow(task, "waiting");
-  for (const task of feed?.activeTasks ?? []) taskRow(task, "own");
-  if (props.running && !feed?.activeTasks.length)
-    rows.push({
-      id: "run:" + props.environmentId + ":" + props.threadId,
-      tab: "own",
-      title: props.activity || "Working",
-      severity: "Normal",
-      project,
-      revision: props.startedAt ?? "running",
-    });
+  const rows = useMemo<Item[]>(() => {
+    const nextRows: Item[] = [];
+    const card = (tab: Tab, request: RequestCard) => {
+      nextRows.push({
+        ...request,
+        id: JSON.stringify([props.environmentId, props.threadId, tab, request.id]),
+        severity: tab === "approval" ? "High" : "Normal",
+        project,
+        tab,
+        revision: request.id,
+      });
+    };
+    for (const approval of props.approvals ?? []) card("approval", approval);
+    for (const entry of inboxHostApprovals) {
+      nextRows.push({
+        id: hostApprovalRowId(entry.approval.requestId),
+        title: formatHostApprovalTitle(entry.approval),
+        project: entry.projectLabel,
+        tab: "approval",
+        severity: "High",
+        revision: entry.approval.createdAt || entry.approval.requestId,
+        threadRef: entry.thread,
+        threadTitle: entry.title,
+        detail: <InboxHostApprovalCard entry={entry} />,
+      });
+    }
+    if (props.input) card("input", props.input);
+    for (const q of questions) {
+      if ((q.status && q.status !== "open") || expired(q)) continue;
+      const approval = isApprovalQuestion(q);
+      const rft = !approval && isReadyForTestQuestion(q);
+      const tab: Tab = approval ? "approval" : rft ? "ready_for_test" : "input";
+      nextRows.push({
+        id: "question:" + q.id,
+        title: q.title || q.prompts?.[0]?.prompt || q.id,
+        project: q.project_key ?? q.project ?? "",
+        tab,
+        question: q,
+        severity: q.severity || (approval ? "High" : "Normal"),
+        revision: q.updated_at ?? q.created_at ?? q.id,
+      });
+    }
+    for (const adr of adrs ?? []) {
+      if (String(adr.status ?? "").toLowerCase() !== "proposed") continue;
+      nextRows.push({
+        id: "adr:" + adr.id,
+        title: adr.adr_number ? `ADR-${adr.adr_number}: ${adr.title}` : (adr.title || adr.id),
+        project: adr.project ?? "",
+        tab: "adr",
+        adr,
+        severity: Array.isArray(adr.conflicts_with) && adr.conflicts_with.length > 0 ? "High" : "Normal",
+        revision: String(adr.revision ?? adr.updated_at ?? adr.id),
+      });
+    }
+    const taskRow = (task: Task, tab: Tab) => {
+      nextRows.push({
+        id: "task:" + task.id,
+        task,
+        title: task.title,
+        tab,
+        project: task.project_key ?? task.project ?? project,
+        severity: task.priority == null ? "Normal" : "P" + task.priority,
+        revision: task.updated_at ?? task.id,
+      });
+    };
+    for (const task of feed?.waitingTasks ?? []) taskRow(task, "waiting");
+    for (const task of feed?.activeTasks ?? []) taskRow(task, "own");
+    if (props.running && !feed?.activeTasks.length)
+      nextRows.push({
+        id: "run:" + props.environmentId + ":" + props.threadId,
+        tab: "own",
+        title: props.activity || "Working",
+        severity: "Normal",
+        project,
+        revision: props.startedAt ?? "running",
+      });
+    return nextRows;
+  }, [
+    props.approvals,
+    props.environmentId,
+    props.threadId,
+    props.input,
+    props.running,
+    props.activity,
+    props.startedAt,
+    inboxHostApprovals,
+    project,
+    questions,
+    adrs,
+    feed?.waitingTasks,
+    feed?.activeTasks,
+  ]);
   const unfilteredCounts = { own: 0, waiting: 0, ready_for_test: 0, input: 0, approval: 0, adr: 0 };
   for (const row of rows) unfilteredCounts[row.tab]++;
-  const trustedIconOrigins = props.allowedIconOrigins?.length
-    ? props.allowedIconOrigins
-    : [MOMENTO_ORIGIN];
-  const resolveMobileIconUrl = (url: unknown): string | null => {
+  const trustedIconOrigins = useMemo(
+    () => (props.allowedIconOrigins?.length ? props.allowedIconOrigins : [MOMENTO_ORIGIN]),
+    [props.allowedIconOrigins],
+  );
+  const resolveMobileIconUrl = useCallback((url: unknown): string | null => {
     if (typeof url !== "string") return null;
     const trimmed = url.trim();
     if (!trimmed) return null;
@@ -416,11 +547,14 @@ export function InfinityPill(props: Props) {
       }
     }
     return sanitizeInboxIconUrl(trimmed, trustedIconOrigins);
-  };
-  const mergedIconSources = [
-    ...(props.projectIcons ? [props.projectIcons] : []),
-    ...(hookProjectIcons ? [hookProjectIcons] : []),
-  ];
+  }, [trustedIconOrigins]);
+  const mergedIconSources = useMemo(
+    () => [
+      ...(props.projectIcons ? [props.projectIcons] : []),
+      ...(hookProjectIcons ? [hookProjectIcons] : []),
+    ],
+    [props.projectIcons, hookProjectIcons],
+  );
   const projectCatalog = isInboxPill
     ? buildInboxProjectCatalog(
         rows
@@ -593,9 +727,7 @@ export function InfinityPill(props: Props) {
         const consumed = consumePendingNotificationTarget(pendingTarget.questionId);
         if (!consumed) return;
         if (matched) {
-          const latest = { ...JSON.parse(Storage.getItemSync(seenKey) ?? "{}"), [matched.id]: matched.revision };
-          Storage.setItemSync(seenKey, JSON.stringify(latest));
-          setSeen(latest);
+          seenStore.markSeen(matched.id, matched.revision);
         }
         clearClosing();
         setShowReason(false);
@@ -739,13 +871,6 @@ export function InfinityPill(props: Props) {
   const navigate: Props["onOpenThread"] = (params) => {
     close();
     props.onOpenThread(params);
-  };
-  const open = (row: Item) => {
-    const latest = { ...JSON.parse(Storage.getItemSync(seenKey) ?? "{}"), [row.id]: row.revision };
-    Storage.setItemSync(seenKey, JSON.stringify(latest));
-    setSeen(latest);
-    setPinnedDeepLinkTarget(null);
-    setDrawer({ tab: row.tab, selected: row.id });
   };
   const task = selected?.task;
   const approvalMeta =
@@ -1077,65 +1202,26 @@ export function InfinityPill(props: Props) {
                     const isRftRow = Boolean(row.question && isReadyForTestQuestion(row.question));
                     const isCurrentTurn = row.id.startsWith("run:");
                     const isUnread = !isOwnLive && seen[row.id] !== row.revision;
-                    const showDivider = idx < visible.length - 1;
-                    const rowProjectKey = row.project.trim();
-                    const rowDirectIconUrl =
-                      row.question?.project_icon_url ??
-                      row.question?.icon_url ??
-                      row.task?.project_icon_url ??
-                      row.task?.icon_url ??
-                      null;
-                    const metaParts = isCurrentTurn
-                      ? [row.project, pillCopy.currentTurn]
-                      : [row.project, row.threadTitle, ...(isRftRow ? [pillCopy.readyForTestLabel] : []), ...(row.severity && row.severity !== "Normal" ? [row.severity] : [])];
                     return (
-                      <Pressable
+                      <PillListRow
                         key={row.id}
-                        onPress={() => open(row)}
-                        accessibilityRole="button"
-                        className={`min-w-0 flex-row items-center gap-2.5 rounded-xl px-2 py-2.5 active:bg-subtle ${showDivider ? "border-b border-input-border/40" : ""}`}
-                      >
-                        {isOwnLive ? (
-                          <View className="size-6 shrink-0 items-center justify-center rounded-full border border-emerald-500">
-                            <ProviderIcon provider={activeProvider} size={13} />
-                          </View>
-                        ) : (
-                          <View className="w-2.5 shrink-0 items-center justify-center">
-                            {isUnread && <RowStatusDot color={accentColor(row.tab)} />}
-                          </View>
-                        )}
-                        <View className="min-w-0 flex-1 gap-0.5">
-                          <Text
-                            className={`text-sm ${isOwnLive || isUnread ? "font-t3-bold" : "font-t3-medium"}`}
-                            numberOfLines={2}
-                          >
-                            {row.title}
-                          </Text>
-                          {metaParts.filter(Boolean).length > 0 ? (
-                            <View className="min-w-0 flex-row items-center gap-1.5">
-                              {isProjectIconRow && rowProjectKey ? (
-                                <RowProjectAvatar
-                                  projectKey={rowProjectKey}
-                                  directIconUrl={rowDirectIconUrl}
-                                  iconSources={mergedIconSources}
-                                  canonicalProjectGroupIndex={canonicalProjectGroupIndex}
-                                  resolveMobileIconUrl={resolveMobileIconUrl}
-                                  dark={dark}
-                                  size={14}
-                                />
-                              ) : null}
-                              <Text className="min-w-0 flex-1 text-xs text-foreground-muted" numberOfLines={1}>
-                                {metaParts.filter(Boolean).join(" · ")}
-                              </Text>
-                            </View>
-                          ) : null}
-                        </View>
-                        {row.question && (
-                          <View className="shrink-0 items-end">
-                            <Asked at={row.question.created_at} />
-                          </View>
-                        )}
-                      </Pressable>
+                        row={row}
+                        isOwnLive={isOwnLive}
+                        isProjectIconRow={isProjectIconRow}
+                        isRftRow={isRftRow}
+                        isCurrentTurn={isCurrentTurn}
+                        isUnread={isUnread}
+                        showDivider={idx < visible.length - 1}
+                        accentColor={accentColor(row.tab)}
+                        activeProvider={activeProvider}
+                        currentTurnLabel={pillCopy.currentTurn}
+                        readyForTestLabel={pillCopy.readyForTestLabel}
+                        iconSources={mergedIconSources}
+                        canonicalProjectGroupIndex={canonicalProjectGroupIndex}
+                        resolveMobileIconUrl={resolveMobileIconUrl}
+                        dark={dark}
+                        onOpen={open}
+                      />
                     );
                   })
                 ) : hasActiveProjectFilter && (current.tab === "ready_for_test" || current.tab === "input" || current.tab === "approval" || current.tab === "adr") ? (

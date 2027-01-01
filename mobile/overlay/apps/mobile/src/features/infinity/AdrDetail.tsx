@@ -196,11 +196,17 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
   );
 
   const handleAddInlineComment = () => {
+    const inlineVoiceOwnerKey = `adr-inline:${active.id}`;
+    if (voice.isBusy) {
+      setActionError(copy.composerDictationActive);
+      return;
+    }
     if (inlineAttachments.some((a) => a.status === "uploading")) {
       setActionError(copy.composerWaitUploads);
       return;
     }
     if (inlineAttachments.some((a) => a.status === "error")) {
+      setActionError("Remove failed attachments before adding this comment.");
       return;
     }
     const readyInline = inlineAttachments
@@ -208,6 +214,9 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
       .map((a) => a.meta!);
     const c = appendAttachmentsMarkdown(inlineCommentDraft.trim(), readyInline, active.project ?? null).trim();
     if (!c) return;
+    if (voice.session.getSnapshot().ownerKey === inlineVoiceOwnerKey) {
+      voice.session.cancel(inlineVoiceOwnerKey);
+    }
     const q = quoteDraft.trim();
     const id = makeInlineCommentId();
     setInlineComments((prev) => [
@@ -263,6 +272,7 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
       return;
     }
     if (decisionAttachments.some((a) => a.status === "error")) {
+      setActionError("Remove failed attachments before submitting.");
       return;
     }
     const readyDecisionAttachments = decisionAttachments

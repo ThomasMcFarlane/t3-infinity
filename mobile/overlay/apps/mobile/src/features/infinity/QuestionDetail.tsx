@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import {
   Alert,
   KeyboardAvoidingView,
@@ -20,6 +20,21 @@ import { getDocumentAsync } from "expo-document-picker";
 import Storage from "expo-sqlite/kv-store";
 import { removeDocumentPickerCacheFiles } from "../../lib/composerImages";
 import { useGlobalVoiceInput } from "../voice-input/VoiceInputProvider";
+import { AttachmentStrip } from "./QuestionAttachmentStrip";
+import {
+  collectCacheUrisToClean,
+  createPendingAttachmentItems,
+  getAttachmentSubmitGate,
+  isImageAttachment,
+  markAttachmentError,
+  markAttachmentProgress,
+  markAttachmentReady,
+  markAttachmentUploading,
+  markUploadingAttachmentsInterrupted,
+  removeAttachmentItem,
+  toUploadedAttachmentsPayload,
+  type QuestionAttachmentItem,
+} from "./attachmentState";
 import { QuestionText } from "./QuestionText";
 import { UnifiedCardComposer, type UnifiedCardAttachment } from "./UnifiedCardComposer";
 import { InlineAudioPlayer } from "./InlineAudioPlayer";
@@ -102,7 +117,6 @@ import {
   validateQuestionDrafts,
   type ApprovalGrantScope,
   type Draft,
-  type Uploaded,
   type Drafts,
   type Prompt,
   type Question,
@@ -353,6 +367,8 @@ function PromptEditor({
   onRemoveAttachment,
   onRetryAttachment,
   onError,
+  mdrUploadingByCommentId,
+  setMdrUploadingByCommentId,
 }: {
   questionId: string;
   projectSlug?: string | null;
@@ -367,6 +383,10 @@ function PromptEditor({
   onRemoveAttachment?: (id: string) => void;
   onRetryAttachment?: (att: UnifiedCardAttachment) => void;
   onError?: (message: string) => void;
+  mdrUploadingByCommentId: Record<string, UnifiedCardAttachment[]>;
+  setMdrUploadingByCommentId: Dispatch<
+    SetStateAction<Record<string, UnifiedCardAttachment[]>>
+  >;
 }) {
   const insets = useSafeAreaInsets();
   const mdrModalTopInset = Math.max(
@@ -415,9 +435,6 @@ function PromptEditor({
     setMdrModalOpen(false);
     setMdrSessionText("");
   };
-  const [mdrUploadingByCommentId, setMdrUploadingByCommentId] = useState<
-    Record<string, UnifiedCardAttachment[]>
-  >({});
   const attachToMdrComment = useCallback(
     async (commentId: string) => {
       const picked = await getDocumentAsync({ copyToCacheDirectory: true });
@@ -475,7 +492,7 @@ function PromptEditor({
         await removeDocumentPickerCacheFiles([asset.uri]);
       }
     },
-    [onError, projectSlug, questionId, update],
+    [onError, projectSlug, questionId, setMdrUploadingByCommentId, update],
   );
   const comments = draft.markdownReview?.comments ?? [];
   const options = prompt.options ?? [];
@@ -705,15 +722,21 @@ function PromptEditor({
                     />
                     <Choice
                       label={pillCopy.mdrRemoveComment}
-                      onPress={() =>
+                      onPress={() => {
+                        setMdrUploadingByCommentId((prev) => {
+                          if (!(comment.id in prev)) return prev;
+                          const next = { ...prev };
+                          delete next[comment.id];
+                          return next;
+                        });
                         update((prev) => ({
                           ...prev,
                           markdownReview: {
                             ...prev.markdownReview,
                             comments: (prev.markdownReview?.comments ?? []).filter((c) => c.id !== comment.id),
                           },
-                        }))
-                      }
+                        }));
+                      }}
                     />
                   </View>
                 );
@@ -902,37 +925,98 @@ async function pickAndReadSecretIntakeFile(): Promise<PickedSecretFileResult> {
   }
 }
 
-async function updateFiles(questionId: string, files: Uploaded[], remove?: Uploaded) {
-  if (remove) {
-    await client.deleteQuestionAttachment(questionId, remove.id);
-    return files.filter((f) => f.id !== remove.id);
-  }
-  const picked = await getDocumentAsync({ copyToCacheDirectory: true });
-  const asset = picked.assets?.[0];
-  if (!asset) return files;
-  try {
-    const file = new File(asset.uri);
-    const result = await client.uploadQuestionAttachment(questionId, file, asset.name);
-    const id = result.id ?? result.attachment_id;
-    if (!id) throw new Error("The server did not return an attachment ID.");
-    return [
-      ...files,
-      {
-        id,
-        filename: result.filename ?? asset.name,
-        content_type: result.content_type ?? asset.mimeType ?? file.type,
-        size_bytes: result.size_bytes ?? file.size,
-      },
-    ];
-  } finally {
-    await removeDocumentPickerCacheFiles([asset.uri]);
-  }
-}
-
 // Serialise writes across a close and reopen. Only edited prompts are merged into a draft.
 const saves = new Map<string, Promise<unknown>>();
 const edited = new Map<string, Drafts>();
-const uploads = new Map<string, Uploaded[]>();
+const uploads = new Map<string, QuestionAttachmentItem[]>();
+
+interface RunAttachmentUploadArgs {
+  questionId: string;
+  item: QuestionAttachmentItem;
+  controller: AbortController;
+  controllers: Map<string, AbortController>;
+  removedIds: Set<string>;
+  commitFiles: (
+    updater: (prev: QuestionAttachmentItem[]) => QuestionAttachmentItem[],
+  ) => QuestionAttachmentItem[];
+}
+
+async function runAttachmentUpload({
+  questionId,
+  item,
+  controller,
+  controllers,
+  removedIds,
+  commitFiles,
+}: RunAttachmentUploadArgs): Promise<void> {
+  const assetUri = item.assetUri;
+  if (!assetUri) {
+    commitFiles((prev) => markAttachmentError(prev, item.localId, "Attachment file is unavailable."));
+    return;
+  }
+  const mimeType = (item.content_type || item.mimeType || "application/octet-stream").trim()
+    || "application/octet-stream";
+  const uploadPart = {
+    uri: assetUri,
+    name: item.filename,
+    type: mimeType,
+    ...(item.size_bytes > 0 ? { size: item.size_bytes } : {}),
+  };
+  let cleanupCache = false;
+  try {
+    const result = await client.uploadQuestionAttachment(
+      questionId,
+      uploadPart,
+      item.filename,
+      controller.signal,
+      {
+        onProgress: ({ percent }) => {
+          if (controller.signal.aborted || removedIds.has(item.localId)) return;
+          commitFiles((prev) => markAttachmentProgress(prev, item.localId, percent));
+        },
+      },
+    );
+    const uploadedId = result?.id ?? result?.attachment_id ?? null;
+    if (controller.signal.aborted || removedIds.has(item.localId)) {
+      if (uploadedId) {
+        try {
+          await client.deleteQuestionAttachment(questionId, uploadedId);
+        } catch {
+          // Best-effort cleanup of orphaned upload after cancel/remove race.
+        }
+      }
+      return;
+    }
+    const next = commitFiles((prev) => markAttachmentReady(prev, item.localId, result));
+    const stillPresent = next.some((entry) => entry.localId === item.localId);
+    if (!stillPresent && uploadedId) {
+      try {
+        await client.deleteQuestionAttachment(questionId, uploadedId);
+      } catch {
+        // Best-effort cleanup if item disappeared during commit.
+      }
+      return;
+    }
+    if (!isImageAttachment(item)) {
+      cleanupCache = true;
+    }
+  } catch (e) {
+    if (controller.signal.aborted || removedIds.has(item.localId)) return;
+    const msg = e instanceof Error && e.message ? e.message : "Upload failed.";
+    commitFiles((prev) => markAttachmentError(prev, item.localId, msg));
+  } finally {
+    if (controllers.get(item.localId) === controller) {
+      controllers.delete(item.localId);
+    }
+    if (cleanupCache) {
+      try {
+        await removeDocumentPickerCacheFiles([assetUri]);
+      } catch {
+        // Best-effort cleanup of staged non-image cache copy after upload success.
+      }
+    }
+  }
+}
 const approvalReasonDraftKeyPrefix = "infinity.approvalReasonDraft.v1:";
 const approvalReasonDraftMaxAgeMs = 7 * 24 * 60 * 60 * 1000;
 const approvalReasonDraftMaxEntries = 100;
@@ -1202,76 +1286,137 @@ function Editor({
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
   const voice = useGlobalVoiceInput();
-  const [files, setFiles] = useState<Uploaded[]>(() => uploads.get(q.id) ?? []);
-  const [pendingUploads, setPendingUploads] = useState<UnifiedCardAttachment[]>([]);
-  const composerAttachments: UnifiedCardAttachment[] = [
-    ...files.map((f) => ({ id: f.id, filename: f.filename, status: "ready" as const, progress: 100 })),
-    ...pendingUploads,
-  ];
-  const hasUploadingAttachment = pendingUploads.some((a) => a.status === "uploading");
-  const hasErroredAttachment = pendingUploads.some((a) => a.status === "error");
-
-  async function pickAndUploadAttachment() {
-    if (lock.current) return;
-    setError("");
-    const picked = await getDocumentAsync({ copyToCacheDirectory: true });
-    const asset = picked.assets?.[0];
-    if (!asset) return;
-    const localId = `upload-${uuidv4()}`;
-    setPendingUploads((prev) => [
-      ...prev,
-      { id: localId, filename: asset.name, status: "uploading", progress: 15 },
-    ]);
-    try {
-      const file = new File(asset.uri);
-      const result = await client.uploadQuestionAttachment(q.id, file, asset.name);
-      const id = result.id ?? result.attachment_id;
-      if (!id) throw new Error("The server did not return an attachment ID.");
-      const uploadedItem: Uploaded = {
-        id,
-        filename: result.filename ?? asset.name,
-        content_type: result.content_type ?? asset.mimeType ?? file.type,
-        size_bytes: result.size_bytes ?? file.size,
-      };
-      setFiles((prev) => {
-        const next = [...prev, uploadedItem];
-        uploads.set(q.id, next);
-        return next;
-      });
-      setPendingUploads((prev) => prev.filter((item) => item.id !== localId));
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : "Could not upload attachment.";
-      setError(msg);
-      setPendingUploads((prev) =>
-        prev.map((item) =>
-          item.id === localId ? { ...item, status: "error", progress: undefined, error: msg } : item,
-        ),
+  const [files, setFiles] = useState<QuestionAttachmentItem[]>(() => uploads.get(q.id) ?? []);
+  const filesRef = useRef<QuestionAttachmentItem[]>(files);
+  const uploadControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const removedAttachmentIdsRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    const controllers = uploadControllersRef.current;
+    const questionId = q.id;
+    return () => {
+      mountedRef.current = false;
+      for (const controller of controllers.values()) {
+        controller.abort();
+      }
+      controllers.clear();
+      const interrupted = markUploadingAttachmentsInterrupted(
+        filesRef.current,
+        "Upload interrupted. Tap retry to upload again.",
       );
-    } finally {
-      await removeDocumentPickerCacheFiles([asset.uri]);
-    }
-  }
-
-  async function removeAttachmentById(attachmentId: string) {
-    if (pendingUploads.some((a) => a.id === attachmentId)) {
-      setPendingUploads((prev) => prev.filter((a) => a.id !== attachmentId));
-      return;
-    }
-    const existing = files.find((f) => f.id === attachmentId);
-    if (!existing || lock.current) return;
-    lock.current = true;
-    setBusy(true);
+      filesRef.current = interrupted;
+      uploads.set(questionId, interrupted);
+    };
+  }, [q.id]);
+  const commitFiles = useCallback(
+    (updater: (prev: QuestionAttachmentItem[]) => QuestionAttachmentItem[]) => {
+      const next = updater(filesRef.current);
+      filesRef.current = next;
+      uploads.set(q.id, next);
+      if (mountedRef.current) setFiles(next);
+      return next;
+    },
+    [q.id],
+  );
+  const uploadSingleAttachment = useCallback(
+    (item: QuestionAttachmentItem) => {
+      if (!item.assetUri) {
+        commitFiles((prev) => markAttachmentError(prev, item.localId, "Attachment file is unavailable."));
+        return;
+      }
+      removedAttachmentIdsRef.current.delete(item.localId);
+      const controller = new AbortController();
+      uploadControllersRef.current.get(item.localId)?.abort();
+      uploadControllersRef.current.set(item.localId, controller);
+      commitFiles((prev) => markAttachmentUploading(prev, item.localId));
+      void runAttachmentUpload({
+        questionId: q.id,
+        item,
+        controller,
+        controllers: uploadControllersRef.current,
+        removedIds: removedAttachmentIdsRef.current,
+        commitFiles,
+      });
+    },
+    [commitFiles, q.id],
+  );
+  const handlePickAttachments = useCallback(async () => {
     setError("");
     try {
-      const next = await updateFiles(q.id, files, existing);
-      uploads.set(q.id, next);
-      setFiles(next);
+      const picked = await getDocumentAsync({
+        copyToCacheDirectory: true,
+        multiple: true,
+      });
+      if (picked.canceled || !picked.assets?.length) return;
+      const pending = createPendingAttachmentItems(picked.assets);
+      if (!pending.length) return;
+      commitFiles((prev) => [...prev, ...pending]);
+      for (const item of pending) {
+        void uploadSingleAttachment(item);
+      }
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not update attachments.");
+      setError(e instanceof Error ? e.message : "Could not select attachments.");
     }
-    lock.current = false;
-    setBusy(false);
-  }
+  }, [commitFiles, uploadSingleAttachment]);
+  const handleRetryAttachment = useCallback(
+    (localId: string) => {
+      const target = filesRef.current.find((item) => item.localId === localId);
+      if (!target) return;
+      setError("");
+      void uploadSingleAttachment(target);
+    },
+    [uploadSingleAttachment],
+  );
+  const handleRemoveAttachment = useCallback(
+    async (localId: string) => {
+      removedAttachmentIdsRef.current.add(localId);
+      const activeController = uploadControllersRef.current.get(localId);
+      if (activeController) {
+        activeController.abort();
+        uploadControllersRef.current.delete(localId);
+      }
+      let removed: QuestionAttachmentItem | null = null;
+      commitFiles((prev) => {
+        const res = removeAttachmentItem(prev, localId);
+        removed = res.removed;
+        return res.next;
+      });
+      const target = removed as QuestionAttachmentItem | null;
+      if (!target) return;
+      if (target.id) {
+        try {
+          await client.deleteQuestionAttachment(q.id, target.id);
+        } catch {
+          // Best-effort server delete on removal.
+        }
+      }
+      if (target.assetUri) {
+        try {
+          await removeDocumentPickerCacheFiles([target.assetUri]);
+        } catch {
+          // Best-effort cleanup of picker cache copy.
+        }
+      }
+    },
+    [commitFiles, q.id],
+  );
+  const attachmentGate = getAttachmentSubmitGate(files);
+  const [mdrUploadingByCommentId, setMdrUploadingByCommentId] = useState<
+    Record<string, UnifiedCardAttachment[]>
+  >({});
+  const allMdrCommentAttachments = Object.values(mdrUploadingByCommentId).flat();
+  const hasMdrUploadingAttachment = allMdrCommentAttachments.some((a) => a.status === "uploading");
+  const hasMdrErroredAttachment = allMdrCommentAttachments.some((a) => a.status === "error");
+  const composerAttachments: UnifiedCardAttachment[] = files.map((item) => ({
+    id: item.localId,
+    filename: item.filename,
+    status: item.status,
+    progress: item.progress,
+    error: item.error ?? undefined,
+  }));
+  const hasUploadingAttachment = attachmentGate.uploadingCount > 0 || hasMdrUploadingAttachment;
+  const hasErroredAttachment = attachmentGate.failedCount > 0 || hasMdrErroredAttachment;
   const approval = isApprovalQuestion(q);
   const parsedApproval = approval
     ? parseApprovalCard(q, threadLookup, resolveApprovalThreadLineage)
@@ -1541,9 +1686,12 @@ function Editor({
   useEffect(() => flush, [flush]);
   function checkAnswer(action: string) {
     if (action === "answer") {
+      const gate = getAttachmentSubmitGate(filesRef.current);
+      if (!gate.canSubmit) throw new Error(gate.reason || "Attachments are not ready.");
+      const readyAttachments = toUploadedAttachmentsPayload(filesRef.current);
       const validation = validateQuestionDrafts(q, drafts);
       const attachmentOnly =
-        files.length > 0 && q.prompts?.length === 1 && q.prompts[0]?.allow_free_text !== false;
+        readyAttachments.length > 0 && q.prompts?.length === 1 && q.prompts[0]?.allow_free_text !== false;
       if (!validation.valid && !attachmentOnly) throw new Error(validation.error);
     }
     if (action === "approved") {
@@ -1566,14 +1714,19 @@ function Editor({
         return;
       }
       if (hasErroredAttachment) {
-        setError("Remove or retry failed attachments before submitting.");
+        setError(
+          hasMdrErroredAttachment && attachmentGate.failedCount === 0
+            ? "Remove failed inline comment attachments before submitting."
+            : "Remove or retry failed attachments before submitting.",
+        );
         return;
       }
     }
     lock.current = true;
     setBusy(true);
     setError("");
-    const attachments = files.length ? { attachments: files } : {};
+    const uploadedAttachments = toUploadedAttachmentsPayload(filesRef.current);
+    const attachments = uploadedAttachments.length ? { attachments: uploadedAttachments } : {};
     try {
       flush();
       await saves.get(q.id);
@@ -1736,12 +1889,20 @@ function Editor({
           wipeSecretInput();
         }
       }
+      const cacheUris = collectCacheUrisToClean(filesRef.current);
+      if (cacheUris.length > 0) {
+        void removeDocumentPickerCacheFiles(cacheUris).catch(() => {});
+      }
       uploads.delete(q.id);
       edited.delete(q.id);
       clearApprovalReasonDraft(q.id);
       onResolved();
     } catch (e) {
       if (isAlreadyResolvedError(e)) {
+        const cacheUris = collectCacheUrisToClean(filesRef.current);
+        if (cacheUris.length > 0) {
+          void removeDocumentPickerCacheFiles(cacheUris).catch(() => {});
+        }
         uploads.delete(q.id);
         edited.delete(q.id);
         clearApprovalReasonDraft(q.id);
@@ -2309,8 +2470,9 @@ function Editor({
             accessibilityLabel="Reason (optional)"
             value={reason}
             attachments={composerAttachments}
-            onAttachFiles={() => void pickAndUploadAttachment()}
-            onRemoveAttachment={(id) => void removeAttachmentById(id)}
+            onAttachFiles={() => void handlePickAttachments()}
+            onRemoveAttachment={(id) => void handleRemoveAttachment(id)}
+            onRetryAttachment={(att) => handleRetryAttachment(att.id)}
             voiceTargetId={`approval-reason:${q.id}`}
             minHeight={40}
             onChangeText={(nextReason) => {
@@ -2672,9 +2834,12 @@ function Editor({
                 pillCopy={pillCopy}
                 locale={uiLocale}
                 attachments={composerAttachments}
-                onAttachFiles={() => void pickAndUploadAttachment()}
-                onRemoveAttachment={(id) => void removeAttachmentById(id)}
+                onAttachFiles={() => void handlePickAttachments()}
+                onRemoveAttachment={(id) => void handleRemoveAttachment(id)}
+                onRetryAttachment={(att) => handleRetryAttachment(att.id)}
                 onError={(msg) => setError(msg)}
+                mdrUploadingByCommentId={mdrUploadingByCommentId}
+                setMdrUploadingByCommentId={setMdrUploadingByCommentId}
                 update={(nextOrUpdater) => {
                   const prompt = pagination.currentPrompt!;
                   setDrafts((prev) => {
@@ -2692,6 +2857,23 @@ function Editor({
                 }}
               />
             </View>
+          )}
+          <AttachmentStrip
+            items={files}
+            uploadingCount={attachmentGate.uploadingCount}
+            readyCount={attachmentGate.readyCount}
+            disabled={busy}
+            onPickFiles={() => void handlePickAttachments()}
+            onRetry={handleRetryAttachment}
+            onRemove={(localId) => void handleRemoveAttachment(localId)}
+          />
+          {!attachmentGate.canSubmit && attachmentGate.reason && (
+            <Text
+              accessibilityRole="alert"
+              className={`text-xs ${attachmentGate.failedCount > 0 ? "text-red-400" : "text-sky-300"}`}
+            >
+              {attachmentGate.reason}
+            </Text>
           )}
           <View className="flex-row flex-wrap items-center justify-between gap-2">
             <Choice
@@ -2723,7 +2905,12 @@ function Editor({
                   }}
                 />
               ) : (
-                <Choice label="Send answer" selected onPress={() => void submit("answer")} />
+                <Choice
+                  label="Send answer"
+                  selected
+                  disabled={!attachmentGate.canSubmit}
+                  onPress={() => void submit("answer")}
+                />
               )}
             </View>
           </View>

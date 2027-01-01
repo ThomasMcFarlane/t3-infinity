@@ -24,7 +24,7 @@ index 9b6c2ba..0f56735 100644
  import { openAttachmentInViewer } from "../../lib/attachmentDownload";
  import { nativeSvgPreviewUri } from "../../lib/svgDataUrl";
  import { useRefreshAssetUrl } from "../../state/assets";
-@@ -205,26 +212,174 @@ function ImagePreviewPageHeader(header: { readonly imageIndex: number }) {
+@@ -205,26 +212,175 @@ function ImagePreviewPageHeader(header: { readonly imageIndex: number }) {
    );
  }
  
@@ -58,7 +58,6 @@ index 9b6c2ba..0f56735 100644
 +  const isZoomedShared = useSharedValue(false);
 +
 +  const stageHeight = Math.max(200, height - topInset - bottomInset - 120);
-+  const stageWidth = Math.max(100, width - 16);
 +
 +  const handleClose = useCallback(() => {
 +    isZoomedShared.set(false);
@@ -131,14 +130,15 @@ index 9b6c2ba..0f56735 100644
 +                  return (
 +                    <View
 +                      style={{ width, height: stageHeight }}
-+                      className="items-center justify-center overflow-hidden px-2"
++                      className="items-center justify-center overflow-hidden"
 +                    >
 +                      {uri ? (
 +                        <ZoomableLightboxImage
 +                          uri={uri}
 +                          accessibilityLabel={item.name ?? gt`Image`}
-+                          width={stageWidth}
++                          width={width}
 +                          height={stageHeight}
++                          contentPaddingHorizontal={8}
 +                          active={isActiveSlide}
 +                          resetKey={safeIndex}
 +                          zoomedShared={isActiveSlide ? isZoomedShared : undefined}
@@ -161,14 +161,15 @@ index 9b6c2ba..0f56735 100644
 +                return (
 +                  <View
 +                    style={{ width, height: stageHeight }}
-+                    className="items-center justify-center overflow-hidden px-2"
++                    className="items-center justify-center overflow-hidden"
 +                  >
 +                    {uri ? (
 +                      <ZoomableLightboxImage
 +                        uri={uri}
 +                        accessibilityLabel={single?.name ?? gt`Image`}
-+                        width={stageWidth}
++                        width={width}
 +                        height={stageHeight}
++                        contentPaddingHorizontal={8}
 +                        active
 +                        resetKey={safeIndex}
 +                        zoomedShared={isZoomedShared}
@@ -213,7 +214,7 @@ index 9b6c2ba..0f56735 100644
          HeaderComponent={ImagePreviewHeader}
        />
      </ImagePreviewContext>
-@@ -246,15 +401,7 @@ function AndroidFilePreview(props: FilePreviewViewerProps) {
+@@ -246,15 +402,7 @@ function AndroidFilePreview(props: FilePreviewViewerProps) {
          onAttachFile={props.onAttachFile}
        />
      );

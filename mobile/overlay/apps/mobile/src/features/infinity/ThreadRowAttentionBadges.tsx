@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { memo, type ReactNode } from "react";
 import { View } from "react-native";
 import { Circle, Path, Svg } from "react-native-svg";
 import { useControlTheme } from "../../components/ui/useControlTheme";
@@ -12,7 +12,7 @@ import { formatRowAttentionLabel, type RowAttentionSummary } from "./rowAttentio
  * - Blue (Questions / Input, z=3)
  * - Yellow (Approvals, z=4 on top / rightmost)
  */
-export function ThreadRowAttentionBadges({
+export const ThreadRowAttentionBadges = memo(function ThreadRowAttentionBadges({
   attention,
   selected = false,
 }: {
@@ -117,4 +117,4 @@ export function ThreadRowAttentionBadges({
       ))}
     </View>
   );
-}
+});
