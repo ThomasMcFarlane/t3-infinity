@@ -184,20 +184,19 @@ export function useMomentoQuestions() {
   return useSyncExternalStore(inbox.subscribe, getQuestionsSnapshot);
 }
 
-function computeExpiryBucketMs(
-  questions: ReadonlyArray<{ readonly expires_at?: string | number | null }>,
+function computeExpiredFingerprint(
+  questions: ReadonlyArray<Question>,
   now: number,
-): number {
-  let latestPassedExpiry = 0;
+): string {
+  let count = 0;
+  let fingerprint = "";
   for (const q of questions) {
-    const raw = q?.expires_at;
-    if (raw == null || raw === "") continue;
-    const ms = typeof raw === "number" ? raw : Date.parse(String(raw));
-    if (Number.isFinite(ms) && ms <= now && ms > latestPassedExpiry) {
-      latestPassedExpiry = ms;
+    if (isQuestionExpired(q, now)) {
+      count += 1;
+      fingerprint += (fingerprint ? "\0" : "") + String(q.id);
     }
   }
-  return latestPassedExpiry > 0 ? latestPassedExpiry + 1 : 0;
+  return count === 0 ? "0" : `${count}:${fingerprint}`;
 }
 
 export function useMomentoThreadAttentionMap(
@@ -207,16 +206,17 @@ export function useMomentoThreadAttentionMap(
   const questions = useMomentoQuestions();
   const adrs = useSyncExternalStore(inbox.subscribeAdrs, getAdrsSnapshot);
   const lastAttentionMapRef = useRef<{ map: ReadonlyMap<string, RowAttentionSummary> } | null>(null);
-  const expiryBucketMs = useMemo(
-    () => computeExpiryBucketMs(questions, now),
+  const expiredFingerprint = useMemo(
+    () => computeExpiredFingerprint(questions, now),
     [questions, now],
   );
   const nextMap = useMemo(
-    () => buildThreadAttentionMap(questions, threads, rowAttentionDeps, expiryBucketMs || now, adrs),
-    // Depend on expiryBucketMs instead of raw `now` so 1s clock ticks never trigger
-    // full O(Q * T) attention rebuilds when no question has crossed its expiry boundary.
+    () => buildThreadAttentionMap(questions, threads, rowAttentionDeps, now, adrs),
+    // Depend on expiredFingerprint instead of raw `now` so 1s clock ticks never trigger
+    // full O(Q * T) attention rebuilds when no question has crossed its expiry boundary,
+    // while passing the real `now` whenever an expiry boundary is actually crossed.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [questions, adrs, threads, expiryBucketMs],
+    [questions, adrs, threads, expiredFingerprint],
   );
   const existing = lastAttentionMapRef.current;
   if (

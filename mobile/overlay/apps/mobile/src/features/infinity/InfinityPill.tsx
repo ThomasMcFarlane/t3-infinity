@@ -355,6 +355,18 @@ export function InfinityPill(props: Props) {
     readonly approvalId: string | null;
   } | null>(null);
   const [seen, setSeen] = useState<Seen>(() => JSON.parse(Storage.getItemSync(seenKey) ?? "{}"));
+  const seenRef = useRef(seen);
+  useEffect(() => {
+    seenRef.current = seen;
+  }, [seen]);
+  const open = useCallback((row: Item) => {
+    const latest = { ...seenRef.current, [row.id]: row.revision };
+    seenRef.current = latest;
+    Storage.setItemSync(seenKey, JSON.stringify(latest));
+    setSeen(latest);
+    setPinnedDeepLinkTarget(null);
+    setDrawer({ tab: row.tab, selected: row.id });
+  }, []);
   const { height, width, fontScale } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const { colors, colorScheme } = useControlTheme();
@@ -418,81 +430,98 @@ export function InfinityPill(props: Props) {
     ownApprovals: props.approvals,
     projects: t3Projects,
   });
-  const rows: Item[] = [];
-  function card(tab: Tab, request: RequestCard) {
-    rows.push({
-      ...request,
-      id: JSON.stringify([props.environmentId, props.threadId, tab, request.id]),
-      severity: tab === "approval" ? "High" : "Normal",
-      project,
-      tab,
-      revision: request.id,
-    });
-  }
-  for (const approval of props.approvals ?? []) card("approval", approval);
-  for (const entry of inboxHostApprovals) {
-    rows.push({
-      id: hostApprovalRowId(entry.approval.requestId),
-      title: formatHostApprovalTitle(entry.approval),
-      project: entry.projectLabel,
-      tab: "approval",
-      severity: "High",
-      revision: entry.approval.createdAt || entry.approval.requestId,
-      threadRef: entry.thread,
-      threadTitle: entry.title,
-      detail: <InboxHostApprovalCard entry={entry} />,
-    });
-  }
-  if (props.input) card("input", props.input);
-  for (const q of questions) {
-    if ((q.status && q.status !== "open") || expired(q)) continue;
-    const approval = isApprovalQuestion(q);
-    const rft = !approval && isReadyForTestQuestion(q);
-    const tab: Tab = approval ? "approval" : rft ? "ready_for_test" : "input";
-    rows.push({
-      id: "question:" + q.id,
-      title: q.title || q.prompts?.[0]?.prompt || q.id,
-      project: q.project_key ?? q.project ?? "",
-      tab,
-      question: q,
-      severity: q.severity || (approval ? "High" : "Normal"),
-      revision: q.updated_at ?? q.created_at ?? q.id,
-    });
-  }
-  for (const adr of adrs ?? []) {
-    if (String(adr.status ?? "").toLowerCase() !== "proposed") continue;
-    rows.push({
-      id: "adr:" + adr.id,
-      title: adr.adr_number ? `ADR-${adr.adr_number}: ${adr.title}` : (adr.title || adr.id),
-      project: adr.project ?? "",
-      tab: "adr",
-      adr,
-      severity: Array.isArray(adr.conflicts_with) && adr.conflicts_with.length > 0 ? "High" : "Normal",
-      revision: String(adr.revision ?? adr.updated_at ?? adr.id),
-    });
-  }
-  function taskRow(task: Task, tab: Tab) {
-    rows.push({
-      id: "task:" + task.id,
-      task,
-      title: task.title,
-      tab,
-      project: task.project_key ?? task.project ?? project,
-      severity: task.priority == null ? "Normal" : "P" + task.priority,
-      revision: task.updated_at ?? task.id,
-    });
-  }
-  for (const task of feed?.waitingTasks ?? []) taskRow(task, "waiting");
-  for (const task of feed?.activeTasks ?? []) taskRow(task, "own");
-  if (props.running && !feed?.activeTasks.length)
-    rows.push({
-      id: "run:" + props.environmentId + ":" + props.threadId,
-      tab: "own",
-      title: props.activity || "Working",
-      severity: "Normal",
-      project,
-      revision: props.startedAt ?? "running",
-    });
+  const rows = useMemo<Item[]>(() => {
+    const nextRows: Item[] = [];
+    const card = (tab: Tab, request: RequestCard) => {
+      nextRows.push({
+        ...request,
+        id: JSON.stringify([props.environmentId, props.threadId, tab, request.id]),
+        severity: tab === "approval" ? "High" : "Normal",
+        project,
+        tab,
+        revision: request.id,
+      });
+    };
+    for (const approval of props.approvals ?? []) card("approval", approval);
+    for (const entry of inboxHostApprovals) {
+      nextRows.push({
+        id: hostApprovalRowId(entry.approval.requestId),
+        title: formatHostApprovalTitle(entry.approval),
+        project: entry.projectLabel,
+        tab: "approval",
+        severity: "High",
+        revision: entry.approval.createdAt || entry.approval.requestId,
+        threadRef: entry.thread,
+        threadTitle: entry.title,
+        detail: <InboxHostApprovalCard entry={entry} />,
+      });
+    }
+    if (props.input) card("input", props.input);
+    for (const q of questions) {
+      if ((q.status && q.status !== "open") || expired(q)) continue;
+      const approval = isApprovalQuestion(q);
+      const rft = !approval && isReadyForTestQuestion(q);
+      const tab: Tab = approval ? "approval" : rft ? "ready_for_test" : "input";
+      nextRows.push({
+        id: "question:" + q.id,
+        title: q.title || q.prompts?.[0]?.prompt || q.id,
+        project: q.project_key ?? q.project ?? "",
+        tab,
+        question: q,
+        severity: q.severity || (approval ? "High" : "Normal"),
+        revision: q.updated_at ?? q.created_at ?? q.id,
+      });
+    }
+    for (const adr of adrs ?? []) {
+      if (String(adr.status ?? "").toLowerCase() !== "proposed") continue;
+      nextRows.push({
+        id: "adr:" + adr.id,
+        title: adr.adr_number ? `ADR-${adr.adr_number}: ${adr.title}` : (adr.title || adr.id),
+        project: adr.project ?? "",
+        tab: "adr",
+        adr,
+        severity: Array.isArray(adr.conflicts_with) && adr.conflicts_with.length > 0 ? "High" : "Normal",
+        revision: String(adr.revision ?? adr.updated_at ?? adr.id),
+      });
+    }
+    const taskRow = (task: Task, tab: Tab) => {
+      nextRows.push({
+        id: "task:" + task.id,
+        task,
+        title: task.title,
+        tab,
+        project: task.project_key ?? task.project ?? project,
+        severity: task.priority == null ? "Normal" : "P" + task.priority,
+        revision: task.updated_at ?? task.id,
+      });
+    };
+    for (const task of feed?.waitingTasks ?? []) taskRow(task, "waiting");
+    for (const task of feed?.activeTasks ?? []) taskRow(task, "own");
+    if (props.running && !feed?.activeTasks.length)
+      nextRows.push({
+        id: "run:" + props.environmentId + ":" + props.threadId,
+        tab: "own",
+        title: props.activity || "Working",
+        severity: "Normal",
+        project,
+        revision: props.startedAt ?? "running",
+      });
+    return nextRows;
+  }, [
+    props.approvals,
+    props.environmentId,
+    props.threadId,
+    props.input,
+    props.running,
+    props.activity,
+    props.startedAt,
+    inboxHostApprovals,
+    project,
+    questions,
+    adrs,
+    feed?.waitingTasks,
+    feed?.activeTasks,
+  ]);
   const unfilteredCounts = { own: 0, waiting: 0, ready_for_test: 0, input: 0, approval: 0, adr: 0 };
   for (const row of rows) unfilteredCounts[row.tab]++;
   const trustedIconOrigins = useMemo(
@@ -848,16 +877,6 @@ export function InfinityPill(props: Props) {
     close();
     props.onOpenThread(params);
   };
-  const seenRef = useRef(seen);
-  seenRef.current = seen;
-  const open = useCallback((row: Item) => {
-    const latest = { ...seenRef.current, [row.id]: row.revision };
-    seenRef.current = latest;
-    Storage.setItemSync(seenKey, JSON.stringify(latest));
-    setSeen(latest);
-    setPinnedDeepLinkTarget(null);
-    setDrawer({ tab: row.tab, selected: row.id });
-  }, []);
   const task = selected?.task;
   const approvalMeta =
     selected?.question && isApprovalQuestion(selected.question)

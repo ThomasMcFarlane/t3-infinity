@@ -335,6 +335,7 @@ export function createInbox(
   let adrsSnapshot: AdrSummary[] = [];
   let adrSubscribers = 0;
   let synced = false;
+  let hasPublishedFirstSync = false;
   let session: AbortController | undefined;
   let refresh: (retry?: boolean) => void = () => {};
   let refreshAdrs: () => void = () => {};
@@ -403,8 +404,9 @@ export function createInbox(
     return true;
   }
 
-  function publish(next: Snapshot) {
+  function publish(next: Snapshot, force = false) {
     if (
+      !force &&
       snapshot.paused === next.paused &&
       snapshot.retrying === next.retrying &&
       readQuestionsEqual(snapshot.questions, next.questions)
@@ -461,8 +463,10 @@ export function createInbox(
         for (const id of settled) if (!ids.has(id)) settled.delete(id);
         attempt = 0;
         synced = true;
+        const isFirstSync = !hasPublishedFirstSync;
+        hasPublishedFirstSync = true;
         const questions = open.filter((q) => !settled.has(q.id));
-        publish(streamError ? { questions, paused: streamError } : { questions });
+        publish(streamError ? { questions, paused: streamError } : { questions }, isFirstSync);
       } catch (error) {
         if (signal.aborted || retryRequested) return;
         if (isAuthError(error)) clearFeeds();

@@ -26,6 +26,7 @@ test("mo-fix20s: inbox deduplicates identical question and ADR polls before noti
   assert.match(src, /function readAdrsEqual\(/);
   assert.match(src, /if \(readAdrsEqual\(adrsSnapshot, nextAdrs\)\) return;/);
   assert.match(src, /readQuestionsEqual\(snapshot\.questions, next\.questions\)/);
+  assert.match(src, /hasPublishedFirstSync/);
 
   if (createInbox) {
     let qCalls = 0;
@@ -72,24 +73,118 @@ test("mo-fix20s: inbox deduplicates identical question and ADR polls before noti
   }
 });
 
-test("mo-fix20s: useMomento guards attention map against raw now-tick thrashing and memoizes return value", () => {
+test("mo-fix20s: inbox notifies subscribers on empty first sync so the first real question triggers notifications", async () => {
+  const { createInbox } = await import("../overlay/apps/mobile/src/features/infinity/inbox.ts").catch(
+    () => ({ createInbox: null }),
+  );
+  if (!createInbox) return;
+
+  let response = [];
+  let onRefresh;
+  const snapshots = [];
+  const client = {
+    listQuestions: async () => response.map((q) => ({ ...q })),
+    listAdrs: async () => ({ adrs: [] }),
+    resetAuthBackoff: () => {},
+    startLiveUpdates: (handlers) => {
+      onRefresh = handlers.onRefresh;
+      return () => {};
+    },
+  };
+  const inbox = createInbox(
+    client,
+    (items) => items,
+    () => null,
+  );
+  const unsub = inbox.subscribe(() => {
+    snapshots.push(inbox.getSnapshot().questions.map((q) => q.id));
+  });
+  const stop = inbox.start();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(snapshots, [[]], "empty first sync must still publish to hydrate subscribers");
+
+  // Second empty poll must be deduplicated.
+  onRefresh("poll");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(snapshots, [[]], "subsequent identical empty poll must not notify listeners");
+
+  // First real question arriving after empty first sync must notify subscribers.
+  response = [{ id: "q-first", status: "open", title: "First real question", updated_at: "2027-01-01T00:01:00Z" }];
+  onRefresh("poll");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(snapshots, [[], ["q-first"]], "first real question must notify subscribers");
+
+  stop();
+  unsub();
+});
+
+test("mo-fix20s: useMomento guards attention map against raw now-tick thrashing and memoizes return value", async () => {
   const src = readFeature("useMomento.ts");
-  assert.match(src, /function computeExpiryBucketMs\(/);
+  assert.match(src, /function computeExpiredFingerprint\(/);
+  assert.match(src, /isQuestionExpired\(q, now\)/);
+  assert.match(src, /buildThreadAttentionMap\(questions, threads, rowAttentionDeps, now, adrs\)/);
   assert.match(src, /areAttentionMapsEqual\(existing\.map, nextMap\)/);
-  assert.match(src, /\[questions, adrs, threads, expiryBucketMs\]/);
+  assert.match(src, /\[questions, adrs, threads, expiredFingerprint\]/);
   assert.match(src, /function areAdrSummariesEqual\(/);
   assert.match(src, /setRawAdrs\(\(prev\) => \(areAdrSummariesEqual\(prev, nextAdrs\) \? prev : nextAdrs\)\)/);
   assert.match(src, /return useMemo\(\(\) => \{\s*return \{ \.\.\.snapshot, questions, adrs/);
+
+  // Behavioural check: nested approval.expires_at clears sidebar attention once expired.
+  const { isQuestionExpired, hasConflictingQuestionEnvs, isApprovalQuestion, isReadyForTestQuestion, parseThreadRef, extractThreadIdFromLink } =
+    await import("../../src/momento-api-client.mjs");
+  const { parseT3ThreadHref } = await import("../../src/t3-composer-bridge.mjs");
+  const { buildThreadAttentionMap } = await import("../overlay/apps/mobile/src/features/infinity/rowAttention.ts").catch(
+    () => ({ buildThreadAttentionMap: null }),
+  );
+  if (buildThreadAttentionMap) {
+    const deps = {
+      extractThreadIdFromLink,
+      hasConflictingQuestionEnvs,
+      isApprovalQuestion,
+      isReadyForTestQuestion,
+      isQuestionExpired,
+      parseThreadRef,
+      parseT3ThreadHref,
+    };
+    const threads = [{ id: "t1", environmentId: "env1" }];
+    const baseMs = Date.parse("2027-01-01T00:00:00Z");
+    const questions = [
+      {
+        id: "q-nested-exp",
+        status: "open",
+        kind: "approval",
+        title: "Approve deploy",
+        thread_key: "env1:t1",
+        approval: {
+          expires_at: "2027-01-01T00:05:00Z",
+        },
+      },
+    ];
+    const before = buildThreadAttentionMap(questions, threads, deps, baseMs + 4 * 60_000, []);
+    const after = buildThreadAttentionMap(questions, threads, deps, baseMs + 6 * 60_000, []);
+    assert.equal(before.get("env1:t1")?.approvalCount ?? 0, 1, "approval should appear before expiry");
+    assert.equal(after.get("env1:t1")?.approvalCount ?? 0, 0, "nested approval.expires_at must clear badge after expiry");
+  }
 });
 
-test("mo-fix20s: InfinityPill avoids sync SQLite reads on open and memoizes rows and icon helpers", () => {
+test("mo-fix20s: InfinityPill avoids sync SQLite reads on open, keeps all hooks above early return, and memoizes rows and icon helpers", () => {
   const src = readFeature("InfinityPill.tsx");
   assert.match(src, /const RowProjectAvatar = memo\(function RowProjectAvatar/);
   assert.match(src, /const PillListRow = memo\(function PillListRow/);
   assert.match(src, /const seenRef = useRef\(seen\);/);
+  assert.match(src, /useEffect\(\(\) => \{\s*seenRef\.current = seen;\s*\}, \[seen\]\);/);
+  assert.doesNotMatch(src, /const seenRef = useRef\(seen\);\s*seenRef\.current = seen;/);
+  assert.match(src, /const rows = useMemo<Item\[\]>\(\(\) => \{/);
   assert.match(src, /const open = useCallback\(\(row: Item\) => \{\s*const latest = \{ \.\.\.seenRef\.current, \[row\.id\]: row\.revision \};/);
   assert.match(src, /const resolveMobileIconUrl = useCallback\(/);
   assert.match(src, /const mergedIconSources = useMemo\(/);
+
+  // Every hook inside InfinityPill must appear before the early return.
+  const earlyReturnIdx = src.indexOf("if (!rows.length && !paused && !voiceDock) return null;");
+  assert.ok(earlyReturnIdx > 0, "early return must exist");
+  const afterEarlyReturn = src.slice(earlyReturnIdx);
+  assert.doesNotMatch(afterEarlyReturn, /\buse(Ref|Callback|Memo|State|Effect|SyncExternalStore)\(/, "no hooks may appear below early return");
+
   // Only initial lazy state initializer may call Storage.getItemSync(seenKey).
   const getSeenMatches = src.match(/Storage\.getItemSync\(seenKey\)/g) ?? [];
   assert.equal(getSeenMatches.length, 1, "seenKey must only be read synchronously once at mount");
