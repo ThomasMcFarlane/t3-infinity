@@ -42,6 +42,8 @@ import {
   subscribePendingNotificationTarget,
 } from "./useNotifications";
 import { parseApprovalCard } from "./approvalCard";
+import { formatHostApprovalTitle, hostApprovalRowId } from "./hostApprovals";
+import { InboxHostApprovalCard, useInboxHostApprovals } from "./useInboxHostApprovals";
 import {
   resolveApprovalThreadLineage,
   resolveProjectKey,
@@ -112,7 +114,14 @@ type Props = {
   projectIcons?: Record<string, string | null | undefined>;
   allowedIconOrigins?: ReadonlyArray<string>;
 };
-type Item = Row & { task?: Task; question?: Question; adr?: AdrSummary; detail?: ReactNode };
+type Item = Row & {
+  task?: Task;
+  question?: Question;
+  adr?: AdrSummary;
+  detail?: ReactNode;
+  threadRef?: { readonly environmentId: string; readonly threadId: string };
+  threadTitle?: string;
+};
 const seenKey = "infinity.attention.seen";
 
 function CompactChip({
@@ -299,6 +308,13 @@ export function InfinityPill(props: Props) {
   const hasActiveProjectFilter = isInboxPill && activeSelectedProjects.length > 0;
   const project =
     resolveProjectKey({ ...props, scope: widgetScope }) ?? "";
+  const inboxHostApprovals = useInboxHostApprovals({
+    enabled: isInboxPill,
+    ownEnvironmentId: props.environmentId,
+    ownThreadId: props.threadId,
+    ownApprovals: props.approvals,
+    projects: t3Projects,
+  });
   const rows: Item[] = [];
   function card(tab: Tab, request: RequestCard) {
     rows.push({
@@ -311,6 +327,19 @@ export function InfinityPill(props: Props) {
     });
   }
   for (const approval of props.approvals ?? []) card("approval", approval);
+  for (const entry of inboxHostApprovals) {
+    rows.push({
+      id: hostApprovalRowId(entry.approval.requestId),
+      title: formatHostApprovalTitle(entry.approval),
+      project: entry.projectLabel,
+      tab: "approval",
+      severity: "High",
+      revision: entry.approval.createdAt || entry.approval.requestId,
+      threadRef: entry.thread,
+      threadTitle: entry.title,
+      detail: <InboxHostApprovalCard entry={entry} />,
+    });
+  }
   if (props.input) card("input", props.input);
   for (const q of questions) {
     if ((q.status && q.status !== "open") || expired(q)) continue;
@@ -729,14 +758,16 @@ export function InfinityPill(props: Props) {
     approvalMeta?.threadLink ??
     selected?.question?.thread_link;
   const linked = link ? parseT3ThreadHref(link) : null;
-  const ref = linked?.ok
-    ? { env: linked.environmentId, bare: linked.threadId }
-    : parseThreadRef(
-        link
-          ? (extractThreadIdFromLink(link) ?? undefined)
-          : (task?.thread_key ?? selected?.question?.host_context?.chat_key ?? selected?.question?.thread_key),
-        task?.environment_id ?? selected?.question?.environment_id ?? props.environmentId,
-      );
+  const ref = selected?.threadRef
+    ? { env: selected.threadRef.environmentId, bare: selected.threadRef.threadId }
+    : linked?.ok
+      ? { env: linked.environmentId, bare: linked.threadId }
+      : parseThreadRef(
+          link
+            ? (extractThreadIdFromLink(link) ?? undefined)
+            : (task?.thread_key ?? selected?.question?.host_context?.chat_key ?? selected?.question?.thread_key),
+          task?.environment_id ?? selected?.question?.environment_id ?? props.environmentId,
+        );
   const hideReason = () => setShowReason(false);
   const defaultTab = selectDefaultTab(
     hasActiveProjectFilter ? unfilteredCounts : counts,
@@ -1056,7 +1087,7 @@ export function InfinityPill(props: Props) {
                       null;
                     const metaParts = isCurrentTurn
                       ? [row.project, pillCopy.currentTurn]
-                      : [row.project, ...(isRftRow ? [pillCopy.readyForTestLabel] : []), ...(row.severity && row.severity !== "Normal" ? [row.severity] : [])];
+                      : [row.project, row.threadTitle, ...(isRftRow ? [pillCopy.readyForTestLabel] : []), ...(row.severity && row.severity !== "Normal" ? [row.severity] : [])];
                     return (
                       <Pressable
                         key={row.id}
