@@ -2812,3 +2812,45 @@ test("mo-uiy4ok: noteUserActivity switches banner message to voice active when v
     guard.uninstall();
   }
 });
+
+test("mo-hivpoc: reload guard registers beforeunload in capture phase and keeps window.__t3ReloadGuardPending synced", () => {
+  const { documentImpl, windowImpl } = makeFakeDom();
+  const capturedCalls = [];
+  const origAdd = windowImpl.addEventListener.bind(windowImpl);
+  const origRemove = windowImpl.removeEventListener.bind(windowImpl);
+  windowImpl.addEventListener = (type, fn, opts) => {
+    if (type === "beforeunload") capturedCalls.push({ action: "add", opts });
+    return origAdd(type, fn, opts);
+  };
+  windowImpl.removeEventListener = (type, fn, opts) => {
+    if (type === "beforeunload") capturedCalls.push({ action: "remove", opts });
+    return origRemove(type, fn, opts);
+  };
+
+  const guard = createReloadGuard({
+    windowImpl,
+    documentImpl,
+    isDesktop: true,
+    isVoiceActive: () => false,
+  });
+  guard.install();
+  assert.deepEqual(capturedCalls, [{ action: "add", opts: true }]);
+
+  guard.requestReload(() => true, { reason: "new-version", version: "v2" });
+  assert.equal(windowImpl.__t3ReloadGuardPending, true);
+
+  guard.dismissPendingReload();
+  assert.equal(windowImpl.__t3ReloadGuardPending, false);
+
+  guard.requestReload(() => true, { reason: "new-version", version: "v3" });
+  assert.equal(windowImpl.__t3ReloadGuardPending, true);
+
+  guard.triggerPendingReloadNow();
+  assert.equal(windowImpl.__t3ReloadGuardPending, false);
+
+  guard.uninstall();
+  assert.deepEqual(capturedCalls, [
+    { action: "add", opts: true },
+    { action: "remove", opts: true },
+  ]);
+});

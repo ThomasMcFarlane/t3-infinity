@@ -676,3 +676,59 @@ test("mo-vgzlgj: renderer telemetry collects and exposes heapTotalBytes, heapLim
   assert.match(prom, /^t3_renderer_thread_count 1342$/m);
   assert.match(prom, /^t3_renderer_env_count 6$/m);
 });
+
+test("mo-hivpoc: beforeunload telemetry records guardBlocked and userActivated without poisoning prevUnloadReason on blocked unloads", async () => {
+  let clock = 20_000;
+  const storage = createMemoryStorage();
+  const win = createFakeWindow(storage);
+  win.__t3ReloadGuardPending = true;
+  const beacons = [];
+  const navigatorImpl = {
+    userActivation: { hasBeenActive: false },
+    sendBeacon(url, data) {
+      beacons.push({ url, data });
+      return true;
+    },
+  };
+
+  const t = createRendererTelemetry({
+    windowImpl: win,
+    documentImpl: createFakeDocument(),
+    navigatorImpl,
+    performanceImpl: createFakePerformance(),
+    now: () => clock,
+    heartbeatIntervalMs: 0,
+  });
+
+  t.start();
+  // Blocked beforeunload (defaultPrevented === true): must log guardBlocked + userActivated
+  // and must NOT write prevUnloadReason so a later crash is still detected as unclean.
+  clock = 25_000;
+  win.dispatch("beforeunload", { defaultPrevented: true });
+  assert.equal(beacons.length, 2);
+  const blockedPayload = await readBeaconJson(beacons[1].data);
+  assert.equal(blockedPayload.event, "beforeunload");
+  assert.equal(blockedPayload.guardBlocked, true);
+  assert.equal(blockedPayload.userActivated, false);
+  assert.equal(blockedPayload.reloadGuardPending, true);
+  assert.equal(storage.getItem(STORAGE_KEY_LAST_UNLOAD_REASON), null);
+
+  // Server validation and structured log preserve guardBlocked and userActivated.
+  const validated = validateTelemetryPayload(blockedPayload);
+  assert.equal(validated.ok, true);
+  assert.equal(validated.data.guardBlocked, true);
+  assert.equal(validated.data.userActivated, false);
+  const logs = [];
+  const store = new RendererTelemetryStore({ logger: (line) => logs.push(JSON.parse(line)) });
+  store.record(validated.data);
+  assert.equal(logs[0].guardBlocked, true);
+  assert.equal(logs[0].userActivated, false);
+
+  // If the browser still proceeds to pagehide (e.g. Chromium ignoring beforeunload without sticky user activation),
+  // pagehide still records the unload reason cleanly.
+  clock = 25_020;
+  win.dispatch("pagehide", { persisted: false });
+  assert.equal(storage.getItem(STORAGE_KEY_LAST_UNLOAD_REASON), "pagehide");
+
+  t.dispose();
+});

@@ -155,6 +155,15 @@ function readReloadGuardPending(doc, win) {
   }
 }
 
+function readUserActivation(nav) {
+  try {
+    const active = nav?.userActivation?.hasBeenActive;
+    return typeof active === "boolean" ? active : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function readRuntimeCounters(win) {
   try {
     const counters = win?.__t3TelemetryCounters;
@@ -372,18 +381,27 @@ export function createRendererTelemetry({
     });
   }
 
-  function handleBeforeUnload() {
+  function handleBeforeUnload(event) {
     const ts = now();
-    recordUnloadReason("beforeunload", ts);
+    const guardBlocked = Boolean(event?.defaultPrevented);
+    if (!guardBlocked) {
+      recordUnloadReason("beforeunload", ts);
+    }
     const mem = readMemory(performanceImpl);
-    send({
+    const userActivated = readUserActivation(navigatorImpl);
+    const payload = {
       event: "beforeunload",
       sessionId,
       uptimeMs: Math.max(0, Math.round(ts - startedAt)),
       heapUsedBytes: mem.heapUsedBytes,
       domNodes: readDomNodes(documentImpl),
       reloadGuardPending: readReloadGuardPending(documentImpl, windowImpl),
-    });
+      guardBlocked,
+    };
+    if (userActivated !== undefined) {
+      payload.userActivated = userActivated;
+    }
+    send(payload);
   }
 
   function handlePageHide(event) {

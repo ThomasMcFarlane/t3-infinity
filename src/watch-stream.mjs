@@ -14,6 +14,7 @@ export function subscribeWatch(watches, request, response, drainTimeoutMs = 2 * 
     request.setTimeout(0);
     response.setTimeout(0);
     socket.setTimeout(0);
+    socket.setNoDelay?.(true);
     socket.setKeepAlive?.(true, heartbeatMs);
   }
   function resume() {

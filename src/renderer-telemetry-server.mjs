@@ -119,6 +119,12 @@ export function validateTelemetryPayload(raw) {
   const reloadGuardPending = typeof raw.reloadGuardPending === "boolean"
     ? raw.reloadGuardPending
     : undefined;
+  const guardBlocked = typeof raw.guardBlocked === "boolean"
+    ? raw.guardBlocked
+    : undefined;
+  const userActivated = typeof raw.userActivated === "boolean"
+    ? raw.userActivated
+    : undefined;
 
   return {
     ok: true,
@@ -146,6 +152,8 @@ export function validateTelemetryPayload(raw) {
       colno,
       persisted,
       reloadGuardPending,
+      guardBlocked,
+      userActivated,
     },
   };
 }
@@ -269,6 +277,8 @@ export class RendererTelemetryStore {
     if (data.visibilityState !== null) logEntry.visibilityState = data.visibilityState;
     if (data.persisted !== undefined) logEntry.persisted = data.persisted;
     if (data.reloadGuardPending !== undefined) logEntry.reloadGuardPending = data.reloadGuardPending;
+    if (data.guardBlocked !== undefined) logEntry.guardBlocked = data.guardBlocked;
+    if (data.userActivated !== undefined) logEntry.userActivated = data.userActivated;
     if (data.message !== null) logEntry.message = data.message;
     if (data.source !== null) logEntry.source = data.source;
     if (data.lineno !== null) logEntry.lineno = data.lineno;
