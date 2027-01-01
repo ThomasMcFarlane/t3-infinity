@@ -115,8 +115,6 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
   const [editing, setEditing] = useState(false);
   const [editedMarkdown, setEditedMarkdown] = useState<string>(detail?.body_markdown ?? "");
   const [inlineComments, setInlineComments] = useState<AdrInlineComment[]>(detail?.inline_comments ?? []);
-  const editedMarkdownRef = useRef<string>(editedMarkdown);
-  editedMarkdownRef.current = editedMarkdown;
   const [quoteDraft, setQuoteDraft] = useState("");
   const [inlineCommentDraft, setInlineCommentDraft] = useState("");
   const [comment, setComment] = useState("");
@@ -128,7 +126,6 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
   const [questionError, setQuestionError] = useState<string | null>(null);
   const [refreshError, setRefreshError] = useState<string | null>(null);
   const detailRef = useRef<AdrDetailModel | null>(detail);
-  detailRef.current = detail;
   const questionIdempotencyRef = useRef<{ adrId: string; text: string; key: string } | null>(null);
 
   const fetchDetail = async (adrId: string, signal?: AbortSignal, options?: { notifyRevisionReset?: boolean; previousRevision?: number; silent?: boolean; manual?: boolean }) => {
@@ -146,16 +143,23 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
       if (norm) {
         const prev = detailRef.current;
         const previousRevision = options?.previousRevision ?? prev?.revision;
-        const revisionChanged = previousRevision !== undefined && norm.revision !== previousRevision;
-        detailRef.current = norm;
-        setDetail(norm);
-        if (!options?.silent || revisionChanged || !prev) {
-          setEditedMarkdown(norm.body_markdown);
-          setInlineComments(norm.inline_comments ?? []);
-        }
-        if (revisionChanged && (options?.silent || options?.notifyRevisionReset)) {
-          setEditing(false);
-          setActionNotice(copy.adrUpdatedRemotely);
+        const isStaleRefresh =
+          (options?.silent || options?.manual) &&
+          previousRevision !== undefined &&
+          norm.revision < previousRevision;
+        if (!isStaleRefresh) {
+          const revisionChanged = previousRevision !== undefined && norm.revision !== previousRevision;
+          detailRef.current = norm;
+          setDetail(norm);
+          setLoadError(null);
+          if (!options?.silent || revisionChanged || !prev) {
+            setEditedMarkdown(norm.body_markdown);
+            setInlineComments(norm.inline_comments ?? []);
+          }
+          if (revisionChanged && (options?.silent || options?.notifyRevisionReset)) {
+            setEditing(false);
+            setActionNotice(copy.adrUpdatedRemotely);
+          }
         }
         if (options?.manual) {
           setRefreshError(null);
@@ -270,7 +274,7 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
   const handleSaveEdit = async () => {
     if (!detail || submitting) return;
     const prevRevision = detail.revision;
-    const markdownToSave = editedMarkdownRef.current;
+    const markdownToSave = editedMarkdown;
     setSubmitting(true);
     setActionError(null);
     setActionNotice(null);
@@ -309,7 +313,7 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
       comment: comment.trim() || undefined,
       inline_comments: sanitizedInlineComments,
       expected_revision: prevRevision,
-      ...(isModified ? { edited_markdown: editedMarkdownRef.current } : {}),
+      ...(isModified ? { edited_markdown: editedMarkdown } : {}),
     };
     const validation = validateAdrDecisionPayload(payload);
     if (!validation.valid) {

@@ -9252,8 +9252,6 @@ export function NativeBottomPill({
   const [adrQuestionDraftById, setAdrQuestionDraftById] = useState(() => ({}));
   const [adrQuestionSubmittingId, setAdrQuestionSubmittingId] = useState(null);
   const [adrQuestionErrorById, setAdrQuestionErrorById] = useState(() => ({}));
-  const adrQuestionDraftByIdRef = useRef(adrQuestionDraftById);
-  adrQuestionDraftByIdRef.current = adrQuestionDraftById;
   const adrQuestionIdempotencyKeyByIdRef = useRef({});
   const expandedAdrIdRef = useRef(null);
   expandedAdrIdRef.current = expandedAdrId;
