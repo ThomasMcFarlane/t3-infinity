@@ -238,10 +238,10 @@ test("mo-1cygtj mobile: QuestionText renders tables horizontally scrollable and 
   assert.doesNotMatch(src, /borderLeftWidth/);
 
   const detailSrc = readFileSync(new URL("QuestionDetail.tsx", INFINITY_DIR), "utf8");
-  assert.match(detailSrc, /<QuestionText className="text-sm leading-5 text-foreground">\s*\{currentContent\}\s*<\/QuestionText>/);
+  assert.match(detailSrc, /<QuestionText[^>]*className="text-sm leading-5 text-foreground"[^>]*>\s*\{currentContent\}\s*<\/QuestionText>/);
 
   const adrSrc = readFileSync(new URL("AdrDetail.tsx", INFINITY_DIR), "utf8");
-  assert.match(adrSrc, /<QuestionText>\{editedMarkdown \|\| active\.summary \|\| copy\.mdrEmptyPreview\}<\/QuestionText>/);
+  assert.match(adrSrc, /<QuestionText mdx=\{isMdxDocument\(editedMarkdown \|\| active\.summary \|\| ""\)\}>\s*\{editedMarkdown \|\| active\.summary \|\| copy\.mdrEmptyPreview\}\s*<\/QuestionText>/);
 });
 
 test("mo-1cygtj mobile: enforces per-document MAX_TABLE_CELLS budget across repeated tables", () => {

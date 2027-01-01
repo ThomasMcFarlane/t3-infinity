@@ -23,6 +23,7 @@ import {
   type QuestionAttachment,
 } from "./momento-api-client.mjs";
 import { getPillCopy } from "./pillI18n";
+import { isMdxDocument } from "./markdown";
 import { QuestionText } from "./QuestionText";
 import { UnifiedCardComposer, type UnifiedCardAttachment } from "./UnifiedCardComposer";
 import { client, subscribeMomentoAdrRefresh } from "./useMomento";
@@ -645,7 +646,9 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
             />
           ) : (
             <View className="min-w-0" style={{ borderTopWidth: 1, borderColor: mutedBorder, paddingTop: 8 }}>
-              <QuestionText>{editedMarkdown || active.summary || copy.mdrEmptyPreview}</QuestionText>
+              <QuestionText mdx={isMdxDocument(editedMarkdown || active.summary || "")}>
+                {editedMarkdown || active.summary || copy.mdrEmptyPreview}
+              </QuestionText>
             </View>
           )}
 
@@ -760,7 +763,10 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
                 }}
               >
                 <View className="flex-row flex-wrap items-center gap-1.5">
-                  <Text className="text-[11px] font-t3-bold text-foreground">
+                  <Text
+                    className="text-[11px] font-t3-bold"
+                    style={{ color: item.author_is_human ? (dark ? "#93c5fd" : "#2563eb") : (colors["--color-foreground"] ?? (dark ? "#fafafa" : "#18181b")) }}
+                  >
                     {item.author || (item.author_is_human ? copy.adrCommentHumanRole : copy.adrCommentAgentRole)}
                   </Text>
                   <View style={{ backgroundColor: chipBg, borderColor: mutedBorder, borderWidth: 1, borderRadius: 999, paddingHorizontal: 6, paddingVertical: 1 }}>

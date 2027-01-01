@@ -37,6 +37,7 @@ export interface Prompt {
   markdown_review?: {
     title?: string;
     filename?: string;
+    content_type?: string;
     content: string;
     allow_edit?: boolean;
     allow_comments?: boolean;
@@ -88,6 +89,24 @@ export type AudioPlaybackCoordinator = {
   getActiveId(): string | null;
 };
 export const ALLOWED_AUDIO_MIME_TYPES: ReadonlySet<string>;
+export const ALLOWED_MDX_MIME_TYPES: ReadonlySet<string>;
+export const ALLOWED_MARKDOWN_MIME_TYPES: ReadonlySet<string>;
+export function isMdxAttachment(item: {
+  content_type?: string | null;
+  mime_type?: string | null;
+  type?: string | null;
+  filename?: string | null;
+  name?: string | null;
+  url?: string | null;
+} | null | undefined): boolean;
+export function isMarkdownOrMdxAttachment(item: {
+  content_type?: string | null;
+  mime_type?: string | null;
+  type?: string | null;
+  filename?: string | null;
+  name?: string | null;
+  url?: string | null;
+} | null | undefined): boolean;
 export const MAX_AUDIO_LABEL_CHARS: number;
 export const MAX_AUDIO_CAPTION_CHARS: number;
 export const MIN_AUDIO_DURATION_SECONDS: number;
