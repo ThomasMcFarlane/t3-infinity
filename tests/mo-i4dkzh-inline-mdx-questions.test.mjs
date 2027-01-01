@@ -556,3 +556,55 @@ test("R4-4: malformed earlier openers do not prevent later Callout or blocked st
     assert.match(text, /\[Blocked HTML element\]/);
   }
 });
+
+test("R5-1: all 7 hostile 64 KB inputs finish in <100ms (render + isMdxDocument)", () => {
+  const mk = (open, close = "", tail = "") => {
+    const k = Math.max(1, Math.floor((64 * 1024 - tail.length) / (open.length + close.length)));
+    return open.repeat(k) + close.repeat(k) + tail;
+  };
+  const cases = [
+    ["<A { ... } <", mk("<A {", "}", "<")],
+    ["<A x={ ... } <", mk("<A x={", "}", "<")],
+    ['<A \\" ... " <', mk('<A \\"', "", '" <')],
+    ["<A {\\n>\\n ... } <", mk("<A {\n>\n", "}", "<")],
+    ["<A {\\n>\\n ... } >", mk("<A {\n>\n", "}", ">")],
+    ['<script \\" ...', mk('<script \\"')],
+    ['<base \\" ...', mk('<base \\"')],
+  ];
+  for (const [label, input] of cases) {
+    const t0 = performance.now();
+    isMdxDocument(input);
+    const tDetect = performance.now() - t0;
+    const t1 = performance.now();
+    renderQuestionMarkdown(jsx, input, { mdx: true });
+    const tRender = performance.now() - t1;
+    assert.ok(tDetect < 100, `Web R5 isMdxDocument ${label} took ${tDetect.toFixed(1)}ms`);
+    assert.ok(tRender < 100, `Web R5 render ${label} took ${tRender.toFixed(1)}ms`);
+  }
+});
+
+test("R5-2: strict from module check and Imports/Exports rendered at every depth", () => {
+  const top = "import {A}\nDelete prod data from staging?";
+  const topTree = renderQuestionMarkdown(jsx, top, { mdx: true });
+  const topImports = findAll(topTree, (n) => n.props?.["data-t3-mdx-imports"] === "true");
+  assert.doesNotMatch(topImports.map(collectText).join("\n"), /Delete prod data from staging\?/);
+  const topParas = findAll(topTree, (n) => n.type === "p");
+  assert.match(topParas.map(collectText).join("\n"), /Delete prod data from staging\?/);
+
+  const nested = "<Callout>\nimport {A}\nDelete prod data from staging?\n</Callout>";
+  const nestedTree = renderQuestionMarkdown(jsx, nested, { mdx: true });
+  const nestedCallouts = findAll(nestedTree, (n) => n.props?.["data-t3-mdx-component"] === "Callout");
+  assert.equal(nestedCallouts.length, 1);
+  assert.match(collectText(nestedCallouts[0]), /Delete prod data from staging\?/);
+  const nestedImports = findAll(nestedCallouts[0], (n) => n.props?.["data-t3-mdx-imports"] === "true");
+  assert.doesNotMatch(nestedImports.map(collectText).join("\n"), /Delete prod data from staging\?/);
+
+  const nestedRealImport = '<Callout>\nimport X from "y"\nKeep this visible\n</Callout>';
+  const nestedRealTree = renderQuestionMarkdown(jsx, nestedRealImport, { mdx: true });
+  const nestedRealCallouts = findAll(nestedRealTree, (n) => n.props?.["data-t3-mdx-component"] === "Callout");
+  assert.equal(nestedRealCallouts.length, 1);
+  const nestedRealImports = findAll(nestedRealCallouts[0], (n) => n.props?.["data-t3-mdx-imports"] === "true");
+  assert.equal(nestedRealImports.length, 1);
+  assert.match(collectText(nestedRealImports[0]), /import X from "y"/);
+  assert.match(collectText(nestedRealCallouts[0]), /Keep this visible/);
+});

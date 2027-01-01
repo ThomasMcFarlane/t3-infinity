@@ -405,3 +405,56 @@ test("R4-4: mobile malformed earlier openers do not prevent later Callout or blo
     assert.doesNotMatch(json, />b\{\}<\/style>/);
   }
 });
+
+test("R5-1: mobile all 7 hostile 64 KB inputs finish in <100ms (parse + isMdxDocument)", () => {
+  const mk = (open, close = "", tail = "") => {
+    const k = Math.max(1, Math.floor((64 * 1024 - tail.length) / (open.length + close.length)));
+    return open.repeat(k) + close.repeat(k) + tail;
+  };
+  const cases = [
+    ["<A { ... } <", mk("<A {", "}", "<")],
+    ["<A x={ ... } <", mk("<A x={", "}", "<")],
+    ['<A \\" ... " <', mk('<A \\"', "", '" <')],
+    ["<A {\\n>\\n ... } <", mk("<A {\n>\n", "}", "<")],
+    ["<A {\\n>\\n ... } >", mk("<A {\n>\n", "}", ">")],
+    ['<script \\" ...', mk('<script \\"')],
+    ['<base \\" ...', mk('<base \\"')],
+  ];
+  for (const [label, input] of cases) {
+    const t0 = performance.now();
+    isMdxDocument(input);
+    const tDetect = performance.now() - t0;
+    const t1 = performance.now();
+    parseMarkdownBlocks(input, { mdx: true });
+    const tRender = performance.now() - t1;
+    assert.ok(tDetect < 100, `Mobile R5 isMdxDocument ${label} took ${tDetect.toFixed(1)}ms`);
+    assert.ok(tRender < 100, `Mobile R5 parse ${label} took ${tRender.toFixed(1)}ms`);
+  }
+});
+
+test("R5-2: mobile strict from module check and Imports/Exports rendered at every depth", () => {
+  const top = "import {A}\nDelete prod data from staging?";
+  const topBlocks = parseMarkdownBlocks(top, { mdx: true });
+  const topImports = topBlocks.filter((b) => b.type === "mdx_imports");
+  assert.doesNotMatch(JSON.stringify(topImports), /Delete prod data from staging\?/);
+  const topNonImports = topBlocks.filter((b) => b.type !== "mdx_imports");
+  assert.match(JSON.stringify(topNonImports), /Delete prod data from staging\?/);
+
+  const nested = "<Callout>\nimport {A}\nDelete prod data from staging?\n</Callout>";
+  const nestedBlocks = parseMarkdownBlocks(nested, { mdx: true });
+  const nestedCallouts = nestedBlocks.filter((b) => b.type === "mdx_component" && b.tagName === "Callout");
+  assert.equal(nestedCallouts.length, 1);
+  const nestedJson = JSON.stringify(nestedCallouts[0]);
+  assert.match(nestedJson, /Delete prod data from staging\?/);
+  const nestedImports = nestedCallouts[0].children.filter((b) => b.type === "mdx_imports");
+  assert.doesNotMatch(JSON.stringify(nestedImports), /Delete prod data from staging\?/);
+
+  const nestedRealImport = '<Callout>\nimport X from "y"\nKeep this visible\n</Callout>';
+  const nestedRealBlocks = parseMarkdownBlocks(nestedRealImport, { mdx: true });
+  const nestedRealCallouts = nestedRealBlocks.filter((b) => b.type === "mdx_component" && b.tagName === "Callout");
+  assert.equal(nestedRealCallouts.length, 1);
+  const nestedRealImports = nestedRealCallouts[0].children.filter((b) => b.type === "mdx_imports");
+  assert.equal(nestedRealImports.length, 1);
+  assert.match(JSON.stringify(nestedRealImports[0]), /import X from \\"y\\"/);
+  assert.match(JSON.stringify(nestedRealCallouts[0]), /Keep this visible/);
+});

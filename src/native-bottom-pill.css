@@ -2545,6 +2545,29 @@
   color: var(--mc-focus);
 }
 
+.t3-native-bottom-pill .mo-composer-attach-btn.is-unsupported {
+  opacity: 0.35;
+}
+
+.t3-native-bottom-pill .mo-composer-chip-progress {
+  display: block;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--mc-focus);
+}
+
+.t3-native-bottom-pill .mo-unified-composer {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.t3-native-bottom-pill .mo-mdr-composer .mo-unified-composer,
+.t3-native-bottom-pill .mo-mdr-comment-edit .mo-unified-composer,
+.t3-native-bottom-pill .mo-ap-note-wrap .mo-unified-composer,
+.t3-native-bottom-pill .mo-adr-comment-box .mo-unified-composer {
+  width: 100%;
+}
+
 .t3-native-bottom-pill .mo-composer-attach-count {
   position: absolute;
   top: -2px;
