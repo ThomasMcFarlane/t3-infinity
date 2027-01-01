@@ -1121,8 +1121,17 @@ describe("Watched tasks redesign and lease expiry (mo-7gxpyg, mo-ln1rgf)", () =>
     }
   });
 
-  it("enforces overflow protection, max-height, flat transparent rows, and bans thick one-sided left borders in CSS", () => {
+  it("enforces outer box matching Runtime/Thread details, overflow protection, max-height, flat transparent rows, and bans thick one-sided left borders (mo-mo5vsw)", () => {
     const css = readFileSync(new URL("../src/watched-tasks.css", import.meta.url), "utf8");
+    const mjs = readFileSync(new URL("../src/watched-tasks.mjs", import.meta.url), "utf8");
+    const runtimeMjs = readFileSync(new URL("../src/runtime-versions.mjs", import.meta.url), "utf8");
+    assert.match(runtimeMjs, /className:\s*"t3-rt-card dropdown-glass isolate contain-paint overflow-hidden rounded-2xl"/);
+    assert.match(mjs, /className:\s*"t3-rt-card t3-wt-card dropdown-glass isolate contain-paint overflow-hidden rounded-2xl"/);
+    const cardBlock = css.match(/\.t3-wt-card\s*\{([^}]*)\}/)?.[1] ?? "";
+    assert.ok(cardBlock.length > 0, ".t3-wt-card rule must exist");
+    assert.doesNotMatch(cardBlock, /background\s*:\s*transparent/i);
+    assert.doesNotMatch(cardBlock, /\bborder\s*:\s*0\b/);
+    assert.doesNotMatch(cardBlock, /\bpadding\s*:/);
     assert.doesNotMatch(css, /border-left\s*:\s*[34]px\s+solid/i);
     assert.match(css, /\.t3-wt-row[\s\S]*background:\s*transparent/);
     assert.match(css, /\.t3-wt-row-wrap \+ \.t3-wt-row-wrap[\s\S]*border-top:\s*1px solid/);

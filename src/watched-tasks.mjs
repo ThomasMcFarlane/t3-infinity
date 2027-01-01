@@ -1375,7 +1375,7 @@ export function createWatchedTasksComponent(React, jsx, jsxs, options = {}) {
       : rawPopoverEl;
 
     return jsxs("section", {
-      className: "t3-rt-card t3-wt-card",
+      className: "t3-rt-card t3-wt-card dropdown-glass isolate contain-paint overflow-hidden rounded-2xl",
       "data-t3-watched-tasks": "true",
       "data-t3-watched-thread": threadId,
       "data-locale": locale,

@@ -573,15 +573,7 @@ export function WatchedTasksPanel({
   return (
     <View
       accessibilityLabel={copy.title}
-      style={{
-        minWidth: 0,
-        flexShrink: 1,
-        gap: 4,
-        paddingVertical: 8,
-        borderTopWidth: 1,
-        borderTopColor: dividerColor,
-        backgroundColor: "transparent",
-      }}
+      className="min-w-0 w-full gap-1 overflow-hidden rounded-2xl border border-input-border/60 bg-card/80 p-3"
     >
       <View
         style={{
