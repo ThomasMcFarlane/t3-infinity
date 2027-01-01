@@ -105,8 +105,19 @@ export type PillCopy = {
   mdrEditorLabel: (title: string) => string;
   mdrQuotedTextPlaceholder: string;
   mdrCommentPlaceholder: string;
+  mdrInlineCommentLabel: string;
   mdrRemoveComment: string;
   mdrAddComment: string;
+  composerAttachFiles: string;
+  composerAttachmentsUnsupported: string;
+  composerDictateReply: string;
+  composerStopDictation: string;
+  composerRetryUpload: string;
+  composerRetryUploadFor: (label: string) => string;
+  composerRemoveAttachment: string;
+  composerRemoveAttachmentFor: (label: string) => string;
+  composerWaitUploads: string;
+  composerDictationActive: string;
   playAudio: string;
   pauseAudio: string;
   loadingAudio: string;
@@ -238,8 +249,19 @@ const COPY: Record<PillLocale, PillCopy> = {
     mdrEditorLabel: (title) => `Edit ${title}`,
     mdrQuotedTextPlaceholder: "Quoted text",
     mdrCommentPlaceholder: "Comment",
+    mdrInlineCommentLabel: "Inline comment",
     mdrRemoveComment: "Remove comment",
     mdrAddComment: "Add comment",
+    composerAttachFiles: "Attach files",
+    composerAttachmentsUnsupported: "Attachments are not supported for this field",
+    composerDictateReply: "Dictate reply",
+    composerStopDictation: "Stop dictation",
+    composerRetryUpload: "Retry upload",
+    composerRetryUploadFor: (label) => `Retry upload ${label}`,
+    composerRemoveAttachment: "Remove attachment",
+    composerRemoveAttachmentFor: (label) => `Remove ${label}`,
+    composerWaitUploads: "Wait for attachments to finish uploading.",
+    composerDictationActive: "Stop dictation before submitting.",
     playAudio: "Play audio",
     pauseAudio: "Pause audio",
     loadingAudio: "Loading audio…",
@@ -369,8 +391,19 @@ const COPY: Record<PillLocale, PillCopy> = {
     mdrEditorLabel: (title) => `แก้ไข ${title}`,
     mdrQuotedTextPlaceholder: "ข้อความที่อ้างอิง",
     mdrCommentPlaceholder: "ความคิดเห็น",
+    mdrInlineCommentLabel: "ความคิดเห็นในเอกสาร",
     mdrRemoveComment: "ลบความคิดเห็น",
     mdrAddComment: "เพิ่มความคิดเห็น",
+    composerAttachFiles: "แนบไฟล์",
+    composerAttachmentsUnsupported: "ช่องนี้ไม่รองรับการแนบไฟล์",
+    composerDictateReply: "พิมพ์ด้วยเสียง",
+    composerStopDictation: "หยุดพิมพ์ด้วยเสียง",
+    composerRetryUpload: "ลองอัปโหลดอีกครั้ง",
+    composerRetryUploadFor: (label) => `ลองอัปโหลด ${label} อีกครั้ง`,
+    composerRemoveAttachment: "ลบไฟล์แนบ",
+    composerRemoveAttachmentFor: (label) => `ลบ ${label}`,
+    composerWaitUploads: "กรุณารอให้อัปโหลดไฟล์แนบเสร็จสิ้นก่อน",
+    composerDictationActive: "กรุณาหยุดพิมพ์ด้วยเสียงก่อนส่ง",
     playAudio: "เล่นเสียง",
     pauseAudio: "หยุดเสียงชั่วคราว",
     loadingAudio: "กำลังโหลดเสียง…",

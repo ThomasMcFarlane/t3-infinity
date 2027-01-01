@@ -44,6 +44,7 @@ import {
   MAX_PROMPT_MEDIA_ITEMS,
   MAX_QUESTION_MEDIA_ITEMS,
   RUNNING_TASK_STATUSES,
+  appendAttachmentsMarkdown,
   buildApprovalAnswerBody,
   buildPromptDraftPayload,
   buildStructuredAnswers,
@@ -1711,6 +1712,8 @@ function renderMarkdownReviewSection(jsx, {
   setActiveCommentId,
   onReviewChange,
   keyPrefix,
+  voiceProps = null,
+  attachmentProps = null,
 }) {
   const copy = pillCopy ?? PILL_COPY_BY_LOCALE["en-GB"];
   const spec = prompt.markdown_review;
@@ -1794,8 +1797,41 @@ function renderMarkdownReviewSection(jsx, {
       : `Comment exceeds the ${MAX_MARKDOWN_REVIEW_COMMENT_CHARS.toLocaleString("en-GB")}-character limit (${editCommentCharCount.toLocaleString("en-GB")} characters). Shorten the comment before saving.`)
     : null;
 
+  const newCommentAttachments = Array.isArray(attachmentProps?.newCommentAttachments)
+    ? attachmentProps.newCommentAttachments
+    : EMPTY_LIST;
+  const newCommentUploading = newCommentAttachments.some((a) => a?.status === "uploading");
+  const newCommentHasError = newCommentAttachments.some((a) => a?.status === "error");
+  const readyNewCommentAttachments = newCommentAttachments.filter((a) => a?.status === "ready");
+  const isNewCommentVoiceActive = Boolean(
+    voiceProps?.commentTargetId
+    && (voiceProps?.voiceRecordingTargetId === voiceProps.commentTargetId
+      || voiceProps?.voicePendingId === voiceProps.commentTargetId),
+  );
+  const canSaveNewComment = Boolean(
+    (trimmedCommentInput || readyNewCommentAttachments.length > 0)
+    && !isCommentTooLong
+    && !newCommentUploading
+    && !newCommentHasError
+    && !isNewCommentVoiceActive,
+  );
+
   const saveNewComment = () => {
-    const trimmed = String(commentInput ?? "").trim();
+    if (isNewCommentVoiceActive) {
+      voiceProps?.onError?.(copy.composerDictationActive);
+      return;
+    }
+    if (newCommentUploading) {
+      voiceProps?.onError?.(copy.composerWaitUploads);
+      return;
+    }
+    if (newCommentHasError) return;
+    const combined = appendAttachmentsMarkdown(
+      String(commentInput ?? ""),
+      readyNewCommentAttachments,
+      attachmentProps?.projectSlug ?? null,
+    );
+    const trimmed = combined.trim();
     if (!trimmed || !allowComments || disabled || !pendingSelection) return;
     if (unicodeCharCount(trimmed) > MAX_MARKDOWN_REVIEW_COMMENT_CHARS) return;
     if (comments.length >= MAX_MARKDOWN_REVIEW_COMMENTS) return;
@@ -1823,6 +1859,10 @@ function renderMarkdownReviewSection(jsx, {
       ...(hasEditedContent ? { editedContent: reviewValue.editedContent } : {}),
       comments: nextComments,
     }, { immediate: true });
+    if (voiceProps?.commentTargetId) {
+      voiceProps.clearVoiceTarget?.(voiceProps.commentTargetId, "mdr-comment-saved");
+    }
+    attachmentProps?.clearNewCommentAttachments?.();
     setPendingSelection(null);
     setCommentInput("");
     setGeneralQuote("");
@@ -1838,6 +1878,10 @@ function renderMarkdownReviewSection(jsx, {
 
   const deleteComment = (commentId) => {
     if (disabled || !allowComments) return;
+    if (voiceProps?.editTargetPrefix) {
+      voiceProps.clearVoiceTarget?.(`${voiceProps.editTargetPrefix}:${commentId}`, "mdr-comment-deleted");
+    }
+    attachmentProps?.clearEditAttachments?.(commentId);
     const nextComments = comments.filter((c) => c.id !== commentId);
     onReviewChange(question, prompt, {
       ...(hasEditedContent ? { editedContent: reviewValue.editedContent } : {}),
@@ -1849,7 +1893,28 @@ function renderMarkdownReviewSection(jsx, {
 
   const saveEditedComment = (commentId) => {
     if (disabled || !allowComments || !editingComment) return;
-    const trimmed = String(editingComment.text ?? "").trim();
+    const editTargetId = voiceProps?.editTargetPrefix ? `${voiceProps.editTargetPrefix}:${commentId}` : null;
+    const isEditVoiceActive = Boolean(
+      editTargetId
+      && (voiceProps?.voiceRecordingTargetId === editTargetId || voiceProps?.voicePendingId === editTargetId),
+    );
+    if (isEditVoiceActive) {
+      voiceProps?.onError?.(copy.composerDictationActive);
+      return;
+    }
+    const editAtts = attachmentProps?.getEditAttachments?.(commentId) ?? EMPTY_LIST;
+    if (editAtts.some((a) => a?.status === "uploading")) {
+      voiceProps?.onError?.(copy.composerWaitUploads);
+      return;
+    }
+    if (editAtts.some((a) => a?.status === "error")) return;
+    const readyEditAtts = editAtts.filter((a) => a?.status === "ready");
+    const combined = appendAttachmentsMarkdown(
+      String(editingComment.text ?? ""),
+      readyEditAtts,
+      attachmentProps?.projectSlug ?? null,
+    );
+    const trimmed = combined.trim();
     if (!trimmed) return;
     if (unicodeCharCount(trimmed) > MAX_MARKDOWN_REVIEW_COMMENT_CHARS) return;
     const nextComments = comments.map((c) => (
@@ -1861,6 +1926,10 @@ function renderMarkdownReviewSection(jsx, {
       ...(hasEditedContent ? { editedContent: reviewValue.editedContent } : {}),
       comments: nextComments,
     }, { immediate: true });
+    if (editTargetId) {
+      voiceProps.clearVoiceTarget?.(editTargetId, "mdr-edit-saved");
+    }
+    attachmentProps?.clearEditAttachments?.(commentId);
     setEditingComment(null);
   };
 
@@ -2142,15 +2211,44 @@ function renderMarkdownReviewSection(jsx, {
                 className: "mo-mdr-quote",
                 children: pendingSelection.quote,
               }, "qblk"),
-            jsx("textarea", {
-              className: "mo-mdr-comment-input",
-              "data-t3-pill-mdr-comment-input": "true",
+            renderUnifiedCardComposer(jsx, {
+              surface: "markdown_review",
+              pillCopy: copy,
+              inputClassName: "mo-mdr-comment-input",
+              inputDataAttrs: { "data-t3-pill-mdr-comment-input": "true" },
               rows: 2,
-              "aria-label": copy.mdrInlineCommentLabel,
-              "aria-invalid": isCommentTooLong ? "true" : undefined,
+              disabled,
+              ariaLabel: copy.mdrInlineCommentLabel,
+              ariaInvalid: isCommentTooLong ? "true" : undefined,
               placeholder: copy.mdrCommentPlaceholder,
               value: commentInput,
               onChange: (event) => setCommentInput(event?.target?.value ?? ""),
+              onSubmitShortcut: () => {
+                if (canSaveNewComment) saveNewComment();
+              },
+              attachments: newCommentAttachments,
+              onAttachFiles: attachmentProps?.onAttachNewCommentFiles,
+              onRetryAttachment: attachmentProps?.onRetryNewCommentAttachment,
+              onRemoveAttachment: attachmentProps?.onRemoveNewCommentAttachment,
+              voiceTargetId: voiceProps?.commentTargetId ?? null,
+              isMicListening: Boolean(voiceProps?.commentTargetId && voiceProps?.voiceRecordingTargetId === voiceProps.commentTargetId),
+              voiceDisabled: Boolean(voiceProps?.voicePendingId && voiceProps.voicePendingId !== voiceProps?.commentTargetId),
+              onToggleVoice: voiceProps?.onToggleTextVoice && voiceProps?.commentTargetId
+                ? (event) => voiceProps.onToggleTextVoice({
+                  targetId: voiceProps.commentTargetId,
+                  label: copy.mdrInlineCommentLabel,
+                  getText: () => (typeof voiceProps.getCommentText === "function" ? voiceProps.getCommentText() : commentInput),
+                  applyText: (nextText) => {
+                    if (typeof voiceProps.applyCommentText === "function") {
+                      voiceProps.applyCommentText(nextText);
+                    } else {
+                      setCommentInput(nextText);
+                    }
+                  },
+                  onError: voiceProps.onError,
+                  event,
+                })
+                : undefined,
             }, "cin"),
             ...(commentLengthError
               ? [jsx("div", {
@@ -2168,6 +2266,10 @@ function renderMarkdownReviewSection(jsx, {
                   className: "mo-mdr-btn",
                   "data-t3-pill-mdr-comment-cancel": "true",
                   onClick: () => {
+                    if (voiceProps?.commentTargetId) {
+                      voiceProps.clearVoiceTarget?.(voiceProps.commentTargetId, "mdr-comment-cancelled");
+                    }
+                    attachmentProps?.clearNewCommentAttachments?.();
                     setPendingSelection(null);
                     setCommentInput("");
                     setGeneralQuote("");
@@ -2178,7 +2280,7 @@ function renderMarkdownReviewSection(jsx, {
                   type: "button",
                   className: "mo-mdr-btn is-primary",
                   "data-t3-pill-mdr-comment-save": "true",
-                  disabled: !trimmedCommentInput || isCommentTooLong,
+                  disabled: !canSaveNewComment,
                   onClick: saveNewComment,
                   children: copy.mdrSaveComment,
                 }, "save"),
@@ -2204,47 +2306,106 @@ function renderMarkdownReviewSection(jsx, {
                   children: item.quote,
                 }, "q"),
                 isEditing
-                  ? jsx("div", {
-                    className: "mo-mdr-comment-edit",
-                    children: [
-                      jsx("textarea", {
-                        className: "mo-mdr-comment-input",
-                        "data-t3-pill-mdr-comment-edit-input": item.id,
-                        "aria-label": copy.mdrInlineCommentLabel,
-                        "aria-invalid": isEditCommentTooLong ? "true" : undefined,
-                        rows: 2,
-                        value: editingComment.text,
-                        onChange: (event) => setEditingComment({ id: item.id, text: event?.target?.value ?? "" }),
-                      }, "ein"),
-                      ...(editCommentLengthError
-                        ? [jsx("div", {
-                          className: "mo-mdr-error",
-                          role: "alert",
-                          "data-t3-pill-mdr-comment-edit-error": item.id,
-                          children: editCommentLengthError,
-                        }, "eerr")]
-                        : []),
-                      jsx("div", {
-                        className: "mo-mdr-composer-actions",
-                        children: [
-                          jsx("button", {
-                            type: "button",
-                            className: "mo-mdr-btn",
-                            onClick: () => setEditingComment(null),
-                            children: copy.mdrCancel,
-                          }, "ecancel"),
-                          jsx("button", {
-                            type: "button",
-                            className: "mo-mdr-btn is-primary",
-                            "data-t3-pill-mdr-comment-edit-save": item.id,
-                            disabled: !trimmedEditCommentText || isEditCommentTooLong,
-                            onClick: () => saveEditedComment(item.id),
-                            children: copy.mdrSave,
-                          }, "esave"),
-                        ],
-                      }, "eact"),
-                    ],
-                  }, "edit")
+                  ? (() => {
+                    const editTargetId = voiceProps?.editTargetPrefix ? `${voiceProps.editTargetPrefix}:${item.id}` : null;
+                    const editAtts = attachmentProps?.getEditAttachments?.(item.id) ?? EMPTY_LIST;
+                    const editUploading = editAtts.some((a) => a?.status === "uploading");
+                    const editHasError = editAtts.some((a) => a?.status === "error");
+                    const editReadyCount = editAtts.filter((a) => a?.status === "ready").length;
+                    const isEditVoiceActive = Boolean(
+                      editTargetId
+                      && (voiceProps?.voiceRecordingTargetId === editTargetId || voiceProps?.voicePendingId === editTargetId),
+                    );
+                    const canSaveEdit = Boolean(
+                      (trimmedEditCommentText || editReadyCount > 0)
+                      && !isEditCommentTooLong
+                      && !editUploading
+                      && !editHasError
+                      && !isEditVoiceActive,
+                    );
+                    return jsx("div", {
+                      className: "mo-mdr-comment-edit",
+                      children: [
+                        renderUnifiedCardComposer(jsx, {
+                          surface: "markdown_review",
+                          pillCopy: copy,
+                          inputClassName: "mo-mdr-comment-input",
+                          inputDataAttrs: { "data-t3-pill-mdr-comment-edit-input": item.id },
+                          rows: 2,
+                          disabled,
+                          ariaLabel: copy.mdrInlineCommentLabel,
+                          ariaInvalid: isEditCommentTooLong ? "true" : undefined,
+                          value: editingComment.text,
+                          onChange: (event) => setEditingComment({ id: item.id, text: event?.target?.value ?? "" }),
+                          onSubmitShortcut: () => {
+                            if (canSaveEdit) saveEditedComment(item.id);
+                          },
+                          attachments: editAtts,
+                          onAttachFiles: attachmentProps?.onAttachEditFiles
+                            ? (files) => attachmentProps.onAttachEditFiles(item.id, files)
+                            : undefined,
+                          onRetryAttachment: attachmentProps?.onRetryEditAttachment
+                            ? (att) => attachmentProps.onRetryEditAttachment(item.id, att)
+                            : undefined,
+                          onRemoveAttachment: attachmentProps?.onRemoveEditAttachment
+                            ? (localId, ev) => attachmentProps.onRemoveEditAttachment(item.id, localId, ev)
+                            : undefined,
+                          voiceTargetId: editTargetId,
+                          isMicListening: Boolean(editTargetId && voiceProps?.voiceRecordingTargetId === editTargetId),
+                          voiceDisabled: Boolean(voiceProps?.voicePendingId && voiceProps.voicePendingId !== editTargetId),
+                          onToggleVoice: voiceProps?.onToggleTextVoice && editTargetId
+                            ? (event) => voiceProps.onToggleTextVoice({
+                              targetId: editTargetId,
+                              label: copy.mdrInlineCommentLabel,
+                              getText: () => (typeof voiceProps.getEditText === "function" ? voiceProps.getEditText(item.id) : editingComment.text),
+                              applyText: (nextText) => {
+                                if (typeof voiceProps.applyEditText === "function") {
+                                  voiceProps.applyEditText(item.id, nextText);
+                                } else {
+                                  setEditingComment({ id: item.id, text: nextText });
+                                }
+                              },
+                              onError: voiceProps.onError,
+                              event,
+                            })
+                            : undefined,
+                        }, "ein"),
+                        ...(editCommentLengthError
+                          ? [jsx("div", {
+                            className: "mo-mdr-error",
+                            role: "alert",
+                            "data-t3-pill-mdr-comment-edit-error": item.id,
+                            children: editCommentLengthError,
+                          }, "eerr")]
+                          : []),
+                        jsx("div", {
+                          className: "mo-mdr-composer-actions",
+                          children: [
+                            jsx("button", {
+                              type: "button",
+                              className: "mo-mdr-btn",
+                              onClick: () => {
+                                if (editTargetId) {
+                                  voiceProps.clearVoiceTarget?.(editTargetId, "mdr-edit-cancelled");
+                                }
+                                attachmentProps?.clearEditAttachments?.(item.id);
+                                setEditingComment(null);
+                              },
+                              children: copy.mdrCancel,
+                            }, "ecancel"),
+                            jsx("button", {
+                              type: "button",
+                              className: "mo-mdr-btn is-primary",
+                              "data-t3-pill-mdr-comment-edit-save": item.id,
+                              disabled: !canSaveEdit,
+                              onClick: () => saveEditedComment(item.id),
+                              children: copy.mdrSave,
+                            }, "esave"),
+                          ],
+                        }, "eact"),
+                      ],
+                    }, "edit");
+                  })()
                   : jsx("div", {
                     className: "mo-mdr-comment-body",
                     children: item.comment,
@@ -4033,6 +4194,16 @@ const PILL_COPY_BY_LOCALE = {
     galleryUnavailable: "Image unavailable",
     galleryRetry: "Retry",
     galleryImagePreview: "Image preview",
+    composerAttachFiles: "Attach files",
+    composerAttachmentsUnsupported: "Attachments are not supported for this field",
+    composerDictateReply: "Dictate reply",
+    composerStopDictation: "Stop dictation",
+    composerRetryUpload: "Retry upload",
+    composerRetryUploadFor: (name) => `Retry upload ${name}`,
+    composerRemoveAttachment: "Remove attachment",
+    composerRemoveAttachmentFor: (name) => `Remove ${name}`,
+    composerWaitUploads: "Wait for attachments to finish uploading.",
+    composerDictationActive: "Stop dictation before submitting.",
   },
   th: {
     customDurationPlaceholder: "เช่น 45m",
@@ -4189,6 +4360,16 @@ const PILL_COPY_BY_LOCALE = {
     galleryUnavailable: "ไม่สามารถโหลดภาพได้",
     galleryRetry: "ลองอีกครั้ง",
     galleryImagePreview: "ตัวอย่างภาพ",
+    composerAttachFiles: "แนบไฟล์",
+    composerAttachmentsUnsupported: "ช่องนี้ไม่รองรับการแนบไฟล์",
+    composerDictateReply: "พิมพ์ด้วยเสียง",
+    composerStopDictation: "หยุดการพิมพ์ด้วยเสียง",
+    composerRetryUpload: "อัปโหลดอีกครั้ง",
+    composerRetryUploadFor: (name) => `อัปโหลด ${name} อีกครั้ง`,
+    composerRemoveAttachment: "ลบไฟล์แนบ",
+    composerRemoveAttachmentFor: (name) => `ลบ ${name}`,
+    composerWaitUploads: "กรุณารอให้การอัปโหลดไฟล์แนบเสร็จสิ้น",
+    composerDictationActive: "กรุณาหยุดการพิมพ์ด้วยเสียงก่อนส่ง",
   },
 };
 
@@ -4927,6 +5108,252 @@ function renderMicIcon(jsx, key = "mic-ico") {
     ],
   }, key);
 }
+
+export function renderUnifiedCardComposer(jsx, {
+  className = "",
+  surface = "question",
+  noteMode = undefined,
+  textareaRef = undefined,
+  fileInputRef = undefined,
+  inputId = undefined,
+  inputClassName = "",
+  inputDataAttrs = {},
+  rows = 1,
+  disabled = false,
+  voiceDisabled = false,
+  attachDisabled = false,
+  ariaLabel = "Reply",
+  ariaInvalid = undefined,
+  placeholder = "",
+  value = "",
+  onChange = undefined,
+  onFocus = undefined,
+  onBlur = undefined,
+  onPaste = undefined,
+  onKeyDown = undefined,
+  onSubmitShortcut = undefined,
+  isDragActive = false,
+  onDragOver = undefined,
+  onDragLeave = undefined,
+  onDrop = undefined,
+  attachments = EMPTY_LIST,
+  readyAttachmentsCount = 0,
+  uploadingAttachments = false,
+  onAttachFiles = undefined,
+  onRetryAttachment = undefined,
+  onRemoveAttachment = undefined,
+  voiceTargetId = null,
+  isMicListening = false,
+  voiceLabel = undefined,
+  onToggleVoice = undefined,
+  pillCopy = undefined,
+  toolbarExtraLeft = null,
+  toolbarExtraRight = null,
+} = {}, key = "composer") {
+  const copy = pillCopy ?? PILL_COPY_BY_LOCALE["en-GB"];
+  const supportsAttachments = typeof onAttachFiles === "function";
+  const resolvedAttachments = Array.isArray(attachments) ? attachments : EMPTY_LIST;
+  const resolvedReadyCount = typeof readyAttachmentsCount === "number"
+    ? readyAttachmentsCount
+    : resolvedAttachments.filter((a) => a?.status === "ready").length;
+  const isUploading = Boolean(uploadingAttachments || resolvedAttachments.some((a) => a?.status === "uploading"));
+  const resolvedVoiceLabel = voiceLabel || (isMicListening ? copy.composerStopDictation : copy.composerDictateReply);
+  const attachTitle = supportsAttachments ? copy.composerAttachFiles : copy.composerAttachmentsUnsupported;
+  const containerClasses = [
+    "mo-composer",
+    "mo-unified-composer",
+    isDragActive ? "is-drag-active" : "",
+    className,
+  ].filter(Boolean).join(" ");
+  const textareaClasses = [
+    "mo-composer-input",
+    inputClassName,
+  ].filter(Boolean).join(" ");
+
+  const handleKeyDown = (event) => {
+    if (typeof onKeyDown === "function") {
+      onKeyDown(event);
+      return;
+    }
+    if (event?.key === "Escape") return;
+    event?.stopPropagation?.();
+    const isComposing = Boolean(event?.isComposing || event?.nativeEvent?.isComposing || event?.keyCode === 229);
+    if (
+      typeof onSubmitShortcut === "function"
+      && !isComposing
+      && event?.key === "Enter"
+      && (event.metaKey || event.ctrlKey)
+    ) {
+      event?.preventDefault?.();
+      onSubmitShortcut(event);
+    }
+  };
+
+  return jsx("div", {
+    className: containerClasses,
+    "data-t3-pill-composer": "true",
+    "data-unified-composer": "true",
+    "data-unified-composer-surface": surface,
+    ...(noteMode ? { "data-t3-pill-note-mode": noteMode } : {}),
+    ...(supportsAttachments && onDragOver ? { onDragOver } : {}),
+    ...(supportsAttachments && onDragLeave ? { onDragLeave } : {}),
+    ...(supportsAttachments && onDrop ? { onDrop } : {}),
+    children: [
+      ...(resolvedAttachments.length > 0
+        ? [jsx("div", {
+          className: "mo-composer-chips",
+          "data-t3-pill-attachments": "true",
+          children: resolvedAttachments.map((att) => {
+            const pct = typeof att?.progress === "number" && Number.isFinite(att.progress)
+              ? Math.max(0, Math.min(100, Math.round(att.progress)))
+              : null;
+            const label = att.status === "uploading"
+              ? (pct !== null ? `${att.filename} (${pct}%)` : `${att.filename}…`)
+              : att.filename;
+            return jsx("span", {
+              className: `mo-composer-chip${att.status === "error" ? " is-error" : ""}`,
+              "data-attachment-status": att.status,
+              children: [
+                jsx("span", {
+                  className: "mo-composer-chip-name",
+                  title: att.error ? `${att.filename}: ${att.error}` : att.filename,
+                  children: label,
+                }, "name"),
+                ...(att.status === "uploading" && pct !== null
+                  ? [jsx("span", {
+                    className: "mo-composer-chip-progress",
+                    role: "progressbar",
+                    "aria-valuemin": 0,
+                    "aria-valuemax": 100,
+                    "aria-valuenow": pct,
+                    style: { width: `${pct}%` },
+                  }, "prog")]
+                  : []),
+                ...(att.status === "error" && att.file && typeof onRetryAttachment === "function"
+                  ? [jsx("button", {
+                    type: "button",
+                    className: "mo-composer-chip-btn",
+                    "aria-label": typeof copy.composerRetryUploadFor === "function" ? copy.composerRetryUploadFor(att.filename) : `Retry upload ${att.filename}`,
+                    title: copy.composerRetryUpload || "Retry upload",
+                    onClick: (event) => {
+                      stopEvent(event);
+                      onRetryAttachment(att);
+                    },
+                    children: "↻",
+                  }, "retry")]
+                  : []),
+                ...(typeof onRemoveAttachment === "function"
+                  ? [jsx("button", {
+                    type: "button",
+                    className: "mo-composer-chip-btn",
+                    "aria-label": typeof copy.composerRemoveAttachmentFor === "function" ? copy.composerRemoveAttachmentFor(att.filename) : `Remove ${att.filename}`,
+                    title: copy.composerRemoveAttachment || "Remove attachment",
+                    onClick: (event) => onRemoveAttachment(att.localId, event),
+                    children: "×",
+                  }, "rm")]
+                  : []),
+              ],
+            }, att.localId);
+          }),
+        }, "chips")]
+        : []),
+      jsx("textarea", {
+        ...(inputId ? { id: inputId } : {}),
+        ...(textareaRef ? { ref: textareaRef } : {}),
+        className: textareaClasses,
+        ...inputDataAttrs,
+        rows,
+        disabled,
+        "aria-label": ariaLabel,
+        ...(ariaInvalid ? { "aria-invalid": ariaInvalid } : {}),
+        placeholder,
+        value,
+        onChange,
+        ...(onFocus ? { onFocus } : {}),
+        ...(onBlur ? { onBlur } : {}),
+        ...(onPaste ? { onPaste } : {}),
+        onKeyDown: handleKeyDown,
+      }, "ta"),
+      jsx("div", {
+        className: "mo-composer-toolbar",
+        children: [
+          jsx("div", {
+            className: "mo-composer-tools-left",
+            children: [
+              ...(supportsAttachments
+                ? [jsx("input", {
+                  ...(fileInputRef ? { ref: fileInputRef } : {}),
+                  type: "file",
+                  multiple: true,
+                  className: "mo-composer-file-input",
+                  "data-t3-pill-file-input": "true",
+                  disabled: disabled || attachDisabled,
+                  onChange: (event) => {
+                    const files = event?.target?.files;
+                    if (files && files.length > 0) {
+                      onAttachFiles(files);
+                    }
+                    if (event?.target) {
+                      event.target.value = "";
+                    }
+                  },
+                }, "file")]
+                : []),
+              jsx("button", {
+                type: "button",
+                className: `mo-composer-icon-btn mo-composer-attach-btn${isUploading ? " is-uploading" : ""}${!supportsAttachments ? " is-unsupported" : ""}`,
+                "data-t3-pill-attach": "true",
+                "aria-label": attachTitle,
+                "aria-disabled": !supportsAttachments ? "true" : undefined,
+                title: attachTitle,
+                disabled: disabled || attachDisabled || !supportsAttachments,
+                onClick: (event) => {
+                  stopEvent(event);
+                  if (supportsAttachments) {
+                    const inputEl = fileInputRef?.current
+                      ?? event?.currentTarget?.parentElement?.querySelector?.("input[type=\"file\"]")
+                      ?? null;
+                    inputEl?.click?.();
+                  }
+                },
+                children: [
+                  renderPaperclipIcon(jsx, "clip"),
+                  ...(resolvedReadyCount > 0
+                    ? [jsx("span", { className: "mo-composer-attach-count", children: String(resolvedReadyCount) }, "acnt")]
+                    : []),
+                ],
+              }, "attach"),
+              ...(toolbarExtraLeft ? [toolbarExtraLeft] : []),
+            ],
+          }, "tl"),
+          jsx("div", {
+            className: "mo-composer-tools-right",
+            children: [
+              ...(toolbarExtraRight ? [toolbarExtraRight] : []),
+              jsx("button", {
+                type: "button",
+                className: `mo-composer-icon-btn mo-composer-voice-btn${isMicListening ? " is-listening" : ""}`,
+                "data-t3-pill-mic": "true",
+                ...(voiceTargetId ? { "data-t3-pill-mic-target": voiceTargetId } : {}),
+                "aria-label": resolvedVoiceLabel,
+                "aria-pressed": isMicListening ? "true" : "false",
+                title: resolvedVoiceLabel,
+                disabled: disabled || voiceDisabled || typeof onToggleVoice !== "function",
+                onClick: (event) => {
+                  stopEvent(event);
+                  if (typeof onToggleVoice === "function") onToggleVoice(event);
+                },
+                children: renderMicIcon(jsx, "mic"),
+              }, "mic"),
+            ],
+          }, "tr"),
+        ],
+      }, "tb"),
+    ],
+  }, key);
+}
+
+export { renderUnifiedCardComposer as UnifiedCardComposer };
 
 function renderProjectIcon(jsx, {
   projectKey,
@@ -9361,6 +9788,8 @@ export function NativeBottomPill({
   const [adrQuestionDraftById, setAdrQuestionDraftById] = useState(() => ({}));
   const [adrQuestionSubmittingId, setAdrQuestionSubmittingId] = useState(null);
   const [adrQuestionErrorById, setAdrQuestionErrorById] = useState(() => ({}));
+  const adrQuestionDraftByIdRef = useRef(adrQuestionDraftById);
+  adrQuestionDraftByIdRef.current = adrQuestionDraftById;
   const adrQuestionIdempotencyKeyByIdRef = useRef({});
   const expandedAdrIdRef = useRef(null);
   expandedAdrIdRef.current = expandedAdrId;
@@ -9368,6 +9797,11 @@ export function NativeBottomPill({
   adrDetailByIdRef.current = adrDetailById;
   const adrReviewDraftByIdRef = useRef(adrReviewDraftById);
   adrReviewDraftByIdRef.current = adrReviewDraftById;
+  const adrCommentByIdRef = useRef(adrCommentById);
+  adrCommentByIdRef.current = adrCommentById;
+  const [projectAttachmentsByKey, setProjectAttachmentsByKey] = useState(() => ({}));
+  const projectAttachmentsByKeyRef = useRef(projectAttachmentsByKey);
+  projectAttachmentsByKeyRef.current = projectAttachmentsByKey;
   const loadAdrDetailRef = useRef(null);
   const [questionsLoaded, setQuestionsLoaded] = useState(() => {
     if (hasExplicitInitialQuestions || Boolean(disableLiveUpdates)) return true;
@@ -9414,9 +9848,15 @@ export function NativeBottomPill({
     setMdrModeByPromptKey((prev) => (prev[targetKey] === "review" ? prev : { ...prev, [targetKey]: "review" }));
   }, [activeMdrEditKey]);
   const [mdrPendingByPromptKey, setMdrPendingByPromptKey] = useState(() => ({}));
+  const mdrPendingByPromptKeyRef = useRef(mdrPendingByPromptKey);
+  mdrPendingByPromptKeyRef.current = mdrPendingByPromptKey;
   const [mdrCommentInputByPromptKey, setMdrCommentInputByPromptKey] = useState(() => ({}));
+  const mdrCommentInputByPromptKeyRef = useRef(mdrCommentInputByPromptKey);
+  mdrCommentInputByPromptKeyRef.current = mdrCommentInputByPromptKey;
   const [mdrGeneralQuoteByPromptKey, setMdrGeneralQuoteByPromptKey] = useState(() => ({}));
   const [mdrEditingCommentByPromptKey, setMdrEditingCommentByPromptKey] = useState(() => ({}));
+  const mdrEditingCommentByPromptKeyRef = useRef(mdrEditingCommentByPromptKey);
+  mdrEditingCommentByPromptKeyRef.current = mdrEditingCommentByPromptKey;
   const [mdrActiveCommentByPromptKey, setMdrActiveCommentByPromptKey] = useState(() => ({}));
   const [errorByQuestionId, setErrorByQuestionId] = useState(() => ({}));
   const [draftErrorByQuestionId, setDraftErrorByQuestionId] = useState(() => ({}));
@@ -15070,10 +15510,34 @@ export function NativeBottomPill({
   }, [client, pillCopy.adrLoadError, pillCopy.adrUpdatedRemotely]);
   loadAdrDetailRef.current = loadAdrDetail;
 
+  const clearVoiceTargetIfActive = useCallback((matcher, reason = "closed") => {
+    const activeId = voiceTargetIdRef.current;
+    if (!activeId) return;
+    const matches = typeof matcher === "function" ? Boolean(matcher(activeId)) : activeId === matcher;
+    if (!matches) return;
+    effectiveVoiceDockStore?.clearNativeVoiceTarget?.(activeId, { reason });
+    voiceTargetIdRef.current = null;
+    setVoiceRecordingTargetId((cur) => (cur === activeId ? null : cur));
+    setVoicePendingId((cur) => (cur === activeId ? null : cur));
+  }, [effectiveVoiceDockStore]);
+
   const handleOpenAdr = useCallback((adrId, event) => {
     stopEvent(event);
     const cleanId = typeof adrId === "string" ? adrId.trim() : "";
     if (!cleanId) return;
+    const nextAdrKey = `adr:${cleanId}`;
+    clearVoiceTargetIfActive((id) => (
+      (
+        id.startsWith("native-adr:")
+        || id.startsWith("native-adr-qa:")
+        || id.startsWith("native-adr-mdr-comment:")
+        || id.startsWith("native-adr-mdr-edit:")
+      )
+      && id !== `native-adr:${cleanId}`
+      && id !== `native-adr-qa:${cleanId}`
+      && id !== `native-adr-mdr-comment:${nextAdrKey}`
+      && !id.startsWith(`native-adr-mdr-edit:${nextAdrKey}:`)
+    ), "adr-switched");
     setAdrActionError(null);
     setAdrActionNotice(null);
     setAdrHydrationError(null);
@@ -15097,7 +15561,7 @@ export function NativeBottomPill({
         };
       });
     }
-  }, [adrDetailById, loadAdrDetail, rawAdrs, markAttentionSeen]);
+  }, [adrDetailById, clearVoiceTargetIfActive, loadAdrDetail, rawAdrs, markAttentionSeen]);
 
   const handleAdrReviewChange = useCallback((_synthQuestion, synthPrompt, nextReviewValue) => {
     const adrId = typeof synthPrompt?.__adrId === "string" ? synthPrompt.__adrId : null;
@@ -15117,7 +15581,33 @@ export function NativeBottomPill({
   const handleAdrAskQuestion = useCallback(async (adrId) => {
     const cleanId = typeof adrId === "string" ? adrId.trim() : "";
     if (!cleanId || adrQuestionSubmittingId) return;
-    const text = (adrQuestionDraftById[cleanId] ?? "").trim();
+    const qaVoiceTargetId = `native-adr-qa:${cleanId}`;
+    if (voiceTargetIdRef.current === qaVoiceTargetId) {
+      setAdrQuestionErrorById((prev) => ({ ...prev, [cleanId]: pillCopy.composerDictationActive }));
+      return;
+    }
+    const qaKey = `adr-qa:${cleanId}`;
+    const qaAttachments = projectAttachmentsByKeyRef.current[qaKey] ?? EMPTY_LIST;
+    if (qaAttachments.some((item) => item.status === "error")) {
+      setAdrQuestionErrorById((prev) => ({ ...prev, [cleanId]: pillCopy.composerWaitUploads }));
+      return;
+    }
+    if (qaAttachments.some((item) => item.status === "uploading")) {
+      setAdrQuestionErrorById((prev) => ({ ...prev, [cleanId]: pillCopy.composerWaitUploads }));
+      return;
+    }
+    const readyQaAttachments = qaAttachments
+      .filter((item) => item.status === "ready" && (item.attachmentId || item.meta))
+      .map((item) => item.meta ?? {
+        id: item.attachmentId,
+        filename: item.filename,
+        content_type: item.contentType,
+        size_bytes: item.sizeBytes,
+        url: item.url,
+      });
+    const projectSlug = adrDetailByIdRef.current[cleanId]?.project ?? null;
+    const rawText = (adrQuestionDraftByIdRef.current[cleanId] ?? adrQuestionDraftById[cleanId] ?? "").trim();
+    const text = appendAttachmentsMarkdown(rawText, readyQaAttachments, projectSlug).trim();
     if (!text) return;
     if (typeof client?.addAdrComment !== "function") {
       setAdrQuestionErrorById((prev) => ({ ...prev, [cleanId]: pillCopy.adrAskError }));
@@ -15157,7 +15647,18 @@ export function NativeBottomPill({
           };
         });
       }
-      setAdrQuestionDraftById((prev) => ({ ...prev, [cleanId]: "" }));
+      setProjectAttachmentsByKey((prev) => {
+        if (!(qaKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[qaKey];
+        projectAttachmentsByKeyRef.current = next;
+        return next;
+      });
+      setAdrQuestionDraftById((prev) => {
+        const next = { ...prev, [cleanId]: "" };
+        adrQuestionDraftByIdRef.current = next;
+        return next;
+      });
     } catch (err) {
       if (!isMountedRef.current) return;
       setAdrQuestionErrorById((prev) => ({
@@ -15169,7 +15670,7 @@ export function NativeBottomPill({
         setAdrQuestionSubmittingId((cur) => (cur === cleanId ? null : cur));
       }
     }
-  }, [adrQuestionDraftById, adrQuestionSubmittingId, client, pillCopy.adrAskError]);
+  }, [adrQuestionDraftById, adrQuestionSubmittingId, client, pillCopy.adrAskError, pillCopy.composerDictationActive, pillCopy.composerWaitUploads]);
 
   const handleAdrSaveEdit = useCallback(async (adr) => {
     if (!adr?.id || adrSubmitting || typeof adr.body_markdown !== "string") return;
@@ -15219,14 +15720,60 @@ export function NativeBottomPill({
     }
   }, [adrReviewDraftById, adrSubmitting, client, loadAdrDetail, pillCopy.adrEditSaveError, pillCopy.adrEditSaved, pillCopy.adrEditUnavailable]);
 
+  useEffect(() => {
+    if (!effectiveExpanded) {
+      clearVoiceTargetIfActive((id) => (
+        id.startsWith("native-adr:")
+        || id.startsWith("native-adr-qa:")
+        || id.startsWith("native-adr-mdr-comment:")
+        || id.startsWith("native-adr-mdr-edit:")
+      ), "pill-collapsed");
+    } else if (effectiveTab !== "adr") {
+      clearVoiceTargetIfActive((id) => (
+        id.startsWith("native-adr:")
+        || id.startsWith("native-adr-qa:")
+        || id.startsWith("native-adr-mdr-comment:")
+        || id.startsWith("native-adr-mdr-edit:")
+      ), "tab-switched");
+    }
+  }, [effectiveExpanded, effectiveTab, clearVoiceTargetIfActive]);
+
   const handleAdrDecision = useCallback(async (adr, decision) => {
     if (!adr?.id || adrSubmitting) return;
     const hasLoadedBody = typeof adr.body_markdown === "string";
     if (!hasLoadedBody) return;
+    const adrKey = `adr:${adr.id}`;
+    const isAdrVoiceTarget = (id) => (
+      id === `native-adr:${adr.id}`
+      || id === `native-adr-qa:${adr.id}`
+      || id === `native-adr-mdr-comment:${adrKey}`
+      || id.startsWith(`native-adr-mdr-edit:${adrKey}:`)
+    );
+    if (voiceTargetIdRef.current && isAdrVoiceTarget(voiceTargetIdRef.current)) {
+      setAdrActionError(pillCopy.composerDictationActive);
+      return;
+    }
+    const adrAttachments = projectAttachmentsByKeyRef.current[adrKey] ?? EMPTY_LIST;
+    if (adrAttachments.some((item) => item.status === "error")) return;
+    if (adrAttachments.some((item) => item.status === "uploading")) {
+      setAdrActionError(pillCopy.composerWaitUploads);
+      return;
+    }
+    const readyAdrAttachments = adrAttachments
+      .filter((item) => item.status === "ready" && (item.attachmentId || item.meta))
+      .map((item) => item.meta ?? {
+        id: item.attachmentId,
+        filename: item.filename,
+        content_type: item.contentType,
+        size_bytes: item.sizeBytes,
+      });
     const rawDraft = adrReviewDraftById[adr.id] ?? {};
     const draftMatchesRevision = rawDraft.baseRevision === undefined || rawDraft.baseRevision === adr.revision;
     const draft = draftMatchesRevision ? rawDraft : {};
-    const comment = typeof adrCommentById[adr.id] === "string" ? adrCommentById[adr.id].trim() : "";
+    const rawComment = typeof adrCommentByIdRef.current[adr.id] === "string"
+      ? adrCommentByIdRef.current[adr.id].trim()
+      : (typeof adrCommentById[adr.id] === "string" ? adrCommentById[adr.id].trim() : "");
+    const comment = appendAttachmentsMarkdown(rawComment, readyAdrAttachments, adr.project || effectiveProjectKey || null).trim();
     const hasDraftComments = Array.isArray(draft.comments);
     const inlineComments = hasDraftComments
       ? draft.comments
@@ -15255,6 +15802,7 @@ export function NativeBottomPill({
     try {
       await client.decideAdr(adr.id, payload);
       if (!isMountedRef.current) return;
+      clearVoiceTargetIfActive(isAdrVoiceTarget, "adr-decided");
       const newStatus = decision === "approve"
         ? "approved"
         : decision === "request_changes"
@@ -15273,7 +15821,20 @@ export function NativeBottomPill({
         if (!(adr.id in prev)) return prev;
         const next = { ...prev };
         delete next[adr.id];
+        adrCommentByIdRef.current = next;
         return next;
+      });
+      setProjectAttachmentsByKey((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const k of Object.keys(next)) {
+          if (k === adrKey || k.startsWith(`mdr-new:${adrKey}`) || k.startsWith(`mdr-edit:${adrKey}:`)) {
+            delete next[k];
+            changed = true;
+          }
+        }
+        if (changed) projectAttachmentsByKeyRef.current = next;
+        return changed ? next : prev;
       });
       setAdrReviewDraftById((prev) => {
         if (!(adr.id in prev)) return prev;
@@ -15295,7 +15856,7 @@ export function NativeBottomPill({
     } finally {
       if (isMountedRef.current) setAdrSubmitting(false);
     }
-  }, [adrCommentById, adrReviewDraftById, adrSubmitting, client, disableLiveUpdates, loadAdrDetail, pillCopy.adrCommentRequired, pillCopy.adrDecisionError, pillCopy.adrDecisionSuccess, pillCopy.adrDecisionUnavailable, requestLiveRefresh]);
+  }, [adrCommentById, adrReviewDraftById, adrSubmitting, clearVoiceTargetIfActive, client, disableLiveUpdates, effectiveProjectKey, loadAdrDetail, pillCopy.adrCommentRequired, pillCopy.adrDecisionError, pillCopy.adrDecisionSuccess, pillCopy.adrDecisionUnavailable, pillCopy.composerDictationActive, pillCopy.composerWaitUploads, requestLiveRefresh]);
 
   const getDraftForQuestion = (question) => {
     if (!question?.id) return {};
@@ -15431,7 +15992,7 @@ export function NativeBottomPill({
     setAttachmentsByQuestionId((prev) => ({
       ...prev,
       [questionId]: (prev[questionId] ?? EMPTY_LIST).map((item) =>
-        item.localId === localId ? { ...item, status: "uploading", error: null } : item,
+        item.localId === localId ? { ...item, status: "uploading", progress: 15, error: null } : item,
       ),
     }));
     try {
@@ -15443,6 +16004,7 @@ export function NativeBottomPill({
             ? {
               ...item,
               status: "ready",
+              progress: 100,
               error: null,
               attachmentId: uploaded?.id ?? uploaded?.attachment_id ?? item.attachmentId,
               filename: uploaded?.filename ?? item.filename,
@@ -15458,7 +16020,7 @@ export function NativeBottomPill({
       setAttachmentsByQuestionId((prev) => ({
         ...prev,
         [questionId]: (prev[questionId] ?? EMPTY_LIST).map((item) =>
-          item.localId === localId ? { ...item, status: "error", error: msg } : item,
+          item.localId === localId ? { ...item, status: "error", progress: undefined, error: msg } : item,
         ),
       }));
     }
@@ -15477,6 +16039,7 @@ export function NativeBottomPill({
         contentType: file?.type || "application/octet-stream",
         sizeBytes: typeof file?.size === "number" ? file.size : 0,
         status: "uploading",
+        progress: 15,
         error: null,
         file,
         meta: null,
@@ -15520,10 +16083,138 @@ export function NativeBottomPill({
     }
   }, [attachmentsByQuestionId, client]);
 
-  const handleToggleComposerVoice = useCallback((question, prompt, event) => {
+  const uploadProjectAttachmentEntry = useCallback(async (key, localId, file, { projectSlug = null, questionId = null } = {}) => {
+    const resolvedProject = projectSlug || effectiveProjectKey || null;
+    const canUploadProject = Boolean(resolvedProject && typeof client?.uploadProjectAttachment === "function");
+    const canUploadQuestion = Boolean(questionId && typeof client?.uploadQuestionAttachment === "function");
+    if (!key || !file || (!canUploadProject && !canUploadQuestion)) {
+      setProjectAttachmentsByKey((prev) => {
+        const next = {
+          ...prev,
+          [key]: (prev[key] ?? EMPTY_LIST).map((item) =>
+            item.localId === localId ? { ...item, status: "error", progress: undefined, error: "Attachments unavailable." } : item,
+          ),
+        };
+        projectAttachmentsByKeyRef.current = next;
+        return next;
+      });
+      return;
+    }
+    setProjectAttachmentsByKey((prev) => {
+      const next = {
+        ...prev,
+        [key]: (prev[key] ?? EMPTY_LIST).map((item) =>
+          item.localId === localId ? { ...item, status: "uploading", progress: 15, error: null } : item,
+        ),
+      };
+      projectAttachmentsByKeyRef.current = next;
+      return next;
+    });
+    try {
+      const uploaded = canUploadProject
+        ? await client.uploadProjectAttachment(resolvedProject, file, file.name)
+        : await client.uploadQuestionAttachment(questionId, file, file.name);
+      setProjectAttachmentsByKey((prev) => {
+        const next = {
+          ...prev,
+          [key]: (prev[key] ?? EMPTY_LIST).map((item) =>
+            item.localId === localId
+              ? {
+                ...item,
+                status: "ready",
+                progress: 100,
+                error: null,
+                attachmentId: uploaded?.id ?? uploaded?.attachment_id ?? item.attachmentId,
+                filename: uploaded?.filename ?? item.filename,
+                contentType: uploaded?.content_type ?? item.contentType,
+                sizeBytes: uploaded?.size_bytes ?? item.sizeBytes,
+                meta: uploaded ?? null,
+              }
+              : item,
+          ),
+        };
+        projectAttachmentsByKeyRef.current = next;
+        return next;
+      });
+    } catch (err) {
+      const msg = err instanceof Error && err.message ? err.message : "Upload failed.";
+      setProjectAttachmentsByKey((prev) => {
+        const next = {
+          ...prev,
+          [key]: (prev[key] ?? EMPTY_LIST).map((item) =>
+            item.localId === localId ? { ...item, status: "error", progress: undefined, error: msg } : item,
+          ),
+        };
+        projectAttachmentsByKeyRef.current = next;
+        return next;
+      });
+    }
+  }, [client, effectiveProjectKey]);
+
+  const handleAttachProjectFiles = useCallback((key, fileList, opts = {}) => {
+    if (!key || !fileList) return;
+    const files = Array.from(fileList).filter(Boolean);
+    if (files.length === 0) return;
+    const entries = files.map((file) => {
+      const localId = `patt-${++attachmentLocalSeqRef.current}`;
+      return {
+        localId,
+        attachmentId: null,
+        filename: file?.name || "attachment",
+        contentType: file?.type || "application/octet-stream",
+        sizeBytes: typeof file?.size === "number" ? file.size : 0,
+        status: "uploading",
+        progress: 15,
+        error: null,
+        file,
+        meta: null,
+      };
+    });
+    setProjectAttachmentsByKey((prev) => {
+      const next = {
+        ...prev,
+        [key]: [...(prev[key] ?? EMPTY_LIST), ...entries],
+      };
+      projectAttachmentsByKeyRef.current = next;
+      return next;
+    });
+    for (const entry of entries) {
+      void uploadProjectAttachmentEntry(key, entry.localId, entry.file, opts);
+    }
+  }, [uploadProjectAttachmentEntry]);
+
+  const handleRemoveProjectAttachment = useCallback((key, localId, event) => {
     stopEvent(event);
-    if (!question?.id || !prompt?.id) return;
-    const targetId = `native-question:${question.id}:${prompt.id}`;
+    if (!key || !localId) return;
+    setProjectAttachmentsByKey((prev) => {
+      const nextList = (prev[key] ?? EMPTY_LIST).filter((item) => item.localId !== localId);
+      if (nextList.length === 0) {
+        if (!(key in prev)) return prev;
+        const next = { ...prev };
+        delete next[key];
+        projectAttachmentsByKeyRef.current = next;
+        return next;
+      }
+      const next = { ...prev, [key]: nextList };
+      projectAttachmentsByKeyRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const clearProjectAttachments = useCallback((key) => {
+    if (!key) return;
+    setProjectAttachmentsByKey((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      projectAttachmentsByKeyRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const handleToggleTextVoice = useCallback(({ targetId, label, getText, applyText, onError, event }) => {
+    stopEvent(event);
+    if (!targetId) return;
     const finishVoice = () => {
       if (voiceTargetIdRef.current === targetId) voiceTargetIdRef.current = null;
       setVoiceRecordingTargetId((cur) => cur === targetId ? null : cur);
@@ -15540,32 +16231,16 @@ export function NativeBottomPill({
         : (typeof spokenPayload?.text === "string" ? spokenPayload.text : "");
       const clean = rawSpoken.trim();
       if (!clean) return;
-      const prevAll = draftsByQuestionIdRef.current;
-      const existing = prevAll[question.id] ?? createInitialDrafts(question);
-      const prevPromptDraft = existing[prompt.id] ?? { selectedOptionIds: [], freeText: "" };
-      const cur = prevPromptDraft.freeText ?? "";
+      const cur = typeof getText === "function" ? String(getText() ?? "") : "";
       const sep = cur && !/\s$/.test(cur) ? " " : "";
-      const nextPromptDraft = {
-        ...prevPromptDraft,
-        freeText: `${cur}${sep}${clean}`,
-      };
-      const nextAll = {
-        ...prevAll,
-        [question.id]: {
-          ...existing,
-          [prompt.id]: nextPromptDraft,
-        },
-      };
-      draftsByQuestionIdRef.current = nextAll;
-      setDraftsByQuestionId(nextAll);
-      flushPromptDraftSave(question, prompt, nextPromptDraft);
+      if (typeof applyText === "function") applyText(`${cur}${sep}${clean}`);
     };
     const onState = (statePayload) => {
       if (statePayload?.reason === "retry" && failedVoiceTargetRef.current === targetId) {
         failedVoiceTargetRef.current = null;
         voiceTargetIdRef.current = targetId;
         setVoicePendingId(targetId);
-        setErrorByQuestionId((prev) => ({ ...prev, [question.id]: null }));
+        if (typeof onError === "function") onError(null);
       }
       if (voiceTargetIdRef.current !== targetId) return;
       const phase = typeof statePayload?.phase === "string" ? statePayload.phase.toLowerCase() : "";
@@ -15579,16 +16254,16 @@ export function NativeBottomPill({
       else if (phase !== "preparing") setVoiceRecordingTargetId((cur) => cur === targetId ? null : cur);
       if (statePayload?.errorCode === "transcription-failed") failedVoiceTargetRef.current = targetId;
       if (statePayload?.error || statePayload?.errorCode) {
-        setErrorByQuestionId((prev) => ({
-          ...prev, [question.id]: String(statePayload.error?.message || statePayload.error || "Dictation failed. Try again."),
-        }));
+        if (typeof onError === "function") {
+          onError(String(statePayload.error?.message || statePayload.error || "Dictation failed. Try again."));
+        }
       }
     };
     if (voiceRecordingTargetId === targetId) {
       const stopResult = effectiveVoiceDockStore?.requestNativeVoice?.({
         targetId,
         action: "stop",
-        label: question.title || "Question reply",
+        label: label || "Reply",
         chatKey,
         widgetId,
         onTranscript,
@@ -15602,14 +16277,14 @@ export function NativeBottomPill({
     }
     if (voiceTargetIdRef.current) return;
     failedVoiceTargetRef.current = null;
-    setErrorByQuestionId((prev) => ({ ...prev, [question.id]: null }));
+    if (typeof onError === "function") onError(null);
     voiceTargetIdRef.current = targetId;
     setVoicePendingId(targetId);
     setVoiceRecordingTargetId(targetId);
     const startResult = effectiveVoiceDockStore?.requestNativeVoice?.({
       targetId,
       action: "start",
-      label: question.title || "Question reply",
+      label: label || "Reply",
       chatKey,
       widgetId,
       onTranscript,
@@ -15617,9 +16292,39 @@ export function NativeBottomPill({
     });
     if (!startResult || startResult?.ok === false) {
       finishVoice();
-      if (startResult?.error) setErrorByQuestionId((prev) => ({ ...prev, [question.id]: startResult.error }));
+      if (startResult?.error && typeof onError === "function") onError(startResult.error);
     }
   }, [voiceRecordingTargetId, effectiveVoiceDockStore, chatKey, widgetId]);
+
+  const handleToggleComposerVoice = useCallback((question, prompt, event) => {
+    if (!question?.id || !prompt?.id) return;
+    handleToggleTextVoice({
+      targetId: `native-question:${question.id}:${prompt.id}`,
+      label: question.title || "Question reply",
+      getText: () => {
+        const existing = draftsByQuestionIdRef.current[question.id] ?? createInitialDrafts(question);
+        return existing[prompt.id]?.freeText ?? "";
+      },
+      applyText: (nextText) => {
+        const prevAll = draftsByQuestionIdRef.current;
+        const existing = prevAll[question.id] ?? createInitialDrafts(question);
+        const prevPromptDraft = existing[prompt.id] ?? { selectedOptionIds: [], freeText: "" };
+        const nextPromptDraft = { ...prevPromptDraft, freeText: nextText };
+        const nextAll = {
+          ...prevAll,
+          [question.id]: {
+            ...existing,
+            [prompt.id]: nextPromptDraft,
+          },
+        };
+        draftsByQuestionIdRef.current = nextAll;
+        setDraftsByQuestionId(nextAll);
+        flushPromptDraftSave(question, prompt, nextPromptDraft);
+      },
+      onError: (msg) => setErrorByQuestionId((prev) => ({ ...prev, [question.id]: msg })),
+      event,
+    });
+  }, [handleToggleTextVoice]);
 
   const discardResolvedQuestion = useCallback((err, question) => {
     if (err?.status !== 409 || !/already (?:been )?(?:answered|closed|resolved|dismissed)|no longer open/i.test(err.message)) return false;
@@ -15729,10 +16434,18 @@ export function NativeBottomPill({
       };
     }
     const qAttachments = attachmentsByQuestionId[question.id] ?? EMPTY_LIST;
-    if (voiceTargetIdRef.current?.startsWith(`native-question:${question.id}:`)
-        || qAttachments.some((item) => item.status === "error")) return;
+    const isQuestionVoiceTarget = (id) => (
+      id.startsWith(`native-question:${question.id}:`)
+      || id.startsWith(`native-mdr-comment:${question.id}:`)
+      || id.startsWith(`native-mdr-edit:${question.id}:`)
+    );
+    if (voiceTargetIdRef.current && isQuestionVoiceTarget(voiceTargetIdRef.current)) {
+      setErrorByQuestionId((prev) => ({ ...prev, [question.id]: pillCopy.composerDictationActive }));
+      return;
+    }
+    if (qAttachments.some((item) => item.status === "error")) return;
     if (qAttachments.some((item) => item.status === "uploading")) {
-      setErrorByQuestionId((prev) => ({ ...prev, [question.id]: "Wait for attachments to finish uploading." }));
+      setErrorByQuestionId((prev) => ({ ...prev, [question.id]: pillCopy.composerWaitUploads }));
       return;
     }
     const readyAttachments = qAttachments
@@ -15776,11 +16489,7 @@ export function NativeBottomPill({
       cancelDraftTimersForQuestion(question.id);
       recordSettledQuestion(question.id);
       recordResolvedCardStatus(question.id, "Answered");
-      if (voiceTargetIdRef.current && voiceTargetIdRef.current.startsWith(`native-question:${question.id}:`)) {
-        effectiveVoiceDockStore?.clearNativeVoiceTarget?.(voiceTargetIdRef.current, { reason: "question-submitted" });
-        voiceTargetIdRef.current = null;
-        setVoiceRecordingTargetId(null);
-      }
+      clearVoiceTargetIfActive(isQuestionVoiceTarget, "question-submitted");
       const nextQuestions = rawQuestionsRef.current.filter((item) => item?.id !== question.id);
       rawQuestionsRef.current = nextQuestions;
       setRawQuestions(nextQuestions);
@@ -15879,6 +16588,12 @@ export function NativeBottomPill({
       clearLocalDraftFallback(question.id);
       cancelDraftTimersForQuestion(question.id);
       clearApprovalReasonDraft(question.id);
+      clearVoiceTargetIfActive((id) => (
+        id.startsWith(`native-question:${question.id}:`)
+        || id.startsWith(`native-mdr-comment:${question.id}:`)
+        || id.startsWith(`native-mdr-edit:${question.id}:`)
+        || id === `native-approval:${question.id}`
+      ), "question-dismissed");
       recordSettledQuestion(question.id);
       recordResolvedCardStatus(question.id, "Closed");
       setDraftsByQuestionId((prev) => {
@@ -15996,6 +16711,25 @@ export function NativeBottomPill({
     stopEvent(event);
     if (!question?.id || !client) return;
     if (inFlightSubmitIdsRef.current.has(question.id)) return;
+    const approvalVoiceId = `native-approval:${question.id}`;
+    if (voiceTargetIdRef.current === approvalVoiceId) {
+      setApprovalError({ key: `momento:${question.id}`, message: pillCopy.composerDictationActive });
+      return;
+    }
+    const approvalAttachments = attachmentsByQuestionId[question.id] ?? EMPTY_LIST;
+    if (approvalAttachments.some((item) => item.status === "error")) return;
+    if (approvalAttachments.some((item) => item.status === "uploading")) {
+      setApprovalError({ key: `momento:${question.id}`, message: pillCopy.composerWaitUploads });
+      return;
+    }
+    const readyApprovalAttachments = approvalAttachments
+      .filter((item) => item.status === "ready" && item.attachmentId)
+      .map((item) => item.meta ?? {
+        id: item.attachmentId,
+        filename: item.filename,
+        content_type: item.contentType,
+        size_bytes: item.sizeBytes,
+      });
     const effectiveControls = resolveEffectiveApprovalControls(question);
     const effectiveApprovalObj = effectiveControls.length > 0
       ? { ...(question.approval ?? {}), controls: effectiveControls }
@@ -16145,12 +16879,22 @@ export function NativeBottomPill({
           grantedOverrides.secret_receipt_id = receiptId;
         }
       }
-      const body = buildApprovalAnswerBody(question, {
-        decision,
-        reason,
-        ...(Object.keys(grantedOverrides).length > 0 ? { grantedOverrides } : {}),
-      });
+      const body = {
+        ...buildApprovalAnswerBody(question, {
+          decision,
+          reason,
+          ...(Object.keys(grantedOverrides).length > 0 ? { grantedOverrides } : {}),
+        }),
+        ...(readyApprovalAttachments.length > 0 ? { attachments: readyApprovalAttachments } : {}),
+      };
       await client.answerQuestion(question.id, body);
+      clearVoiceTargetIfActive(approvalVoiceId, "approval-submitted");
+      setAttachmentsByQuestionId((prev) => {
+        if (!(question.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[question.id];
+        return next;
+      });
       recordSettledQuestion(question.id);
       recordResolvedCardStatus(
         question.id,
@@ -16258,7 +17002,7 @@ export function NativeBottomPill({
         return next;
       });
     }
-  }, [client, chatKey, threadId, widgetId, approvalReasonsById, durationSecsById, durationErrorById, memoryBytesById, memoryErrorById, cpuMillisById, cpuErrorById, grantScopeById, secretValuesById, secretFileMetaById, secretReceiptsById, uiLocale, wipeSecretInputForQuestion, recordSettledQuestion, syncQuestionRemovalToAttention, cancelApprovalReasonDraftTimer, clearApprovalReasonDraft]);
+  }, [client, chatKey, threadId, widgetId, approvalReasonsById, attachmentsByQuestionId, durationSecsById, durationErrorById, memoryBytesById, memoryErrorById, cpuMillisById, cpuErrorById, grantScopeById, secretValuesById, secretFileMetaById, secretReceiptsById, uiLocale, pillCopy.composerDictationActive, pillCopy.composerWaitUploads, clearVoiceTargetIfActive, wipeSecretInputForQuestion, recordSettledQuestion, syncQuestionRemovalToAttention, cancelApprovalReasonDraftTimer, clearApprovalReasonDraft]);
 
   useEffect(() => {
     setUiLocale(readPersistedUiLocale());
@@ -17533,6 +18277,66 @@ export function NativeBottomPill({
                               setActiveCommentId: (nextVal) => setMdrActiveCommentByPromptKey((prev) => ({ ...prev, [mdrKey]: nextVal })),
                               onReviewChange: handleMarkdownReviewChange,
                               keyPrefix: `mdr-${activePrompt.id}`,
+                              voiceProps: {
+                                commentTargetId: `native-mdr-comment:${mdrKey}`,
+                                editTargetPrefix: `native-mdr-edit:${mdrKey}`,
+                                voiceRecordingTargetId,
+                                voicePendingId,
+                                onToggleTextVoice: handleToggleTextVoice,
+                                getCommentText: () => mdrCommentInputByPromptKeyRef.current[mdrKey] ?? "",
+                                applyCommentText: (nextText) => {
+                                  if (!mdrPendingByPromptKeyRef.current[mdrKey]) return;
+                                  setMdrCommentInputByPromptKey((prev) => {
+                                    const next = { ...prev, [mdrKey]: nextText };
+                                    mdrCommentInputByPromptKeyRef.current = next;
+                                    return next;
+                                  });
+                                },
+                                getEditText: (commentId) => {
+                                  const cur = mdrEditingCommentByPromptKeyRef.current[mdrKey];
+                                  return cur && cur.id === commentId ? (cur.text ?? "") : "";
+                                },
+                                applyEditText: (commentId, nextText) => {
+                                  setMdrEditingCommentByPromptKey((prev) => {
+                                    const cur = prev[mdrKey];
+                                    if (!cur || cur.id !== commentId) return prev;
+                                    const next = { ...prev, [mdrKey]: { ...cur, text: nextText } };
+                                    mdrEditingCommentByPromptKeyRef.current = next;
+                                    return next;
+                                  });
+                                },
+                                onError: (msg) => setErrorByQuestionId((prev) => {
+                                  if (!msg) {
+                                    if (!(question.id in prev)) return prev;
+                                    const next = { ...prev };
+                                    delete next[question.id];
+                                    return next;
+                                  }
+                                  return { ...prev, [question.id]: msg };
+                                }),
+                                clearVoiceTarget: clearVoiceTargetIfActive,
+                              },
+                              attachmentProps: (() => {
+                                const mdrNewAttKey = `${mdrKey}:new`;
+                                const mdrEditAttKey = (commentId) => `${mdrKey}:edit:${commentId}`;
+                                const mdrUploadTarget = {
+                                  projectSlug: question.project || effectiveProjectKey || null,
+                                  questionId: question.id,
+                                };
+                                return {
+                                  projectSlug: mdrUploadTarget.projectSlug,
+                                  newCommentAttachments: projectAttachmentsByKey[mdrNewAttKey] ?? EMPTY_LIST,
+                                  onAttachNewCommentFiles: (files) => handleAttachProjectFiles(mdrNewAttKey, files, mdrUploadTarget),
+                                  onRetryNewCommentAttachment: (att) => void uploadProjectAttachmentEntry(mdrNewAttKey, att.localId, att.file, mdrUploadTarget),
+                                  onRemoveNewCommentAttachment: (localId, ev) => handleRemoveProjectAttachment(mdrNewAttKey, localId, ev),
+                                  clearNewCommentAttachments: () => clearProjectAttachments(mdrNewAttKey),
+                                  getEditAttachments: (commentId) => projectAttachmentsByKey[mdrEditAttKey(commentId)] ?? EMPTY_LIST,
+                                  onAttachEditFiles: (commentId, files) => handleAttachProjectFiles(mdrEditAttKey(commentId), files, mdrUploadTarget),
+                                  onRetryEditAttachment: (commentId, att) => void uploadProjectAttachmentEntry(mdrEditAttKey(commentId), att.localId, att.file, mdrUploadTarget),
+                                  onRemoveEditAttachment: (commentId, localId, ev) => handleRemoveProjectAttachment(mdrEditAttKey(commentId), localId, ev),
+                                  clearEditAttachments: (commentId) => clearProjectAttachments(mdrEditAttKey(commentId)),
+                                };
+                              })(),
                             })];
                           })()
                           : []),
@@ -17857,10 +18661,68 @@ export function NativeBottomPill({
                 "data-composer": showNoteComposer ? "true" : undefined,
                 children: [
                   ...(showNoteComposer && activePrompt
-                    ? [jsx("div", {
-                      className: `mo-composer${isDragActive ? " is-drag-active" : ""}${!allowFreeText ? " is-note-only" : ""}`,
-                      "data-t3-pill-composer": "true",
-                      "data-t3-pill-note-mode": allowFreeText ? "free-text-or-note" : "note-only",
+                    ? [renderUnifiedCardComposer(jsx, {
+                      className: !allowFreeText ? "is-note-only" : "",
+                      surface: renderTab === "ready_for_test" ? "ready_for_test" : "question",
+                      noteMode: allowFreeText ? "free-text-or-note" : "note-only",
+                      textareaRef: composerTextareaRef,
+                      fileInputRef,
+                      inputDataAttrs: {
+                        "data-t3-pill-free-text": "true",
+                        "data-t3-pill-question-id": question.id,
+                        "data-t3-pill-prompt-id": activePrompt.id,
+                      },
+                      rows: 1,
+                      disabled: isSubmitting,
+                      ariaLabel: activePrompt.prompt
+                        ? (allowFreeText ? `Reply for ${activePrompt.prompt}` : `Optional note for ${activePrompt.prompt}`)
+                        : (allowFreeText ? "Reply" : "Optional note"),
+                      placeholder: composerPlaceholder,
+                      value: promptDraft.freeText,
+                      onChange: (event) => {
+                        activeFocusedPromptRef.current = { questionId: question.id, promptId: activePrompt.id };
+                        const el = event?.target;
+                        handleFreeTextChange(question, activePrompt, el?.value ?? "");
+                      },
+                      onFocus: () => {
+                        activeFocusedPromptRef.current = { questionId: question.id, promptId: activePrompt.id };
+                      },
+                      onBlur: () => {
+                        const focused = activeFocusedPromptRef.current;
+                        if (focused && focused.questionId === question.id && focused.promptId === activePrompt.id) {
+                          activeFocusedPromptRef.current = null;
+                        }
+                        const promptKey = `${question.id}:${activePrompt.id}`;
+                        if (draftSaveTimersRef.current.has(promptKey)) {
+                          flushPromptDraftSave(question, activePrompt);
+                        }
+                      },
+                      onPaste: (event) => {
+                        const files = event?.clipboardData?.files;
+                        if (files && files.length > 0) {
+                          handleAttachFiles(question.id, files);
+                        }
+                      },
+                      onKeyDown: (event) => {
+                        if (event?.key === "Escape") return;
+                        event?.stopPropagation?.();
+                        if (event?.key === "Enter" && !event.shiftKey && !event.isComposing && !event.nativeEvent?.isComposing && event.keyCode !== 229) {
+                          event?.preventDefault?.();
+                          if (!isLastStep) {
+                            if (currentPromptValid) {
+                              flushPromptDraftSave(question, activePrompt);
+                              const nextPrompt = qPrompts[stepIndex + 1];
+                              if (nextPrompt?.id) {
+                                activeFocusedPromptRef.current = { questionId: question.id, promptId: nextPrompt.id };
+                              }
+                              setStepIndexByQuestionId((prev) => ({ ...prev, [question.id]: stepIndex + 1 }));
+                            }
+                          } else if (canSubmit && !isSubmitting && !uploadingAttachments) {
+                            void handleSubmitQuestion(question, event);
+                          }
+                        }
+                      },
+                      isDragActive,
                       onDragOver: (event) => {
                         event?.preventDefault?.();
                         if (dragActiveQuestionId !== question.id) setDragActiveQuestionId(question.id);
@@ -17876,162 +18738,17 @@ export function NativeBottomPill({
                           handleAttachFiles(question.id, event.dataTransfer.files);
                         }
                       },
-                      children: [
-                        ...(qAttachments.length > 0
-                          ? [jsx("div", {
-                            className: "mo-composer-chips",
-                            "data-t3-pill-attachments": "true",
-                            children: qAttachments.map((att) => jsx("span", {
-                              className: `mo-composer-chip${att.status === "error" ? " is-error" : ""}`,
-                              "data-attachment-status": att.status,
-                              children: [
-                                jsx("span", {
-                                  className: "mo-composer-chip-name",
-                                  title: att.error ? `${att.filename}: ${att.error}` : att.filename,
-                                  children: att.status === "uploading" ? `${att.filename}…` : att.filename,
-                                }, "name"),
-                                ...(att.status === "error" && att.file
-                                  ? [jsx("button", {
-                                    type: "button",
-                                    className: "mo-composer-chip-btn",
-                                    "aria-label": `Retry upload ${att.filename}`,
-                                    title: "Retry upload",
-                                    onClick: (event) => {
-                                      stopEvent(event);
-                                      void uploadSingleAttachment(question.id, att.localId, att.file);
-                                    },
-                                    children: "↻",
-                                  }, "retry")]
-                                  : []),
-                                jsx("button", {
-                                  type: "button",
-                                  className: "mo-composer-chip-btn",
-                                  "aria-label": `Remove ${att.filename}`,
-                                  title: "Remove attachment",
-                                  onClick: (event) => handleRemoveAttachment(question.id, att.localId, event),
-                                  children: "×",
-                                }, "rm"),
-                              ],
-                            }, att.localId)),
-                          }, "chips")]
-                          : []),
-                        jsx("textarea", {
-                          ref: composerTextareaRef,
-                          className: "mo-composer-input",
-                          "data-t3-pill-free-text": "true",
-                          "data-t3-pill-question-id": question.id,
-                          "data-t3-pill-prompt-id": activePrompt.id,
-                          rows: 1,
-                          disabled: isSubmitting,
-                          "aria-label": activePrompt.prompt
-                            ? (allowFreeText ? `Reply for ${activePrompt.prompt}` : `Optional note for ${activePrompt.prompt}`)
-                            : (allowFreeText ? "Reply" : "Optional note"),
-                          placeholder: composerPlaceholder,
-                          value: promptDraft.freeText,
-                          onChange: (event) => {
-                            activeFocusedPromptRef.current = { questionId: question.id, promptId: activePrompt.id };
-                            const el = event?.target;
-                            handleFreeTextChange(question, activePrompt, el?.value ?? "");
-                          },
-                          onFocus: () => {
-                            activeFocusedPromptRef.current = { questionId: question.id, promptId: activePrompt.id };
-                          },
-                          onBlur: () => {
-                            const focused = activeFocusedPromptRef.current;
-                            if (focused && focused.questionId === question.id && focused.promptId === activePrompt.id) {
-                              activeFocusedPromptRef.current = null;
-                            }
-                            const promptKey = `${question.id}:${activePrompt.id}`;
-                            if (draftSaveTimersRef.current.has(promptKey)) {
-                              flushPromptDraftSave(question, activePrompt);
-                            }
-                          },
-                          onPaste: (event) => {
-                            const files = event?.clipboardData?.files;
-                            if (files && files.length > 0) {
-                              handleAttachFiles(question.id, files);
-                            }
-                          },
-                          onKeyDown: (event) => {
-                            if (event?.key === "Escape") return;
-                            event?.stopPropagation?.();
-                            if (event?.key === "Enter" && !event.shiftKey && !event.isComposing && !event.nativeEvent?.isComposing && event.keyCode !== 229) {
-                              event?.preventDefault?.();
-                              if (!isLastStep) {
-                                if (currentPromptValid) {
-                                  flushPromptDraftSave(question, activePrompt);
-                                  const nextPrompt = qPrompts[stepIndex + 1];
-                                  if (nextPrompt?.id) {
-                                    activeFocusedPromptRef.current = { questionId: question.id, promptId: nextPrompt.id };
-                                  }
-                                  setStepIndexByQuestionId((prev) => ({ ...prev, [question.id]: stepIndex + 1 }));
-                                }
-                              } else if (canSubmit && !isSubmitting && !uploadingAttachments) {
-                                void handleSubmitQuestion(question, event);
-                              }
-                            }
-                          },
-                        }, "ta"),
-                        jsx("div", {
-                          className: "mo-composer-toolbar",
-                          children: [
-                            jsx("div", {
-                              className: "mo-composer-tools-left",
-                              children: [
-                                jsx("input", {
-                                  ref: fileInputRef,
-                                  type: "file",
-                                  multiple: true,
-                                  className: "mo-composer-file-input",
-                                  "data-t3-pill-file-input": "true",
-                                  disabled: isSubmitting,
-                                  onChange: (event) => {
-                                    const files = event?.target?.files;
-                                    if (files && files.length > 0) {
-                                      handleAttachFiles(question.id, files);
-                                    }
-                                    if (event?.target) {
-                                      event.target.value = "";
-                                    }
-                                  },
-                                }, "file"),
-                                jsx("button", {
-                                  type: "button",
-                                  className: `mo-composer-icon-btn mo-composer-attach-btn${uploadingAttachments ? " is-uploading" : ""}`,
-                                  "data-t3-pill-attach": "true",
-                                  "aria-label": "Attach files",
-                                  title: "Attach files",
-                                  disabled: isSubmitting,
-                                  onClick: (event) => {
-                                    stopEvent(event);
-                                    fileInputRef.current?.click?.();
-                                  },
-                                  children: [
-                                    renderPaperclipIcon(jsx, "clip"),
-                                    ...(readyAttachmentsCount > 0
-                                      ? [jsx("span", { className: "mo-composer-attach-count", children: String(readyAttachmentsCount) }, "acnt")]
-                                      : []),
-                                  ],
-                                }, "attach"),
-                              ],
-                            }, "tl"),
-                            jsx("div", {
-                              className: "mo-composer-tools-right",
-                              children: jsx("button", {
-                                type: "button",
-                                className: `mo-composer-icon-btn mo-composer-voice-btn${isMicListening ? " is-listening" : ""}`,
-                                "data-t3-pill-mic": "true",
-                                "aria-label": isMicListening ? "Stop dictation" : "Dictate reply",
-                                "aria-pressed": isMicListening ? "true" : "false",
-                                title: isMicListening ? "Stop dictation" : "Dictate reply",
-                                disabled: isSubmitting || Boolean(voicePendingId && !isMicListening),
-                                onClick: (event) => handleToggleComposerVoice(question, activePrompt, event),
-                                children: renderMicIcon(jsx, "mic"),
-                              }, "mic"),
-                            }, "tr"),
-                          ],
-                        }, "tb"),
-                      ],
+                      attachments: qAttachments,
+                      readyAttachmentsCount,
+                      uploadingAttachments,
+                      onAttachFiles: (files) => handleAttachFiles(question.id, files),
+                      onRetryAttachment: (att) => void uploadSingleAttachment(question.id, att.localId, att.file),
+                      onRemoveAttachment: (localId, event) => handleRemoveAttachment(question.id, localId, event),
+                      voiceTargetId,
+                      isMicListening,
+                      voiceDisabled: Boolean(voicePendingId && !isMicListening),
+                      onToggleVoice: (event) => handleToggleComposerVoice(question, activePrompt, event),
+                      pillCopy,
                     }, "composer")]
                     : []),
                   jsx("div", {
@@ -19534,27 +20251,56 @@ export function NativeBottomPill({
                           : []),
                         jsx("div", {
                           className: "mo-ap-note-wrap",
-                          children: jsx("input", {
-                            type: "text",
-                            className: "mo-ap-input",
-                            "data-t3-approval-reason": q.id,
-                            disabled: busy,
-                            placeholder: pillCopy.optionalReasonPlaceholder,
-                            value: reasonVal,
-                            onChange: (event) => {
-                              const val = event?.target?.value ?? "";
-                              updateApprovalReasonDraft(q, val);
-                            },
-                            onFocus: () => {
-                              activeFocusedApprovalIdRef.current = q.id;
-                            },
-                            onBlur: () => {
-                              if (activeFocusedApprovalIdRef.current === q.id) {
-                                activeFocusedApprovalIdRef.current = null;
-                              }
-                            },
-                            onKeyDown: (event) => { event?.stopPropagation?.(); },
-                          }, "reason"),
+                          children: (() => {
+                            const approvalAttachments = attachmentsByQuestionId[q.id] ?? EMPTY_LIST;
+                            const approvalReadyCount = approvalAttachments.filter((a) => a.status === "ready").length;
+                            const approvalUploading = approvalAttachments.some((a) => a.status === "uploading");
+                            return renderUnifiedCardComposer(jsx, {
+                              surface: "approval",
+                              inputDataAttrs: { "data-t3-approval-reason": q.id },
+                              rows: 1,
+                              disabled: busy,
+                              ariaLabel: pillCopy.optionalReasonPlaceholder,
+                              placeholder: pillCopy.optionalReasonPlaceholder,
+                              value: reasonVal,
+                              onChange: (event) => {
+                                const val = event?.target?.value ?? "";
+                                updateApprovalReasonDraft(q, val);
+                              },
+                              onFocus: () => {
+                                activeFocusedApprovalIdRef.current = q.id;
+                              },
+                              onBlur: () => {
+                                if (activeFocusedApprovalIdRef.current === q.id) {
+                                  activeFocusedApprovalIdRef.current = null;
+                                }
+                              },
+                              onPaste: (event) => {
+                                const files = event?.clipboardData?.files;
+                                if (files && files.length > 0) {
+                                  handleAttachFiles(q.id, files);
+                                }
+                              },
+                              attachments: approvalAttachments,
+                              readyAttachmentsCount: approvalReadyCount,
+                              uploadingAttachments: approvalUploading,
+                              onAttachFiles: (files) => handleAttachFiles(q.id, files),
+                              onRetryAttachment: (att) => void uploadSingleAttachment(q.id, att.localId, att.file),
+                              onRemoveAttachment: (localId, event) => handleRemoveAttachment(q.id, localId, event),
+                              voiceTargetId: `native-approval:${q.id}`,
+                              isMicListening: voiceRecordingTargetId === `native-approval:${q.id}`,
+                              voiceDisabled: Boolean(voicePendingId && voicePendingId !== `native-approval:${q.id}`),
+                              onToggleVoice: (event) => handleToggleTextVoice({
+                                targetId: `native-approval:${q.id}`,
+                                label: cardTitle || "Approval note",
+                                getText: () => approvalReasonsByIdRef.current[q.id] ?? reasonVal ?? "",
+                                applyText: (nextText) => updateApprovalReasonDraft(q, nextText),
+                                onError: (msg) => setApprovalError(msg ? { key: `momento:${q.id}`, message: msg } : null),
+                                event,
+                              }),
+                              pillCopy,
+                            }, "reason");
+                          })(),
                         }, "note-wrap"),
                         ...(grantScopeSpec && selectedGrantScope
                           ? [jsx("div", {
@@ -19975,6 +20721,13 @@ export function NativeBottomPill({
                 "data-t3-pill-adr-back": "true",
                 onClick: (event) => {
                   stopEvent(event);
+                  const pendingAdrKey = `adr:${expandedAdrId}`;
+                  clearVoiceTargetIfActive((id) => (
+                    id === `native-adr:${expandedAdrId}`
+                    || id === `native-adr-qa:${expandedAdrId}`
+                    || id === `native-adr-mdr-comment:${pendingAdrKey}`
+                    || id.startsWith(`native-adr-mdr-edit:${pendingAdrKey}:`)
+                  ), "adr-closed");
                   setExpandedAdrId(null);
                   setAdrHydrationError(null);
                   setAdrActionError(null);
@@ -20155,6 +20908,12 @@ export function NativeBottomPill({
                 "data-t3-pill-adr-back": "true",
                 onClick: (event) => {
                   stopEvent(event);
+                  clearVoiceTargetIfActive((id) => (
+                    id === `native-adr:${adr.id}`
+                    || id === `native-adr-qa:${adr.id}`
+                    || id === `native-adr-mdr-comment:${adrKey}`
+                    || id.startsWith(`native-adr-mdr-edit:${adrKey}:`)
+                  ), "adr-closed");
                   setExpandedAdrId(null);
                   setAdrActionError(null);
                   setAdrActionNotice(null);
@@ -20340,6 +21099,58 @@ export function NativeBottomPill({
                     setActiveCommentId: (nextVal) => setMdrActiveCommentByPromptKey((prev) => ({ ...prev, [adrKey]: nextVal })),
                     onReviewChange: handleAdrReviewChange,
                     keyPrefix: `adr-mdr-${adr.id}`,
+                    voiceProps: {
+                      commentTargetId: `native-adr-mdr-comment:${adrKey}`,
+                      editTargetPrefix: `native-adr-mdr-edit:${adrKey}`,
+                      voiceRecordingTargetId,
+                      voicePendingId,
+                      onToggleTextVoice: handleToggleTextVoice,
+                      getCommentText: () => mdrCommentInputByPromptKeyRef.current[adrKey] ?? "",
+                      applyCommentText: (nextText) => {
+                        if (expandedAdrIdRef.current !== adr.id || !mdrPendingByPromptKeyRef.current[adrKey]) return;
+                        setMdrCommentInputByPromptKey((prev) => {
+                          const next = { ...prev, [adrKey]: nextText };
+                          mdrCommentInputByPromptKeyRef.current = next;
+                          return next;
+                        });
+                      },
+                      getEditText: (commentId) => {
+                        const cur = mdrEditingCommentByPromptKeyRef.current[adrKey];
+                        return cur && cur.id === commentId ? (cur.text ?? "") : "";
+                      },
+                      applyEditText: (commentId, nextText) => {
+                        if (expandedAdrIdRef.current !== adr.id) return;
+                        setMdrEditingCommentByPromptKey((prev) => {
+                          const cur = prev[adrKey];
+                          if (!cur || cur.id !== commentId) return prev;
+                          const next = { ...prev, [adrKey]: { ...cur, text: nextText } };
+                          mdrEditingCommentByPromptKeyRef.current = next;
+                          return next;
+                        });
+                      },
+                      onError: (msg) => setAdrActionError(msg || null),
+                      clearVoiceTarget: clearVoiceTargetIfActive,
+                    },
+                    attachmentProps: (() => {
+                      const adrMdrNewAttKey = `${adrKey}:mdr:new`;
+                      const adrMdrEditAttKey = (commentId) => `${adrKey}:mdr:edit:${commentId}`;
+                      const adrUploadTarget = {
+                        projectSlug: adr.project || effectiveProjectKey || null,
+                      };
+                      return {
+                        projectSlug: adrUploadTarget.projectSlug,
+                        newCommentAttachments: projectAttachmentsByKey[adrMdrNewAttKey] ?? EMPTY_LIST,
+                        onAttachNewCommentFiles: (files) => handleAttachProjectFiles(adrMdrNewAttKey, files, adrUploadTarget),
+                        onRetryNewCommentAttachment: (att) => void uploadProjectAttachmentEntry(adrMdrNewAttKey, att.localId, att.file, adrUploadTarget),
+                        onRemoveNewCommentAttachment: (localId, ev) => handleRemoveProjectAttachment(adrMdrNewAttKey, localId, ev),
+                        clearNewCommentAttachments: () => clearProjectAttachments(adrMdrNewAttKey),
+                        getEditAttachments: (commentId) => projectAttachmentsByKey[adrMdrEditAttKey(commentId)] ?? EMPTY_LIST,
+                        onAttachEditFiles: (commentId, files) => handleAttachProjectFiles(adrMdrEditAttKey(commentId), files, adrUploadTarget),
+                        onRetryEditAttachment: (commentId, att) => void uploadProjectAttachmentEntry(adrMdrEditAttKey(commentId), att.localId, att.file, adrUploadTarget),
+                        onRemoveEditAttachment: (commentId, localId, ev) => handleRemoveProjectAttachment(adrMdrEditAttKey(commentId), localId, ev),
+                        clearEditAttachments: (commentId) => clearProjectAttachments(adrMdrEditAttKey(commentId)),
+                      };
+                    })(),
                   })),
               jsx("section", {
                 className: "mo-adr-qa",
@@ -20396,34 +21207,85 @@ export function NativeBottomPill({
                   jsx("div", {
                     className: "mo-adr-qa-composer",
                     children: [
-                      jsx("textarea", {
-                        id: `mo-adr-ask-${adr.id}`,
-                        className: "ast-textarea mo-adr-comment-input mo-adr-qa-input",
-                        rows: 2,
-                        disabled: adrQuestionSubmitting,
-                        placeholder: pillCopy.adrAskPlaceholder,
-                        value: adrQuestionDraft,
-                        onChange: (e) => {
-                          const val = e?.target?.value ?? "";
-                          const curEntry = adrQuestionIdempotencyKeyByIdRef.current[adr.id];
-                          if (curEntry && curEntry.text !== val.trim()) {
-                            delete adrQuestionIdempotencyKeyByIdRef.current[adr.id];
-                          }
-                          setAdrQuestionErrorById((prev) => {
-                            if (!(adr.id in prev)) return prev;
-                            const next = { ...prev };
-                            delete next[adr.id];
-                            return next;
-                          });
-                          setAdrQuestionDraftById((prev) => ({ ...prev, [adr.id]: val }));
-                        },
-                        onKeyDown: (e) => {
-                          if ((e?.metaKey || e?.ctrlKey) && e?.key === "Enter") {
-                            e.preventDefault?.();
-                            void handleAdrAskQuestion(adr.id);
-                          }
-                        },
-                      }, "ta"),
+                      (() => {
+                        const qaKey = `adr-qa:${adr.id}`;
+                        const qaAttachments = projectAttachmentsByKey[qaKey] ?? EMPTY_LIST;
+                        const qaReadyCount = qaAttachments.filter((a) => a.status === "ready").length;
+                        const qaUploading = qaAttachments.some((a) => a.status === "uploading");
+                        const qaVoiceTargetId = `native-adr-qa:${adr.id}`;
+                        const qaUploadTarget = { projectSlug: adr.project || effectiveProjectKey || null };
+                        return renderUnifiedCardComposer(jsx, {
+                          surface: "adr",
+                          inputId: `mo-adr-ask-${adr.id}`,
+                          inputClassName: "mo-adr-comment-input mo-adr-qa-input",
+                          inputDataAttrs: { "data-t3-pill-adr-ask-input": adr.id },
+                          rows: 2,
+                          disabled: adrQuestionSubmitting,
+                          ariaLabel: pillCopy.adrAskPlaceholder,
+                          placeholder: pillCopy.adrAskPlaceholder,
+                          value: adrQuestionDraft,
+                          onChange: (e) => {
+                            const val = e?.target?.value ?? "";
+                            const curEntry = adrQuestionIdempotencyKeyByIdRef.current[adr.id];
+                            if (curEntry && curEntry.text !== val.trim()) {
+                              delete adrQuestionIdempotencyKeyByIdRef.current[adr.id];
+                            }
+                            setAdrQuestionErrorById((prev) => {
+                              if (!(adr.id in prev)) return prev;
+                              const next = { ...prev };
+                              delete next[adr.id];
+                              return next;
+                            });
+                            setAdrQuestionDraftById((prev) => {
+                              const next = { ...prev, [adr.id]: val };
+                              adrQuestionDraftByIdRef.current = next;
+                              return next;
+                            });
+                          },
+                          onPaste: (event) => {
+                            const files = event?.clipboardData?.files;
+                            if (files && files.length > 0) {
+                              handleAttachProjectFiles(qaKey, files, qaUploadTarget);
+                            }
+                          },
+                          onSubmitShortcut: () => void handleAdrAskQuestion(adr.id),
+                          attachments: qaAttachments,
+                          readyAttachmentsCount: qaReadyCount,
+                          uploadingAttachments: qaUploading,
+                          onAttachFiles: (files) => handleAttachProjectFiles(qaKey, files, qaUploadTarget),
+                          onRetryAttachment: (att) => void uploadProjectAttachmentEntry(qaKey, att.localId, att.file, qaUploadTarget),
+                          onRemoveAttachment: (localId, event) => handleRemoveProjectAttachment(qaKey, localId, event),
+                          voiceTargetId: qaVoiceTargetId,
+                          isMicListening: voiceRecordingTargetId === qaVoiceTargetId,
+                          voiceDisabled: Boolean(voicePendingId && voicePendingId !== qaVoiceTargetId),
+                          onToggleVoice: (event) => handleToggleTextVoice({
+                            targetId: qaVoiceTargetId,
+                            label: pillCopy.adrAskPlaceholder,
+                            getText: () => adrQuestionDraftByIdRef.current[adr.id] ?? "",
+                            applyText: (nextText) => {
+                              if (expandedAdrIdRef.current !== adr.id) return;
+                              const curEntry = adrQuestionIdempotencyKeyByIdRef.current[adr.id];
+                              if (curEntry && curEntry.text !== nextText.trim()) {
+                                delete adrQuestionIdempotencyKeyByIdRef.current[adr.id];
+                              }
+                              setAdrQuestionErrorById((prev) => {
+                                if (!(adr.id in prev)) return prev;
+                                const next = { ...prev };
+                                delete next[adr.id];
+                                return next;
+                              });
+                              setAdrQuestionDraftById((prev) => {
+                                const next = { ...prev, [adr.id]: nextText };
+                                adrQuestionDraftByIdRef.current = next;
+                                return next;
+                              });
+                            },
+                            onError: (msg) => setAdrQuestionErrorById((prev) => ({ ...prev, [adr.id]: msg })),
+                            event,
+                          }),
+                          pillCopy,
+                        }, "ta");
+                      })(),
                       adrQuestionError ? jsx("div", { className: "mo-adr-error", role: "alert", children: adrQuestionError }, "qerr") : null,
                       jsx("div", {
                         className: "mo-adr-qa-actions",
@@ -20431,7 +21293,7 @@ export function NativeBottomPill({
                           type: "button",
                           className: "ast-btn is-primary",
                           "data-t3-pill-adr-ask-submit": "true",
-                          disabled: adrQuestionSubmitting || !adrQuestionDraft.trim(),
+                          disabled: adrQuestionSubmitting || Boolean(voiceRecordingTargetId === `native-adr-qa:${adr.id}`) || (!adrQuestionDraft.trim() && !(projectAttachmentsByKey[`adr-qa:${adr.id}`] ?? EMPTY_LIST).some((a) => a.status === "ready")),
                           onClick: () => void handleAdrAskQuestion(adr.id),
                           children: adrQuestionSubmitting ? pillCopy.adrAskSubmitting : pillCopy.adrAskSubmit,
                         }, "ask"),
@@ -20448,19 +21310,63 @@ export function NativeBottomPill({
                     htmlFor: `mo-adr-comment-${adr.id}`,
                     children: pillCopy.adrCommentLabel,
                   }, "lbl"),
-                  jsx("textarea", {
-                    id: `mo-adr-comment-${adr.id}`,
-                    className: "ast-textarea mo-adr-comment-input",
-                    rows: 2,
-                    disabled: decisionDisabled,
-                    placeholder: pillCopy.adrCommentPlaceholder,
-                    value: adrCommentById[adr.id] ?? "",
-                    onChange: (e) => {
-                      const val = e?.target?.value ?? "";
-                      setAdrActionError(null);
-                      setAdrCommentById((prev) => ({ ...prev, [adr.id]: val }));
-                    },
-                  }, "ta"),
+                  (() => {
+                    const adrAttachments = projectAttachmentsByKey[adrKey] ?? EMPTY_LIST;
+                    const adrReadyCount = adrAttachments.filter((a) => a.status === "ready").length;
+                    const adrUploading = adrAttachments.some((a) => a.status === "uploading");
+                    return renderUnifiedCardComposer(jsx, {
+                      surface: "adr",
+                      inputId: `mo-adr-comment-${adr.id}`,
+                      inputClassName: "mo-adr-comment-input",
+                      inputDataAttrs: { "data-t3-adr-comment": adr.id },
+                      rows: 2,
+                      disabled: decisionDisabled,
+                      ariaLabel: pillCopy.adrCommentLabel,
+                      placeholder: pillCopy.adrCommentPlaceholder,
+                      value: adrCommentById[adr.id] ?? "",
+                      onChange: (e) => {
+                        const val = e?.target?.value ?? "";
+                        setAdrActionError(null);
+                        setAdrCommentById((prev) => {
+                          const next = { ...prev, [adr.id]: val };
+                          adrCommentByIdRef.current = next;
+                          return next;
+                        });
+                      },
+                      onPaste: (event) => {
+                        const files = event?.clipboardData?.files;
+                        if (files && files.length > 0) {
+                          handleAttachProjectFiles(adrKey, files, { projectSlug: adr.project || effectiveProjectKey || null });
+                        }
+                      },
+                      attachments: adrAttachments,
+                      readyAttachmentsCount: adrReadyCount,
+                      uploadingAttachments: adrUploading,
+                      onAttachFiles: (files) => handleAttachProjectFiles(adrKey, files, { projectSlug: adr.project || effectiveProjectKey || null }),
+                      onRetryAttachment: (att) => void uploadProjectAttachmentEntry(adrKey, att.localId, att.file, { projectSlug: adr.project || effectiveProjectKey || null }),
+                      onRemoveAttachment: (localId, event) => handleRemoveProjectAttachment(adrKey, localId, event),
+                      voiceTargetId: `native-adr:${adr.id}`,
+                      isMicListening: voiceRecordingTargetId === `native-adr:${adr.id}`,
+                      voiceDisabled: Boolean(voicePendingId && voicePendingId !== `native-adr:${adr.id}`),
+                      onToggleVoice: (event) => handleToggleTextVoice({
+                        targetId: `native-adr:${adr.id}`,
+                        label: pillCopy.adrCommentLabel,
+                        getText: () => adrCommentByIdRef.current[adr.id] ?? "",
+                        applyText: (nextText) => {
+                          if (expandedAdrIdRef.current !== adr.id) return;
+                          setAdrActionError(null);
+                          setAdrCommentById((prev) => {
+                            const next = { ...prev, [adr.id]: nextText };
+                            adrCommentByIdRef.current = next;
+                            return next;
+                          });
+                        },
+                        onError: (msg) => setAdrActionError(msg),
+                        event,
+                      }),
+                      pillCopy,
+                    }, "ta");
+                  })(),
                 ],
               }, "comment-box") : null,
               adrActionError ? jsx("div", { className: "mo-adr-error", role: "alert", children: adrActionError }, "err") : null,

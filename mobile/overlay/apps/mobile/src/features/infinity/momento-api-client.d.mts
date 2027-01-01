@@ -107,7 +107,24 @@ export function extractPromptAudioMedia(
 ): AudioPreview | null;
 export function formatAudioTimestamp(seconds: number): string;
 export function createAudioPlaybackCoordinator(): AudioPlaybackCoordinator;
-export type Uploaded = { id: string; filename: string; content_type: string; size_bytes: number };
+export type Uploaded = {
+  id: string;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  url?: string;
+};
+export type QuestionAttachment = {
+  id?: string | null;
+  attachment_id?: string | null;
+  attachmentId?: string | null;
+  url?: string | null;
+  filename?: string | null;
+  name?: string | null;
+  content_type?: string | null;
+  contentType?: string | null;
+  size_bytes?: number | null;
+};
 export type UploadProgress = {
   loaded: number;
   total: number;
@@ -419,13 +436,19 @@ export function createMomentoApiClient(options: { origin: string; fetchImpl: unk
     url: string,
     options: { kind: Media["kind"]; signal: AbortSignal },
   ): Promise<Blob | null>;
+  uploadProjectAttachment(
+    project: string,
+    file: Blob | ReactNativeUploadFile,
+    name?: string,
+    signal?: AbortSignal,
+  ): Promise<Partial<Uploaded> & { attachment_id?: string; url?: string }>;
   uploadQuestionAttachment(
     id: string,
     file: Blob | ReactNativeUploadFile,
     name?: string,
     signal?: AbortSignal,
     options?: UploadQuestionAttachmentOptions | ((progress: UploadProgress) => void),
-  ): Promise<Partial<Uploaded> & { attachment_id?: string }>;
+  ): Promise<Partial<Uploaded> & { attachment_id?: string; url?: string }>;
   deleteQuestionAttachment(id: string, attachment: string): Promise<void>;
   listQuestions(
     options: { status: "open" },
@@ -600,7 +623,7 @@ export function buildApprovalAnswerBody(
       secret_receipt_id?: string;
     };
   },
-): unknown;
+): Record<string, unknown>;
 export const DEFAULT_DRAFT_SAVE_DEBOUNCE_MS: number;
 export function canSyncApprovalReasonDraftToServer(question: Question): boolean;
 export function resolveApprovalOptions(
@@ -655,6 +678,15 @@ export type ApprovalThreadLookup =
   | Record<string, ApprovalThreadLookupEntry | undefined>
   | ((id: string, envId?: string | null) => ApprovalThreadLookupEntry | null | undefined)
   | ReadonlyArray<ApprovalThreadLookupEntry>;
+export function formatAttachmentMarkdown(
+  attachment: QuestionAttachment | null | undefined,
+  project?: string | null,
+): string;
+export function appendAttachmentsMarkdown(
+  body: string | null | undefined,
+  attachments: ReadonlyArray<QuestionAttachment> | null | undefined,
+  project?: string | null,
+): string;
 export function resolveApprovalThreadLineage(
   question: Question | Record<string, unknown> | null | undefined,
   threadLookup?: ApprovalThreadLookup | null,

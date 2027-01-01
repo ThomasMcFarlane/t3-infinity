@@ -500,7 +500,7 @@ async function runDesktopStaleGetRace({ nextValue, expectedNote }) {
     row.props.onClick({ preventDefault() {}, stopPropagation() {} });
     tree = render();
   }
-  let input = findNode(tree, (n) => n.type === "input" && n.props?.["data-t3-approval-reason"] === questionId);
+  let input = findNode(tree, (n) => (n.type === "input" || n.type === "textarea") && n.props?.["data-t3-approval-reason"] === questionId);
   assert.ok(input, "approval reason input rendered");
   assert.equal(input.props.value, "old note", "initial GET hydrates old note");
 
@@ -512,7 +512,7 @@ async function runDesktopStaleGetRace({ nextValue, expectedNote }) {
 
   // While the GET is in flight, user edits (or clears) the approval note and blurs so the save confirms.
   tree = render();
-  input = findNode(tree, (n) => n.type === "input" && n.props?.["data-t3-approval-reason"] === questionId);
+  input = findNode(tree, (n) => (n.type === "input" || n.type === "textarea") && n.props?.["data-t3-approval-reason"] === questionId);
   input.props.onFocus();
   input.props.onChange({ target: { value: nextValue } });
   input.props.onBlur();
@@ -533,7 +533,7 @@ async function runDesktopStaleGetRace({ nextValue, expectedNote }) {
   await new Promise((r) => setTimeout(r, 30));
 
   tree = render();
-  input = findNode(tree, (n) => n.type === "input" && n.props?.["data-t3-approval-reason"] === questionId);
+  input = findNode(tree, (n) => (n.type === "input" || n.type === "textarea") && n.props?.["data-t3-approval-reason"] === questionId);
   assert.ok(input, "approval reason input still rendered after stale GET");
   assert.equal(input.props.value, expectedNote, "stale GET must not overwrite confirmed edit or clear");
 
