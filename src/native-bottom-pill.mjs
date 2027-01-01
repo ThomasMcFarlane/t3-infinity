@@ -15554,11 +15554,10 @@ export function NativeBottomPill({
         size_bytes: item.sizeBytes,
       });
 
-    const validation = validateQuestionDrafts(question, drafts);
-    const attachmentSatisfiesFreeText = readyAttachments.length > 0
-      && promptsList.length === 1
-      && promptsList[0]?.allow_free_text !== false;
-    if (!validation.valid && !attachmentSatisfiesFreeText) {
+    const validation = validateQuestionDrafts(question, drafts, {
+      hasAttachments: readyAttachments.length > 0,
+    });
+    if (!validation.valid) {
       setErrorByQuestionId((prev) => ({ ...prev, [question.id]: validation.error }));
       return;
     }
@@ -16874,15 +16873,20 @@ export function NativeBottomPill({
             },
           };
         }
-        const validation = validateQuestionDrafts(question, effectiveQDrafts);
         const qAttachments = attachmentsByQuestionId[question.id] ?? EMPTY_LIST;
         const uploadingAttachments = qAttachments.some((a) => a.status === "uploading");
         const readyAttachmentsCount = qAttachments.filter((a) => a.status === "ready").length;
-        const attachmentSatisfiesFreeText = readyAttachmentsCount > 0 && qPrompts.length === 1 && allowFreeText;
+        const hasReadyAttachments = readyAttachmentsCount > 0;
+        const validation = validateQuestionDrafts(question, effectiveQDrafts, {
+          hasAttachments: hasReadyAttachments,
+        });
         const canSubmit = !voiceBusy && !failedUpload && !hasOverLimitMarkdownCommentAny
-          && (validation.valid || attachmentSatisfiesFreeText);
+          && validation.valid;
         const currentPromptValid = !voiceBusy && !hasOverLimitMarkdownCommentCurrent
-          && Boolean(activePrompt) && validateQuestionDrafts({ prompts: [activePrompt] }, effectiveQDrafts).valid;
+          && Boolean(activePrompt)
+          && validateQuestionDrafts({ prompts: [activePrompt] }, effectiveQDrafts, {
+            hasAttachments: hasReadyAttachments,
+          }).valid;
         const voiceTargetId = activePrompt ? `native-question:${question.id}:${activePrompt.id}` : null;
         const isMicListening = Boolean(voiceTargetId && voiceRecordingTargetId === voiceTargetId);
         const canOpenRightPanel = Boolean(qMomentoHref && (rightPanelAvailable || typeof onOpenRightPanel === "function"));
@@ -16892,9 +16896,7 @@ export function NativeBottomPill({
           ? (promptHasMarkdownReview(activePrompt)
             ? "Overall review note... (Shift+Enter for new line)"
             : "Type a reply... (Shift+Enter for new line)")
-          : allowFreeText
-            ? "Add a note or custom answer…"
-            : "Optional note (sent with your selection)…";
+          : "Add a note or custom answer…";
 
         panelChildren = [
           jsx("form", {

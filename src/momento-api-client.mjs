@@ -4391,14 +4391,16 @@ function validateMarkdownReviewEditedContent(prompt, promptDraft) {
 
 /**
  * Validate that every prompt in a question has at least one option selected,
- * non-empty free text, or a markdown review edit / inline comment (ADR 0041),
+ * non-empty free text, a markdown review edit / inline comment (ADR 0041),
+ * or (when `options.hasAttachments` is true) a ready attachment on the question,
  * and that edited markdown content does not exceed the UTF-8 byte limit.
  */
-export function validateQuestionDrafts(question, drafts = {}) {
+export function validateQuestionDrafts(question, drafts = {}, options = {}) {
   const prompts = Array.isArray(question?.prompts) ? question.prompts : [];
   if (prompts.length === 0) {
     return { valid: false, error: "Question has no prompts to answer." };
   }
+  const hasAttachments = Boolean(options?.hasAttachments);
   for (const prompt of prompts) {
     const draft = drafts[prompt.id];
     const sizeError = validateMarkdownReviewEditedContent(prompt, draft);
@@ -4406,10 +4408,9 @@ export function validateQuestionDrafts(question, drafts = {}) {
       return { valid: false, error: sizeError };
     }
     const hasSelection = Array.isArray(draft?.selectedOptionIds) && draft.selectedOptionIds.length > 0;
-    const allowFreeText = prompt.allow_free_text !== false;
-    const hasFreeText = allowFreeText && typeof draft?.freeText === "string" && draft.freeText.trim().length > 0;
+    const hasFreeText = typeof draft?.freeText === "string" && draft.freeText.trim().length > 0;
     const hasReview = hasMarkdownReviewDraftContent(prompt, draft);
-    if (prompt.required !== false && !hasSelection && !hasFreeText && !hasReview) {
+    if (prompt.required !== false && !hasSelection && !hasFreeText && !hasReview && !hasAttachments) {
       return {
         valid: false,
         error: "Select an option or enter a reply for each prompt before submitting.",

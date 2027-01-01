@@ -528,6 +528,7 @@ export function hydrateDraftsFromQuestion(question: Question): Drafts;
 export function validateQuestionDrafts(
   question: Question,
   drafts: Drafts,
+  options?: { hasAttachments?: boolean },
 ): { valid: boolean; error?: string };
 export function buildPromptDraftPayload(prompt: Prompt, draft: Draft): unknown;
 export function buildStructuredAnswers(question: Question, drafts: Drafts): unknown;
