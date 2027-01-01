@@ -24,17 +24,17 @@ import {
   collectCacheUrisToClean,
   createPendingAttachmentItems,
   getAttachmentSubmitGate,
-  isImageAttachment,
   markAttachmentError,
-  markAttachmentProgress,
-  markAttachmentReady,
   markAttachmentUploading,
   markUploadingAttachmentsInterrupted,
-  patchAttachmentItem,
+  removeAttachmentCacheFiles,
   removeAttachmentItem,
+  runAttachmentUploadLifecycle,
+  shouldFallbackContentUriUpload,
   toUploadedAttachmentsPayload,
   type QuestionAttachmentItem,
 } from "./attachmentState";
+export { shouldFallbackContentUriUpload };
 import { QuestionText } from "./QuestionText";
 import { InlineAudioPlayer } from "./InlineAudioPlayer";
 import {
@@ -869,9 +869,16 @@ async function copyContentUriToCacheFile(uri: string, filename: string): Promise
   const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, "_") || "attachment";
   const dest = new File(Paths.cache, `qatt-${uuidv4()}-${safeName}`);
   const src = new File(uri);
-  const bytes = await src.bytes();
-  dest.write(bytes);
+  await src.copy(dest);
   return dest.uri;
+}
+
+async function cleanupAttachmentCacheFiles(uris: ReadonlyArray<string | null | undefined>): Promise<void> {
+  await removeAttachmentCacheFiles(uris, {
+    cacheDirUri: Paths.cache.uri,
+    createFile: (uri) => new File(uri),
+    removePickerCacheFiles: (pickerUris) => removeDocumentPickerCacheFiles(pickerUris),
+  });
 }
 
 async function runAttachmentUpload({
@@ -882,103 +889,20 @@ async function runAttachmentUpload({
   removedIds,
   commitFiles,
 }: RunAttachmentUploadArgs): Promise<void> {
-  let effectiveUri = item.assetUri;
-  if (!effectiveUri) {
-    commitFiles((prev) => markAttachmentError(prev, item.localId, "Attachment file is unavailable."));
-    return;
-  }
-  const mimeType = (item.content_type || item.mimeType || "application/octet-stream").trim()
-    || "application/octet-stream";
-  const uploadOnce = (uri: string) => {
-    const uploadPart = {
-      uri,
-      name: item.filename,
-      type: mimeType,
-      ...(item.size_bytes > 0 ? { size: item.size_bytes } : {}),
-    };
-    return client.uploadQuestionAttachment(
-      questionId,
-      uploadPart,
-      item.filename,
-      controller.signal,
-      {
-        onProgress: ({ percent }) => {
-          if (controller.signal.aborted || removedIds.has(item.localId)) return;
-          commitFiles((prev) => markAttachmentProgress(prev, item.localId, percent));
-        },
-      },
-    );
-  };
-  let cleanupCache = false;
-  let cachedFallbackUri: string | null = null;
-  try {
-    let result;
-    try {
-      result = await uploadOnce(effectiveUri);
-    } catch (directError) {
-      if (controller.signal.aborted || removedIds.has(item.localId)) return;
-      if (!effectiveUri.startsWith("content://")) {
-        throw directError;
-      }
-      // Streamed/pipe content:// URIs (e.g. Google Drive) can fail direct OkHttp upload
-      // when content-length is unknown. Copy asynchronously to cache after chips render
-      // and retry with the file:// URI.
-      cachedFallbackUri = await copyContentUriToCacheFile(effectiveUri, item.filename);
-      effectiveUri = cachedFallbackUri;
-      commitFiles((prev) =>
-        patchAttachmentItem(prev, item.localId, { assetUri: cachedFallbackUri }),
-      );
-      if (controller.signal.aborted || removedIds.has(item.localId)) {
-        cleanupCache = true;
-        return;
-      }
-      result = await uploadOnce(cachedFallbackUri);
-    }
-    const uploadedId = result?.id ?? result?.attachment_id ?? null;
-    if (controller.signal.aborted || removedIds.has(item.localId)) {
-      if (cachedFallbackUri) cleanupCache = true;
-      if (uploadedId) {
-        try {
-          await client.deleteQuestionAttachment(questionId, uploadedId);
-        } catch {
-          // Best-effort cleanup of orphaned upload after cancel/remove race.
-        }
-      }
-      return;
-    }
-    const next = commitFiles((prev) => markAttachmentReady(prev, item.localId, result));
-    const stillPresent = next.some((entry) => entry.localId === item.localId);
-    if (!stillPresent && uploadedId) {
-      if (cachedFallbackUri) cleanupCache = true;
-      try {
-        await client.deleteQuestionAttachment(questionId, uploadedId);
-      } catch {
-        // Best-effort cleanup if item disappeared during commit.
-      }
-      return;
-    }
-    if (!isImageAttachment(item)) {
-      cleanupCache = true;
-    }
-  } catch (e) {
-    if (controller.signal.aborted || removedIds.has(item.localId)) {
-      if (cachedFallbackUri) cleanupCache = true;
-      return;
-    }
-    const msg = e instanceof Error && e.message ? e.message : "Upload failed.";
-    commitFiles((prev) => markAttachmentError(prev, item.localId, msg));
-  } finally {
-    if (controllers.get(item.localId) === controller) {
-      controllers.delete(item.localId);
-    }
-    if (cleanupCache && effectiveUri.startsWith("file://")) {
-      try {
-        await removeDocumentPickerCacheFiles([effectiveUri]);
-      } catch {
-        // Best-effort cleanup of staged cache copy.
-      }
-    }
-  }
+  await runAttachmentUploadLifecycle({
+    questionId,
+    item,
+    controller,
+    controllers,
+    removedIds,
+    commitFiles,
+    upload: (qid, part, filename, signal, options) =>
+      client.uploadQuestionAttachment(qid, part, filename, signal, options),
+    deleteRemote: (qid, attachmentId) =>
+      client.deleteQuestionAttachment(qid, attachmentId),
+    copyToCache: (uri, filename) => copyContentUriToCacheFile(uri, filename),
+    removeCacheFiles: (uris) => cleanupAttachmentCacheFiles(uris),
+  });
 }
 const approvalReasonDraftKeyPrefix = "infinity.approvalReasonDraft.v1:";
 const approvalReasonDraftMaxAgeMs = 7 * 24 * 60 * 60 * 1000;
@@ -1359,7 +1283,7 @@ function Editor({
       }
       if (target.assetUri) {
         try {
-          await removeDocumentPickerCacheFiles([target.assetUri]);
+          await cleanupAttachmentCacheFiles([target.assetUri]);
         } catch {
           // Best-effort cleanup of picker cache copy.
         }
@@ -1821,7 +1745,7 @@ function Editor({
       }
       const cacheUris = collectCacheUrisToClean(filesRef.current);
       if (cacheUris.length > 0) {
-        void removeDocumentPickerCacheFiles(cacheUris).catch(() => {});
+        void cleanupAttachmentCacheFiles(cacheUris).catch(() => {});
       }
       uploads.delete(q.id);
       edited.delete(q.id);
@@ -1831,7 +1755,7 @@ function Editor({
       if (isAlreadyResolvedError(e)) {
         const cacheUris = collectCacheUrisToClean(filesRef.current);
         if (cacheUris.length > 0) {
-          void removeDocumentPickerCacheFiles(cacheUris).catch(() => {});
+          void cleanupAttachmentCacheFiles(cacheUris).catch(() => {});
         }
         uploads.delete(q.id);
         edited.delete(q.id);

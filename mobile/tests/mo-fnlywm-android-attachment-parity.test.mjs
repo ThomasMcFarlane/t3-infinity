@@ -13,18 +13,19 @@ function read(relPath) {
 
 test("mo-fnlywm: QuestionDetail uses instant multi-select (no blocking cache copy), paperclip inside input box, progress, submit gating, and cache cleanup", () => {
   const source = read("mobile/overlay/apps/mobile/src/features/infinity/QuestionDetail.tsx");
+  const stateSource = read("mobile/overlay/apps/mobile/src/features/infinity/attachmentState.ts");
   assert.match(source, /getDocumentAsync\(\{[\s\S]*?copyToCacheDirectory:\s*false,[\s\S]*?multiple:\s*true/);
-  assert.match(source, /onProgress:\s*\(\{\s*percent\s*\}\)\s*=>/);
+  assert.match(stateSource, /onProgress:\s*\(\{\s*percent\s*\}\)\s*=>/);
   assert.match(source, /createPendingAttachmentItems\(picked\.assets\)/);
-  assert.match(source, /markAttachmentProgress\(prev,\s*item\.localId,\s*percent\)/);
-  assert.match(source, /markAttachmentReady\(prev,\s*item\.localId,\s*result\)/);
-  assert.match(source, /markAttachmentError\(prev,\s*item\.localId,\s*msg\)/);
+  assert.match(stateSource, /markAttachmentProgress\(prev,\s*item\.localId,\s*percent\)/);
+  assert.match(stateSource, /markAttachmentReady\(prev,\s*item\.localId,\s*result\)/);
+  assert.match(stateSource, /markAttachmentError\(prev,\s*item\.localId,\s*msg\)/);
   assert.match(source, /getAttachmentSubmitGate\(filesRef\.current\)/);
   // Paperclip button and attachment strip must live inside the composer input container.
   assert.match(source, /testID="composer-input-box"[\s\S]*?<AttachmentStrip[\s\S]*?<Input[\s\S]*?testID="composer-toolbar"[\s\S]*?<PaperclipButton/);
   assert.match(source, /disabled=\{!attachmentGate\.canSubmit\}/);
   assert.match(source, /collectCacheUrisToClean\(filesRef\.current\)/);
-  assert.match(source, /removeDocumentPickerCacheFiles\(\[target\.assetUri\]\)/);
+  assert.match(source, /cleanupAttachmentCacheFiles\(\[target\.assetUri\]\)/);
   // Ensure no external Attach file button exists outside the composer box.
   assert.doesNotMatch(source, /label=\{"Remove "\s*\+\s*file\.filename\}/);
   assert.doesNotMatch(source, /<Choice[^>]*label="Attach file/);
@@ -177,12 +178,13 @@ test("mo-fnlywm: unmount interrupts uploading attachments so reopen shows retrya
 
 test("mo-fnlywm: QuestionDetail uses plain RN upload object, helper outside component, unmount interrupt, and orphan delete", () => {
   const source = read("mobile/overlay/apps/mobile/src/features/infinity/QuestionDetail.tsx");
+  const stateSource = read("mobile/overlay/apps/mobile/src/features/infinity/attachmentState.ts");
   assert.match(source, /async function runAttachmentUpload\(/);
-  assert.match(source, /uri,\s*name:\s*item\.filename,\s*type:\s*mimeType/);
+  assert.match(stateSource, /uri,\s*name:\s*item\.filename,\s*type:\s*mimeType/);
   assert.match(source, /markUploadingAttachmentsInterrupted\(/);
   assert.match(source, /removedAttachmentIdsRef\.current\.add\(localId\)/);
-  assert.match(source, /if \(!isImageAttachment\(item\)\) \{\s*cleanupCache = true;/);
-  assert.match(source, /if \(cleanupCache && effectiveUri\.startsWith\("file:\/\/"\)\)/);
+  assert.match(stateSource, /if \(!isImageAttachment\(item\)\) \{\s*cleanupCache = true;/);
+  assert.match(stateSource, /if \(cleanupCache && effectiveUri\.startsWith\("file:\/\/"\)\)/);
 });
 
 test("mo-fnlywm: QuestionDetail gates <Input> on allow_free_text !== false || options.length > 0 so typed text is never silently dropped", () => {
@@ -198,17 +200,261 @@ test("mo-fnlywm: QuestionDetail gates <Input> on allow_free_text !== false || op
   );
 });
 
-test("mo-fnlywm: QuestionDetail falls back to async Paths.cache copy when direct content:// upload fails and persists/cleans cached file:// URI", () => {
+test("mo-fnlywm: QuestionDetail falls back to async streaming src.copy(dest) in Paths.cache and cleans staged qatt-* files", () => {
   const source = read("mobile/overlay/apps/mobile/src/features/infinity/QuestionDetail.tsx");
+  const stateSource = read("mobile/overlay/apps/mobile/src/features/infinity/attachmentState.ts");
   assert.match(source, /import \{ File, Paths \} from "expo-file-system";/);
   assert.match(source, /async function copyContentUriToCacheFile\(uri: string, filename: string\): Promise<string>/);
   assert.match(source, /new File\(Paths\.cache,/);
-  assert.match(source, /if \(!effectiveUri\.startsWith\("content:\/\/"\)\) \{\s*throw directError;\s*\}/);
-  assert.match(source, /cachedFallbackUri = await copyContentUriToCacheFile\(effectiveUri, item\.filename\);/);
-  assert.match(source, /patchAttachmentItem\(prev, item\.localId, \{ assetUri: cachedFallbackUri \}\)/);
-  assert.match(source, /result = await uploadOnce\(cachedFallbackUri\);/);
-  assert.match(source, /if \(cleanupCache && effectiveUri\.startsWith\("file:\/\/"\)\)/);
-  assert.match(source, /await removeDocumentPickerCacheFiles\(\[effectiveUri\]\);/);
+  assert.match(source, /await src\.copy\(dest\);/);
+  assert.doesNotMatch(source, /src\.bytes\(\)/);
+  assert.doesNotMatch(source, /dest\.write\(/);
+  assert.match(source, /export \{ shouldFallbackContentUriUpload \};/);
+  assert.match(stateSource, /if \(!shouldFallbackContentUriUpload\(directError, effectiveUri\)\) \{\s*throw directError;\s*\}/);
+  assert.match(stateSource, /cachedFallbackUri = await copyToCache\(effectiveUri, item\.filename\);/);
+  assert.match(stateSource, /patchAttachmentItem\(prev, item\.localId, \{ assetUri: cachedFallbackUri \}\)/);
+  assert.match(stateSource, /result = await uploadOnce\(cachedFallbackUri\);/);
+  assert.match(stateSource, /if \(cleanupCache && effectiveUri\.startsWith\("file:\/\/"\)\)/);
+  assert.match(stateSource, /await removeCacheFiles\(\[effectiveUri\]\);/);
+});
+
+test("mo-fnlywm: shouldFallbackContentUriUpload only triggers on non-HTTP, non-timeout, non-abort content:// errors", async () => {
+  const state = await import(
+    "../overlay/apps/mobile/src/features/infinity/attachmentState.ts"
+  );
+  const contentUri = "content://com.google.android.apps.docs.storage/document/abc";
+  const fileUri = "file:///cache/qatt-123-doc.pdf";
+
+  // Transport / read errors on content:// trigger fallback.
+  assert.equal(state.shouldFallbackContentUriUpload(new TypeError("Network request failed."), contentUri), true);
+  assert.equal(state.shouldFallbackContentUriUpload(new Error("Unknown content length"), contentUri), true);
+  assert.equal(state.shouldFallbackContentUriUpload("unexpected error", contentUri), true);
+
+  // Non-content:// URIs never trigger fallback.
+  assert.equal(state.shouldFallbackContentUriUpload(new TypeError("Network request failed."), fileUri), false);
+  assert.equal(state.shouldFallbackContentUriUpload(new TypeError("Network request failed."), null), false);
+
+  // HTTP 4xx/5xx responses (e.g. 413, 503) never trigger fallback.
+  assert.equal(state.shouldFallbackContentUriUpload(Object.assign(new Error("Payload too large"), { status: 413 }), contentUri), false);
+  assert.equal(state.shouldFallbackContentUriUpload(Object.assign(new Error("Storage unavailable"), { status: 503 }), contentUri), false);
+  assert.equal(state.shouldFallbackContentUriUpload(Object.assign(new Error("Bad request"), { status: 400 }), contentUri), false);
+
+  // Timeouts and aborts never trigger fallback.
+  assert.equal(state.shouldFallbackContentUriUpload(Object.assign(new Error("Upload timed out after 120s."), { name: "TimeoutError", code: "ETIMEDOUT" }), contentUri), false);
+  assert.equal(state.shouldFallbackContentUriUpload(Object.assign(new Error("Upload aborted."), { name: "AbortError" }), contentUri), false);
+  assert.equal(state.shouldFallbackContentUriUpload(Object.assign(new Error("Cancelled"), { code: "ABORT_ERR" }), contentUri), false);
+  assert.equal(state.shouldFallbackContentUriUpload(new Error("Request timed out"), contentUri), false);
+});
+
+test("mo-fnlywm: removeAttachmentCacheFiles deletes qatt-* files in Paths.cache safely and blocks traversal", async () => {
+  const state = await import(
+    "../overlay/apps/mobile/src/features/infinity/attachmentState.ts"
+  );
+  const cacheDirUri = "file:///data/user/0/com.dynacom.t3/cache/";
+  const stagedA = "file:///data/user/0/com.dynacom.t3/cache/qatt-abc-doc.pdf";
+  const stagedMissing = "file:///data/user/0/com.dynacom.t3/cache/qatt-missing.pdf";
+  const traversal = "file:///data/user/0/com.dynacom.t3/cache/qatt-../secret.txt";
+  const outside = "file:///data/user/0/com.dynacom.t3/files/qatt-keep.txt";
+  const encodedTraversal = "file:///data/user/0/com.dynacom.t3/cache/qatt-a%2F..%2Fsecret.txt";
+  const pickerFile = "file:///data/user/0/com.dynacom.t3/cache/DocumentPicker/picked.pdf";
+
+  const deleted = [];
+  const forwarded = [];
+  const result = await state.removeAttachmentCacheFiles(
+    [stagedA, stagedA, stagedMissing, traversal, outside, encodedTraversal, pickerFile],
+    {
+      cacheDirUri,
+      createFile: (uri) => ({
+        uri,
+        exists: uri !== stagedMissing,
+        delete: () => {
+          deleted.push(uri);
+        },
+      }),
+      removePickerCacheFiles: async (uris) => {
+        forwarded.push(...uris);
+      },
+    },
+  );
+
+  assert.deepEqual(deleted, [stagedA]);
+  assert.deepEqual(result.deletedStaged, [stagedA]);
+  assert.deepEqual(forwarded, [traversal, outside, encodedTraversal, pickerFile]);
+  assert.equal(state.isStagedAttachmentCacheUri(stagedA, cacheDirUri), true);
+  assert.equal(state.isStagedAttachmentCacheUri(traversal, cacheDirUri), false);
+  assert.equal(state.isStagedAttachmentCacheUri(outside, cacheDirUri), false);
+  assert.equal(state.isStagedAttachmentCacheUri(encodedTraversal, cacheDirUri), false);
+  assert.equal(state.isStagedAttachmentCacheUri(pickerFile, cacheDirUri), false);
+});
+
+test("mo-fnlywm: runAttachmentUploadLifecycle keeps cached fallback file on abort/failure for retry, and deletes on success or removal", async () => {
+  const state = await import(
+    "../overlay/apps/mobile/src/features/infinity/attachmentState.ts"
+  );
+  const contentUri = "content://com.google.android.apps.docs.storage/document/video-1";
+  const stagedUri = "file:///data/user/0/com.dynacom.t3/cache/qatt-1-report.pdf";
+
+  // 1. Direct HTTP 413 fails WITHOUT cache fallback or cache copy.
+  {
+    const [item] = state.createPendingAttachmentItems([
+      { uri: contentUri, name: "report.pdf", mimeType: "application/pdf", size: 5000 },
+    ]);
+    let files = [item];
+    let copied = 0;
+    const deletedCache = [];
+    const controller = new AbortController();
+    const controllers = new Map([[item.localId, controller]]);
+    await state.runAttachmentUploadLifecycle({
+      questionId: "q-1",
+      item,
+      controller,
+      controllers,
+      removedIds: new Set(),
+      commitFiles: (updater) => {
+        files = updater(files);
+        return files;
+      },
+      upload: async () => {
+        throw Object.assign(new Error("Payload too large"), { status: 413 });
+      },
+      deleteRemote: async () => {},
+      copyToCache: async () => {
+        copied += 1;
+        return stagedUri;
+      },
+      removeCacheFiles: async (uris) => {
+        deletedCache.push(...uris);
+      },
+    });
+    assert.equal(copied, 0);
+    assert.deepEqual(deletedCache, []);
+    assert.equal(files[0].status, "error");
+    assert.match(files[0].error ?? "", /Payload too large/);
+  }
+
+  // 2. Navigate-away abort AFTER fallback copy keeps staged file for Retry.
+  let itemAfterAbort;
+  {
+    const [item] = state.createPendingAttachmentItems([
+      { uri: contentUri, name: "report.pdf", mimeType: "application/pdf", size: 5000 },
+    ]);
+    let files = [item];
+    const deletedCache = [];
+    const controller = new AbortController();
+    const controllers = new Map([[item.localId, controller]]);
+    let attempts = 0;
+    await state.runAttachmentUploadLifecycle({
+      questionId: "q-1",
+      item,
+      controller,
+      controllers,
+      removedIds: new Set(),
+      commitFiles: (updater) => {
+        files = updater(files);
+        return files;
+      },
+      upload: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new TypeError("Network request failed.");
+        }
+        controller.abort();
+        throw Object.assign(new Error("Upload aborted."), { name: "AbortError" });
+      },
+      deleteRemote: async () => {},
+      copyToCache: async () => stagedUri,
+      removeCacheFiles: async (uris) => {
+        deletedCache.push(...uris);
+      },
+    });
+    assert.equal(files[0].assetUri, stagedUri);
+    assert.deepEqual(deletedCache, []);
+    assert.equal(controllers.has(item.localId), false);
+    itemAfterAbort = files[0];
+  }
+
+  // 3. Retry succeeds with staged file and cleans it up (non-image attachment).
+  {
+    let files = [itemAfterAbort];
+    const deletedCache = [];
+    const uploadedUris = [];
+    const controller = new AbortController();
+    const controllers = new Map([[itemAfterAbort.localId, controller]]);
+    await state.runAttachmentUploadLifecycle({
+      questionId: "q-1",
+      item: itemAfterAbort,
+      controller,
+      controllers,
+      removedIds: new Set(),
+      commitFiles: (updater) => {
+        files = updater(files);
+        return files;
+      },
+      upload: async (_qid, part) => {
+        uploadedUris.push(part.uri);
+        return {
+          id: "att-retried",
+          filename: "report.pdf",
+          content_type: "application/pdf",
+          size_bytes: 5000,
+        };
+      },
+      deleteRemote: async () => {},
+      copyToCache: async () => {
+        throw new Error("Should reuse stagedUri on retry");
+      },
+      removeCacheFiles: async (uris) => {
+        deletedCache.push(...uris);
+      },
+    });
+    assert.deepEqual(uploadedUris, [stagedUri]);
+    assert.equal(files[0].status, "ready");
+    assert.equal(files[0].id, "att-retried");
+    assert.deepEqual(deletedCache, [stagedUri]);
+  }
+
+  // 4. User removal mid-upload deletes staged file AND deletes orphaned remote upload.
+  {
+    const [item] = state.createPendingAttachmentItems([
+      { uri: contentUri, name: "photo.png", mimeType: "image/png", size: 5000 },
+    ]);
+    let files = [item];
+    const removedIds = new Set();
+    const deletedCache = [];
+    const deletedRemote = [];
+    const controller = new AbortController();
+    const controllers = new Map([[item.localId, controller]]);
+    let attempts = 0;
+    await state.runAttachmentUploadLifecycle({
+      questionId: "q-1",
+      item,
+      controller,
+      controllers,
+      removedIds,
+      commitFiles: (updater) => {
+        files = updater(files);
+        return files;
+      },
+      upload: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new TypeError("Network request failed.");
+        }
+        removedIds.add(item.localId);
+        controller.abort();
+        return { id: "att-orphan", filename: "photo.png", content_type: "image/png", size_bytes: 5000 };
+      },
+      deleteRemote: async (qid, attId) => {
+        deletedRemote.push({ qid, attId });
+      },
+      copyToCache: async () => stagedUri,
+      removeCacheFiles: async (uris) => {
+        deletedCache.push(...uris);
+      },
+    });
+    assert.deepEqual(deletedCache, [stagedUri]);
+    assert.deepEqual(deletedRemote, [{ qid: "q-1", attId: "att-orphan" }]);
+  }
 });
 
 test("mo-fnlywm: multi-selected content:// URIs immediately populate optimistic uploading chips and skip file://-only cache cleanup", async () => {
