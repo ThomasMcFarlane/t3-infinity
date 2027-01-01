@@ -19423,28 +19423,33 @@ export function NativeBottomPill({
                       jsx("span", {
                         className: "mo-adr-row-title-line",
                         children: [
-                          adrProjIcon && !failedIconUrls.has(adrProjIcon)
-                            ? jsx("img", {
-                              src: adrProjIcon,
-                              alt: "",
-                              width: 14,
-                              height: 14,
-                              className: "mo-adr-proj-ico",
-                              onError: () => setFailedIconUrls((prev) => {
-                                if (prev.has(adrProjIcon)) return prev;
-                                const next = new Set(prev);
-                                next.add(adrProjIcon);
-                                return next;
-                              }),
-                            }, "pico")
-                            : null,
                           jsx("strong", { className: "mo-adr-row-title", children: titleText }, "t"),
                         ],
                       }, "tline"),
                       jsx("span", {
                         className: "mo-adr-row-meta",
                         children: [
-                          adr.project ? jsx("span", { className: "mo-adr-chip", children: adr.project }, "proj") : null,
+                          adr.project ? jsx("span", {
+                            className: "mo-adr-chip mo-adr-chip-project",
+                            children: [
+                              adrProjIcon && !failedIconUrls.has(adrProjIcon)
+                                ? jsx("img", {
+                                  src: adrProjIcon,
+                                  alt: "",
+                                  width: 14,
+                                  height: 14,
+                                  className: "mo-adr-proj-ico",
+                                  onError: () => setFailedIconUrls((prev) => {
+                                    if (prev.has(adrProjIcon)) return prev;
+                                    const next = new Set(prev);
+                                    next.add(adrProjIcon);
+                                    return next;
+                                  }),
+                                }, "pico")
+                                : null,
+                              jsx("span", { className: "mo-adr-proj-name", title: adr.project, children: adr.project }, "pname"),
+                            ].filter(Boolean),
+                          }, "proj") : null,
                           jsx("span", { className: "mo-adr-chip", children: adrStatusLabel(adr.status) }, "st"),
                           jsx("span", { className: "mo-adr-chip", children: pillCopy.adrRevision(adr.revision ?? 1) }, "rev"),
                           adr.implementation_status
