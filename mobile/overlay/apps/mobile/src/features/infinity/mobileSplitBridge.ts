@@ -163,17 +163,35 @@ const SPLIT_COPY: Record<
   SplitLocale,
   {
     splitPane: string;
+    closePane: string;
+    organise: string;
+    collapseSidebar: string;
+    openSidebar: string;
+    resizePanes: string;
+    dragPaneEdge: string;
     edges: Record<Edge, string>;
     dragHandleLabel: (title: string) => string;
   }
 > = {
   "en-GB": {
     splitPane: "Split pane",
+    closePane: "Close pane",
+    organise: "Organise…",
+    collapseSidebar: "Collapse sidebar",
+    openSidebar: "Open sidebar",
+    resizePanes: "Resize panes",
+    dragPaneEdge: "Drag thread to a pane edge",
     edges: SPLIT_EDGE_ACTIONS,
     dragHandleLabel: (title) => `Drag ${title} to split pane`,
   },
   th: {
     splitPane: "แบ่งหน้าต่าง",
+    closePane: "ปิดหน้าต่าง",
+    organise: "จัดระเบียบ…",
+    collapseSidebar: "ซ่อนแถบด้านข้าง",
+    openSidebar: "เปิดแถบด้านข้าง",
+    resizePanes: "ปรับขนาดหน้าต่าง",
+    dragPaneEdge: "ลากเธรดไปที่ขอบหน้าต่าง",
     edges: {
       left: "เปิดทางซ้าย",
       right: "เปิดทางขวา",
@@ -192,4 +210,35 @@ export function resolveSplitLocale(raw?: string | null): SplitLocale {
 
 export function getSplitCopy(raw?: string | null) {
   return SPLIT_COPY[resolveSplitLocale(raw)];
+}
+
+const menuOpenListeners = new Set<() => void>();
+
+export function notifySidebarRowMenuOpen(): void {
+  for (const listener of menuOpenListeners) listener();
+}
+
+export function subscribeSidebarRowMenuOpen(listener: () => void): () => void {
+  menuOpenListeners.add(listener);
+  return () => {
+    menuOpenListeners.delete(listener);
+  };
+}
+
+const organiseListeners = new Map<string, () => void>();
+
+export function registerThreadOrganiseHandler(threadKey: string, handler: () => void): () => void {
+  organiseListeners.set(threadKey, handler);
+  return () => {
+    if (organiseListeners.get(threadKey) === handler) {
+      organiseListeners.delete(threadKey);
+    }
+  };
+}
+
+export function openThreadOrganiseMenu(threadKey: string): boolean {
+  const handler = organiseListeners.get(threadKey);
+  if (!handler) return false;
+  handler();
+  return true;
 }

@@ -679,19 +679,29 @@ test("organise excludes pinned Inbox from Settled section count (mo-3qf8br)", ()
   assert.equal(onlyInboxResult.ordered.some((s) => s.key === "settled"), false);
 });
 
-test("SidebarDragHandle snapshots dragged thread on grant, cancels on unmount, uses 6dp threshold and enlarged touch target (B2/S1/S3/S5)", () => {
+test("SidebarDragRow enables whole-row long-press drag, removes right-side icons, snapshots thread and cancels on unmount", () => {
   const source = readFileSync(
     new URL("../overlay/apps/mobile/src/features/infinity/SidebarControls.tsx", import.meta.url),
     "utf8",
   );
-  assert.match(source, /onPanResponderGrant: \(\) => \{\s*draggedThread = \{/);
+  assert.doesNotMatch(source, /function SidebarDragHandle/);
+  assert.match(source, /function SidebarDragRow/);
+  assert.match(source, /onStartShouldSetPanResponderCapture/);
+  assert.match(source, /onMoveShouldSetPanResponderCapture/);
+  assert.match(source, /onPanResponderGrant: \(\) => \{\s*clearTimer\(\);\s*if \(!dragArmed\) return;\s*draggedThread = \{/);
   assert.match(source, /owningDrag = true;/);
   assert.match(source, /pan\.cancelIfOwning\(\);/);
-  assert.match(source, /isDragThresholdMet\(g\.dx, g\.dy\)/);
-  assert.match(source, /hitSlop=\{\{ top: 6, bottom: 6, left: 6, right: 6 \}\}/);
-  assert.match(source, /h-10 w-9/);
-  assert.match(source, /splitCopy\.dragHandleLabel\(thread\.title\)/);
+  assert.match(source, /hasMovedPastThreshold\(/);
+  assert.match(source, /startPoint = lastPoint \?\? startPoint/);
+  assert.match(source, /subscribeSidebarRowMenuOpen\(pan\.cancelIfOwning\)/);
+  assert.match(source, /Haptics\.impactAsync\(Haptics\.ImpactFeedbackStyle\.Light\)/);
   assert.match(source, /splitCopy\.edges\[edge\]/);
+  const threadToolsBlock = source.slice(
+    source.indexOf("export function ThreadTools"),
+    source.indexOf("export function SidebarBar"),
+  );
+  assert.doesNotMatch(threadToolsBlock, /icon="•••"/);
+  assert.doesNotMatch(threadToolsBlock, /SidebarDragHandle/);
   assert.match(
     source,
     /const \{ prefs, open, byKey, groups, owners, ordered, view, strings, hiddenCount \} = sidebar;/,
@@ -711,5 +721,22 @@ test("19-mobile-sidebar-split-menu.patch places Split pane at top level with squ
   assert.match(patch, /export const ThreadListRow[\s\S]*const splitWorkspaceActive = useSyncExternalStore/);
   assert.match(patch, /export const ThreadListRow[\s\S]*const sidebarLocale = useSyncExternalStore/);
   assert.doesNotMatch(patch, /ThreadListPendingRow/);
+  assert.match(patch, /\.\.\.organiseMenuItems,/);
   assert.match(patch, /\.\.\.splitMenuItems,/);
+  assert.match(patch, /notifySidebarRowMenuOpen/);
+  // R3 blocker: read-only & triage-only rows keep long-press menu open for Organise/Split,
+  // while swipe actions stay gated on canSwipe so unusable swipes never appear.
+  assert.match(
+    patch,
+    /const canSwipe =\s*\n\s*canOperateThread \|\| \(triageOnly && TRIAGE_MENU_ACTION_IDS\.has\(swipeActions\.primary\)\);/,
+  );
+  assert.match(
+    patch,
+    /const primaryAction = canSwipe \? swipeButton\(buttons\.primary \?\? buttons\.secondary\) : null;/,
+  );
+  assert.match(
+    patch,
+    /const secondaryAction = !canSwipe \|\| buttons\.primary === null \? null : swipeButton\(buttons\.secondary\);/,
+  );
+  assert.match(patch, /const canUseMenu = canSwipe \|\| !selectionMode;/);
 });

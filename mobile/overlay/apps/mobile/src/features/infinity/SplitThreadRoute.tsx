@@ -1,11 +1,11 @@
 import { useIsFocused, useNavigation } from "@react-navigation/native";
-import { useState, type ComponentProps } from "react";
+import { type ComponentProps } from "react";
 import { View } from "react-native";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { useMobileNavigationTheme } from "../../lib/useMobileNavigationTheme";
 import { useDestinationThreadShells } from "../../state/entities";
 import { useAdaptiveWorkspaceLayout } from "../layout/adaptive-workspace-context";
+import { useSidebarToggle } from "../layout/useSidebarToggle";
 import { useAndroidWorkspaceBack } from "../layout/workspace/useAndroidWorkspaceNavigation";
 import { ThreadRouteScreen } from "../threads/ThreadRouteScreen";
 import { InspectorContentScope } from "../threads/thread-inspector-preview";
@@ -33,19 +33,18 @@ function LiveWorkspace({
   threadId: string;
 }) {
   const { layout } = useAdaptiveWorkspaceLayout();
+  const sidebarToggle = useSidebarToggle();
   const navigation = useNavigation();
   const focused = useIsFocused();
   const goBack = useAndroidWorkspaceBack();
   const { colors } = useMobileNavigationTheme();
-  const insets = useSafeAreaInsets();
   const shells = useDestinationThreadShells();
-  const [multi, setMulti] = useState(false);
   return (
     <View
       style={{
         flex: 1,
-        backgroundColor: colors.card,
-        paddingTop: layout.usesSplitView && multi ? insets.top : 0,
+        backgroundColor: colors.background,
+        paddingTop: 0,
       }}
     >
       <MobileSplitWorkspace
@@ -53,8 +52,8 @@ function LiveWorkspace({
         focused={focused}
         active={{ environmentId, threadId }}
         colors={colors}
+        sidebarToggle={sidebarToggle}
         onBack={goBack}
-        onMultiChange={setMulti}
         choices={shells
           .filter((t) => t.archivedAt === null)
           .map((t) => ({
