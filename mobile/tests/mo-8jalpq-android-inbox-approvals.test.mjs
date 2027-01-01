@@ -53,7 +53,7 @@ function desktopPendingCandidateKeys(threads, connectedEnvironmentIds) {
 }
 
 test("mo-8jalpq: selectInboxApprovalThreads matches Desktop rules across subagents, delegated children, scratch threads, settled, archived, and disconnected envs", () => {
-  const connected = new Set(["hq0", "hq1", "20632764-300b-4a56-aa6d-b14be1c374cb"]);
+  const connected = new Set(["hq0", "hq1", "env-remote-1"]);
   const threads = [
     // Current Inbox thread (excluded only when ownRef is passed)
     {
@@ -65,17 +65,17 @@ test("mo-8jalpq: selectInboxApprovalThreads matches Desktop rules across subagen
     },
     // Reported Scratch thread on HQ
     {
-      environmentId: "20632764-300b-4a56-aa6d-b14be1c374cb",
-      id: "4a6e56e1-4993-43db-ba47-9bf5982e1d72",
-      title: "Fix exit 64, unblock HQ brokers",
+      environmentId: "env-remote-1",
+      id: "thread-scratch-1",
+      title: "Fix worker restart",
       projectId: "proj-scratch",
       hasPendingApprovals: true,
     },
     // Duplicate of reported thread (deduplicated)
     {
-      environmentId: "20632764-300b-4a56-aa6d-b14be1c374cb",
-      id: "4a6e56e1-4993-43db-ba47-9bf5982e1d72",
-      title: "Fix exit 64, unblock HQ brokers (dup)",
+      environmentId: "env-remote-1",
+      id: "thread-scratch-1",
+      title: "Fix worker restart (dup)",
       projectId: "proj-scratch",
       hasPendingApprovals: true,
     },
@@ -187,7 +187,7 @@ test("mo-8jalpq: selectInboxApprovalThreads matches Desktop rules across subagen
   assert.deepEqual(androidAll, desktopAll);
   assert.deepEqual(androidAll, [
     "hq0:inbox-thread-1",
-    "20632764-300b-4a56-aa6d-b14be1c374cb:4a6e56e1-4993-43db-ba47-9bf5982e1d72",
+    "env-remote-1:thread-scratch-1",
     "hq1:subagent-child-1",
     "hq1:delegated-child-2",
     "hq0:workflow-step-3",
@@ -201,7 +201,7 @@ test("mo-8jalpq: selectInboxApprovalThreads matches Desktop rules across subagen
     { connectedEnvironmentIds: connected },
   ).map((t) => `${t.environmentId}:${t.id}`);
   assert.deepEqual(androidExternal, [
-    "20632764-300b-4a56-aa6d-b14be1c374cb:4a6e56e1-4993-43db-ba47-9bf5982e1d72",
+    "env-remote-1:thread-scratch-1",
     "hq1:subagent-child-1",
     "hq1:delegated-child-2",
     "hq0:workflow-step-3",
@@ -227,8 +227,8 @@ test("mo-8jalpq: filterExternalInboxHostApprovals deduplicates by requestId and 
       approval: { requestId: "req-own-1", requestKind: "command_execution", appName: "Shell" },
     },
     {
-      thread: { environmentId: "hq", threadId: "4a6e56e1-4993-43db-ba47-9bf5982e1d72" },
-      title: "Fix exit 64, unblock HQ brokers",
+      thread: { environmentId: "hq", threadId: "thread-scratch-1" },
+      title: "Fix worker restart",
       projectLabel: "Scratch",
       approval: {
         requestId: "req-hq-64",
@@ -239,8 +239,8 @@ test("mo-8jalpq: filterExternalInboxHostApprovals deduplicates by requestId and 
       expiresAtMs: Date.parse("2027-01-01T12:05:00Z"),
     },
     {
-      thread: { environmentId: "hq", threadId: "4a6e56e1-4993-43db-ba47-9bf5982e1d72" },
-      title: "Fix exit 64, unblock HQ brokers",
+      thread: { environmentId: "hq", threadId: "thread-scratch-1" },
+      title: "Fix worker restart",
       projectLabel: "Scratch",
       approval: { requestId: "req-hq-64", requestKind: "command_execution", appName: "Duplicate" },
     },
@@ -339,11 +339,11 @@ test("mo-8jalpq: resolveHostApprovalProjectLabel uses canonical project name, ke
       workspaceRoot: "/home/Storage/Projects/repositories/.worktrees/DynacomSolutions/task/.cluster",
     },
     {
-      environmentId: "20632764-300b-4a56-aa6d-b14be1c374cb",
+      environmentId: "env-remote-1",
       id: "proj-scratch",
       title: "Scratch",
       isScratch: true,
-      workspaceRoot: "/home/Storage/Projects/repositories/.data/_host/t3/scratch/4a6e56e1",
+      workspaceRoot: "/tmp/t3/scratch/thread-scratch-1",
     },
   ];
 
@@ -366,7 +366,7 @@ test("mo-8jalpq: resolveHostApprovalProjectLabel uses canonical project name, ke
   // Scratch project uses its title, never `.data/_host`
   assert.equal(
     resolveHostApprovalProjectLabel(
-      { environmentId: "20632764-300b-4a56-aa6d-b14be1c374cb", projectId: "proj-scratch" },
+      { environmentId: "env-remote-1", projectId: "proj-scratch" },
       projects,
       resolveProjectNameForAttention,
     ),
@@ -400,7 +400,7 @@ test("mo-8jalpq: bridgeApprovalUserInput bridges Desktop approval-style user_inp
       {
         id: "ssh_approval",
         header: "Keywarden SSH Approval",
-        question: "Allow SSH access to hq.dynacom.internal as thomas?",
+        question: "Allow SSH access to node-1.example.test as alice?",
         options: [
           { label: "Approve once", description: "Allow this SSH session" },
           { label: "Deny", description: "Reject this SSH request" },
@@ -410,9 +410,9 @@ test("mo-8jalpq: bridgeApprovalUserInput bridges Desktop approval-style user_inp
   };
 
   const bridged = bridgeApprovalUserInput(sshPrompt, serialiseApprovalUserInput, {
-    environmentId: "20632764-300b-4a56-aa6d-b14be1c374cb",
-    threadId: "4a6e56e1-4993-43db-ba47-9bf5982e1d72",
-    threadTitle: "Fix exit 64, unblock HQ brokers",
+    environmentId: "env-remote-1",
+    threadId: "thread-scratch-1",
+    threadTitle: "Fix worker restart",
   });
   assert.ok(bridged, "approval-style user_input should bridge into a host approval");
   assert.equal(bridged.approval.requestId, "req-ssh-1");

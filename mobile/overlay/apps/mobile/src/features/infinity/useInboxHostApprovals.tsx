@@ -119,16 +119,20 @@ const allThreadsPendingApprovalsAtom = Atom.make((get) => {
     next.length === previousRawApprovals.length &&
     next.every((entry, idx) => {
       const old = previousRawApprovals[idx]!;
+      const sameApproval =
+        old.userInputResponse === null && entry.userInputResponse === null
+          ? old.approval === entry.approval
+          : old.approval.requestId === entry.approval.requestId &&
+            old.approval.requestKind === entry.approval.requestKind &&
+            old.approval.responseCapability === entry.approval.responseCapability &&
+            old.approval.detail === entry.approval.detail &&
+            old.approval.appName === entry.approval.appName &&
+            old.userInputResponse?.questionId === entry.userInputResponse?.questionId;
       return (
-        old.approval.requestId === entry.approval.requestId &&
-        old.approval.requestKind === entry.approval.requestKind &&
-        old.approval.responseCapability === entry.approval.responseCapability &&
-        old.approval.detail === entry.approval.detail &&
-        old.approval.appName === entry.approval.appName &&
+        sameApproval &&
         old.title === entry.title &&
         old.projectId === entry.projectId &&
         old.expiresAtMs === entry.expiresAtMs &&
-        old.userInputResponse?.questionId === entry.userInputResponse?.questionId &&
         old.thread.environmentId === entry.thread.environmentId &&
         old.thread.threadId === entry.thread.threadId
       );
