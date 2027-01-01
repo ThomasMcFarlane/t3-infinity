@@ -244,7 +244,13 @@ export const keyOf = (t: Pick<Thread, "environmentId" | "id">) => t.environmentI
 export const projectKeyOf = (t: Pick<Thread, "environmentId" | "projectId">) =>
   t.environmentId + ":" + t.projectId;
 export const groupKey = (group: ThreadGroup) => "custom:" + group.id;
-export type Attention = { input: boolean; approval: boolean; question?: boolean };
+export type Attention = {
+  input: boolean;
+  approval: boolean;
+  adr?: boolean;
+  readyForTest?: boolean;
+  question?: boolean;
+};
 export function attentionFor(thread: Thread, question?: Attention): Attention {
   return {
     input: !!(
@@ -257,16 +263,27 @@ export function attentionFor(thread: Thread, question?: Attention): Attention {
       thread.hasPendingApprovals ||
       thread.pendingSubagentRequest === "approval"
     ),
+    adr: !!question?.adr,
+    readyForTest: !!question?.readyForTest,
     question: !!question,
   };
 }
 export function attentionStatus(a?: Attention) {
   if (a?.approval) return "approval";
   if (a?.input) return "input";
+  if (a?.adr) return "adr";
+  if (a?.readyForTest) return "ready_for_test";
   return undefined;
 }
+export function attentionRank(a?: Attention): number {
+  if (a?.approval) return 1;
+  if (a?.input) return 2;
+  if (a?.adr) return 3;
+  if (a?.readyForTest) return 4;
+  return 5;
+}
 export function needsInput(a: Attention) {
-  return a.approval || a.input;
+  return !!(a.approval || a.input || a.adr || a.readyForTest);
 }
 
 // A bare ID is safe only when it identifies a single connected environment.
@@ -283,12 +300,16 @@ export function attentionIndex(threads: Map<string, Thread>, questions: Question
     const flags = {
       input: incoming.input || !!previous?.input,
       approval: incoming.approval || !!previous?.approval,
+      adr: !!(incoming.adr || previous?.adr),
+      readyForTest: !!(incoming.readyForTest || previous?.readyForTest),
       question: !!(incoming.question || previous?.question),
     };
     if (
       previous &&
       previous.input === flags.input &&
       previous.approval === flags.approval &&
+      !!previous.adr === flags.adr &&
+      !!previous.readyForTest === flags.readyForTest &&
       previous.question === flags.question
     )
       return;

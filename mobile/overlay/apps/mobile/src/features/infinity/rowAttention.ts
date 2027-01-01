@@ -1,11 +1,14 @@
 import type { Question } from "./momento-api-client.mjs";
 
-export type RowAttentionState = "none" | "input" | "approval" | "both";
+export type RowAttentionBucket = "ready_for_test" | "adr" | "input" | "approval";
+
+export type RowAttentionState = "none" | "input" | "approval" | "both" | "adr" | "ready_for_test" | "multi";
 
 export type RowAttentionDeps = {
   readonly extractThreadIdFromLink: (link: string) => string | null;
   readonly hasConflictingQuestionEnvs: (question: Question) => boolean;
   readonly isApprovalQuestion: (question: Question) => boolean;
+  readonly isReadyForTestQuestion?: (question: Question) => boolean;
   readonly isQuestionExpired: (question: Question, now?: number) => boolean;
   readonly parseThreadRef: (
     value?: string,
@@ -21,16 +24,25 @@ export type RowAttentionDeps = {
 export type RowAttentionCounts = {
   readonly input: number;
   readonly approval: number;
+  readonly adr: number;
+  readonly readyForTest: number;
   readonly childInput: number;
   readonly childApproval: number;
+  readonly childAdr: number;
+  readonly childReadyForTest: number;
 };
 
 export type RowAttentionSummary = {
   readonly kind: RowAttentionState;
+  readonly rank: number;
   readonly inputCount: number;
   readonly approvalCount: number;
+  readonly adrCount: number;
+  readonly readyForTestCount: number;
   readonly totalInput: number;
   readonly totalApproval: number;
+  readonly totalAdr: number;
+  readonly totalReadyForTest: number;
   readonly fromChild: boolean;
 };
 
@@ -66,10 +78,15 @@ export type ThreadAttentionIndex = {
 
 export const EMPTY_ROW_ATTENTION: RowAttentionSummary = Object.freeze({
   kind: "none",
+  rank: 5,
   inputCount: 0,
   approvalCount: 0,
+  adrCount: 0,
+  readyForTestCount: 0,
   totalInput: 0,
   totalApproval: 0,
+  totalAdr: 0,
+  totalReadyForTest: 0,
   fromChild: false,
 });
 
@@ -78,16 +95,39 @@ export const EMPTY_ATTENTION_INDEX: ThreadAttentionIndex = Object.freeze({
   byBareId: new Map<string, RowAttentionCounts>(),
 });
 
+export function getRowAttentionRank(counts: {
+  readonly totalApproval?: number;
+  readonly totalInput?: number;
+  readonly totalAdr?: number;
+  readonly totalReadyForTest?: number;
+}): number {
+  if ((counts.totalApproval ?? 0) > 0) return 1;
+  if ((counts.totalInput ?? 0) > 0) return 2;
+  if ((counts.totalAdr ?? 0) > 0) return 3;
+  if ((counts.totalReadyForTest ?? 0) > 0) return 4;
+  return 5;
+}
+
 export function classifyRowAttention(counts: {
   readonly totalInput: number;
   readonly totalApproval: number;
+  readonly totalAdr?: number;
+  readonly totalReadyForTest?: number;
 }): RowAttentionState {
   const hasInput = counts.totalInput > 0;
   const hasApproval = counts.totalApproval > 0;
-  if (hasInput && hasApproval) return "both";
-  if (hasApproval) return "approval";
-  if (hasInput) return "input";
-  return "none";
+  const hasAdr = (counts.totalAdr ?? 0) > 0;
+  const hasRft = (counts.totalReadyForTest ?? 0) > 0;
+  if (!hasAdr && !hasRft) {
+    if (hasInput && hasApproval) return "both";
+    if (hasApproval) return "approval";
+    if (hasInput) return "input";
+    return "none";
+  }
+  const activeCount = [hasApproval, hasInput, hasAdr, hasRft].filter(Boolean).length;
+  if (activeCount > 1) return "multi";
+  if (hasAdr) return "adr";
+  return "ready_for_test";
 }
 
 function nonEmptyString(value: unknown): string | null {
@@ -223,48 +263,98 @@ function collectQuestionThreadRefs(
   if (subject?.thread) {
     addRawRef(subject.thread, fallbackEnv);
   }
+  if (subject) {
+    for (const key of ["thread_id", "threadId", "thread_key", "threadKey", "parent_thread_id", "parentThreadId", "root_thread_id", "rootThreadId", "owner_thread", "ownerThread"]) {
+      addRawRef(subject[key], fallbackEnv);
+    }
+    for (const listKey of ["lineage_links", "lineage"]) {
+      const list = subject[listKey];
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (typeof item === "string") addRawRef(item, fallbackEnv);
+        else if (item && typeof item === "object") {
+          const rec = item as Record<string, unknown>;
+          addRawRef(rec.id ?? rec.thread_id ?? rec.threadId ?? rec.link, fallbackEnv);
+        }
+      }
+    }
+  }
+  if (Array.isArray(q.thread_lineage)) {
+    for (const item of q.thread_lineage) {
+      if (typeof item === "string") addRawRef(item, fallbackEnv);
+      else if (item && typeof item === "object") {
+        const rec = item as Record<string, unknown>;
+        addRawRef(rec.id ?? rec.thread_id ?? rec.threadId ?? rec.link, fallbackEnv);
+      }
+    }
+  }
+  for (const key of ["parent_thread_id", "parentThreadId", "root_thread_id", "rootThreadId", "owner_thread", "ownerThread"]) {
+    addRawRef(q[key], fallbackEnv);
+  }
   return refs;
 }
 
+type MutableCounts = {
+  input: number;
+  approval: number;
+  adr: number;
+  readyForTest: number;
+  childInput: number;
+  childApproval: number;
+  childAdr: number;
+  childReadyForTest: number;
+};
+
 function addCount(
-  map: Map<string, { input: number; approval: number; childInput: number; childApproval: number }>,
+  map: Map<string, MutableCounts>,
   key: string,
-  approval: boolean,
+  bucket: RowAttentionBucket,
   isChild: boolean,
 ) {
   let entry = map.get(key);
   if (!entry) {
-    entry = { input: 0, approval: 0, childInput: 0, childApproval: 0 };
+    entry = {
+      input: 0,
+      approval: 0,
+      adr: 0,
+      readyForTest: 0,
+      childInput: 0,
+      childApproval: 0,
+      childAdr: 0,
+      childReadyForTest: 0,
+    };
     map.set(key, entry);
   }
   if (isChild) {
-    if (approval) entry.childApproval++;
+    if (bucket === "approval") entry.childApproval++;
+    else if (bucket === "adr") entry.childAdr++;
+    else if (bucket === "ready_for_test") entry.childReadyForTest++;
     else entry.childInput++;
-  } else if (approval) {
+  } else if (bucket === "approval") {
     entry.approval++;
+  } else if (bucket === "adr") {
+    entry.adr++;
+  } else if (bucket === "ready_for_test") {
+    entry.readyForTest++;
   } else {
     entry.input++;
   }
 }
 
 /**
- * Index live Momento questions by canonical `env:threadId` (and bare `threadId` when unambiguous).
- * When `threads` are supplied, direct child question counts roll up to parent/delegating threads.
+ * Index live Momento questions (and optional proposed ADRs) by canonical `env:threadId`
+ * (and bare `threadId` when unambiguous).
+ * When `threads` are supplied, direct child counts roll up to parent/delegating threads.
  */
 export function buildThreadAttentionIndex(
   questions: ReadonlyArray<Question>,
   deps: RowAttentionDeps,
   threads?: ReadonlyArray<ThreadAttentionCandidate>,
   now = Date.now(),
+  adrs?: ReadonlyArray<Record<string, unknown>>,
 ): ThreadAttentionIndex {
-  const byExactKey = new Map<
-    string,
-    { input: number; approval: number; childInput: number; childApproval: number }
-  >();
-  const byBareId = new Map<
-    string,
-    { input: number; approval: number; childInput: number; childApproval: number }
-  >();
+  const byExactKey = new Map<string, MutableCounts>();
+  const byBareId = new Map<string, MutableCounts>();
 
   const parentByKey = new Map<string, Array<{ env: string; bare: string }>>();
   const envByBareId = new Map<string, string | null>();
@@ -304,17 +394,12 @@ export function buildThreadAttentionIndex(
     }
   }
 
-  for (const question of questions) {
-    if ((question.status && question.status !== "open") || deps.isQuestionExpired(question, now)) {
-      continue;
-    }
-    if (deps.hasConflictingQuestionEnvs(question)) continue;
-    const refs = collectQuestionThreadRefs(question, deps);
-    const questionProject = nonEmptyString((question as unknown as Record<string, unknown>).project);
+  const indexItem = (item: Question, bucket: RowAttentionBucket) => {
+    const refs = collectQuestionThreadRefs(item, deps);
+    const questionProject = nonEmptyString((item as unknown as Record<string, unknown>).project);
     const questionProjectTokens = projectTokensFromString(questionProject);
-    if (!refs.length && questionProjectTokens.size === 0) continue;
+    if (!refs.length && questionProjectTokens.size === 0) return;
 
-    const approval = deps.isApprovalQuestion(question);
     const seenExact = new Set<string>();
     const seenBare = new Set<string>();
     const seenParents = new Set<string>();
@@ -331,7 +416,7 @@ export function buildThreadAttentionIndex(
         if (visited.has(pKey) || seenParents.has(pKey)) continue;
         visited.add(pKey);
         seenParents.add(pKey);
-        addCount(byExactKey, pKey, approval, true);
+        addCount(byExactKey, pKey, bucket, true);
         const nextParents = parentByKey.get(pKey);
         if (nextParents) queue.push(...nextParents);
       }
@@ -342,7 +427,7 @@ export function buildThreadAttentionIndex(
         const exactKey = `${ref.env}:${ref.bare}`;
         if (!seenExact.has(exactKey)) {
           seenExact.add(exactKey);
-          addCount(byExactKey, exactKey, approval, false);
+          addCount(byExactKey, exactKey, bucket, false);
         }
         if (questionProjectTokens.size > 0) {
           const targetTokens = projectTokensByKey.get(exactKey);
@@ -357,7 +442,7 @@ export function buildThreadAttentionIndex(
           const exactKey = `${uniqueEnv}:${ref.bare}`;
           if (!seenExact.has(exactKey)) {
             seenExact.add(exactKey);
-            addCount(byExactKey, exactKey, approval, false);
+            addCount(byExactKey, exactKey, bucket, false);
           }
           if (questionProjectTokens.size > 0) {
             const targetTokens = projectTokensByKey.get(exactKey);
@@ -368,7 +453,7 @@ export function buildThreadAttentionIndex(
           rollUpParents(exactKey);
         } else if (uniqueEnv === undefined && !seenBare.has(ref.bare)) {
           seenBare.add(ref.bare);
-          addCount(byBareId, ref.bare, approval, false);
+          addCount(byBareId, ref.bare, bucket, false);
         }
       }
     }
@@ -389,7 +474,7 @@ export function buildThreadAttentionIndex(
         const fKey = `${fallbackTarget.environmentId}:${fallbackTarget.id}`;
         if (!seenExact.has(fKey)) {
           seenExact.add(fKey);
-          addCount(byExactKey, fKey, approval, false);
+          addCount(byExactKey, fKey, bucket, false);
           rollUpParents(fKey);
         }
       }
@@ -398,8 +483,28 @@ export function buildThreadAttentionIndex(
     for (const inboxKey of inboxKeys) {
       if (!seenExact.has(inboxKey)) {
         seenExact.add(inboxKey);
-        addCount(byExactKey, inboxKey, approval, true);
+        addCount(byExactKey, inboxKey, bucket, true);
       }
+    }
+  };
+
+  for (const question of questions) {
+    if ((question.status && question.status !== "open") || deps.isQuestionExpired(question, now)) {
+      continue;
+    }
+    if (deps.hasConflictingQuestionEnvs(question)) continue;
+    const isApproval = deps.isApprovalQuestion(question);
+    const isRft = !isApproval && Boolean(deps.isReadyForTestQuestion?.(question));
+    const bucket: RowAttentionBucket = isApproval ? "approval" : isRft ? "ready_for_test" : "input";
+    indexItem(question, bucket);
+  }
+
+  if (Array.isArray(adrs)) {
+    for (const adr of adrs) {
+      if (!adr || typeof adr !== "object") continue;
+      const status = String(adr.status ?? "").toLowerCase();
+      if (status && status !== "proposed" && status !== "open") continue;
+      indexItem(adr as unknown as Question, "adr");
     }
   }
 
@@ -415,19 +520,33 @@ export function resolveThreadRowAttention(
   const bare = index.byBareId.get(threadId);
   const inputCount = (exact?.input ?? 0) + (bare?.input ?? 0);
   const approvalCount = (exact?.approval ?? 0) + (bare?.approval ?? 0);
+  const adrCount = (exact?.adr ?? 0) + (bare?.adr ?? 0);
+  const readyForTestCount = (exact?.readyForTest ?? 0) + (bare?.readyForTest ?? 0);
   const childInput = (exact?.childInput ?? 0) + (bare?.childInput ?? 0);
   const childApproval = (exact?.childApproval ?? 0) + (bare?.childApproval ?? 0);
+  const childAdr = (exact?.childAdr ?? 0) + (bare?.childAdr ?? 0);
+  const childReadyForTest = (exact?.childReadyForTest ?? 0) + (bare?.childReadyForTest ?? 0);
   const totalInput = inputCount + childInput;
   const totalApproval = approvalCount + childApproval;
-  const kind = classifyRowAttention({ totalInput, totalApproval });
+  const totalAdr = adrCount + childAdr;
+  const totalReadyForTest = readyForTestCount + childReadyForTest;
+  const kind = classifyRowAttention({ totalInput, totalApproval, totalAdr, totalReadyForTest });
   if (kind === "none") return EMPTY_ROW_ATTENTION;
+  const rank = getRowAttentionRank({ totalApproval, totalInput, totalAdr, totalReadyForTest });
+  const hasDirect = inputCount > 0 || approvalCount > 0 || adrCount > 0 || readyForTestCount > 0;
+  const hasChild = childInput > 0 || childApproval > 0 || childAdr > 0 || childReadyForTest > 0;
   return {
     kind,
+    rank,
     inputCount,
     approvalCount,
+    adrCount,
+    readyForTestCount,
     totalInput,
     totalApproval,
-    fromChild: inputCount === 0 && approvalCount === 0 && (childInput > 0 || childApproval > 0),
+    totalAdr,
+    totalReadyForTest,
+    fromChild: !hasDirect && hasChild,
   };
 }
 
@@ -436,9 +555,10 @@ export function buildThreadAttentionMap(
   threads: ReadonlyArray<ThreadAttentionCandidate>,
   deps: RowAttentionDeps,
   now = Date.now(),
+  adrs?: ReadonlyArray<Record<string, unknown>>,
 ): ReadonlyMap<string, RowAttentionSummary> {
-  if (!questions.length || !threads.length) return new Map();
-  const index = buildThreadAttentionIndex(questions, deps, threads, now);
+  if ((!questions.length && (!adrs || !adrs.length)) || !threads.length) return new Map();
+  const index = buildThreadAttentionIndex(questions, deps, threads, now, adrs);
   const map = new Map<string, RowAttentionSummary>();
   for (const thread of threads) {
     const key = `${thread.environmentId}:${thread.id}`;
@@ -455,6 +575,12 @@ export function formatRowAttentionLabel(attention: RowAttentionSummary): string 
       : null,
     attention.totalInput > 0
       ? `${attention.totalInput} pending ${attention.totalInput === 1 ? "question" : "questions"}`
+      : null,
+    attention.totalAdr > 0
+      ? `${attention.totalAdr} pending ${attention.totalAdr === 1 ? "ADR" : "ADRs"}`
+      : null,
+    attention.totalReadyForTest > 0
+      ? `${attention.totalReadyForTest} ready for test`
       : null,
     attention.fromChild ? "from delegated child" : null,
   ]

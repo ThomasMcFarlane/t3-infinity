@@ -190,12 +190,16 @@ test("buildThreadAttentionIndex skips conflicting envs and deduplicates same-que
 });
 
 test("ThreadRowAttentionBadges matches Desktop amber approval and blue/indigo input palette", () => {
-  assert.match(badgesSource, /#fbbf24/);
-  assert.match(badgesSource, /#a16207/);
-  assert.match(badgesSource, /#7ba7ff/);
-  assert.match(badgesSource, /#2563eb/);
+  assert.match(badgesSource, /#fde047/);
+  assert.match(badgesSource, /#92400e/);
+  assert.match(badgesSource, /#93c5fd/);
+  assert.match(badgesSource, /#1d4ed8/);
+  assert.match(badgesSource, /#c4b5fd/);
+  assert.match(badgesSource, /#6d28d9/);
+  assert.match(badgesSource, /#4ade80/);
+  assert.match(badgesSource, /#15803d/);
   assert.match(badgesSource, /min-w-0 shrink-0/);
-  assert.match(badgesSource, /numberOfLines=\{1\}/);
+  assert.match(badgesSource, /marginLeft:\s*index > 0 \? -6 : 0/);
 });
 
 test("mo-9i6m65: secret_request approval rolls up to project orchestrator and Inbox row alongside questions", () => {

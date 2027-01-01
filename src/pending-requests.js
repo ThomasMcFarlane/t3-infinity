@@ -1230,6 +1230,40 @@ export function createTrialPendingAtom(
       return null;
     };
 
+    const findLiveEntryLineageAncestor = (entry) => {
+      const rawList = Array.isArray(entry?.lineageKeys)
+        ? entry.lineageKeys
+        : Array.isArray(entry?.lineage)
+          ? entry.lineage
+          : null;
+      if (!rawList || rawList.length === 0) return null;
+      const seen = new Set();
+      for (const raw of rawList) {
+        if (typeof raw !== "string" || !raw.trim()) continue;
+        const trimmed = raw.trim();
+        let candidateKey = shellByKey.has(trimmed) ? trimmed : null;
+        if (!candidateKey) {
+          candidateKey = resolveShellKey(trimmed, {
+            allowWorktreeSlugs: false,
+            environmentId: entry?.environmentId ?? null,
+          });
+        }
+        if (!candidateKey || seen.has(candidateKey)) continue;
+        seen.add(candidateKey);
+        const found = shellByKey.get(candidateKey);
+        if (!found) continue;
+        const isFoundArchived = archived.has(candidateKey)
+          || (found.source?.archivedAt ?? found.archivedAt ?? null) !== null;
+        const isFoundKnown = known.has(found.environmentId) || connected.has(found.environmentId);
+        if (!isFoundArchived && isFoundKnown && !isShellSettled(found)) {
+          return found;
+        }
+        const ancestor = findLiveLineageAncestor(found);
+        if (ancestor) return ancestor;
+      }
+      return null;
+    };
+
     const shellMatchesProject = (shell, shellKey, projectString) => {
       if (!shell || typeof projectString !== "string" || !projectString.trim()) return false;
       const queryTokens = new Set();
@@ -1380,12 +1414,30 @@ export function createTrialPendingAtom(
         }
       }
 
-      // Only unscoped external sources can use the project fallback. A
-      // scoped target cannot turn into a project-wide question just
-      // because its owner disappeared or a bare ID became ambiguous.
+      // Root-cause fix (mo-18klbe): when an approval/ADR/ready_for_test/lineage-bearing
+      // attention entry points to an ephemeral child pod or missing subagent shell,
+      // walk its declared lineage first and then fall back to the project's live
+      // orchestrator instead of dropping the attention badge on the floor.
+      if (!targetShell) {
+        const entryAncestor = findLiveEntryLineageAncestor(entry);
+        if (entryAncestor) {
+          targetShell = entryAncestor;
+          targetRef = { environmentId: entryAncestor.environmentId, threadId: entryAncestor.id };
+          targetWasRolledUp = true;
+        }
+      }
+      const isUnifiedBubbledKind =
+        entry.state === "needs_approval"
+        || entry.state === "both"
+        || entry.itemKind === "approval"
+        || entry.itemKind === "adr"
+        || entry.itemKind === "ready_for_test"
+        || (Array.isArray(entry.lineageKeys) && entry.lineageKeys.length > 0);
       if (entry.threadId && !targetShell && (
         entry.environmentId || latestShellKeyByThreadId.has(entry.threadId)
-      )) continue;
+      )) {
+        if (!isUnifiedBubbledKind || !entry.project) continue;
+      }
       const emitTargets = [];
       const seenTargetKeys = new Set();
       const pushTarget = (shell, tRef, { isProjectRouted = false } = {}) => {
@@ -1427,14 +1479,36 @@ export function createTrialPendingAtom(
 
       if (emitTargets.length === 0) continue;
 
-      const emitKinds = entry.state === "both"
-        ? [
-            { id: `widget-attention:${entry.sourceId}`, kind: "widget_attention" },
-            { id: `widget-approval:${entry.sourceId}`, kind: "widget_approval" },
-          ]
-        : entry.state === "needs_approval"
-          ? [{ id: `widget-approval:${entry.sourceId}`, kind: "widget_approval" }]
-          : [{ id: `widget-attention:${entry.sourceId}`, kind: "widget_attention" }];
+      const inputKindForEntry = (mKind) => {
+        if (mKind === "adr") return { id: `widget-adr:${entry.sourceId}`, kind: "widget_adr" };
+        if (mKind === "ready_for_test") return { id: `widget-ready-for-test:${entry.sourceId}`, kind: "widget_ready_for_test" };
+        return { id: `widget-attention:${entry.sourceId}`, kind: "widget_attention" };
+      };
+      const memberList = Array.isArray(entry.members) && entry.members.length > 0 ? entry.members : null;
+      let emitKinds;
+      if (memberList) {
+        const seenEmitIds = new Set();
+        emitKinds = [];
+        for (const m of memberList) {
+          if (!m) continue;
+          const spec = m.state === "needs_approval"
+            ? { id: `widget-approval:${entry.sourceId}`, kind: "widget_approval" }
+            : inputKindForEntry(m.itemKind);
+          if (!seenEmitIds.has(spec.id)) {
+            seenEmitIds.add(spec.id);
+            emitKinds.push(spec);
+          }
+        }
+      } else {
+        emitKinds = entry.state === "both"
+          ? [
+              inputKindForEntry(entry.itemKind),
+              { id: `widget-approval:${entry.sourceId}`, kind: "widget_approval" },
+            ]
+          : entry.state === "needs_approval"
+            ? [{ id: `widget-approval:${entry.sourceId}`, kind: "widget_approval" }]
+            : [inputKindForEntry(entry.itemKind)];
+      }
 
       for (const target of emitTargets) {
         if (target.isProjectRouted) {

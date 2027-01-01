@@ -250,7 +250,7 @@ def main(argv=None):
         )
         replace_once(
             'In=N?(0,Q.jsx)(nY,{}):Ee?(0,Q.jsx)(bY,{topStatus:Ee,status:we,thread:C}):null',
-            'In=N?(0,Q.jsx)(nY,{}):(e.trialNeedsApproval||e.trialNeedsInput)?renderSidebarAttentionIcons(Q.jsx,{hasApproval:e.trialNeedsApproval,hasInput:e.trialNeedsInput,renderIcon:icon=>(0,Q.jsx)(_Y,{icon})}):Ee?(0,Q.jsx)(bY,{topStatus:(Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`)?{...Ee,label:null,tooltip:Ee.label}:Ee,status:we,thread:C}):null',
+            'In=N?(0,Q.jsx)(nY,{}):(e.trialNeedsApproval||e.trialNeedsInput||e.trialNeedsAdr||e.trialNeedsReadyForTest)?renderSidebarAttentionIcons(Q.jsx,{hasApproval:e.trialNeedsApproval,hasInput:e.trialNeedsInput,hasAdr:e.trialNeedsAdr,hasReadyForTest:e.trialNeedsReadyForTest,renderIcon:icon=>(icon===`adr`||icon===`ready_for_test`)?void 0:(0,Q.jsx)(_Y,{icon})}):Ee?(0,Q.jsx)(bY,{topStatus:(Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`)?{...Ee,label:null,tooltip:Ee.label}:Ee,status:we,thread:C}):null',
         )
         replace_once(
             'u=(0,Q.jsxs)(`span`,{className:s,children:[c,n.label,l]})',
@@ -262,7 +262,7 @@ def main(argv=None):
         )
         replace_once(
             '(o||Oe)&&Ee?(0,Q.jsxs)(`span`,{className:K(`inline-flex items-center gap-1 text-xs font-medium`,Ee.className),children:[(0,Q.jsx)(_Y,{icon:Ee.icon}),r?null:Ee.label]})',
-            '(e.trialNeedsApproval||e.trialNeedsInput)?renderSidebarAttentionIcons(Q.jsx,{hasApproval:e.trialNeedsApproval,hasInput:e.trialNeedsInput,renderIcon:icon=>(0,Q.jsx)(_Y,{icon})}):(o||Oe||(Ee&&(Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`)))&&Ee?(0,Q.jsxs)(`span`,{className:K(`inline-flex items-center gap-1 text-xs font-medium`,Ee.className),title:Ee.label||void 0,"aria-label":Ee.label||void 0,children:[(0,Q.jsx)(_Y,{icon:Ee.icon}),r||e.trialRowIcon===null||Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`?null:Ee.label]})',
+            '(e.trialNeedsApproval||e.trialNeedsInput||e.trialNeedsAdr||e.trialNeedsReadyForTest)?renderSidebarAttentionIcons(Q.jsx,{hasApproval:e.trialNeedsApproval,hasInput:e.trialNeedsInput,hasAdr:e.trialNeedsAdr,hasReadyForTest:e.trialNeedsReadyForTest,renderIcon:icon=>(icon===`adr`||icon===`ready_for_test`)?void 0:(0,Q.jsx)(_Y,{icon})}):(o||Oe||(Ee&&(Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`)))&&Ee?(0,Q.jsxs)(`span`,{className:K(`inline-flex items-center gap-1 text-xs font-medium`,Ee.className),title:Ee.label||void 0,"aria-label":Ee.label||void 0,children:[(0,Q.jsx)(_Y,{icon:Ee.icon}),r||e.trialRowIcon===null||Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`?null:Ee.label]})',
         )
         replace_once(
             '(0,Q.jsxs)(`li`,{"data-thread-item":O,"data-sidebar-section":e.section,',
@@ -292,6 +292,8 @@ def main(argv=None):
                      'trialSuppressSubagentPending:Boolean(trialSuppressSubagentPending),'
                      'trialNeedsApproval:Boolean(trialForceNeedsApproval)||shouldShowNeedsInputIndicator(i,trialPendingApprovalKeys,{inTrialShelf}),'
                      'trialNeedsInput:Boolean(trialForceNeedsInput)||shouldShowNeedsInputIndicator(i,trialPendingInputKeys,{inTrialShelf}),'
+                     'trialNeedsAdr:shouldShowNeedsInputIndicator(i,trialPendingAdrKeys,{inTrialShelf}),'
+                     'trialNeedsReadyForTest:shouldShowNeedsInputIndicator(i,trialPendingRftKeys,{inTrialShelf}),'
                      'trialSearchOptionId:trialSearchActive&&!isNestedChildShelf(inTrialShelf)&&trialSearchNav.keyToIndex.has(i)?GX(trialSearchNav.keyToIndex.get(i)):void 0,'
                      'trialSearchHighlighted:trialSearchActive&&!isNestedChildShelf(inTrialShelf)&&trialSearchNav.keyToIndex.get(i)===yi,')
         replace_once('onThreadClick:ea,onThreadActivate:Ii,onStartRename:Ji,',
@@ -365,7 +367,7 @@ def main(argv=None):
             trialSearchSecExpanded=id=>!trialSearchCollapsed.has(id),
             trialToggleSearchSec=id=>setTrialSearchCollapsed(prev=>{const next=new Set(prev);next.has(id)?next.delete(id):next.add(id);return next;}),
             trialAllPendingKeys=(0,Z.useMemo)(()=>trialPendingThreadKeys(trialPending),[trialPending]),
-            {approval:trialPendingApprovalKeys,input:trialPendingInputKeys}=(0,Z.useMemo)(()=>sidebarRequestKeys(trialPending,ref=>lc(Nd(ref.environmentId,ref.threadId))),[trialPending]),
+            {approval:trialPendingApprovalKeys,input:trialPendingInputKeys,adr:trialPendingAdrKeys,readyForTest:trialPendingRftKeys}=(0,Z.useMemo)(()=>sidebarRequestKeys(trialPending,ref=>lc(Nd(ref.environmentId,ref.threadId))),[trialPending]),
             hasDescendantKey=(node,keySet)=>{if(!node||!keySet||!Array.isArray(node.children))return!1;for(const c of node.children){if(keySet.has(c.key)||hasDescendantKey(c,keySet))return!0;}return!1;},
             trialThreadByKey=(0,Z.useMemo)(()=>buildThreadByKeyMap(trialAllThreads,$t,RX),[trialAllThreads,$t]),
             trialPendingDisplayGroups=buildPendingDisplayGroups(
@@ -380,6 +382,7 @@ def main(argv=None):
                 pinnedThreads:trialSections.pinnedThreads,
                 threadOrder:trialSections.threadOrder,
                 pendingKeys:trialPlacedPendingKeys,
+                attentionKeys:{approval:trialPendingApprovalKeys,input:trialPendingInputKeys,adr:trialPendingAdrKeys,readyForTest:trialPendingRftKeys},
                 hideOrchestratorSuffix:shouldHideOrchestratorSuffix("pending",trialSections.hideOrchestratorSuffix),
                 getKey:g=>lc(Nd(g.ref.environmentId,g.ref.threadId)),
                 getThread:g=>trialThreadByKey.get(lc(Nd(g.ref.environmentId,g.ref.threadId))),
@@ -784,7 +787,7 @@ def main(argv=None):
         )
         replace_once(
             'Bn=N?(0,Q.jsx)(SG,{}):Te?(0,Q.jsx)(tK,{topStatus:Te,status:Ce,thread:S}):null',
-            'Bn=N?(0,Q.jsx)(SG,{}):(e.trialNeedsApproval||e.trialNeedsInput)?renderSidebarAttentionIcons(Q.jsx,{hasApproval:e.trialNeedsApproval,hasInput:e.trialNeedsInput,renderIcon:icon=>(0,Q.jsx)(QG,{icon})}):Te?(0,Q.jsx)(tK,{topStatus:(Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`)?{...Te,label:null,tooltip:Te.label}:Te,status:Ce,thread:S}):null',
+            'Bn=N?(0,Q.jsx)(SG,{}):(e.trialNeedsApproval||e.trialNeedsInput||e.trialNeedsAdr||e.trialNeedsReadyForTest)?renderSidebarAttentionIcons(Q.jsx,{hasApproval:e.trialNeedsApproval,hasInput:e.trialNeedsInput,hasAdr:e.trialNeedsAdr,hasReadyForTest:e.trialNeedsReadyForTest,renderIcon:icon=>(icon===`adr`||icon===`ready_for_test`)?void 0:(0,Q.jsx)(QG,{icon})}):Te?(0,Q.jsx)(tK,{topStatus:(Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`)?{...Te,label:null,tooltip:Te.label}:Te,status:Ce,thread:S}):null',
         )
         replace_once(
             'u=(0,Q.jsxs)(`span`,{className:s,children:[c,n.label,l]})',
@@ -796,7 +799,7 @@ def main(argv=None):
         )
         replace_once(
             '(o||De)&&Te?(0,Q.jsxs)(`span`,{className:Y(`inline-flex items-center gap-1 text-xs font-medium`,Te.className),children:[(0,Q.jsx)(QG,{icon:Te.icon}),r?null:Te.label]})',
-            '(e.trialNeedsApproval||e.trialNeedsInput)?renderSidebarAttentionIcons(Q.jsx,{hasApproval:e.trialNeedsApproval,hasInput:e.trialNeedsInput,renderIcon:icon=>(0,Q.jsx)(QG,{icon})}):(o||De||(Te&&(Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`)))&&Te?(0,Q.jsxs)(`span`,{className:Y(`inline-flex items-center gap-1 text-xs font-medium`,Te.className),title:Te.label||void 0,"aria-label":Te.label||void 0,children:[(0,Q.jsx)(QG,{icon:Te.icon}),r||e.trialRowIcon===null||Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`?null:Te.label]})',
+            '(e.trialNeedsApproval||e.trialNeedsInput||e.trialNeedsAdr||e.trialNeedsReadyForTest)?renderSidebarAttentionIcons(Q.jsx,{hasApproval:e.trialNeedsApproval,hasInput:e.trialNeedsInput,hasAdr:e.trialNeedsAdr,hasReadyForTest:e.trialNeedsReadyForTest,renderIcon:icon=>(icon===`adr`||icon===`ready_for_test`)?void 0:(0,Q.jsx)(QG,{icon})}):(o||De||(Te&&(Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`)))&&Te?(0,Q.jsxs)(`span`,{className:Y(`inline-flex items-center gap-1 text-xs font-medium`,Te.className),title:Te.label||void 0,"aria-label":Te.label||void 0,children:[(0,Q.jsx)(QG,{icon:Te.icon}),r||e.trialRowIcon===null||Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`?null:Te.label]})',
         )
         replace_once(
             '(0,Q.jsxs)(`li`,{"data-thread-item":O,"data-sidebar-section":e.section,',
@@ -820,6 +823,8 @@ def main(argv=None):
                      'trialSuppressSubagentPending:Boolean(trialSuppressSubagentPending),'
                      'trialNeedsApproval:Boolean(trialForceNeedsApproval)||shouldShowNeedsInputIndicator(i,trialPendingApprovalKeys,{inTrialShelf}),'
                      'trialNeedsInput:Boolean(trialForceNeedsInput)||shouldShowNeedsInputIndicator(i,trialPendingInputKeys,{inTrialShelf}),'
+                     'trialNeedsAdr:shouldShowNeedsInputIndicator(i,trialPendingAdrKeys,{inTrialShelf}),'
+                     'trialNeedsReadyForTest:shouldShowNeedsInputIndicator(i,trialPendingRftKeys,{inTrialShelf}),'
                      'trialSearchOptionId:trialSearchActive&&!isNestedChildShelf(inTrialShelf)&&trialSearchNav.keyToIndex.has(i)?nZ(trialSearchNav.keyToIndex.get(i)):void 0,'
                      'trialSearchHighlighted:trialSearchActive&&!isNestedChildShelf(inTrialShelf)&&trialSearchNav.keyToIndex.get(i)===Ni(),')
         replace_once('onThreadClick:ya,onThreadActivate:ta,onStartRename:pa,',
@@ -888,7 +893,7 @@ def main(argv=None):
             trialSearchSecExpanded=id=>!trialSearchCollapsed.has(id),
             trialToggleSearchSec=id=>setTrialSearchCollapsed(prev=>{const next=new Set(prev);next.has(id)?next.delete(id):next.add(id);return next;}),
             trialAllPendingKeys=(0,Z.useMemo)(()=>trialPendingThreadKeys(trialPending),[trialPending]),
-            {approval:trialPendingApprovalKeys,input:trialPendingInputKeys}=(0,Z.useMemo)(()=>sidebarRequestKeys(trialPending,ref=>Hn(C(ref.environmentId,ref.threadId))),[trialPending]),
+            {approval:trialPendingApprovalKeys,input:trialPendingInputKeys,adr:trialPendingAdrKeys,readyForTest:trialPendingRftKeys}=(0,Z.useMemo)(()=>sidebarRequestKeys(trialPending,ref=>Hn(C(ref.environmentId,ref.threadId))),[trialPending]),
             hasDescendantKey=(node,keySet)=>{if(!node||!keySet||!Array.isArray(node.children))return!1;for(const c of node.children){if(keySet.has(c.key)||hasDescendantKey(c,keySet))return!0;}return!1;},
             trialThreadByKey=(0,Z.useMemo)(()=>buildThreadByKeyMap(trialAllThreads,an,$Z),[trialAllThreads,an]),
             trialPendingDisplayGroups=buildPendingDisplayGroups(
@@ -903,6 +908,7 @@ def main(argv=None):
                 pinnedThreads:trialSections.pinnedThreads,
                 threadOrder:trialSections.threadOrder,
                 pendingKeys:trialPlacedPendingKeys,
+                attentionKeys:{approval:trialPendingApprovalKeys,input:trialPendingInputKeys,adr:trialPendingAdrKeys,readyForTest:trialPendingRftKeys},
                 hideOrchestratorSuffix:shouldHideOrchestratorSuffix("pending",trialSections.hideOrchestratorSuffix),
                 getKey:g=>Hn(C(g.ref.environmentId,g.ref.threadId)),
                 getThread:g=>trialThreadByKey.get(Hn(C(g.ref.environmentId,g.ref.threadId))),

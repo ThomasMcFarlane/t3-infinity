@@ -105,7 +105,7 @@ test("attention covers native input, subagent requests, approvals and simultaneo
   const a = thread("a", { hasPendingUserInput: true });
   const b = thread("b", { pendingSubagentRequest: "approval" });
   const c = thread("c", { hasPendingApprovals: true, pendingSubagentRequest: "user_input" });
-  assert.deepEqual(attentionFor(c), { approval: true, input: true, question: false });
+  assert.deepEqual(attentionFor(c), { approval: true, input: true, adr: false, readyForTest: false, question: false });
   assert.equal(needsInput(attentionFor(thread("none"))), false);
   // Persisted needsInput no longer filters out chats in organise(); all chats stay visible.
   assert.deepEqual(titles(build([thread("none"), a, b, c], { needsInput: true })), [
@@ -171,7 +171,7 @@ test("ambiguous question keys fail closed and delegated attention reaches the co
   const live = attentionIndex(map, [{ ...question, env: "one" }]);
   assert.equal(live.has(keyOf(b)), false);
   assert.equal(live.get(keyOf(a)).input, true);
-  assert.deepEqual(live.get(keyOf(parent)), { input: true, approval: true, question: true });
+  assert.deepEqual(live.get(keyOf(parent)), { input: true, approval: true, adr: false, readyForTest: false, question: true });
   assert.equal(attentionIndex(map, []).get(keyOf(parent)).input, false);
 });
 

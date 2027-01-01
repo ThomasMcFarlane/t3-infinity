@@ -32,7 +32,7 @@ test("Android PillBar defines dedicated ReadyForTestIcon beaker without green fi
   const src = readFileSync(new URL("PillBar.tsx", INFINITY_DIR), "utf8");
   assert.match(src, /export function ReadyForTestIcon\(/);
   assert.match(src, /getPillCopy\(/);
-  assert.match(src, /const segments = \["waiting", "ready_for_test", "input", "approval", "adr"\]/);
+  assert.match(src, /const segments = \["waiting", "ready_for_test", "adr", "input", "approval"\]/);
   const start = src.indexOf("export function ReadyForTestIcon(");
   const nextFn = src.indexOf("\nexport function AdrIcon(", start + 1);
   const fnBody = nextFn === -1 ? src.slice(start) : src.slice(start, nextFn);

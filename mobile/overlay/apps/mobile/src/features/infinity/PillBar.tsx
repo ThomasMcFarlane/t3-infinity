@@ -25,7 +25,7 @@ export const titles = {
   approval: "Approvals",
   adr: "ADRs",
 };
-const segments = ["waiting", "ready_for_test", "input", "approval", "adr"] as const;
+const segments = ["waiting", "ready_for_test", "adr", "input", "approval"] as const;
 
 /**
  * Dedicated Ready-for-Test / sign-off icon (Beaker / Erlenmeyer Flask).
