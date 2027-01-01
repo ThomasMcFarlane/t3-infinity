@@ -6408,21 +6408,128 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     return normalizeMomentoQuestion(data);
   }
 
-  async function uploadQuestionAttachment(id, file, filename = undefined, signal = undefined) {
+  function uploadFormWithXhr(url, form, token, { signal, onProgress, XhrCtor }) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XhrCtor();
+      let settled = false;
+      const cleanup = () => {
+        if (signal && typeof signal.removeEventListener === "function") {
+          signal.removeEventListener("abort", onAbort);
+        }
+      };
+      const finishResolve = (res) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(res);
+      };
+      const finishReject = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+      const onAbort = () => {
+        try {
+          xhr.abort();
+        } catch {
+          // Ignore abort errors.
+        }
+        const abortErr = typeof DOMException === "function"
+          ? new DOMException("Upload aborted.", "AbortError")
+          : Object.assign(new Error("Upload aborted."), { name: "AbortError" });
+        finishReject(abortErr);
+      };
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      if (signal && typeof signal.addEventListener === "function") {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      xhr.open("POST", url, true);
+      xhr.withCredentials = false;
+      xhr.setRequestHeader("Accept", "application/json");
+      xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+      xhr.setRequestHeader("X-Momento-Client", "t3-infinity-pill");
+      if (typeof onProgress === "function" && xhr.upload) {
+        xhr.upload.onprogress = (evt) => {
+          if (!evt) return;
+          const loaded = typeof evt.loaded === "number" && Number.isFinite(evt.loaded) ? Math.max(0, evt.loaded) : 0;
+          const total = evt.lengthComputable && typeof evt.total === "number" && Number.isFinite(evt.total) && evt.total > 0
+            ? evt.total
+            : 0;
+          const percent = total > 0 ? Math.max(0, Math.min(100, Math.round((loaded / total) * 100))) : 0;
+          try {
+            onProgress({ loaded, total, percent });
+          } catch {
+            // Ignore listener errors.
+          }
+        };
+      }
+      xhr.onload = () => {
+        const status = typeof xhr.status === "number" ? xhr.status : 0;
+        const ok = status >= 200 && status < 300;
+        const text = typeof xhr.responseText === "string" ? xhr.responseText : "";
+        finishResolve({
+          ok,
+          status,
+          text: async () => text,
+        });
+      };
+      xhr.onerror = () => {
+        finishReject(new TypeError("Network request failed."));
+      };
+      xhr.onabort = () => {
+        const abortErr = typeof DOMException === "function"
+          ? new DOMException("Upload aborted.", "AbortError")
+          : Object.assign(new Error("Upload aborted."), { name: "AbortError" });
+        finishReject(abortErr);
+      };
+      try {
+        xhr.send(form);
+      } catch (err) {
+        finishReject(err);
+      }
+    });
+  }
+
+  async function uploadQuestionAttachment(id, file, filename = undefined, signal = undefined, options = undefined) {
     if (typeof id !== "string" || !id.trim()) {
       throw new Error("Question ID is required.");
     }
     if (!file) {
       throw new Error("Attachment file is required.");
     }
+    const onProgress = typeof options === "function"
+      ? options
+      : (typeof options?.onProgress === "function" ? options.onProgress : null);
     const form = new FormData();
     form.append("file", file, filename ?? file.name ?? "attachment");
-    const response = await authedFetch(`/api/v1/questions/${encodeURIComponent(id.trim())}/attachments`, {
-      method: "POST",
-      rawBody: form,
-      accept: "application/json",
-      signal,
-    });
+    const uploadPath = `/api/v1/questions/${encodeURIComponent(id.trim())}/attachments`;
+    const XhrCtor = typeof globalThis.XMLHttpRequest === "function" ? globalThis.XMLHttpRequest : null;
+    let response;
+    if (onProgress && XhrCtor) {
+      const resolvedUrl = uploadPath.startsWith("http://") || uploadPath.startsWith("https://")
+        ? uploadPath
+        : `${validOrigin}${uploadPath}`;
+      let token = await ensureToken({ signal });
+      response = await uploadFormWithXhr(resolvedUrl, form, token, { signal, onProgress, XhrCtor });
+      if (response.status === 401) {
+        invalidateToken(token);
+        token = await ensureToken({ forceRefresh: true, signal });
+        const retryForm = new FormData();
+        retryForm.append("file", file, filename ?? file.name ?? "attachment");
+        response = await uploadFormWithXhr(resolvedUrl, retryForm, token, { signal, onProgress, XhrCtor });
+      }
+    } else {
+      response = await authedFetch(uploadPath, {
+        method: "POST",
+        rawBody: form,
+        accept: "application/json",
+        signal,
+      });
+    }
     const raw = await response.text();
     let parsed = null;
     if (raw) {
@@ -6443,6 +6550,16 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       const err = new Error(message);
       err.status = response.status;
       throw err;
+    }
+    if (onProgress) {
+      const size = typeof file?.size === "number" && Number.isFinite(file.size) && file.size > 0
+        ? file.size
+        : (typeof parsed?.size_bytes === "number" && Number.isFinite(parsed.size_bytes) && parsed.size_bytes > 0 ? parsed.size_bytes : 0);
+      try {
+        onProgress({ loaded: size, total: size, percent: 100 });
+      } catch {
+        // Ignore listener errors.
+      }
     }
     return parsed ?? {};
   }

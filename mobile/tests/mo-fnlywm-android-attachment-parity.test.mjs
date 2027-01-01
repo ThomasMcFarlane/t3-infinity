@@ -1,0 +1,129 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, "../..");
+
+function read(relPath) {
+  return fs.readFileSync(path.join(repoRoot, relPath), "utf-8");
+}
+
+test("mo-fnlywm: QuestionDetail enables multi-select, real upload progress, submit gating, and cache cleanup", () => {
+  const source = read("mobile/overlay/apps/mobile/src/features/infinity/QuestionDetail.tsx");
+  assert.match(source, /getDocumentAsync\(\{[\s\S]*?copyToCacheDirectory:\s*true,[\s\S]*?multiple:\s*true/);
+  assert.match(source, /onProgress:\s*\(\{\s*percent\s*\}\)\s*=>/);
+  assert.match(source, /createPendingAttachmentItems\(picked\.assets\)/);
+  assert.match(source, /markAttachmentProgress\(prev,\s*item\.localId,\s*percent\)/);
+  assert.match(source, /markAttachmentReady\(prev,\s*item\.localId,\s*result\)/);
+  assert.match(source, /markAttachmentError\(prev,\s*item\.localId,\s*msg\)/);
+  assert.match(source, /getAttachmentSubmitGate\(filesRef\.current\)/);
+  assert.match(source, /<AttachmentStrip[\s\S]*?onPickFiles=[\s\S]*?onRetry=[\s\S]*?onRemove=/);
+  assert.match(source, /disabled=\{!attachmentGate\.canSubmit\}/);
+  assert.match(source, /collectCacheUrisToClean\(filesRef\.current\)/);
+  assert.match(source, /removeDocumentPickerCacheFiles\(\[target\.assetUri\]\)/);
+  // Ensure we no longer render the old bare Choice("Remove " + file.filename) list.
+  assert.doesNotMatch(source, /label=\{"Remove "\s*\+\s*file\.filename\}/);
+});
+
+test("mo-fnlywm: QuestionAttachmentStrip renders preview images, percentage bars, retry/remove, and overflow safety", () => {
+  const strip = read("mobile/overlay/apps/mobile/src/features/infinity/QuestionAttachmentStrip.tsx");
+  assert.match(strip, /<Image[\s\S]*?source=\{\{\s*uri:\s*item\.previewUri/);
+  assert.match(strip, /Uploading \{progressPct\}%/);
+  assert.match(strip, /\{progressPct\}%/);
+  assert.match(strip, /width:\s*`\$\{progressPct\}%`/);
+  assert.match(strip, /Retry upload \$\{item\.filename\}/);
+  assert.match(strip, /Remove \$\{item\.filename\}/);
+  assert.match(strip, /numberOfLines=\{1\}/);
+  assert.match(strip, /minWidth:\s*0/);
+  assert.doesNotMatch(strip, /borderLeftWidth:\s*[34]/);
+});
+
+test("mo-fnlywm: attachmentState transitions cover multi-select, progress clamping, ready/error, retry, remove, submit gate, and cache cleanup", async () => {
+  const state = await import(
+    "../overlay/apps/mobile/src/features/infinity/attachmentState.ts"
+  );
+
+  const pending = state.createPendingAttachmentItems([
+    { uri: "file:///cache/a.png", name: "shot.png", mimeType: "image/png", size: 2048 },
+    { uri: "file:///cache/b.pdf", name: "spec.pdf", mimeType: "application/pdf", size: 153600 },
+  ]);
+  assert.equal(pending.length, 2);
+  assert.equal(pending[0].status, "uploading");
+  assert.equal(pending[0].progress, 0);
+  assert.equal(pending[0].previewUri, "file:///cache/a.png");
+  assert.equal(pending[1].previewUri, null);
+
+  // Format sizes cleanly.
+  assert.equal(state.formatAttachmentSize(2048), "2.0 KB");
+  assert.equal(state.formatAttachmentSize(153600), "150 KB");
+  assert.equal(state.formatAttachmentSize(2 * 1024 * 1024), "2.0 MB");
+
+  // Gate blocks submit while uploading.
+  const uploadingGate = state.getAttachmentSubmitGate(pending);
+  assert.equal(uploadingGate.canSubmit, false);
+  assert.equal(uploadingGate.uploadingCount, 2);
+  assert.match(uploadingGate.reason, /Waiting for uploads/i);
+
+  // Progress updates independently and clamps out-of-range values.
+  let list = state.markAttachmentProgress(pending, pending[0].localId, 47.4);
+  list = state.markAttachmentProgress(list, pending[1].localId, 140);
+  assert.equal(list[0].progress, 47);
+  assert.equal(list[1].progress, 100);
+
+  // First succeeds, second fails -> gate blocks with retry/remove message.
+  list = state.markAttachmentReady(list, pending[0].localId, {
+    id: "att-1",
+    filename: "shot.png",
+    content_type: "image/png",
+    size_bytes: 2048,
+  });
+  list = state.markAttachmentError(list, pending[1].localId, "Network error");
+  const failedGate = state.getAttachmentSubmitGate(list);
+  assert.equal(failedGate.canSubmit, false);
+  assert.equal(failedGate.failedCount, 1);
+  assert.equal(failedGate.readyCount, 1);
+  assert.equal(failedGate.reason, "Retry or remove failed attachments before submitting.");
+
+  // Retry resets second to uploading at 0%.
+  list = state.markAttachmentUploading(list, pending[1].localId);
+  assert.equal(list[1].status, "uploading");
+  assert.equal(list[1].progress, 0);
+  assert.equal(list[1].error, null);
+
+  // Complete second -> submit gate opens and payload contains only persisted metadata.
+  list = state.markAttachmentReady(list, pending[1].localId, {
+    attachment_id: "att-2",
+    filename: "spec.pdf",
+    content_type: "application/pdf",
+    size_bytes: 153600,
+  });
+  const readyGate = state.getAttachmentSubmitGate(list);
+  assert.equal(readyGate.canSubmit, true);
+  assert.equal(readyGate.readyCount, 2);
+  assert.deepEqual(state.toUploadedAttachmentsPayload(list), [
+    { id: "att-1", filename: "shot.png", content_type: "image/png", size_bytes: 2048 },
+    { id: "att-2", filename: "spec.pdf", content_type: "application/pdf", size_bytes: 153600 },
+  ]);
+
+  // Cache URIs collected for cleanup on remove/submit.
+  assert.deepEqual(state.collectCacheUrisToClean(list), [
+    "file:///cache/a.png",
+    "file:///cache/b.pdf",
+  ]);
+
+  // Remove drops the targeted item and returns it for server/cache cleanup.
+  const { removed, next } = state.removeAttachmentItem(list, pending[0].localId);
+  assert.equal(removed?.id, "att-1");
+  assert.equal(next.length, 1);
+  assert.equal(next[0].id, "att-2");
+});
+
+test("mo-fnlywm: momento-api-client.d.mts declares UploadProgress and optional onProgress", () => {
+  const dts = read("mobile/overlay/apps/mobile/src/features/infinity/momento-api-client.d.mts");
+  assert.match(dts, /export type UploadProgress = \{/);
+  assert.match(dts, /onProgress\?: \(progress: UploadProgress\) => void/);
+  assert.match(dts, /uploadQuestionAttachment\([\s\S]*?options\?: UploadQuestionAttachmentOptions/);
+});

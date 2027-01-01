@@ -108,6 +108,14 @@ export function extractPromptAudioMedia(
 export function formatAudioTimestamp(seconds: number): string;
 export function createAudioPlaybackCoordinator(): AudioPlaybackCoordinator;
 export type Uploaded = { id: string; filename: string; content_type: string; size_bytes: number };
+export type UploadProgress = {
+  loaded: number;
+  total: number;
+  percent: number;
+};
+export type UploadQuestionAttachmentOptions = {
+  onProgress?: (progress: UploadProgress) => void;
+};
 export function collectAuthorizedMediaEntries(
   q: Question,
   origin: string,
@@ -365,7 +373,9 @@ export function createMomentoApiClient(options: { origin: string; fetchImpl: unk
   uploadQuestionAttachment(
     id: string,
     file: Blob,
-    name: string,
+    name?: string,
+    signal?: AbortSignal,
+    options?: UploadQuestionAttachmentOptions | ((progress: UploadProgress) => void),
   ): Promise<Partial<Uploaded> & { attachment_id?: string }>;
   deleteQuestionAttachment(id: string, attachment: string): Promise<void>;
   listQuestions(
