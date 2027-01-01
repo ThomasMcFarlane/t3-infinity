@@ -27,7 +27,7 @@ test("mo-vd5dy6: Android InfinityPill list rows render ProjectAvatar only and om
   assert.doesNotMatch(src, /<AdrIcon\b/);
   assert.match(
     src,
-    /isOwnLive \? \([\s\S]*?<ProviderIcon[\s\S]*?\) : \(\s*<View className="w-2\.5 shrink-0 items-center justify-center">\s*\{isUnread && <RowStatusDot color=\{accentColor\(row\.tab\)\} \/>\}\s*<\/View>\s*\)/,
+    /isOwnLive \? \([\s\S]*?<ProviderIcon[\s\S]*?\) : \(\s*<View className="w-2\.5 shrink-0 items-center justify-center">\s*\{isUnread && <RowStatusDot color=\{accentColor\} \/>\}\s*<\/View>\s*\)/,
   );
   assert.match(
     src,

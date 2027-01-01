@@ -9,6 +9,43 @@ export type Row = {
 };
 export type Filters = { project?: string; severity?: string; type?: string; read?: string };
 export type Seen = Record<string, string>;
+export type SeenStorage = {
+  getItemSync: (key: string) => string | null;
+  setItemSync: (key: string, value: string) => void;
+};
+
+export function createSeenStore(storage: SeenStorage, key: string) {
+  let cache: Seen | null = null;
+  const listeners = new Set<() => void>();
+  const ensureLoaded = (): Seen => {
+    if (cache === null) {
+      try {
+        const parsed = JSON.parse(storage.getItemSync(key) ?? "{}");
+        cache = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Seen) : {};
+      } catch {
+        cache = {};
+      }
+    }
+    return cache;
+  };
+  const subscribe = (listener: () => void) => {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  };
+  const getSnapshot = (): Seen => ensureLoaded();
+  const markSeen = (id: string, revision: string): Seen => {
+    const current = ensureLoaded();
+    if (current[id] === revision) return current;
+    const latest: Seen = { ...current, [id]: revision };
+    cache = latest;
+    storage.setItemSync(key, JSON.stringify(latest));
+    for (const listener of listeners) listener();
+    return latest;
+  };
+  return { getSnapshot, subscribe, markSeen };
+}
 
 export function filterRows<T extends Row>(rows: T[], filters: Filters, seen: Seen): T[] {
   return rows.filter(

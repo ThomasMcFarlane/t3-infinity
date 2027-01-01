@@ -5,7 +5,7 @@ import type {
 } from "@t3tools/client-runtime/state/shell";
 import type { HomeProjectScope } from "../home/homeThreadList";
 import { sortHomeProjectScopes } from "../home/homeThreadList";
-import { useMemo, useState, useSyncExternalStore } from "react";
+import { useMemo, useRef, useState, useSyncExternalStore } from "react";
 import Storage from "expo-sqlite/kv-store";
 import { buildThreadListRowItems } from "@t3tools/client-runtime/state/thread-list";
 import { useMessages } from "gt-react-native";
@@ -131,11 +131,24 @@ export function useSidebarList(
   );
   const resolve = useMessages();
   const byKey = useMemo(() => new Map(threads.map((t) => [keyOf(t), t])), [threads]);
+  const lastProjectByKeyRef = useRef<{ map: Map<string, EnvironmentProject> } | null>(null);
   const projectByKey = useMemo(() => {
     const map = new Map<string, EnvironmentProject>();
     for (const proj of allProjects) {
       map.set(proj.environmentId + ":" + proj.id, proj);
     }
+    const prev = lastProjectByKeyRef.current?.map;
+    if (prev && prev.size === map.size) {
+      let same = true;
+      for (const [k, v] of map) {
+        if (prev.get(k) !== v) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return prev;
+    }
+    lastProjectByKeyRef.current = { map };
     return map;
   }, [allProjects]);
   const groups = useMemo(() => groupsFor(prefs, threads), [prefs, threads]);

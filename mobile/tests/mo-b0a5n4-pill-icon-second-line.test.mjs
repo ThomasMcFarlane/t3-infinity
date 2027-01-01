@@ -17,7 +17,7 @@ test("mo-b0a5n4: Android InfinityPill left gutter contains only seen/unseen dot 
   const gutterBlockMatch = src.match(/\{isOwnLive \? \([\s\S]*?\) : \(\s*(<View className="w-2\.5[\s\S]*?<\/View>)\s*\)\}/);
   assert.ok(gutterBlockMatch, "Expected fixed-width seen/unseen dot left gutter");
   assert.doesNotMatch(gutterBlockMatch[1], /<RowProjectAvatar/);
-  assert.match(gutterBlockMatch[1], /<RowStatusDot color=\{accentColor\(row\.tab\)\} \/>/);
+  assert.match(gutterBlockMatch[1], /<RowStatusDot color=\{accentColor\} \/>/);
 });
 
 test("mo-b0a5n4: Android InfinityPill places compact RowProjectAvatar inline on second line before project label with overflow protection", () => {
@@ -28,6 +28,6 @@ test("mo-b0a5n4: Android InfinityPill places compact RowProjectAvatar inline on 
   );
   assert.match(
     src,
-    /\{metaParts\.filter\(Boolean\)\.length > 0 \? \(\s*<View className="min-w-0 flex-row items-center gap-1\.5">\s*\{isProjectIconRow && rowProjectKey \? \(\s*<RowProjectAvatar[\s\S]*?size=\{14\}\s*\/>\s*\) : null\}\s*<Text className="min-w-0 flex-1 text-xs text-foreground-muted" numberOfLines=\{1\}>\s*\{metaParts\.filter\(Boolean\)\.join\(" · "\)\}\s*<\/Text>\s*<\/View>\s*\) : null\}/,
+    /\{metaText\.length > 0 \? \(\s*<View className="min-w-0 flex-row items-center gap-1\.5">\s*\{isProjectIconRow && rowProjectKey \? \(\s*<RowProjectAvatar[\s\S]*?size=\{14\}\s*\/>\s*\) : null\}\s*<Text className="min-w-0 flex-1 text-xs text-foreground-muted" numberOfLines=\{1\}>\s*\{metaText\}\s*<\/Text>\s*<\/View>\s*\) : null\}/,
   );
 });
