@@ -7204,7 +7204,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
   }
 
   const MAX_ICON_DATA_URI_ENTRIES = 512;
-  const MAX_ICON_DATA_URI_TOTAL_BYTES = 16 * 1024 * 1024;
+  const MAX_ICON_DATA_URI_TOTAL_BYTES = 32 * 1024 * 1024;
   const MAX_SINGLE_ICON_BYTES = 256 * 1024;
   const iconDataUriCache = new Map();
   let iconDataUriCacheBytes = 0;

@@ -368,7 +368,7 @@ const THREAD_TITLES_CACHE = new WeakMap();
 const THREAD_PROJECT_META_CACHE = new WeakMap();
 
 export const MAX_RESOLVED_FAVICONS = 512;
-export const MAX_RESOLVED_FAVICON_BYTES = 16 * 1024 * 1024;
+export const MAX_RESOLVED_FAVICON_BYTES = 32 * 1024 * 1024;
 export const MAX_CONCURRENT_FAVICON_SUBS = 16;
 export const FAVICON_SUBSCRIPTION_SETTLE_TIMEOUT_MS = 8_000;
 const FAVICON_NEGATIVE_TTL_MS = 5 * 60 * 1000;
@@ -766,7 +766,7 @@ function estimateIconStringBytes(value) {
   return typeof value === "string" ? value.length * 2 : 0;
 }
 
-function setBoundedFaviconEntry(map, key, value, {
+export function setBoundedFaviconEntry(map, key, value, {
   maxEntries = MAX_RESOLVED_FAVICONS,
   maxTotalBytes = MAX_RESOLVED_FAVICON_BYTES,
   onEvict = null,
