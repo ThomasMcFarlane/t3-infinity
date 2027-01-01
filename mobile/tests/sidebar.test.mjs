@@ -105,13 +105,14 @@ test("attention covers native input, subagent requests, approvals and simultaneo
   const a = thread("a", { hasPendingUserInput: true });
   const b = thread("b", { pendingSubagentRequest: "approval" });
   const c = thread("c", { hasPendingApprovals: true, pendingSubagentRequest: "user_input" });
-  assert.deepEqual(attentionFor(c), { approval: true, input: true, question: false });
+  assert.deepEqual(attentionFor(c), { approval: true, input: true, adr: false, readyForTest: false, question: false });
   assert.equal(needsInput(attentionFor(thread("none"))), false);
-  // Persisted needsInput no longer filters out chats in organise(); all chats stay visible.
+  // Persisted needsInput no longer filters out chats in organise(); all chats stay visible,
+  // sorted by unified attention importance (approval+input > approval > input > idle).
   assert.deepEqual(titles(build([thread("none"), a, b, c], { needsInput: true })), [
-    "a",
-    "b",
     "c",
+    "b",
+    "a",
     "none",
   ]);
   assert.deepEqual(titles(build([thread("none")], { needsInput: true })), ["none"]);
@@ -171,7 +172,7 @@ test("ambiguous question keys fail closed and delegated attention reaches the co
   const live = attentionIndex(map, [{ ...question, env: "one" }]);
   assert.equal(live.has(keyOf(b)), false);
   assert.equal(live.get(keyOf(a)).input, true);
-  assert.deepEqual(live.get(keyOf(parent)), { input: true, approval: true, question: true });
+  assert.deepEqual(live.get(keyOf(parent)), { input: true, approval: true, adr: false, readyForTest: false, question: true });
   assert.equal(attentionIndex(map, []).get(keyOf(parent)).input, false);
 });
 
@@ -344,11 +345,11 @@ test("Pending section cannot be hidden and persisted hidden pending never drops 
   assert.deepEqual(attempted.hiddenSections, []);
 
   // Even if "pending" is persisted in hiddenSections from an older build,
-  // organise() keeps pending rows visible.
+  // organise() keeps pending rows visible, sorted by importance (approval > input).
   const legacyPrefs = { hiddenSections: ["pending"] };
   assert.deepEqual(titles(build([waiting, approval, idle], legacyPrefs)), [
-    "waiting",
     "approval",
+    "waiting",
     "idle",
   ]);
 });

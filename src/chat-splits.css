@@ -1119,44 +1119,66 @@ html[data-theme-id] .t3-split-workspace.t3-split-workspace { background-color: v
   line-height: 0 !important;
 }
 .t3-orchestrator-child .group\/sidebar-status-slot > :first-child svg,
-.t3-orchestrator-child [data-t3-native-status-slot="true"] > :first-child svg,
-.t3-orchestrator-child .t3-attention-icons svg,
-.t3-attention-icons svg {
+.t3-orchestrator-child [data-t3-native-status-slot="true"] > :first-child svg {
   display: block;
   width: 14px;
   height: 14px;
   flex-shrink: 0;
 }
-/* Keep both glyphs within a single status slot. The foreground shield
-   covers half the question mark's width and sits slightly higher. */
+/* Keep all active attention badges in a compact horizontal overlap stack.
+   Back-to-front / left-to-right order:
+   Green (Ready for Test, z=1) -> Purple (ADR, z=2) -> Blue (Questions, z=3) -> Yellow (Approvals, z=4 on top). */
 .t3-attention-icons {
-  display: inline-grid;
+  display: inline-flex;
+  align-items: center;
   position: relative;
   flex: none;
-  width: 14px;
-  height: 14px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: visible;
   line-height: 0;
 }
 .t3-attention-icon {
-  position: absolute;
+  position: relative;
   display: inline-flex;
-  inset: auto auto 0 0;
-  width: 14px;
-  height: 14px;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  border: 1.5px solid var(--sidebar, var(--background, #18181b));
+  box-sizing: border-box;
 }
-.t3-attention-icon-approval {
-  color: light-dark(#a36a00, #ffce45);
+.t3-attention-icon + .t3-attention-icon {
+  margin-left: -6px;
+}
+.t3-attention-icon svg,
+.t3-orchestrator-child .t3-attention-icons .t3-attention-icon svg {
+  display: block;
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
+}
+.t3-attention-icon-ready_for_test {
+  z-index: 1;
+  color: light-dark(#15803d, #4ade80);
+  background: light-dark(#dcfce7, #14532d);
+}
+.t3-attention-icon-adr {
+  z-index: 2;
+  color: light-dark(#6d28d9, #c4b5fd);
+  background: light-dark(#ede9fe, #3b0764);
 }
 .t3-attention-icon-input {
-  color: light-dark(#2563eb, #79baff);
+  z-index: 3;
+  color: light-dark(#1d4ed8, #93c5fd);
+  background: light-dark(#dbeafe, #1e3a8a);
 }
-.t3-attention-icons[data-t3-attention-kind="both"] {
-  width: 21px;
-  height: 18px;
-}
-.t3-attention-icons[data-t3-attention-kind="both"] .t3-attention-icon-approval {
-  inset: 0 0 auto auto;
-  z-index: 1;
+.t3-attention-icon-approval {
+  z-index: 4;
+  color: light-dark(#92400e, #fde047);
+  background: light-dark(#fef3c7, #713f12);
 }
 /* Native hover actions normally replace the status. Give them their own
    space when there is an unanswered request, including in compact rows and

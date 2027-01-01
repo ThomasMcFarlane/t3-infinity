@@ -11,22 +11,17 @@ import { useMessages } from "gt-react-native";
 import { scopedProjectKey } from "../../lib/scopedEntities";
 import { useThreadShells, useVisibleThreadShells } from "../../state/entities";
 import { useThreadList } from "../threads/useThreadList";
-import { useMomento } from "./useMomento";
-import {
-  extractQuestionDeclaredEnvs,
-  extractQuestionThreadCandidates,
-  isApprovalQuestion,
-  parseThreadRef,
-} from "./momento-api-client.mjs";
+import { useMomento, useMomentoThreadAttentionMap } from "./useMomento";
+import { resolveProjectNameForAttention } from "./projectIconMatch";
+import type { ThreadAttentionCandidate } from "./rowAttention";
 import {
   readPersistedInboxFilterLocale,
   writePersistedInboxFilterLocale,
   type InboxFilterLocale,
 } from "./inbox-project-filter.mjs";
 import { getMobileSidebarStrings } from "./mobile-sidebar-parity.mjs";
-import { expired } from "./QuestionDetail";
 import {
-  attentionIndex,
+  buildSidebarAttentionMap,
   createStatusObserver,
   defaults,
   filterNativeThreads,
@@ -120,7 +115,7 @@ export function useSidebarList(
   const locale = useSyncExternalStore(subscribeSidebarLocale, readSidebarLocale);
   const strings = useMemo(() => getMobileSidebarStrings(locale), [locale]);
   const [menu, open] = useState<Menu | null>(null);
-  const { questions } = useMomento({});
+  useMomento({});
   const { threads, now, selectedThreadKey, searchQuery } = options;
   const [observe] = useState(createStatusObserver);
   const shells = useThreadShells();
@@ -135,26 +130,30 @@ export function useSidebarList(
     return map;
   }, [allProjects]);
   const groups = useMemo(() => groupsFor(prefs, threads), [prefs, threads]);
-  const attention = useMemo(() => {
-    const refs = [];
-    const at = Date.parse(now);
-    for (const q of questions) {
-      if ((q.status && q.status !== "open") || expired(q, at)) continue;
-      const environments = extractQuestionDeclaredEnvs(q);
-      if (environments.size > 1) continue;
-      const [env] = environments;
-      const approval = isApprovalQuestion(q);
-      for (const candidate of extractQuestionThreadCandidates(q)) {
-        const ref = parseThreadRef(candidate, env);
-        if (!ref || (env && ref.env && env !== ref.env)) continue;
-        refs.push({ ...ref, approval });
-      }
-    }
-    // Navigation omits delegated shells. Resolve questions before restricting rows to navigation.
-    const all = new Map(shells.map((thread) => [keyOf(thread), thread]));
+  const allThreadsByKey = useMemo(() => {
+    const all = new Map<string, Thread>();
+    for (const thread of shells) all.set(keyOf(thread), thread);
     for (const [key, thread] of byKey) if (!all.has(key)) all.set(key, thread);
-    return attentionIndex(all, refs);
-  }, [shells, byKey, questions, now]);
+    return all;
+  }, [shells, byKey]);
+  const attentionCandidates = useMemo<ThreadAttentionCandidate[]>(() => {
+    return [...allThreadsByKey.values()].map((thread) => {
+      const proj = projectByKey.get(`${thread.environmentId}:${thread.projectId}`);
+      return {
+        ...thread,
+        projectName: resolveProjectNameForAttention(proj),
+      };
+    });
+  }, [allThreadsByKey, projectByKey]);
+  const nowMs = useMemo(() => {
+    const parsed = Date.parse(now);
+    return Number.isFinite(parsed) ? parsed : Date.now();
+  }, [now]);
+  const rowAttentionMap = useMomentoThreadAttentionMap(attentionCandidates, nowMs);
+  const attention = useMemo(
+    () => buildSidebarAttentionMap(allThreadsByKey, rowAttentionMap),
+    [allThreadsByKey, rowAttentionMap],
+  );
   const view = prefs.view ?? (options.projectFolders ? "native" : "groups");
   const searching = !!searchQuery.trim();
   const totalHidden = hiddenCount(prefs);
@@ -354,6 +353,7 @@ export function useSidebarList(
     menu,
     groups,
     attention,
+    rowAttentionMap,
     owners,
     ordered,
     byKey,

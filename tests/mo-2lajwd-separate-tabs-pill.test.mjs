@@ -182,7 +182,8 @@ function buildScenarioQuestions() {
 
 test("selectDefaultPillTab treats ready_for_test, input, and approval as separate tabs", () => {
   assert.equal(selectDefaultPillTab({ readyForTestCount: 38, questionCount: 19, approvalCount: 2 }), "approval");
-  assert.equal(selectDefaultPillTab({ readyForTestCount: 38, questionCount: 19, approvalCount: 0 }), "ready_for_test");
+  assert.equal(selectDefaultPillTab({ readyForTestCount: 38, questionCount: 19, approvalCount: 0 }), "input");
+  assert.equal(selectDefaultPillTab({ readyForTestCount: 38, questionCount: 0, approvalCount: 0 }), "ready_for_test");
   assert.equal(selectDefaultPillTab({ readyForTestCount: 0, questionCount: 19, approvalCount: 0 }), "input");
   // Preserves current tab when project filter empties it if unfiltered count > 0.
   assert.equal(

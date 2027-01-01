@@ -222,12 +222,13 @@ test("mo-c00mpg / mo-m3t8oc: sidebar attention icons use exact native cutout SVG
   });
   assert.equal(bothNode.props["data-t3-attention-kind"], "both");
   assert.equal(bothNode.props.children.length, 2);
-  assert.equal(bothNode.props.children[0].props["data-t3-attention-icon"], "approval");
+  // Back-to-front / left-to-right stack (mo-18klbe): Blue (input, z=3) underneath, Yellow (approval, z=4) on top/rightmost.
+  assert.equal(bothNode.props.children[0].props["data-t3-attention-icon"], "input");
   assert.equal(bothNode.props.children[0].props.children.type, "native-icon");
-  assert.equal(bothNode.props.children[0].props.children.props.icon, "approval");
-  assert.equal(bothNode.props.children[1].props["data-t3-attention-icon"], "input");
+  assert.equal(bothNode.props.children[0].props.children.props.icon, "input");
+  assert.equal(bothNode.props.children[1].props["data-t3-attention-icon"], "approval");
   assert.equal(bothNode.props.children[1].props.children.type, "native-icon");
-  assert.equal(bothNode.props.children[1].props.children.props.icon, "input");
+  assert.equal(bothNode.props.children[1].props.children.props.icon, "approval");
 });
 
 test("mo-m3t8oc: sub-thread orchestratorChildRow never renders sibling attention icons outside the inner item", () => {

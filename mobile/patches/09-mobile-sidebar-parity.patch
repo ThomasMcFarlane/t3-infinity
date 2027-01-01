@@ -40,8 +40,8 @@ diff --git a/apps/mobile/src/features/home/HomeScreen.tsx b/apps/mobile/src/feat
 index 1ae2bbc..ebbe7b0 100644
 --- a/apps/mobile/src/features/home/HomeScreen.tsx
 +++ b/apps/mobile/src/features/home/HomeScreen.tsx
-@@ -1,4 +1,7 @@
- import { useMomentoThreadAttentionMap } from "../infinity/useMomento";
+@@ -1,4 +1,6 @@
+-import { useMomentoThreadAttentionMap } from "../infinity/useMomento";
 +import { SidebarBar, SectionHeader, ThreadTools } from "../infinity/SidebarControls";
 +import { useSidebarList } from "../infinity/useSidebarList";
 +import { attentionStatus, keyOf, type Section } from "../infinity/sidebar";
@@ -65,7 +65,7 @@ index 1ae2bbc..ebbe7b0 100644
  // Rows away from the viewport skip their swipe actions (see
  // swipe-row-activation), so render further ahead: a fast fling then reaches
  // rows that are already built instead of rows still being rebuilt.
-@@ -280,7 +282,7 @@ export function HomeScreen(props: HomeScreenProps) {
+@@ -280,7 +281,7 @@ export function HomeScreen(props: HomeScreenProps) {
    const sidebarSurface = usePaneRole() === "sidebar" && primaryColumn !== null;
    const contentBackground = sidebarSurface ? "bg-drawer" : "bg-screen";
    const containerClassName = cn(
@@ -74,6 +74,14 @@ index 1ae2bbc..ebbe7b0 100644
      Platform.OS === "android" ? "bg-header" : contentBackground,
    );
    const columnMetrics = useNativeColumnLayoutMetrics();
+@@ -290,7 +291,6 @@ export function HomeScreen(props: HomeScreenProps) {
+   const selectedThreadKey = activeNewTask ? null : sidebarRowThreadKey;
+   const fullSwipeWidth = primaryColumn && columnMetrics ? columnMetrics.width - 20 : undefined;
+   const queuedThreadKeys = useQueuedThreadKeys();
+-  const threadAttentionMap = useMomentoThreadAttentionMap(props.threads);
+   const openSwipeableRef = useRef<SwipeableMethods | null>(null);
+   const homeScrollGesture = useNativeGesture();
+   const insets = useSafeAreaInsets();
 @@ -555,7 +557,8 @@ export function HomeScreen(props: HomeScreenProps) {
      contentOnlyThreadKeys,
      olderSettledShelf,
@@ -126,10 +134,11 @@ index 1ae2bbc..ebbe7b0 100644
      if (item.type === "list-shelf-spacer") {
        return <ThreadListShelfSpacer store={shelfAnchor.store} />;
      }
-@@ -839,6 +848,7 @@ export function HomeScreen(props: HomeScreenProps) {
+@@ -839,6 +846,7 @@ export function HomeScreen(props: HomeScreenProps) {
      return (
        <ThreadListRow
-         attention={threadAttentionMap.get(threadKey) ?? null}
+-        attention={threadAttentionMap.get(threadKey) ?? null}
++        attention={sidebar.rowAttentionMap.get(threadKey) ?? null}
 +        attentionStatus={attentionStatus(sidebar.attention.get(keyOf(thread)))}
          threadSwipes={threadSwipes}
          rowLayout={rowLayout}
@@ -276,10 +285,11 @@ index 9fd2355..8b1bf01 100644
      switch (item.type) {
        case "list-shelf-spacer":
          return <ThreadListShelfSpacer store={shelfAnchor.store} />;
-@@ -644,6 +654,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
+@@ -644,6 +654,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
            rowPermissionsByEnvironmentId.get(thread.environmentId) ?? DEFAULT_THREAD_ROW_PERMISSIONS;
          return (
            <ThreadListRow
++            attention={sidebar.rowAttentionMap.get(keyOf(thread)) ?? null}
 +            attentionStatus={attentionStatus(sidebar.attention.get(keyOf(thread)))}
              threadSwipes={threadSwipes}
              rowLayout={rowLayout}
@@ -312,16 +322,19 @@ index e96cd8a..54ebf6e 100644
    /** The group holds the selected thread, which brightens its connector. */
    readonly groupActive?: boolean;
    readonly thread: EnvironmentThreadShell;
-+  readonly attentionStatus?: "approval" | "input" | undefined;
++  readonly attentionStatus?: "approval" | "input" | "adr" | "ready_for_test" | undefined;
    readonly variant: ThreadListVariant;
    readonly hasQueuedMessages?: boolean;
    readonly snoozed?: boolean;
-@@ -1632,7 +1633,7 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
+@@ -1632,7 +1633,10 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
        : rowAppearance.swipeContainerStyle;
  
    const rawStatus = resolveThreadListStatus(thread);
 -  const status = resolveThreadListRowStatus(thread);
-+  const status = props.attentionStatus ?? resolveThreadListRowStatus(thread);
++  const status =
++    props.attentionStatus === "approval" || props.attentionStatus === "input"
++      ? props.attentionStatus
++      : resolveThreadListRowStatus(thread);
    const isUnread = status === "ready" && threadHasUnseenCompletion(thread);
    const showsWoke = status === "ready" && props.wokeAt !== null;
    const liveSyncing = useAtomValue(staleThreadRowEnvironmentIdsAtom, (ids) =>

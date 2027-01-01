@@ -157,6 +157,8 @@ export function isNeedsInputThread(thread) {
   return Boolean(
     thread?.hasPendingApprovals ||
       thread?.hasPendingUserInput ||
+      thread?.hasPendingAdrs ||
+      thread?.hasPendingReadyForTest ||
       thread?.pendingSubagentRequest ||
       (typeof thread?.pendingGuestMessageCount === "number" && thread.pendingGuestMessageCount > 0),
   );
@@ -176,6 +178,18 @@ function timestampOf(thread) {
   const value = thread?.updatedAt ?? thread?.latestUserMessageAt ?? thread?.createdAt;
   const parsed = typeof value === "number" ? value : Date.parse(String(value ?? ""));
   return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export function mobileSidebarAttentionRank(thread) {
+  if (thread?.hasPendingApprovals || thread?.pendingSubagentRequest === "approval") return 1;
+  if (
+    thread?.hasPendingUserInput ||
+    thread?.pendingSubagentRequest === "user_input" ||
+    (typeof thread?.pendingGuestMessageCount === "number" && thread.pendingGuestMessageCount > 0)
+  ) return 2;
+  if (thread?.hasPendingAdrs) return 3;
+  if (thread?.hasPendingReadyForTest) return 4;
+  return 5;
 }
 
 function statusBucket(thread) {
@@ -219,6 +233,10 @@ export function sortMobileSidebarThreads(threads, mode = MOBILE_SIDEBAR_DEFAULT_
     } else {
       const bucket = statusBucket(left) - statusBucket(right);
       if (bucket !== 0) return bucket;
+      if (statusBucket(left) === 0) {
+        const attnCmp = mobileSidebarAttentionRank(left) - mobileSidebarAttentionRank(right);
+        if (attnCmp !== 0) return attnCmp;
+      }
       const recent = timestampOf(right) - timestampOf(left);
       if (recent !== 0) return recent;
     }
