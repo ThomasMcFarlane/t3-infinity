@@ -4,10 +4,10 @@ import {
   type ThreadVisitTrackerOptions,
 } from "@t3tools/client-runtime/state/thread-visits";
 import * as Atom from "effect/reactivity/Atom";
-import { createContext, use, useLayoutEffect, useState, type ReactNode } from "react";
+import { createContext, use, useLayoutEffect, useState, type ReactElement } from "react";
 
 export type PaneHeaderControls = {
-  readonly dragHandle: ReactNode;
+  readonly dragHandle: ReactElement;
   readonly onClose: () => void;
   readonly isFirstPane?: boolean;
 };
