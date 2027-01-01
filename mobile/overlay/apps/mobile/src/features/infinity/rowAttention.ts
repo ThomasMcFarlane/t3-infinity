@@ -318,7 +318,7 @@ function collectQuestionThreadRefs(
   const directBareIds = new Set(direct.map((r) => r.bare));
   const matchesDirectLeaf = (raw: string | null): boolean => {
     if (!raw || directBareIds.size === 0) return false;
-    const parsed = deps.parseThreadRef(raw, fallbackEnv);
+    const parsed = deps.parseThreadRef(raw, fallbackEnv ?? undefined);
     if (parsed?.bare && directBareIds.has(parsed.bare)) return true;
     return directBareIds.has(raw);
   };
