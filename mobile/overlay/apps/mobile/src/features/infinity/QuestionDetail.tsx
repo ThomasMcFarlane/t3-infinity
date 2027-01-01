@@ -843,6 +843,7 @@ async function runAttachmentUpload({
     uri: assetUri,
     name: item.filename,
     type: mimeType,
+    ...(item.size_bytes > 0 ? { size: item.size_bytes } : {}),
   };
   let cleanupCache = false;
   try {

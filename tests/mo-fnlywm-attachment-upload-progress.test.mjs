@@ -352,6 +352,22 @@ test("mo-fnlywm: uploadQuestionAttachment sets XHR timeout and rejects cleanly o
       (err) => err instanceof Error && err.name === "TimeoutError" && /120s/.test(err.message),
     );
     assert.deepEqual(seenTimeouts, [45_000, 120_000]);
+
+    // Large RN file (100 MiB) scales the XHR deadline past the 120s floor to match Momento's server deadline.
+    const hundredMiB = 100 * 1024 * 1024;
+    const expectedLargeTimeoutMs = 90_000 + Math.ceil((hundredMiB / (128 * 1024)) * 1000);
+    await assert.rejects(
+      () => client.uploadQuestionAttachment(
+        "q-timeout-large",
+        { uri: "file:///cache/recording.mp4", name: "recording.mp4", type: "video/mp4", size: hundredMiB },
+        "recording.mp4",
+        undefined,
+        { onProgress: () => {} },
+      ),
+      (err) => err instanceof Error && err.name === "TimeoutError" && err.code === "ETIMEDOUT",
+    );
+    assert.equal(seenTimeouts[2], expectedLargeTimeoutMs);
+    assert.ok(expectedLargeTimeoutMs > 800_000, "100 MiB upload timeout should exceed 800s");
   } finally {
     globalThis.XMLHttpRequest = prevXhr;
   }

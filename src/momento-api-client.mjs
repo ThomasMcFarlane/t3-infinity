@@ -6408,7 +6408,26 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     return normalizeMomentoQuestion(data);
   }
 
-  const DEFAULT_UPLOAD_TIMEOUT_MS = 120_000;
+  const MIN_UPLOAD_TIMEOUT_MS = 120_000;
+  // Match Momento's server-side attachment deadline (60s + size / 128 KiB/s) plus margin
+  // so large mobile uploads (e.g. 100 MiB+ videos) do not hit a fixed 120s OkHttp callTimeout.
+  const UPLOAD_MIN_THROUGHPUT_BYTES_PER_SEC = 128 * 1024;
+  const UPLOAD_TIMEOUT_BASE_MS = 90_000;
+  const MAX_UPLOAD_TIMEOUT_MS = 3_600_000;
+
+  function computeUploadTimeoutMs(file, explicitTimeoutMs) {
+    if (typeof explicitTimeoutMs === "number" && Number.isFinite(explicitTimeoutMs) && explicitTimeoutMs > 0) {
+      return explicitTimeoutMs;
+    }
+    const sizeBytes = typeof file?.size === "number" && Number.isFinite(file.size) && file.size > 0
+      ? file.size
+      : 0;
+    if (sizeBytes <= 0) {
+      return MIN_UPLOAD_TIMEOUT_MS;
+    }
+    const scaledMs = UPLOAD_TIMEOUT_BASE_MS + Math.ceil((sizeBytes / UPLOAD_MIN_THROUGHPUT_BYTES_PER_SEC) * 1000);
+    return Math.min(MAX_UPLOAD_TIMEOUT_MS, Math.max(MIN_UPLOAD_TIMEOUT_MS, scaledMs));
+  }
 
   function isReactNativeFilePart(file) {
     return (
@@ -6481,7 +6500,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       const effectiveTimeoutMs =
         typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
           ? timeoutMs
-          : DEFAULT_UPLOAD_TIMEOUT_MS;
+          : MIN_UPLOAD_TIMEOUT_MS;
       xhr.timeout = effectiveTimeoutMs;
       xhr.setRequestHeader("Accept", "application/json");
       xhr.setRequestHeader("Authorization", `Bearer ${token}`);
@@ -6545,7 +6564,8 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     const onProgress = typeof options === "function"
       ? options
       : (typeof options?.onProgress === "function" ? options.onProgress : null);
-    const timeoutMs = typeof options === "object" && options !== null ? options.timeoutMs : undefined;
+    const explicitTimeoutMs = typeof options === "object" && options !== null ? options.timeoutMs : undefined;
+    const timeoutMs = computeUploadTimeoutMs(file, explicitTimeoutMs);
     const form = new FormData();
     appendUploadFile(form, file, filename);
     const uploadPath = `/api/v1/questions/${encodeURIComponent(id.trim())}/attachments`;

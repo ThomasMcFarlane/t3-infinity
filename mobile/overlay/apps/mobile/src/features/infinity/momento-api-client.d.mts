@@ -117,6 +117,7 @@ export type ReactNativeUploadFile = {
   uri: string;
   name: string;
   type: string;
+  size?: number;
 };
 export type UploadQuestionAttachmentOptions = {
   onProgress?: (progress: UploadProgress) => void;
