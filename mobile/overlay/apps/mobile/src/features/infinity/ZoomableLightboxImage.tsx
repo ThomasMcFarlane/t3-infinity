@@ -235,7 +235,7 @@ export function LightboxGalleryPager({
   keyExtractor,
 }: LightboxGalleryPagerProps) {
   const safeIndex = Math.max(0, Math.min(Math.max(0, count - 1), activeIndex));
-  const dragOffsetX = useSharedValue(0);
+  const trackX = useSharedValue(-safeIndex * width);
   const countShared = useSharedValue(count);
   const activeIndexShared = useSharedValue(safeIndex);
   const widthShared = useSharedValue(width);
@@ -245,11 +245,16 @@ export function LightboxGalleryPager({
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mirrors pager geometry and bounds into UI-thread SharedValues
   useEffect(() => {
+    const indexChangedExternally = activeIndexShared.value !== safeIndex;
+    const widthChanged = widthShared.value !== width;
     countShared.set(count);
     activeIndexShared.set(safeIndex);
     widthShared.set(width);
     enabledShared.set(enabled);
-    dragOffsetX.set(0);
+    if (indexChangedExternally || widthChanged) {
+      cancelAnimation(trackX);
+      trackX.set(-safeIndex * width);
+    }
   }, [
     count,
     safeIndex,
@@ -259,15 +264,15 @@ export function LightboxGalleryPager({
     activeIndexShared,
     widthShared,
     enabledShared,
-    dragOffsetX,
+    trackX,
   ]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels the pager snap animation on unmount
   useLayoutEffect(
     () => () => {
-      cancelAnimation(dragOffsetX);
+      cancelAnimation(trackX);
     },
-    [dragOffsetX],
+    [trackX],
   );
 
   const pagerEnabled = useDerivedValue(() => {
@@ -283,7 +288,7 @@ export function LightboxGalleryPager({
     failOffsetY: [-20, 20],
     onActivate: () => {
       "worklet";
-      cancelAnimation(dragOffsetX);
+      cancelAnimation(trackX);
     },
     onUpdate: (event) => {
       "worklet";
@@ -291,7 +296,8 @@ export function LightboxGalleryPager({
       const rawX = event.translationX;
       const atStart = activeIndexShared.value <= 0 && rawX > 0;
       const atEnd = activeIndexShared.value >= countShared.value - 1 && rawX < 0;
-      dragOffsetX.set(atStart || atEnd ? rawX * PAGER_EDGE_RESISTANCE : rawX);
+      const offset = atStart || atEnd ? rawX * PAGER_EDGE_RESISTANCE : rawX;
+      trackX.set(-activeIndexShared.value * widthShared.value + offset);
     },
     onDeactivate: (event) => {
       "worklet";
@@ -304,22 +310,26 @@ export function LightboxGalleryPager({
         event.canceled,
       );
       if (!event.canceled && nextIndex !== activeIndexShared.value) {
-        dragOffsetX.set(0);
+        activeIndexShared.set(nextIndex);
+        trackX.set(withTiming(-nextIndex * widthShared.value, PAGER_SNAP_TIMING));
         runOnJS(onIndexChange)(nextIndex);
       } else {
-        dragOffsetX.set(withTiming(0, PAGER_SNAP_TIMING));
+        trackX.set(
+          withTiming(-activeIndexShared.value * widthShared.value, PAGER_SNAP_TIMING),
+        );
       }
     },
     onFinalize: () => {
       "worklet";
-      if (dragOffsetX.value !== 0) {
-        dragOffsetX.set(withTiming(0, PAGER_SNAP_TIMING));
+      const targetX = -activeIndexShared.value * widthShared.value;
+      if (trackX.value !== targetX) {
+        trackX.set(withTiming(targetX, PAGER_SNAP_TIMING));
       }
     },
   });
 
   const trackStyle = useAnimatedStyle(() => ({
-    transform: [{ translateX: dragOffsetX.value }],
+    transform: [{ translateX: trackX.value }],
   }));
 
   const visibleIndices: number[] = [];
@@ -358,7 +368,7 @@ export function LightboxGalleryPager({
                   style={{
                     position: "absolute",
                     top: 0,
-                    left: (idx - safeIndex) * width,
+                    left: idx * width,
                     width,
                     height,
                     alignItems: "center",
