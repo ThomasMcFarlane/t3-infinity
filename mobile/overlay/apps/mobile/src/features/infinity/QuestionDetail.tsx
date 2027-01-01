@@ -435,6 +435,7 @@ function PromptEditor({
     setMdrModalOpen(false);
     setMdrSessionText("");
   };
+  const cancelledMdrAttachmentsRef = useRef<Set<string>>(new Set());
   const attachToMdrComment = useCallback(
     async (commentId: string) => {
       const picked = await getDocumentAsync({ copyToCacheDirectory: true });
@@ -453,6 +454,9 @@ function PromptEditor({
         const uploaded = projectSlug
           ? await client.uploadProjectAttachment(projectSlug, file, asset.name)
           : await client.uploadQuestionAttachment(questionId, file, asset.name);
+        if (cancelledMdrAttachmentsRef.current.delete(localId)) {
+          return;
+        }
         const nextList = [
           {
             id: uploaded?.id ?? uploaded?.attachment_id ?? localId,
@@ -480,6 +484,9 @@ function PromptEditor({
           [commentId]: (prev[commentId] ?? []).filter((item) => item.id !== localId),
         }));
       } catch (e) {
+        if (cancelledMdrAttachmentsRef.current.delete(localId)) {
+          return;
+        }
         const msg = e instanceof Error ? e.message : "Could not upload attachment.";
         onError?.(msg);
         setMdrUploadingByCommentId((prev) => ({
@@ -711,18 +718,22 @@ function PromptEditor({
                       onChangeText={(value) => edit({ comment: value })}
                       attachments={commentAttachments}
                       onAttachFiles={() => void attachToMdrComment(comment.id)}
-                      onRemoveAttachment={(attId) =>
+                      onRemoveAttachment={(attId) => {
+                        cancelledMdrAttachmentsRef.current.add(attId);
                         setMdrUploadingByCommentId((prev) => ({
                           ...prev,
                           [comment.id]: (prev[comment.id] ?? []).filter((a) => a.id !== attId),
-                        }))
-                      }
+                        }));
+                      }}
                       voiceTargetId={`mdr-comment:${prompt.id}:${comment.id}`}
                       minHeight={36}
                     />
                     <Choice
                       label={pillCopy.mdrRemoveComment}
                       onPress={() => {
+                        for (const att of commentAttachments) {
+                          cancelledMdrAttachmentsRef.current.add(att.id);
+                        }
                         setMdrUploadingByCommentId((prev) => {
                           if (!(comment.id in prev)) return prev;
                           const next = { ...prev };
