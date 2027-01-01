@@ -422,3 +422,81 @@ test("R2-5 & R2-6: multi-line [] / () exports, default+named imports, and backti
   assert.match(collectText(callouts[0]), /Still inside callout\./);
   assert.match(collectText(tree), /Outside paragraph\./);
 });
+
+test("R3-1: 64 KB hostile patterns finish under 250ms in isMdxDocument and renderQuestionMarkdown", () => {
+  const TARGET = 64 * 1024;
+  const repeatTo64k = (chunk) => chunk.repeat(Math.ceil(TARGET / chunk.length)).slice(0, TARGET);
+  const distinctTags = (() => {
+    const lines = [];
+    let len = 0;
+    let idx = 0;
+    while (len < TARGET) {
+      const line = `<A${idx++}>\n`;
+      lines.push(line);
+      len += line.length;
+    }
+    return lines.join("").slice(0, TARGET);
+  })();
+  const cases = [
+    ["single-line repeated <A ", repeatTo64k("<A ")],
+    ["repeated <A x={ per line", repeatTo64k("<A x={\n")],
+    ["distinct <A0>, <A1>, ...", distinctTags],
+  ];
+  for (const [label, input] of cases) {
+    const t0 = performance.now();
+    isMdxDocument(input);
+    const tDetect = performance.now() - t0;
+    const t1 = performance.now();
+    renderQuestionMarkdown(jsx, input, { mdx: true });
+    const tRender = performance.now() - t1;
+    assert.ok(tDetect < 250, `${label} isMdxDocument took ${tDetect.toFixed(1)}ms`);
+    assert.ok(tRender < 250, `${label} renderQuestionMarkdown took ${tRender.toFixed(1)}ms`);
+  }
+});
+
+test("R3-2: stray opener followed by valid component of same name (block Callout and inline Badge)", () => {
+  const blockMdx = [
+    "<Callout>",
+    "stray",
+    "",
+    '<Callout type="warning" title="Risk">',
+    "",
+    "This deletes prod.",
+    "",
+    "</Callout>",
+  ].join("\n");
+  const blockTree = renderQuestionMarkdown(jsx, blockMdx, { mdx: true });
+  const callouts = findAll(blockTree, (n) => n.props?.["data-t3-mdx-component"] === "Callout");
+  assert.equal(callouts.length, 1);
+  assert.match(collectText(callouts[0]), /Risk/);
+  assert.match(collectText(callouts[0]), /This deletes prod\./);
+  assert.match(collectText(blockTree), /<Callout>/);
+  assert.match(collectText(blockTree), /stray/);
+
+  const inlineMdx = "a <Badge> b <Badge>New</Badge> c";
+  const inlineTree = renderQuestionMarkdown(jsx, inlineMdx, { mdx: true, inline: true });
+  const badges = findAll(inlineTree, (n) => n.props?.["data-t3-mdx-component"] === "Badge");
+  assert.equal(badges.length, 1);
+  assert.equal(collectText(badges[0]).trim(), "New");
+  const fullText = collectText(inlineTree);
+  assert.match(fullText, /a\s*<Badge>\s*b/);
+  assert.match(fullText, /c/);
+});
+
+test("R3-3: unclosed [, (, or { in export/import consumes only the first line", () => {
+  const cases = [
+    "export const list = [\n  'item'\n\nDelete prod?",
+    "export const fn = (\n  'arg'\n\nDelete prod?",
+    "export const obj = {\n  a: 1\n\nDelete prod?",
+    "import {\n  Foo\n\nDelete prod?",
+  ];
+  for (const input of cases) {
+    const tree = renderQuestionMarkdown(jsx, input, { mdx: true });
+    const imports = findAll(tree, (n) => n.props?.["data-t3-mdx-imports"] === "true");
+    const importsText = imports.map(collectText).join("\n");
+    assert.doesNotMatch(importsText, /Delete prod\?/, `Delete prod? swallowed in imports for: ${input}`);
+    const outsideNodes = findAll(tree, (n) => n.type === "p");
+    const outsideText = outsideNodes.map(collectText).join("\n");
+    assert.match(outsideText, /Delete prod\?/, `Delete prod? missing outside imports for: ${input}`);
+  }
+});

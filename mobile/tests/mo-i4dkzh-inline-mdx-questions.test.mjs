@@ -272,3 +272,82 @@ test("R2-4, R2-5 & R2-6: English export prose, multi-line []/() exports, default
   assert.match(JSON.stringify(callout), /Still inside callout\./);
   assert.match(JSON.stringify(blocks), /Outside paragraph\./);
 });
+
+test("R3-1: mobile 64 KB hostile patterns finish under 250ms in isMdxDocument and parseMarkdownBlocks", () => {
+  const TARGET = 64 * 1024;
+  const repeatTo64k = (chunk) => chunk.repeat(Math.ceil(TARGET / chunk.length)).slice(0, TARGET);
+  const distinctTags = (() => {
+    const lines = [];
+    let len = 0;
+    let idx = 0;
+    while (len < TARGET) {
+      const line = `<A${idx++}>\n`;
+      lines.push(line);
+      len += line.length;
+    }
+    return lines.join("").slice(0, TARGET);
+  })();
+  const cases = [
+    ["single-line repeated <A ", repeatTo64k("<A ")],
+    ["repeated <A x={ per line", repeatTo64k("<A x={\n")],
+    ["distinct <A0>, <A1>, ...", distinctTags],
+  ];
+  for (const [label, input] of cases) {
+    const t0 = performance.now();
+    isMdxDocument(input);
+    const tDetect = performance.now() - t0;
+    const t1 = performance.now();
+    parseMarkdownBlocks(input, { mdx: true });
+    const tParse = performance.now() - t1;
+    assert.ok(tDetect < 250, `${label} isMdxDocument took ${tDetect.toFixed(1)}ms`);
+    assert.ok(tParse < 250, `${label} parseMarkdownBlocks took ${tParse.toFixed(1)}ms`);
+  }
+});
+
+test("R3-2: mobile stray opener followed by valid component of same name (block Callout and inline Badge)", () => {
+  const blockMdx = [
+    "<Callout>",
+    "stray",
+    "",
+    '<Callout type="warning" title="Risk">',
+    "",
+    "This deletes prod.",
+    "",
+    "</Callout>",
+  ].join("\n");
+  const blocks = parseMarkdownBlocks(blockMdx, { mdx: true });
+  const callouts = blocks.filter((b) => b.type === "mdx_component" && b.tagName === "Callout");
+  assert.equal(callouts.length, 1);
+  assert.equal(callouts[0].title, "Risk");
+  assert.equal(callouts[0].variant, "warning");
+  assert.match(JSON.stringify(callouts[0]), /This deletes prod\./);
+  const nonCallout = JSON.stringify(blocks.filter((b) => b.type !== "mdx_component"));
+  assert.match(nonCallout, /<Callout>/);
+  assert.match(nonCallout, /stray/);
+
+  const inlineBlocks = parseMarkdownBlocks("a <Badge> b <Badge>New</Badge> c", { mdx: true });
+  assert.equal(inlineBlocks.length, 1);
+  const children = inlineBlocks[0].children;
+  const badges = children.filter((c) => c.type === "mdx_badge");
+  assert.equal(badges.length, 1);
+  assert.equal(badges[0].label, "New");
+  const plainText = children.filter((c) => c.type === "text").map((c) => c.text).join("");
+  assert.match(plainText, /a\s*<Badge>\s*b/);
+  assert.match(plainText, /c/);
+});
+
+test("R3-3: mobile unclosed [, (, or { in export/import consumes only the first line", () => {
+  const cases = [
+    "export const list = [\n  'item'\n\nDelete prod?",
+    "export const fn = (\n  'arg'\n\nDelete prod?",
+    "export const obj = {\n  a: 1\n\nDelete prod?",
+    "import {\n  Foo\n\nDelete prod?",
+  ];
+  for (const input of cases) {
+    const blocks = parseMarkdownBlocks(input, { mdx: true });
+    const imports = blocks.filter((b) => b.type === "mdx_imports");
+    assert.doesNotMatch(JSON.stringify(imports), /Delete prod\?/, `Delete prod? swallowed in imports for: ${input}`);
+    const nonImports = blocks.filter((b) => b.type !== "mdx_imports");
+    assert.match(JSON.stringify(nonImports), /Delete prod\?/, `Delete prod? missing outside imports for: ${input}`);
+  }
+});

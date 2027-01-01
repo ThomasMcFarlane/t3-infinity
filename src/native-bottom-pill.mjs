@@ -3196,6 +3196,9 @@ function consumeMdxImportExportBlock(lines, startIdx) {
       if (!isImport || cur.includes(" from ") || /^\s*from\s+["']/.test(cur)) break;
     }
   }
+  if (totalDepth() > 0) {
+    return { text: lines[startIdx], nextIdx: startIdx + 1 };
+  }
   return { text: collected.join("\n"), nextIdx: i };
 }
 
@@ -3280,28 +3283,24 @@ function scanJsxOpenTag(source, startIdx, scanState = null) {
     }
     pos += 1;
   }
-  if (scanState && !quote && braceDepth === 0 && startIdx < scanState.noJsxOpenAngleFrom) {
+  if (scanState && startIdx < scanState.noJsxOpenAngleFrom) {
     scanState.noJsxOpenAngleFrom = startIdx;
   }
   return null;
 }
 
 /**
- * Find the matching closing tag `</TagName>` starting from `startIdx` in `source`,
- * ignoring nested fences and inline code spans, and tracking nested tags of the same name.
- * Optional `scanState` memoises tags with no closing tag from `startIdx` onward so unclosed
- * `<A>` lines stay strictly O(n) total.
+ * Single linear O(n) pre-pass pairing JSX open/close tags using a per-tag-name stack.
+ * Respects fenced code blocks and inline backtick spans.
+ * Returns a Map from opening tag `<` index to `{ start, end }` of the matching closing tag.
+ * Stray earlier openers simply have no entry in the map and render as literal text.
  */
-function findJsxCloseTag(source, tagName, startIdx, scanState = null) {
-  if (scanState) {
-    const minUnclosed = scanState.noJsxCloseFrom.get(tagName);
-    if (minUnclosed !== undefined && startIdx >= minUnclosed) return null;
-  }
+function buildMdxTagPairMap(source, scanState = null) {
+  const pairMap = new Map();
+  if (!source || !source.includes("<")) return pairMap;
+  const stacks = new Map();
   const len = source.length;
-  const openPrefix = `<${tagName}`;
-  const closePrefix = `</${tagName}`;
-  let pos = startIdx;
-  let depth = 1;
+  let pos = 0;
   let inFence = false;
   let fenceChar = "";
   let fenceLen = 0;
@@ -3349,36 +3348,66 @@ function findJsxCloseTag(source, tagName, startIdx, scanState = null) {
       continue;
     }
     if (!inFence && source[pos] === "<") {
-      if (source.startsWith(closePrefix, pos)) {
-        let cPos = pos + closePrefix.length;
-        while (cPos < len && (source[cPos] === " " || source[cPos] === "\t")) cPos += 1;
-        if (source[cPos] === ">") {
-          depth -= 1;
-          if (depth === 0) {
-            return { start: pos, end: cPos + 1 };
+      if (pos + 1 < len && source[pos + 1] === "/") {
+        const nameStart = pos + 2;
+        if (nameStart < len) {
+          const firstCh = source.charCodeAt(nameStart);
+          if (firstCh >= 65 && firstCh <= 90) {
+            let nameEnd = nameStart + 1;
+            while (nameEnd < len) {
+              const code = source.charCodeAt(nameEnd);
+              const isValid = (code >= 65 && code <= 90)
+                || (code >= 97 && code <= 122)
+                || (code >= 48 && code <= 57)
+                || code === 95;
+              if (!isValid) break;
+              nameEnd += 1;
+            }
+            const tagName = source.slice(nameStart, nameEnd);
+            let cPos = nameEnd;
+            while (cPos < len && (source[cPos] === " " || source[cPos] === "\t")) cPos += 1;
+            if (source[cPos] === ">") {
+              const stack = stacks.get(tagName);
+              if (stack && stack.length > 0) {
+                const openPos = stack.pop();
+                pairMap.set(openPos, { start: pos, end: cPos + 1 });
+              }
+              pos = cPos + 1;
+              continue;
+            }
           }
-          pos = cPos + 1;
+        }
+        pos += 1;
+        continue;
+      }
+      if (pos > 0) {
+        const prev = source.charCodeAt(pos - 1);
+        const isIdent = (prev >= 65 && prev <= 90)
+          || (prev >= 97 && prev <= 122)
+          || (prev >= 48 && prev <= 57)
+          || prev === 95;
+        if (isIdent) {
+          pos += 1;
           continue;
         }
       }
-      if (source.startsWith(openPrefix, pos)) {
-        const scanned = scanJsxOpenTag(source, pos, scanState);
-        if (scanned && scanned.tagName === tagName) {
-          if (!scanned.selfClosing) depth += 1;
-          pos = scanned.endIndex;
-          continue;
+      const scanned = scanJsxOpenTag(source, pos, scanState);
+      if (scanned) {
+        if (!scanned.selfClosing) {
+          let stack = stacks.get(scanned.tagName);
+          if (!stack) {
+            stack = [];
+            stacks.set(scanned.tagName, stack);
+          }
+          stack.push(pos);
         }
+        pos = scanned.endIndex;
+        continue;
       }
     }
     pos += 1;
   }
-  if (scanState) {
-    const prev = scanState.noJsxCloseFrom.get(tagName);
-    if (prev === undefined || startIdx < prev) {
-      scanState.noJsxCloseFrom.set(tagName, startIdx);
-    }
-  }
-  return null;
+  return pairMap;
 }
 
 const MDX_ALWAYS_BLOCKED_TAGS = new Set(["script", "style", "iframe", "object", "embed"]);
@@ -3446,7 +3475,7 @@ function scanBlockedHtmlTag(source, startIdx, scanState = null) {
     }
   }
   if (closeAngle === -1) {
-    if (scanState && !quote && startIdx < scanState.noBlockedOpenAngleFrom) {
+    if (scanState && startIdx < scanState.noBlockedOpenAngleFrom) {
       scanState.noBlockedOpenAngleFrom = startIdx;
     }
     return { tag: lowerTag, endIndex: nameEnd, closed: false, selfClosing: false };
@@ -3623,6 +3652,12 @@ export function isMdxDocument(content, filename = null) {
       }
       // Scan for PascalCase JSX tags on this line, skipping inline code and generic types like `Promise<Response>`.
       let inCode = false;
+      const lineScanState = {
+        lowerSource: "",
+        noBlockedOpenAngleFrom: Infinity,
+        noBlockedCloseFrom: new Map(),
+        noJsxOpenAngleFrom: Infinity,
+      };
       for (let c = 0; c < line.length; c += 1) {
         const ch = line[c];
         if (ch === "`") {
@@ -3640,7 +3675,7 @@ export function isMdxDocument(content, filename = null) {
             // Skip generics like `Promise<Response>` or `Array<Item>`.
             if (isIdentChar) continue;
           }
-          const scanned = scanJsxOpenTag(line, c);
+          const scanned = scanJsxOpenTag(line, c, lineScanState);
           if (scanned) {
             result = true;
             break;
@@ -3822,8 +3857,8 @@ function renderInlineWithMdx(jsx, text, { inlineOpts, copy, keyPrefix, depth = 0
     noBlockedOpenAngleFrom: Infinity,
     noBlockedCloseFrom: new Map(),
     noJsxOpenAngleFrom: Infinity,
-    noJsxCloseFrom: new Map(),
   };
+  const jsxCloseByOpen = buildMdxTagPairMap(text, activeScanState);
   const parts = [];
   let cursor = 0;
   let partIdx = 0;
@@ -3897,7 +3932,7 @@ function renderInlineWithMdx(jsx, text, { inlineOpts, copy, keyPrefix, depth = 0
       cursor = i;
       continue;
     }
-    const close = findJsxCloseTag(text, open.tagName, open.endIndex, activeScanState);
+    const close = jsxCloseByOpen.get(i) ?? null;
     if (close) {
       flushPlain(i);
       const compNode = renderMdxComponentBlock(jsx, {
@@ -4013,8 +4048,8 @@ export function renderQuestionMarkdown(jsx, text, {
       noBlockedOpenAngleFrom: Infinity,
       noBlockedCloseFrom: new Map(),
       noJsxOpenAngleFrom: Infinity,
-      noJsxCloseFrom: new Map(),
     };
+    scanState.jsxCloseByOpen = buildMdxTagPairMap(docText, scanState);
   }
 
   const countNewlinesInRange = (str, start, end) => {
@@ -4217,8 +4252,8 @@ export function renderQuestionMarkdown(jsx, text, {
           continue;
         }
 
-        // Paired JSX component: find matching closing tag ignoring fenced code blocks and inline backticks
-        const closeMatch = findJsxCloseTag(docText, openScan.tagName, openScan.endIndex, scanState);
+        // Paired JSX component: look up matching closing tag from single-pass stack map
+        const closeMatch = scanState?.jsxCloseByOpen?.get(absTagStart) ?? null;
         if (closeMatch) {
           const afterCloseNl = docText.indexOf("\n", closeMatch.end);
           const sameLineEnd = afterCloseNl === -1 ? docText.length : afterCloseNl;

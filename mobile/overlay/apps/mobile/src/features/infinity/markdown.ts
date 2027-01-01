@@ -584,6 +584,9 @@ function consumeMdxImportExportBlock(lines: string[], startIdx: number): { text:
       if (!isImport || cur.includes(" from ") || /^\s*from\s+["']/.test(cur)) break;
     }
   }
+  if (totalDepth() > 0) {
+    return { text: firstLine, nextIdx: startIdx + 1 };
+  }
   return { text: collected.join("\n"), nextIdx: i };
 }
 
@@ -592,7 +595,7 @@ type MdxScanState = {
   noBlockedOpenAngleFrom: number;
   noBlockedCloseFrom: Map<string, number>;
   noJsxOpenAngleFrom: number;
-  noJsxCloseFrom: Map<string, number>;
+  jsxCloseByOpen?: Map<number, { start: number; end: number }>;
 };
 
 const MDX_ALWAYS_BLOCKED_TAGS = new Set(["script", "style", "iframe", "object", "embed"]);
@@ -687,27 +690,21 @@ function scanJsxOpenTag(source: string, startIdx: number, scanState: MdxScanStat
     }
     pos += 1;
   }
-  if (scanState && !quote && braceDepth === 0 && startIdx < scanState.noJsxOpenAngleFrom) {
+  if (scanState && startIdx < scanState.noJsxOpenAngleFrom) {
     scanState.noJsxOpenAngleFrom = startIdx;
   }
   return null;
 }
 
-function findJsxCloseTag(
+function buildMdxTagPairMap(
   source: string,
-  tagName: string,
-  startIdx: number,
   scanState: MdxScanState | null = null,
-): { start: number; end: number } | null {
-  if (scanState) {
-    const minUnclosed = scanState.noJsxCloseFrom.get(tagName);
-    if (minUnclosed !== undefined && startIdx >= minUnclosed) return null;
-  }
+): Map<number, { start: number; end: number }> {
+  const pairMap = new Map<number, { start: number; end: number }>();
+  if (!source || !source.includes("<")) return pairMap;
+  const stacks = new Map<string, number[]>();
   const len = source.length;
-  const openPrefix = `<${tagName}`;
-  const closePrefix = `</${tagName}`;
-  let pos = startIdx;
-  let depth = 1;
+  let pos = 0;
   let inFence = false;
   let fenceChar = "";
   let fenceLen = 0;
@@ -755,34 +752,70 @@ function findJsxCloseTag(
       continue;
     }
     if (!inFence && source[pos] === "<") {
-      if (source.startsWith(closePrefix, pos)) {
-        let cPos = pos + closePrefix.length;
-        while (cPos < len && (source[cPos] === " " || source[cPos] === "\t")) cPos += 1;
-        if (source[cPos] === ">") {
-          depth -= 1;
-          if (depth === 0) return { start: pos, end: cPos + 1 };
-          pos = cPos + 1;
+      if (pos + 1 < len && source[pos + 1] === "/") {
+        const nameStart = pos + 2;
+        if (nameStart < len) {
+          const firstCh = source.charCodeAt(nameStart);
+          if (firstCh >= 65 && firstCh <= 90) {
+            let nameEnd = nameStart + 1;
+            while (nameEnd < len) {
+              const code = source.charCodeAt(nameEnd);
+              const isValid =
+                (code >= 65 && code <= 90) ||
+                (code >= 97 && code <= 122) ||
+                (code >= 48 && code <= 57) ||
+                code === 95;
+              if (!isValid) break;
+              nameEnd += 1;
+            }
+            const tagName = source.slice(nameStart, nameEnd);
+            let cPos = nameEnd;
+            while (cPos < len && (source[cPos] === " " || source[cPos] === "\t")) cPos += 1;
+            if (source[cPos] === ">") {
+              const stack = stacks.get(tagName);
+              if (stack && stack.length > 0) {
+                const openPos = stack.pop();
+                if (openPos !== undefined) {
+                  pairMap.set(openPos, { start: pos, end: cPos + 1 });
+                }
+              }
+              pos = cPos + 1;
+              continue;
+            }
+          }
+        }
+        pos += 1;
+        continue;
+      }
+      if (pos > 0) {
+        const prev = source.charCodeAt(pos - 1);
+        const isIdent =
+          (prev >= 65 && prev <= 90) ||
+          (prev >= 97 && prev <= 122) ||
+          (prev >= 48 && prev <= 57) ||
+          prev === 95;
+        if (isIdent) {
+          pos += 1;
           continue;
         }
       }
-      if (source.startsWith(openPrefix, pos)) {
-        const scanned = scanJsxOpenTag(source, pos, scanState);
-        if (scanned && scanned.tagName === tagName) {
-          if (!scanned.selfClosing) depth += 1;
-          pos = scanned.endIndex;
-          continue;
+      const scanned = scanJsxOpenTag(source, pos, scanState);
+      if (scanned) {
+        if (!scanned.selfClosing) {
+          let stack = stacks.get(scanned.tagName);
+          if (!stack) {
+            stack = [];
+            stacks.set(scanned.tagName, stack);
+          }
+          stack.push(pos);
         }
+        pos = scanned.endIndex;
+        continue;
       }
     }
     pos += 1;
   }
-  if (scanState) {
-    const prev = scanState.noJsxCloseFrom.get(tagName);
-    if (prev === undefined || startIdx < prev) {
-      scanState.noJsxCloseFrom.set(tagName, startIdx);
-    }
-  }
-  return null;
+  return pairMap;
 }
 
 function scanBlockedHtmlTag(
@@ -837,7 +870,7 @@ function scanBlockedHtmlTag(
     }
   }
   if (closeAngle === -1) {
-    if (scanState && !quote && startIdx < scanState.noBlockedOpenAngleFrom) {
+    if (scanState && startIdx < scanState.noBlockedOpenAngleFrom) {
       scanState.noBlockedOpenAngleFrom = startIdx;
     }
     return { tag: lowerTag, endIndex: nameEnd, closed: false, selfClosing: false };
@@ -1000,6 +1033,12 @@ export function isMdxDocument(content?: string | null, filename?: string | null)
         break;
       }
       let inCode = false;
+      const lineScanState: MdxScanState = {
+        lowerSource: "",
+        noBlockedOpenAngleFrom: Number.POSITIVE_INFINITY,
+        noBlockedCloseFrom: new Map(),
+        noJsxOpenAngleFrom: Number.POSITIVE_INFINITY,
+      };
       for (let c = 0; c < line.length; c += 1) {
         const ch = line[c];
         if (ch === "`") {
@@ -1017,7 +1056,7 @@ export function isMdxDocument(content?: string | null, filename?: string | null)
               prev === 95;
             if (isIdentChar) continue;
           }
-          if (scanJsxOpenTag(line, c)) {
+          if (scanJsxOpenTag(line, c, lineScanState)) {
             result = true;
             break;
           }
@@ -1045,8 +1084,8 @@ function parseInlineWithMdx(source: string): InlineNode[] {
     noBlockedOpenAngleFrom: Number.POSITIVE_INFINITY,
     noBlockedCloseFrom: new Map(),
     noJsxOpenAngleFrom: Number.POSITIVE_INFINITY,
-    noJsxCloseFrom: new Map(),
   };
+  const jsxCloseByOpen = buildMdxTagPairMap(source, scanState);
   const out: InlineNode[] = [];
   let cursor = 0;
   let inCode = false;
@@ -1107,7 +1146,7 @@ function parseInlineWithMdx(source: string): InlineNode[] {
       cursor = i;
       continue;
     }
-    const close = findJsxCloseTag(source, open.tagName, open.endIndex, scanState);
+    const close = jsxCloseByOpen.get(i) ?? null;
     if (close) {
       if (i > cursor) out.push(...parseInlineMarkdown(source.slice(cursor, i)));
       const attrs = parseMdxJsxAttributes(open.attrString);
@@ -1195,8 +1234,8 @@ export function parseMarkdownBlocks(
       noBlockedOpenAngleFrom: Number.POSITIVE_INFINITY,
       noBlockedCloseFrom: new Map(),
       noJsxOpenAngleFrom: Number.POSITIVE_INFINITY,
-      noJsxCloseFrom: new Map(),
     };
+    scanState.jsxCloseByOpen = buildMdxTagPairMap(docText, scanState);
   }
 
   const countNewlinesInRange = (str: string, start: number, end: number): number => {
@@ -1291,7 +1330,7 @@ export function parseMarkdownBlocks(
           continue;
         }
 
-        const closeMatch = findJsxCloseTag(docText, openScan.tagName, openScan.endIndex, scanState);
+        const closeMatch = scanState?.jsxCloseByOpen?.get(absTagStart) ?? null;
         if (closeMatch) {
           const afterCloseNl = docText.indexOf("\n", closeMatch.end);
           const sameLineEnd = afterCloseNl === -1 ? docText.length : afterCloseNl;
