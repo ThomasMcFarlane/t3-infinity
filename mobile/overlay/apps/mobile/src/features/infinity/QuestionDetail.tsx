@@ -1284,6 +1284,10 @@ function Editor({
   const [drafts, setDrafts] = useState<Drafts>(
     () => edited.get(q.id) ?? hydrateDraftsFromQuestion(q),
   );
+  const draftsRef = useRef<Drafts>(drafts);
+  useEffect(() => {
+    draftsRef.current = drafts;
+  }, [drafts]);
   const [stepIndex, setStepIndex] = useState(0);
   const [showTechDetails, setShowTechDetails] = useState(false);
   const pending = useRef<Record<string, unknown>>({});
@@ -2853,18 +2857,18 @@ function Editor({
                 setMdrUploadingByCommentId={setMdrUploadingByCommentId}
                 update={(nextOrUpdater) => {
                   const prompt = pagination.currentPrompt!;
-                  setDrafts((prev) => {
-                    const currentDraft = prev[prompt.id] ?? { selectedOptionIds: [], freeText: "" };
-                    const next = typeof nextOrUpdater === "function"
-                      ? nextOrUpdater(currentDraft)
-                      : nextOrUpdater;
-                    const changed = { ...prev, [prompt.id]: next };
-                    edited.set(q.id, changed);
-                    pending.current[prompt.id] = buildPromptDraftPayload(prompt, next);
-                    clearTimeout(timer.current);
-                    timer.current = setTimeout(flush, DEFAULT_DRAFT_SAVE_DEBOUNCE_MS);
-                    return changed;
-                  });
+                  const prev = draftsRef.current;
+                  const currentDraft = prev[prompt.id] ?? { selectedOptionIds: [], freeText: "" };
+                  const next = typeof nextOrUpdater === "function"
+                    ? nextOrUpdater(currentDraft)
+                    : nextOrUpdater;
+                  const changed = { ...prev, [prompt.id]: next };
+                  draftsRef.current = changed;
+                  edited.set(q.id, changed);
+                  pending.current[prompt.id] = buildPromptDraftPayload(prompt, next);
+                  clearTimeout(timer.current);
+                  timer.current = setTimeout(flush, DEFAULT_DRAFT_SAVE_DEBOUNCE_MS);
+                  setDrafts(changed);
                 }}
               />
             </View>

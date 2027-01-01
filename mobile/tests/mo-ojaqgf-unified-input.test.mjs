@@ -198,7 +198,9 @@ test("B5+B6: QuestionDetail.tsx keys PromptEditor by prompt.id, uses functional 
   assert.match(src, /import \{ UnifiedCardComposer, type UnifiedCardAttachment \} from "\.\/UnifiedCardComposer";/);
   assert.match(src, /import \{ useGlobalVoiceInput \} from "\.\.\/voice-input\/VoiceInputProvider";/);
   assert.match(src, /<PromptEditor\s+key=\{pagination\.currentPrompt\.id\}/);
-  assert.match(src, /setDrafts\(\(prev\) => \{/);
+  assert.match(src, /const prev = draftsRef\.current;/);
+  assert.match(src, /draftsRef\.current = changed;/);
+  assert.match(src, /setDrafts\(changed\);/);
   assert.match(src, /onChangeText=\{\(freeText\) => update\(\(prev\) => \(\{ \.\.\.prev, freeText \}\)\)\}/);
 
   // B6 + R2: Question/RFT, Approval, and MDR composers all wire onAttachFiles, retry, and MDR submit guards
