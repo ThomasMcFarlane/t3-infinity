@@ -7768,6 +7768,18 @@ function resolveQuestionAttentionThreadTarget(question) {
     if (!chatKey && parsedRawThreadKey?.envId && parsedRawThreadKey?.threadId) {
       chatKey = `${parsedRawThreadKey.envId}:${parsedRawThreadKey.threadId}`;
     }
+    if (!chatKey && !parsedRawThreadKey?.envId && parsedHref?.envId && parsedHref?.threadId) {
+      // When top-level thread_key is a custom logical key (e.g. "borderbreak:signoff:...")
+      // or matches the thread_link's threadId, prefer the canonical scoped thread from
+      // thread_link so sidebar badges attach to the real T3 thread instead of "<env>:<custom_key>".
+      const rawKeyIsSameOrCustom =
+        !parsedRawThreadKey?.threadId
+        || parsedRawThreadKey.threadId === parsedHref.threadId
+        || (typeof rawThreadKey === "string" && rawThreadKey.includes(":") && !/^(?:mcp|thread|node|subagent|session|t3|draft):/i.test(rawThreadKey));
+      if (rawKeyIsSameOrCustom) {
+        chatKey = `${parsedHref.envId}:${parsedHref.threadId}`;
+      }
+    }
   } else if (parsedPrimary?.envId && parsedPrimary?.threadId) {
     chatKey = `${parsedPrimary.envId}:${parsedPrimary.threadId}`;
   } else if (primaryThreadId && explicitEnv) {

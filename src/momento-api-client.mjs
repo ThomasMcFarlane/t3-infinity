@@ -588,6 +588,7 @@ export function extractHostChatKey(question) {
 }
 
 const OPAQUE_THREAD_ID_PREFIX_RE = /^(mcp|thread|node|subagent|session|t3):/i;
+const SCOPED_MULTI_COLON_THREAD_PREFIX_RE = /^(mcp|thread|node|subagent|session|t3|draft):/i;
 
 const RESERVED_HTTPS_ENV_SEGMENTS = new Set([
   "v2",
@@ -748,7 +749,9 @@ export function parseThreadRef(raw, defaultEnv = null) {
   if (colonIdx > 0 && colonIdx < decoded.length - 1 && !hasNonEnvThreadPrefix(decoded)) {
     const env = decoded.slice(0, colonIdx).trim();
     const bare = decoded.slice(colonIdx + 1).trim();
-    if (env && bare && !env.includes("/")) {
+    // Custom multi-colon logical thread_keys (e.g. "borderbreak:signoff:consolidated-20270101")
+    // are not envId:threadId pairs unless the threadId part starts with a known T3 prefix.
+    if (env && bare && !env.includes("/") && (!bare.includes(":") || SCOPED_MULTI_COLON_THREAD_PREFIX_RE.test(bare))) {
       return { env, bare, full: `${env}:${bare}` };
     }
   }
@@ -1574,7 +1577,9 @@ export function parseScopedThreadId(raw) {
   if (colonIdx > 0 && colonIdx < trimmed.length - 1) {
     const envId = trimmed.slice(0, colonIdx).trim();
     const threadId = trimmed.slice(colonIdx + 1).trim();
-    if (envId && threadId) {
+    // Custom multi-colon logical thread_keys (e.g. "borderbreak:signoff:consolidated-20270101")
+    // are not envId:threadId pairs unless the threadId part starts with a known T3 prefix.
+    if (envId && threadId && (!threadId.includes(":") || SCOPED_MULTI_COLON_THREAD_PREFIX_RE.test(threadId))) {
       return { envId, threadId };
     }
   }

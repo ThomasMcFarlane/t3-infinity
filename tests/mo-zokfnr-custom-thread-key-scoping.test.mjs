@@ -1,0 +1,201 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  extractQuestionDeclaredEnvs,
+  extractThreadIdFromLink,
+  filterQuestionsByScope,
+  hasConflictingQuestionEnvs,
+  isApprovalQuestion,
+  isQuestionExpired,
+  isReadyForTestQuestion,
+  parseScopedThreadId,
+  parseThreadRef,
+} from "../src/momento-api-client.mjs";
+import { buildQuestionAttentionItems } from "../src/native-bottom-pill.mjs";
+import { parseChatKey, parseT3ThreadHref } from "../src/t3-composer-bridge.mjs";
+import {
+  buildThreadAttentionIndex,
+  resolveThreadRowAttention,
+} from "../mobile/overlay/apps/mobile/src/features/infinity/rowAttention.ts";
+
+const mobileDeps = {
+  extractThreadIdFromLink,
+  hasConflictingQuestionEnvs,
+  isApprovalQuestion,
+  isQuestionExpired,
+  isReadyForTestQuestion,
+  parseThreadRef,
+  parseT3ThreadHref,
+};
+
+test("mo-zokfnr: custom multi-colon logical thread_keys are not misparsed as envId:threadId", () => {
+  const customKeys = [
+    "alpha:signoff:consolidated-20270101",
+    "project-x:release:wave-2",
+    "app:qa:batch:3",
+  ];
+  for (const key of customKeys) {
+    assert.deepEqual(parseThreadRef(key), { env: null, bare: key, full: key });
+    assert.deepEqual(parseScopedThreadId(key), { envId: null, threadId: key });
+    assert.equal(parseChatKey(key), null);
+  }
+});
+
+test("mo-zokfnr: genuine scoped multi-colon T3 thread IDs still parse envId and threadId", () => {
+  const envUuid = "11111111-2222-4333-8444-555555555555";
+  const cases = [
+    [
+      `${envUuid}:mcp:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee`,
+      envUuid,
+      "mcp:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    ],
+    [
+      "env-a:thread:delegated-task:command%3Amcp%3Aabc",
+      "env-a",
+      "thread:delegated-task:command%3Amcp%3Aabc",
+    ],
+    ["env-b:mcp:launch:deadbeef01", "env-b", "mcp:launch:deadbeef01"],
+    ["env-a:node:delegated-task:step-1", "env-a", "node:delegated-task:step-1"],
+    ["env-a:draft:1234", "env-a", "draft:1234"],
+  ];
+
+  for (const [raw, expectedEnv, expectedBare] of cases) {
+    assert.deepEqual(parseThreadRef(raw), {
+      env: expectedEnv,
+      bare: expectedBare,
+      full: `${expectedEnv}:${expectedBare}`,
+    });
+    assert.deepEqual(parseScopedThreadId(raw), {
+      envId: expectedEnv,
+      threadId: expectedBare,
+    });
+    assert.deepEqual(parseChatKey(raw), {
+      environmentId: expectedEnv,
+      threadId: expectedBare,
+      chatKey: `${expectedEnv}:${expectedBare}`,
+    });
+  }
+});
+
+test("mo-zokfnr: open sign_off with custom multi-colon thread_key and v2 thread_link renders in Inbox, project, thread, Desktop sidebar, and Android sidebar", () => {
+  const envUuid = "11111111-2222-4333-8444-555555555555";
+  const threadId = "mcp:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const chatKey = `${envUuid}:${threadId}`;
+  const signOffQuestion = {
+    id: "moq-signoff-custom-key",
+    kind: "sign_off",
+    status: "open",
+    project: "OrgAlpha/ProjectAlpha",
+    title: "Ready for test: ProjectAlpha consolidated sign-off",
+    thread_key: "alpha:signoff:consolidated-20270101",
+    thread_link: `t3-thread://v2/${envUuid}/${threadId}`,
+    prompts: [
+      {
+        id: "p-1",
+        prompt: "Verify feature A",
+        options: [{ id: "approve", label: "Approve" }],
+      },
+    ],
+  };
+
+  assert.deepEqual([...extractQuestionDeclaredEnvs(signOffQuestion)], [envUuid]);
+  assert.equal(hasConflictingQuestionEnvs(signOffQuestion), false);
+
+  assert.deepEqual(
+    filterQuestionsByScope([signOffQuestion], { scope: "inbox" }).map((q) => q.id),
+    [signOffQuestion.id],
+    "Inbox scope must include sign_off with custom multi-colon thread_key",
+  );
+  assert.deepEqual(
+    filterQuestionsByScope([signOffQuestion], {
+      scope: "project",
+      projectKey: "OrgAlpha/ProjectAlpha",
+      environmentId: envUuid,
+    }).map((q) => q.id),
+    [signOffQuestion.id],
+    "Project scope must include sign_off with custom multi-colon thread_key",
+  );
+  assert.deepEqual(
+    filterQuestionsByScope([signOffQuestion], {
+      scope: "thread",
+      chatKey,
+      threadId,
+      environmentId: envUuid,
+    }).map((q) => q.id),
+    [signOffQuestion.id],
+    "Thread scope must match via v2 thread_link",
+  );
+
+  const desktopAttention = buildQuestionAttentionItems([signOffQuestion]);
+  assert.equal(desktopAttention.length, 1);
+  assert.equal(desktopAttention[0].chatKey, chatKey);
+  assert.equal(desktopAttention[0].itemKind, "ready_for_test");
+  assert.equal(desktopAttention[0].environmentId, envUuid);
+  assert.equal(desktopAttention[0].project, "OrgAlpha/ProjectAlpha");
+
+  const mobileIndex = buildThreadAttentionIndex(
+    [signOffQuestion],
+    mobileDeps,
+    [
+      {
+        environmentId: envUuid,
+        id: threadId,
+        title: "ProjectAlpha Orchestrator",
+        projectName: "OrgAlpha/ProjectAlpha",
+      },
+    ],
+  );
+  const mobileRow = resolveThreadRowAttention(mobileIndex, envUuid, threadId);
+  assert.equal(mobileRow.kind, "ready_for_test");
+  assert.equal(mobileRow.totalReadyForTest, 1);
+});
+
+test("mo-zokfnr: genuine cross-environment conflicts remain rejected across Desktop and Android", () => {
+  const realConflicts = [
+    {
+      id: "moq-conflict-plain",
+      kind: "sign_off",
+      status: "open",
+      project: "OrgAlpha/ProjectAlpha",
+      title: "Conflicting plain thread_key vs thread_link",
+      thread_key: "env-a:worker-1",
+      thread_link: "t3-thread://v2/env-b/worker-1",
+      prompts: [{ id: "p-1", prompt: "Verify", options: [{ id: "ok", label: "OK" }] }],
+    },
+    {
+      id: "moq-conflict-mcp",
+      kind: "sign_off",
+      status: "open",
+      project: "OrgAlpha/ProjectAlpha",
+      title: "Conflicting scoped mcp thread_key vs thread_link",
+      thread_key: "env-a:mcp:launch:deadbeef",
+      thread_link: "t3-thread://v2/env-b/mcp:launch:deadbeef",
+      prompts: [{ id: "p-1", prompt: "Verify", options: [{ id: "ok", label: "OK" }] }],
+    },
+  ];
+
+  for (const q of realConflicts) {
+    assert.equal(hasConflictingQuestionEnvs(q), true, `${q.id} must be flagged as conflicting`);
+  }
+  assert.deepEqual(filterQuestionsByScope(realConflicts, { scope: "inbox" }), []);
+  assert.deepEqual(
+    filterQuestionsByScope(realConflicts, {
+      scope: "project",
+      projectKey: "OrgAlpha/ProjectAlpha",
+      environmentId: "env-a",
+    }),
+    [],
+  );
+  assert.deepEqual(buildQuestionAttentionItems(realConflicts), []);
+
+  const mobileIndex = buildThreadAttentionIndex(realConflicts, mobileDeps, [
+    { environmentId: "env-a", id: "worker-1", title: "Worker 1" },
+    { environmentId: "env-b", id: "worker-1", title: "Worker 1" },
+    { environmentId: "env-a", id: "mcp:launch:deadbeef", title: "MCP Thread" },
+    { environmentId: "env-b", id: "mcp:launch:deadbeef", title: "MCP Thread" },
+  ]);
+  assert.equal(resolveThreadRowAttention(mobileIndex, "env-a", "worker-1").kind, "none");
+  assert.equal(resolveThreadRowAttention(mobileIndex, "env-b", "worker-1").kind, "none");
+  assert.equal(resolveThreadRowAttention(mobileIndex, "env-a", "mcp:launch:deadbeef").kind, "none");
+  assert.equal(resolveThreadRowAttention(mobileIndex, "env-b", "mcp:launch:deadbeef").kind, "none");
+});
