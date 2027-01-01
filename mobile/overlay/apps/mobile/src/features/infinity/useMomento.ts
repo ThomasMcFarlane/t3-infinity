@@ -22,6 +22,7 @@ import {
   type AdrSummary,
   type Context,
   type Feed,
+  type Question,
 } from "./momento-api-client.mjs";
 import { deriveWidgetScope, parseT3ThreadHref } from "./t3-composer-bridge.mjs";
 import {

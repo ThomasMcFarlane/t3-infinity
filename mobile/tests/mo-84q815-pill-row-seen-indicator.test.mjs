@@ -37,10 +37,13 @@ test("mo-84q815: Android InfinityPill renders fixed-width bucket-coloured seen/u
     src,
     /<View className="min-w-0 flex-row items-center gap-1\.5">\s*\{isProjectIconRow && rowProjectKey \? \(\s*<RowProjectAvatar[\s\S]*?size=\{14\}\s*\/>\s*\) : null\}\s*<Text className="min-w-0 flex-1 text-xs text-foreground-muted" numberOfLines=\{1\}>/,
   );
-  // Seen state persists under infinity.attention.seen, tracks revision, updates on open and deep-link, and toggles bold/medium title weight
+  // Seen state persists under infinity.attention.seen via shared store, tracks revision, updates on open and deep-link, and toggles bold/medium title weight
   assert.match(src, /const seenKey = "infinity\.attention\.seen";/);
+  assert.match(src, /const seenStore = createSeenStore\(Storage, seenKey\);/);
   assert.match(src, /const isUnread = !isOwnLive && seen\[row\.id\] !== row\.revision;/);
-  assert.match(src, /Storage\.setItemSync\(seenKey, JSON\.stringify\(latest\)\);/);
+  assert.match(src, /seenStore\.markSeen\(row\.id, row\.revision\);/);
+  assert.match(src, /seenStore\.markSeen\(matched\.id, matched\.revision\);/);
   assert.match(src, /isOwnLive \|\| isUnread \? "font-t3-bold" : "font-t3-medium"/);
-  assert.match(src, /const open = useCallback\(\(row: Item\) => \{\s*const latest = \{ \.\.\.seenRef\.current, \[row\.id\]: row\.revision \};/);
+  const attentionSrc = readFileSync(new URL("attention.ts", INFINITY_DIR), "utf8");
+  assert.match(attentionSrc, /storage\.setItemSync\(key, JSON\.stringify\(latest\)\);/);
 });

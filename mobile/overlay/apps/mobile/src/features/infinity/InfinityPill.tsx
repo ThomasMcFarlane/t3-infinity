@@ -56,6 +56,7 @@ import {
   type Question,
 } from "./momento-api-client.mjs";
 import {
+  createSeenStore,
   latchWorkingIdentity,
   nextPillChoreographyStage,
   PILL_STAGE_DURATION_MS,
@@ -64,7 +65,6 @@ import {
   selectTab,
   type Drawer,
   type Row,
-  type Seen,
   type Tab,
   type ThreadWorkingLatch,
 } from "./attention";
@@ -123,6 +123,7 @@ type Item = Row & {
   threadTitle?: string;
 };
 const seenKey = "infinity.attention.seen";
+const seenStore = createSeenStore(Storage, seenKey);
 
 function CompactChip({
   label,
@@ -354,16 +355,13 @@ export function InfinityPill(props: Props) {
     readonly questionId: string;
     readonly approvalId: string | null;
   } | null>(null);
-  const [seen, setSeen] = useState<Seen>(() => JSON.parse(Storage.getItemSync(seenKey) ?? "{}"));
-  const seenRef = useRef(seen);
-  useEffect(() => {
-    seenRef.current = seen;
-  }, [seen]);
+  const seen = useSyncExternalStore(
+    seenStore.subscribe,
+    seenStore.getSnapshot,
+    seenStore.getSnapshot,
+  );
   const open = useCallback((row: Item) => {
-    const latest = { ...seenRef.current, [row.id]: row.revision };
-    seenRef.current = latest;
-    Storage.setItemSync(seenKey, JSON.stringify(latest));
-    setSeen(latest);
+    seenStore.markSeen(row.id, row.revision);
     setPinnedDeepLinkTarget(null);
     setDrawer({ tab: row.tab, selected: row.id });
   }, []);
@@ -729,10 +727,7 @@ export function InfinityPill(props: Props) {
         const consumed = consumePendingNotificationTarget(pendingTarget.questionId);
         if (!consumed) return;
         if (matched) {
-          const latest = { ...seenRef.current, [matched.id]: matched.revision };
-          seenRef.current = latest;
-          Storage.setItemSync(seenKey, JSON.stringify(latest));
-          setSeen(latest);
+          seenStore.markSeen(matched.id, matched.revision);
         }
         clearClosing();
         setShowReason(false);

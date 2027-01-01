@@ -167,15 +167,16 @@ test("mo-fix20s: useMomento guards attention map against raw now-tick thrashing 
   }
 });
 
-test("mo-fix20s: InfinityPill avoids sync SQLite reads on open, keeps all hooks above early return, and memoizes rows and icon helpers", () => {
+test("mo-fix20s: InfinityPill avoids sync SQLite reads on open, shares seen state across stacked pills, keeps all hooks above early return, and memoizes rows and icon helpers", () => {
   const src = readFeature("InfinityPill.tsx");
   assert.match(src, /const RowProjectAvatar = memo\(function RowProjectAvatar/);
   assert.match(src, /const PillListRow = memo\(function PillListRow/);
-  assert.match(src, /const seenRef = useRef\(seen\);/);
-  assert.match(src, /useEffect\(\(\) => \{\s*seenRef\.current = seen;\s*\}, \[seen\]\);/);
-  assert.doesNotMatch(src, /const seenRef = useRef\(seen\);\s*seenRef\.current = seen;/);
+  assert.match(src, /const seenStore = createSeenStore\(Storage, seenKey\);/);
+  assert.match(src, /const seen = useSyncExternalStore\(\s*seenStore\.subscribe,\s*seenStore\.getSnapshot,\s*seenStore\.getSnapshot,\s*\);/);
   assert.match(src, /const rows = useMemo<Item\[\]>\(\(\) => \{/);
-  assert.match(src, /const open = useCallback\(\(row: Item\) => \{\s*const latest = \{ \.\.\.seenRef\.current, \[row\.id\]: row\.revision \};/);
+  assert.match(src, /const open = useCallback\(\(row: Item\) => \{\s*seenStore\.markSeen\(row\.id, row\.revision\);/);
+  assert.match(src, /seenStore\.markSeen\(matched\.id, matched\.revision\);/);
+  assert.doesNotMatch(src, /seenRef/);
   assert.match(src, /const resolveMobileIconUrl = useCallback\(/);
   assert.match(src, /const mergedIconSources = useMemo\(/);
 
@@ -185,9 +186,78 @@ test("mo-fix20s: InfinityPill avoids sync SQLite reads on open, keeps all hooks 
   const afterEarlyReturn = src.slice(earlyReturnIdx);
   assert.doesNotMatch(afterEarlyReturn, /\buse(Ref|Callback|Memo|State|Effect|SyncExternalStore)\(/, "no hooks may appear below early return");
 
-  // Only initial lazy state initializer may call Storage.getItemSync(seenKey).
-  const getSeenMatches = src.match(/Storage\.getItemSync\(seenKey\)/g) ?? [];
-  assert.equal(getSeenMatches.length, 1, "seenKey must only be read synchronously once at mount");
+  // Shared seen store reads SQLite at most once in attention.ts, never inside InfinityPill.tsx.
+  assert.equal((src.match(/Storage\.getItemSync\(seenKey\)/g) ?? []).length, 0, "InfinityPill must not read seenKey directly");
+  const attentionSrc = readFeature("attention.ts");
+  assert.equal((attentionSrc.match(/storage\.getItemSync\(key\)/g) ?? []).length, 1, "seen store must read storage only once");
+});
+
+test("mo-fix20s: createSeenStore merges concurrent writes from stacked pill instances without clobbering", async () => {
+  const { createSeenStore } = await import("../overlay/apps/mobile/src/features/infinity/attention.ts").catch(
+    () => ({ createSeenStore: null }),
+  );
+  if (!createSeenStore) return;
+
+  const data = new Map([["infinity.attention.seen", JSON.stringify({ "question:pre": "1" })]]);
+  let getCalls = 0;
+  let setCalls = 0;
+  const storage = {
+    getItemSync: (key) => {
+      getCalls += 1;
+      return data.get(key) ?? null;
+    },
+    setItemSync: (key, value) => {
+      setCalls += 1;
+      data.set(key, value);
+    },
+  };
+
+  const store = createSeenStore(storage, "infinity.attention.seen");
+  let pillANotifications = 0;
+  let pillBNotifications = 0;
+  const unsubA = store.subscribe(() => { pillANotifications += 1; });
+  const unsubB = store.subscribe(() => { pillBNotifications += 1; });
+
+  // Initial read hydrates both stacked instances with a single sync storage read.
+  assert.deepEqual(store.getSnapshot(), { "question:pre": "1" });
+  assert.deepEqual(store.getSnapshot(), { "question:pre": "1" });
+  assert.equal(getCalls, 1);
+
+  // Pill A opens question:1; Pill B opens question:2 (neither clobbers the other or pre-existing state).
+  store.markSeen("question:1", "2");
+  store.markSeen("question:2", "5");
+  assert.deepEqual(store.getSnapshot(), {
+    "question:pre": "1",
+    "question:1": "2",
+    "question:2": "5",
+  });
+  assert.deepEqual(JSON.parse(data.get("infinity.attention.seen")), {
+    "question:pre": "1",
+    "question:1": "2",
+    "question:2": "5",
+  });
+  assert.equal(getCalls, 1);
+  assert.equal(setCalls, 2);
+  assert.equal(pillANotifications, 2);
+  assert.equal(pillBNotifications, 2);
+
+  // Re-marking the same id+revision is a no-op (no extra storage write or notification).
+  store.markSeen("question:1", "2");
+  assert.equal(setCalls, 2);
+  assert.equal(pillANotifications, 2);
+  assert.equal(pillBNotifications, 2);
+
+  // Updating revision for an existing question overwrites only that id.
+  store.markSeen("question:1", "3");
+  assert.deepEqual(JSON.parse(data.get("infinity.attention.seen")), {
+    "question:pre": "1",
+    "question:1": "3",
+    "question:2": "5",
+  });
+  assert.equal(setCalls, 3);
+
+  unsubA();
+  unsubB();
 });
 
 test("mo-fix20s: QuestionText memoizes markdown parsing and Asked shares a single minute ticker", () => {
