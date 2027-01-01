@@ -726,7 +726,7 @@ export function parseThreadRef(raw, defaultEnv = null) {
   const decoded = decodeLinkThreadSegment(trimmed) || trimmed;
 
   if (decoded.includes("://")) {
-    if (/^(?:t3-thread:|https?:\/\/)/i.test(decoded)) {
+    if (/^<?(?:t3-thread:|https?:\/\/)/i.test(decoded)) {
       const scopedLink = parseScopedThreadId(decoded);
       if (scopedLink?.threadId) {
         if (scopedLink.envId) {

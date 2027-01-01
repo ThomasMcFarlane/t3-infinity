@@ -7796,7 +7796,7 @@ function resolveQuestionAttentionThreadTarget(question) {
   } else if (parsedPrimary?.envId && parsedPrimary?.threadId) {
     chatKey = `${parsedPrimary.envId}:${parsedPrimary.threadId}`;
   } else if (primaryThreadId && explicitEnv) {
-    chatKey = `${explicitEnv}:${primaryThreadId}`;
+    chatKey = primaryThreadId.startsWith(`${explicitEnv}:`) ? primaryThreadId : `${explicitEnv}:${primaryThreadId}`;
   } else if (parsedHref?.envId && parsedHref?.threadId) {
     chatKey = `${parsedHref.envId}:${parsedHref.threadId}`;
   } else if (effectiveHostChatKey) {
@@ -7807,12 +7807,13 @@ function resolveQuestionAttentionThreadTarget(question) {
 
   const threadKey = hasExplicitTopLevelThread ? (topThreadKey ?? rawThreadKey) : (primaryThreadId ?? rawThreadKey ?? null);
   if (explicitEnv) {
-    if (chatKey && !parseScopedThreadId(chatKey)?.envId) {
-      chatKey = `${explicitEnv}:${chatKey}`;
-    } else if (!chatKey && threadKey && !parseScopedThreadId(threadKey)?.envId) {
-      chatKey = `${explicitEnv}:${threadKey}`;
+    const envPrefix = `${explicitEnv}:`;
+    if (chatKey && !chatKey.startsWith(envPrefix) && !parseScopedThreadId(chatKey)?.envId) {
+      chatKey = `${envPrefix}${chatKey}`;
+    } else if (!chatKey && threadKey && !threadKey.startsWith(envPrefix) && !parseScopedThreadId(threadKey)?.envId) {
+      chatKey = `${envPrefix}${threadKey}`;
     } else if (!chatKey && parsedHref?.threadId && !parsedHref?.envId) {
-      chatKey = `${explicitEnv}:${parsedHref.threadId}`;
+      chatKey = parsedHref.threadId.startsWith(envPrefix) ? parsedHref.threadId : `${envPrefix}${parsedHref.threadId}`;
     }
   }
   return {

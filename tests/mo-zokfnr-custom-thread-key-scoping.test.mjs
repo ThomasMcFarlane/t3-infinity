@@ -261,3 +261,66 @@ test("mo-zokfnr R1 Should-Fix 2: custom multi-colon chat_key or host_context.cha
   assert.equal(mobileRow.kind, "ready_for_test");
   assert.equal(mobileRow.totalReadyForTest, 1);
 });
+
+test("mo-zokfnr R2 Blocker 1: angle-bracketed v2 thread links with colon threadIds preserve env and reject cross-env conflicts", () => {
+  assert.deepEqual(parseThreadRef("<t3-thread://v2/env-b/foo:bar>"), {
+    env: "env-b",
+    bare: "foo:bar",
+    full: "env-b:foo:bar",
+  });
+
+  const bracketedLinkQuestion = {
+    id: "moq-r2-bracketed-link-conflict",
+    kind: "sign_off",
+    status: "open",
+    project: "OrgAlpha/ProjectAlpha",
+    title: "Cross-env conflict with bracketed v2 thread_link",
+    environment_id: "env-a",
+    thread_link: "<t3-thread://v2/env-b/foo:bar>",
+    prompts: [{ id: "p-1", prompt: "Verify", options: [{ id: "ok", label: "OK" }] }],
+  };
+  assert.deepEqual(
+    [...extractQuestionDeclaredEnvs(bracketedLinkQuestion)].sort(),
+    ["env-a", "env-b"],
+  );
+  assert.equal(hasConflictingQuestionEnvs(bracketedLinkQuestion), true);
+  assert.deepEqual(filterQuestionsByScope([bracketedLinkQuestion], { scope: "inbox" }), []);
+  assert.deepEqual(buildQuestionAttentionItems([bracketedLinkQuestion]), []);
+
+  const bracketedSubjectApproval = {
+    id: "moq-r2-bracketed-subject-conflict",
+    kind: "approval",
+    status: "open",
+    project: "OrgAlpha/ProjectAlpha",
+    title: "Cross-env conflict with bracketed approval.subject.thread",
+    environment_id: "env-a",
+    approval: {
+      subject: {
+        thread: "<t3-thread://v2/env-b/foo:bar>",
+      },
+    },
+    prompts: [{ id: "p-1", prompt: "Approve", options: [{ id: "ok", label: "OK" }] }],
+  };
+  assert.deepEqual(
+    [...extractQuestionDeclaredEnvs(bracketedSubjectApproval)].sort(),
+    ["env-a", "env-b"],
+  );
+  assert.equal(hasConflictingQuestionEnvs(bracketedSubjectApproval), true);
+  assert.deepEqual(filterQuestionsByScope([bracketedSubjectApproval], { scope: "inbox" }), []);
+  assert.deepEqual(buildQuestionAttentionItems([bracketedSubjectApproval]), []);
+});
+
+test("mo-zokfnr R2 Should-Fix 2: Desktop badge chatKey does not triple-prefix env for colon-containing threadIds", () => {
+  const colonThreadQuestion = {
+    id: "moq-r2-colon-thread-badge",
+    kind: "sign_off",
+    status: "open",
+    project: "OrgAlpha/ProjectAlpha",
+    title: "Colon threadId without known prefix",
+    thread_link: "t3-thread://v2/env-b/foo:bar",
+    prompts: [{ id: "p-1", prompt: "Verify", options: [{ id: "ok", label: "OK" }] }],
+  };
+  const items = buildQuestionAttentionItems([colonThreadQuestion]);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].chatKey, "env-b:foo:bar");
+});
