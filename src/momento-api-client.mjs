@@ -5467,6 +5467,12 @@ export function normalizeAdrSummary(raw) {
   return {
     id,
     project: typeof raw.project === "string" && raw.project.trim() ? raw.project.trim() : "",
+    ...(typeof raw.project_icon_url === "string" && raw.project_icon_url.trim()
+      ? { project_icon_url: raw.project_icon_url.trim() }
+      : {}),
+    ...(typeof raw.icon_url === "string" && raw.icon_url.trim()
+      ? { icon_url: raw.icon_url.trim() }
+      : {}),
     issue_id: issueId,
     issue_ids: issueIds,
     adr_number: raw.adr_number !== undefined && raw.adr_number !== null ? String(raw.adr_number).trim() : null,

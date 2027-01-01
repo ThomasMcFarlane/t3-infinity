@@ -906,8 +906,8 @@ export function T3TranscriptRail({
     ) {
       return;
     }
-    const MAX_RAIL_FAVICONS = 128;
-    const MAX_RAIL_FAVICON_BYTES = 2 * 1024 * 1024;
+    const MAX_RAIL_FAVICONS = 512;
+    const MAX_RAIL_FAVICON_BYTES = 64 * 1024 * 1024;
     let cancelled = false;
     let initialSync = true;
     let initialChanged = false;

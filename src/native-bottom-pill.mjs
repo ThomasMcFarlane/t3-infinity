@@ -9965,11 +9965,6 @@ export function doesTaskMatchThread(task, { threadId = null, chatKey = null, env
   return false;
 }
 
-/**
- * Enrich host approval items with project icon, project name, and human thread title
- * from host context (`threadProjectMeta`, `threadTitles`, `projectIcons`), matching
- * `enrichHostApprovalsWithContext` so NativeBottomPill matches Momento's HostApprovalCard 1:1.
- */
 export const MAX_RESOLVED_ICON_DATA_URIS = 512;
 export const MAX_ICON_FETCH_ATTEMPTED = 512;
 
@@ -9997,6 +9992,11 @@ export function updateResolvedIconDataUris(
   return next;
 }
 
+/**
+ * Enrich host approval items with project icon, project name, and human thread title
+ * from host context (`threadProjectMeta`, `threadTitles`, `projectIcons`), matching
+ * `enrichHostApprovalsWithContext` so NativeBottomPill matches Momento's HostApprovalCard 1:1.
+ */
 export function enrichHostApprovalsForPill(approvals, context = {}, allowedIconOrigins = null) {
   if (!Array.isArray(approvals) || approvals.length === 0) return EMPTY_LIST;
   const threadTitles = context?.threadTitles && typeof context.threadTitles === "object" ? context.threadTitles : null;
@@ -15253,6 +15253,19 @@ export function NativeBottomPill({
     [visibleFeedState.loaded, visibleFeedState.activeTasks, visibleFeedState.waitingTasks, scopedIssues],
   );
 
+  // Stable string signature of catalogue display keys so resolving icons does not
+  // re-trigger/abort the Momento icon fetch effect when inboxProjectCatalog rebuilds.
+  const inboxCatalogKeysSignature = useMemoHook(() => {
+    if (!Array.isArray(inboxProjectCatalog) || inboxProjectCatalog.length === 0) return "";
+    const keys = new Set();
+    for (const item of inboxProjectCatalog) {
+      const k = typeof item?.displayKey === "string" ? item.displayKey.trim() : "";
+      if (k) keys.add(k);
+    }
+    if (keys.size === 0) return "";
+    return Array.from(keys).sort().join("\0");
+  }, [inboxProjectCatalog]);
+
   // Resolve Bearer-authenticated Momento API project icons into cached data URIs.
   useEffect(() => {
     if (!client || typeof client.fetchProjectIconDataUri !== "function") return undefined;
@@ -15271,8 +15284,10 @@ export function NativeBottomPill({
     for (const a of (Array.isArray(rawAdrs) ? rawAdrs : EMPTY_LIST)) collectProject(a?.project ?? a?.project_key);
     for (const t of activeTasks) collectProject(t?.project ?? t?.project_key ?? projectKey);
     for (const t of waitingTasks) collectProject(t?.project ?? t?.project_key ?? projectKey);
-    for (const item of (Array.isArray(inboxProjectCatalog) ? inboxProjectCatalog : EMPTY_LIST)) {
-      collectProject(item?.key ?? item?.projectKey);
+    if (inboxCatalogKeysSignature) {
+      for (const k of inboxCatalogKeysSignature.split("\0")) {
+        collectProject(k);
+      }
     }
     if (needed.size === 0) return undefined;
 
@@ -15312,7 +15327,7 @@ export function NativeBottomPill({
         }
       }
     };
-  }, [client, projectKey, feedState.project, scopedQuestionsAll, activeTasks, waitingTasks, allEnrichedHostApprovals, rawAdrs, inboxProjectCatalog, resolveRawProjectIconUrl, isMomentoApiIconUrl]);
+  }, [client, projectKey, feedState.project, scopedQuestionsAll, activeTasks, waitingTasks, allEnrichedHostApprovals, rawAdrs, inboxCatalogKeysSignature, resolveRawProjectIconUrl, isMomentoApiIconUrl]);
 
   // Clear expandedInputId when the selected question resolves (never during initial load
   // while a pending direct-open target is waiting for pill data).

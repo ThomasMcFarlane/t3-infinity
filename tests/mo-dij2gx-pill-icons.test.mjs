@@ -6,10 +6,14 @@ import {
   MAX_RESOLVED_FAVICON_BYTES,
   setBoundedFaviconEntry,
 } from "../src/composer-widget-slot.mjs";
-import { createMomentoApiClient } from "../src/momento-api-client.mjs";
+import {
+  createMomentoApiClient,
+  normalizeAdrSummary,
+} from "../src/momento-api-client.mjs";
 import {
   MAX_ICON_FETCH_ATTEMPTED,
   MAX_RESOLVED_ICON_DATA_URIS,
+  NativeBottomPill,
   updateResolvedIconDataUris,
 } from "../src/native-bottom-pill.mjs";
 
@@ -122,7 +126,7 @@ test("mo-dij2gx: updateResolvedIconDataUris supports >64 icons and evicts keys f
 
 test("mo-dij2gx: composer-widget-slot favicon caps support 224+ projects and large favicons without eviction", () => {
   assert.ok(MAX_RESOLVED_FAVICONS >= 512);
-  assert.ok(MAX_RESOLVED_FAVICON_BYTES >= 32 * 1024 * 1024);
+  assert.ok(MAX_RESOLVED_FAVICON_BYTES >= 64 * 1024 * 1024);
 
   const map = new Map();
   // Simulate 1.5 MB raw PNG (~2.0 MB base64 ASCII -> ~4.0 MB UTF-16) for FavourOfFate.
@@ -187,4 +191,210 @@ test("mo-dij2gx: momento-api-client caches 224+ project icons including 151 KiB 
   await client.fetchProjectIconDataUri("/api/v1/icons/soirush.png");
   assert.equal(fetchCounts.get("/api/v1/icons/matrix.png"), 1);
   assert.equal(fetchCounts.get("/api/v1/icons/soirush.png"), 1);
+});
+
+test("mo-dij2gx: setBoundedFaviconEntry protects protectedKey from eviction", () => {
+  const map = new Map();
+  assert.equal(setBoundedFaviconEntry(map, "active", "data:image/png;base64,ACTIVE", {
+    maxEntries: 3,
+    protectedKey: "active",
+  }), true);
+  assert.equal(setBoundedFaviconEntry(map, "other-1", "data:image/png;base64,1", {
+    maxEntries: 3,
+    protectedKey: "active",
+  }), true);
+  assert.equal(setBoundedFaviconEntry(map, "other-2", "data:image/png;base64,2", {
+    maxEntries: 3,
+    protectedKey: "active",
+  }), true);
+  assert.equal(setBoundedFaviconEntry(map, "other-3", "data:image/png;base64,3", {
+    maxEntries: 3,
+    protectedKey: "active",
+  }), true);
+  assert.equal(map.size, 3);
+  assert.equal(map.has("active"), true);
+  assert.equal(map.has("other-1"), false);
+  assert.equal(map.has("other-2"), true);
+  assert.equal(map.has("other-3"), true);
+});
+
+test("mo-dij2gx: normalizeAdrSummary preserves optional project_icon_url and icon_url", () => {
+  const withIcons = normalizeAdrSummary({
+    id: "adr-1",
+    project: "DynacomSolutions/SoiRush",
+    title: "Test ADR",
+    status: "proposed",
+    project_icon_url: " /api/v1/projects/DynacomSolutions/SoiRush/icon ",
+    icon_url: " https://example.test/icon.png ",
+  });
+  assert.equal(withIcons.project_icon_url, "/api/v1/projects/DynacomSolutions/SoiRush/icon");
+  assert.equal(withIcons.icon_url, "https://example.test/icon.png");
+
+  const withoutIcons = normalizeAdrSummary({
+    id: "adr-2",
+    project: "DynacomSolutions/SoiRush",
+    title: "No icons",
+    status: "proposed",
+  });
+  assert.equal("project_icon_url" in withoutIcons, false);
+  assert.equal("icon_url" in withoutIcons, false);
+});
+
+function createMiniReactHarness() {
+  let hookIdx = 0;
+  const states = [];
+  const memos = [];
+  const activeEffects = new Map();
+  let pendingEffects = [];
+
+  const React = {
+    useState(init) {
+      const idx = hookIdx++;
+      if (!(idx in states)) states[idx] = typeof init === "function" ? init() : init;
+      const setter = (next) => {
+        states[idx] = typeof next === "function" ? next(states[idx]) : next;
+      };
+      return [states[idx], setter];
+    },
+    useRef(init) {
+      const idx = hookIdx++;
+      if (!(idx in states)) states[idx] = { current: init };
+      return states[idx];
+    },
+    useMemo(fn, deps) {
+      const idx = hookIdx++;
+      const prev = memos[idx];
+      const same = prev
+        && Array.isArray(deps)
+        && Array.isArray(prev.deps)
+        && deps.length === prev.deps.length
+        && deps.every((d, i) => Object.is(d, prev.deps[i]));
+      if (same) return prev.value;
+      const value = fn();
+      memos[idx] = { deps, value };
+      return value;
+    },
+    useCallback(fn, deps) {
+      return React.useMemo(() => fn, deps);
+    },
+    useEffect(fn, deps) {
+      const idx = hookIdx++;
+      pendingEffects.push({ idx, fn, deps });
+    },
+    useLayoutEffect(fn, deps) {
+      const idx = hookIdx++;
+      pendingEffects.push({ idx, fn, deps });
+    },
+    useSyncExternalStore(_sub, getSnap) {
+      hookIdx++;
+      return getSnap();
+    },
+    useImperativeHandle() {
+      hookIdx++;
+    },
+  };
+
+  return {
+    React,
+    render(fn) {
+      hookIdx = 0;
+      pendingEffects = [];
+      const out = fn();
+      for (const eff of pendingEffects) {
+        const prev = activeEffects.get(eff.idx);
+        const same = prev
+          && Array.isArray(eff.deps)
+          && Array.isArray(prev.deps)
+          && eff.deps.length === prev.deps.length
+          && eff.deps.every((d, i) => Object.is(d, prev.deps[i]));
+        if (same) continue;
+        if (typeof prev?.cleanup === "function") prev.cleanup();
+        const cleanup = eff.fn();
+        activeEffects.set(eff.idx, { deps: eff.deps, cleanup });
+      }
+      return out;
+    },
+    unmount() {
+      for (const entry of activeEffects.values()) {
+        if (typeof entry.cleanup === "function") entry.cleanup();
+      }
+      activeEffects.clear();
+    },
+  };
+}
+
+test("mo-dij2gx: NativeBottomPill fetches catalogue-only displayKey icons and does not abort/re-fetch when icons resolve", async () => {
+  const jsx = (type, props) => ({ type, props });
+  const harness = createMiniReactHarness();
+  const calls = [];
+  let abortedCount = 0;
+  let resolveIcon;
+  const fakeClient = {
+    async fetchProjectIconDataUri(url, signal) {
+      calls.push(url);
+      if (signal) {
+        signal.addEventListener("abort", () => {
+          abortedCount += 1;
+        });
+      }
+      return new Promise((resolve) => {
+        resolveIcon = () => resolve("data:image/png;base64,QUJD");
+      });
+    },
+    async listOpenQuestions() {
+      return [];
+    },
+    async listIssues() {
+      return [];
+    },
+  };
+
+  const approvals = [
+    {
+      requestId: "req-cat-1",
+      threadId: "t-cat-1",
+      environmentId: "hq0",
+      projectKey: "DynacomSolutions/SoiRush",
+      projectName: "SoiRush",
+      title: "Catalogue approval",
+      expiresAt: Date.now() + 60_000,
+    },
+  ];
+  const hostApprovalsStore = {
+    subscribeApprovals: () => () => {},
+    getApprovalsForScope: () => approvals,
+    getApprovalsForChat: () => approvals,
+  };
+  const baseProps = {
+    React: harness.React,
+    jsx,
+    apiClient: fakeClient,
+    disableLiveUpdates: true,
+    hostApprovalsStore,
+    context: {
+      scope: "inbox",
+      environmentId: "hq0",
+      threadId: "t-inbox",
+      chatKey: "hq0:t-inbox",
+      projectIcons: {
+        "DynacomSolutions/SoiRush": "/api/v1/projects/DynacomSolutions/SoiRush/icon",
+      },
+    },
+  };
+
+  harness.render(() => NativeBottomPill(baseProps));
+  assert.deepEqual(calls, ["/api/v1/projects/DynacomSolutions/SoiRush/icon"]);
+  assert.equal(abortedCount, 0);
+
+  // Resolve the icon and re-render several times; inboxProjectCatalog rebuilds
+  // with the new data URI, but inboxCatalogKeysSignature stays stable so the
+  // effect must NOT abort or re-fetch.
+  resolveIcon();
+  for (let i = 0; i < 4; i += 1) {
+    await new Promise((r) => setTimeout(r, 10));
+    harness.render(() => NativeBottomPill(baseProps));
+  }
+  assert.equal(abortedCount, 0, "Icon fetch must not be aborted when icons resolve");
+  assert.equal(calls.length, 1, `Expected 1 icon fetch across re-renders, got ${calls.length}`);
+  harness.unmount();
 });

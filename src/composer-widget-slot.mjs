@@ -368,7 +368,7 @@ const THREAD_TITLES_CACHE = new WeakMap();
 const THREAD_PROJECT_META_CACHE = new WeakMap();
 
 export const MAX_RESOLVED_FAVICONS = 512;
-export const MAX_RESOLVED_FAVICON_BYTES = 32 * 1024 * 1024;
+export const MAX_RESOLVED_FAVICON_BYTES = 64 * 1024 * 1024;
 export const MAX_CONCURRENT_FAVICON_SUBS = 16;
 export const FAVICON_SUBSCRIPTION_SETTLE_TIMEOUT_MS = 8_000;
 const FAVICON_NEGATIVE_TTL_MS = 5 * 60 * 1000;
@@ -769,6 +769,7 @@ function estimateIconStringBytes(value) {
 export function setBoundedFaviconEntry(map, key, value, {
   maxEntries = MAX_RESOLVED_FAVICONS,
   maxTotalBytes = MAX_RESOLVED_FAVICON_BYTES,
+  protectedKey = null,
   onEvict = null,
 } = {}) {
   if (!value) {
@@ -791,9 +792,20 @@ export function setBoundedFaviconEntry(map, key, value, {
   for (const existing of map.values()) {
     totalBytes += estimateIconStringBytes(existing);
   }
+  if (protectedKey && protectedKey !== key && map.has(protectedKey)) {
+    const protectedVal = map.get(protectedKey);
+    map.delete(protectedKey);
+    map.set(protectedKey, protectedVal);
+  }
   while (map.size > maxEntries || (totalBytes > maxTotalBytes && map.size > 1)) {
-    const oldestKey = map.keys().next().value;
-    if (oldestKey === undefined || oldestKey === key) break;
+    let oldestKey;
+    for (const candidate of map.keys()) {
+      if (candidate !== key && candidate !== protectedKey) {
+        oldestKey = candidate;
+        break;
+      }
+    }
+    if (oldestKey === undefined) break;
     totalBytes -= estimateIconStringBytes(map.get(oldestKey));
     map.delete(oldestKey);
     if (typeof onEvict === "function") onEvict(oldestKey);
