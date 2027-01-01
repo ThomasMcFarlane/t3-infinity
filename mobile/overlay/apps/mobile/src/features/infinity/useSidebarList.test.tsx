@@ -63,6 +63,12 @@ vi.mock("../../state/threads", () => ({
   olderSettledThreads: { shelfAtom: vi.fn() },
   threadFamilies: { mountRows: () => () => {} },
 }));
+vi.mock("../../state/presentation", () => ({
+  connectedEnvironmentIdsAtom: Atom.make<ReadonlyArray<EnvironmentId>>([
+    EnvironmentId.make("one"),
+    EnvironmentId.make("two"),
+  ]),
+}));
 vi.mock("../../state/atom-registry", () => ({ appAtomRegistry: undefined }));
 vi.mock("expo-sqlite/kv-store", () => ({
   default: {

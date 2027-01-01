@@ -2,7 +2,16 @@ import type { EnvironmentThreadShell as Thread } from "@t3tools/client-runtime/s
 import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
 import type { ThreadListRowItem } from "../threads/threadList";
 import type { MobileSidebarStrings } from "./mobile-sidebar-parity.mjs";
-import type { RowAttentionSummary } from "./rowAttention";
+import {
+  classifyRowAttention,
+  getRowAttentionRank,
+  type RowAttentionSummary,
+} from "./rowAttention.ts";
+import {
+  isHostApprovalThreadArchived,
+  isHostApprovalThreadSettled,
+  type HostApprovalThreadCandidate,
+} from "./hostApprovals.ts";
 
 const ORCHESTRATOR_TITLE_RE = /\bOrchestrator$/i;
 function formatOrchestratorDisplayTitle(title: string): string {
@@ -306,12 +315,152 @@ export type QuestionRef = {
   adr?: boolean;
   readyForTest?: boolean;
 };
+export type SidebarAttentionOptions = {
+  readonly connectedEnvironmentIds?: ReadonlySet<string> | null;
+};
+
+function isLiveHostApprovalCandidate(
+  thread: Thread | undefined,
+  connectedEnvironmentIds?: ReadonlySet<string> | null,
+): thread is Thread {
+  if (!thread) return false;
+  const candidate = thread as unknown as HostApprovalThreadCandidate;
+  if (isHostApprovalThreadArchived(candidate)) return false;
+  if (isHostApprovalThreadSettled(candidate)) return false;
+  if (connectedEnvironmentIds && !connectedEnvironmentIds.has(thread.environmentId)) return false;
+  return true;
+}
+
+function collectLiveInboxKeys(allThreads: ReadonlyMap<string, Thread>): string[] {
+  const keys: string[] = [];
+  for (const [key, thread] of allThreads) {
+    if (!thread || thread.archivedAt) continue;
+    if (isHostApprovalThreadArchived(thread as unknown as HostApprovalThreadCandidate)) continue;
+    if (isInboxThread(thread)) keys.push(key);
+  }
+  return keys;
+}
+
+function hasNativeHostApproval(thread: Thread): boolean {
+  return thread.hasPendingApprovals === true || thread.pendingSubagentRequest === "approval";
+}
+
+function hasNativeHostUserInput(thread: Thread): boolean {
+  return thread.hasPendingUserInput === true || thread.pendingSubagentRequest === "user_input";
+}
+
+/**
+ * Merges Momento `rowAttentionMap` with live native T3 host approvals (and rolled-up
+ * parent/Inbox host approvals) so `ThreadRowAttentionBadges` renders the yellow
+ * Approval badge stacked cleanly with Green/Purple/Blue Momento badges.
+ */
+export function buildSidebarRowAttentionMap(
+  allThreads: ReadonlyMap<string, Thread>,
+  rowAttentionMap: ReadonlyMap<string, RowAttentionSummary>,
+  options?: SidebarAttentionOptions,
+): ReadonlyMap<string, RowAttentionSummary> {
+  const connectedIds = options?.connectedEnvironmentIds ?? null;
+  const inboxKeys = collectLiveInboxKeys(allThreads);
+  const directApprovalKeys = new Set<string>();
+  const childApprovalKeys = new Set<string>();
+  const visited = new Set<string>();
+  const parentQueue: string[] = [];
+
+  for (const [key, thread] of allThreads) {
+    if (!isLiveHostApprovalCandidate(thread, connectedIds)) continue;
+    if (!hasNativeHostApproval(thread)) continue;
+    directApprovalKeys.add(key);
+    parentQueue.push(key);
+    visited.add(key);
+  }
+
+  for (const key of parentQueue) {
+    const thread = allThreads.get(key);
+    if (!thread) continue;
+    const remote = thread.delegatedFrom;
+    if (remote) {
+      const parentKey = `${remote.environmentId}:${remote.threadId}`;
+      const parentThread = allThreads.get(parentKey);
+      if (isLiveHostApprovalCandidate(parentThread, connectedIds)) {
+        childApprovalKeys.add(parentKey);
+        if (!visited.has(parentKey)) {
+          visited.add(parentKey);
+          parentQueue.push(parentKey);
+        }
+      }
+    }
+    const lineage = thread.lineage;
+    if (lineage?.relationshipToParent === "subagent" && lineage.parentThreadId) {
+      const parentKey = `${thread.environmentId}:${lineage.parentThreadId}`;
+      const parentThread = allThreads.get(parentKey);
+      if (isLiveHostApprovalCandidate(parentThread, connectedIds)) {
+        childApprovalKeys.add(parentKey);
+        if (!visited.has(parentKey)) {
+          visited.add(parentKey);
+          parentQueue.push(parentKey);
+        }
+      }
+    }
+  }
+
+  if (directApprovalKeys.size === 0 && childApprovalKeys.size === 0) {
+    return rowAttentionMap;
+  }
+
+  // Roll up live native host approvals from any other thread onto every live Inbox row.
+  if (inboxKeys.length > 0 && directApprovalKeys.size > 0) {
+    for (const inboxKey of inboxKeys) {
+      if (directApprovalKeys.has(inboxKey)) continue;
+      childApprovalKeys.add(inboxKey);
+    }
+  }
+
+  const next = new Map<string, RowAttentionSummary>(rowAttentionMap);
+  const allApprovalKeys = new Set<string>([...directApprovalKeys, ...childApprovalKeys]);
+  for (const key of allApprovalKeys) {
+    const existing = next.get(key);
+    const isDirect = directApprovalKeys.has(key);
+    const hasExistingApproval = (existing?.totalApproval ?? 0) > 0;
+    if (hasExistingApproval) continue;
+
+    const approvalCount = isDirect ? 1 : 0;
+    const totalApproval = 1;
+    const inputCount = existing?.inputCount ?? 0;
+    const adrCount = existing?.adrCount ?? 0;
+    const readyForTestCount = existing?.readyForTestCount ?? 0;
+    const totalInput = existing?.totalInput ?? 0;
+    const totalAdr = existing?.totalAdr ?? 0;
+    const totalReadyForTest = existing?.totalReadyForTest ?? 0;
+    const hasDirect =
+      approvalCount > 0 || inputCount > 0 || adrCount > 0 || readyForTestCount > 0;
+    const fromChild = !hasDirect;
+
+    next.set(key, {
+      kind: classifyRowAttention({ totalInput, totalApproval, totalAdr, totalReadyForTest }),
+      rank: getRowAttentionRank({ totalApproval, totalInput, totalAdr, totalReadyForTest }),
+      inputCount,
+      approvalCount,
+      adrCount,
+      readyForTestCount,
+      totalInput,
+      totalApproval,
+      totalAdr,
+      totalReadyForTest,
+      fromChild,
+    });
+  }
+
+  return next;
+}
+
 export function buildSidebarAttentionMap(
   allThreads: ReadonlyMap<string, Thread>,
   rowAttentionMap: ReadonlyMap<string, RowAttentionSummary>,
+  options?: SidebarAttentionOptions,
 ): Map<string, Attention> {
   const alerts = new Map<string, Attention>();
   const queue: string[] = [];
+  const connectedIds = options?.connectedEnvironmentIds ?? null;
   function merge(key: string, incoming: Attention, enqueue: boolean) {
     const thread = allThreads.get(key);
     if (!thread || thread.archivedAt) return;
@@ -352,6 +501,26 @@ export function buildSidebarAttentionMap(
     const lineage = thread.lineage;
     if (lineage?.relationshipToParent === "subagent" && lineage.parentThreadId) {
       merge(`${thread.environmentId}:${lineage.parentThreadId}`, current, true);
+    }
+  }
+  // 1b. Roll up live native T3 host approvals and user input across all non-archived,
+  //     non-settled, connected threads onto every live Inbox row (matching Desktop's
+  //     `shouldShowNeedsInputIndicator(..., { inTrialShelf: "inbox" })` and mobile's
+  //     `selectInboxApprovalThreads`).
+  const inboxKeys = collectLiveInboxKeys(allThreads);
+  if (inboxKeys.length > 0) {
+    let inboxHasApproval = false;
+    let inboxHasInput = false;
+    for (const [, thread] of allThreads) {
+      if (!isLiveHostApprovalCandidate(thread, connectedIds)) continue;
+      if (hasNativeHostApproval(thread)) inboxHasApproval = true;
+      if (hasNativeHostUserInput(thread)) inboxHasInput = true;
+      if (inboxHasApproval && inboxHasInput) break;
+    }
+    if (inboxHasApproval || inboxHasInput) {
+      for (const inboxKey of inboxKeys) {
+        merge(inboxKey, { approval: inboxHasApproval, input: inboxHasInput }, false);
+      }
     }
   }
   // 2. Merge Momento attention summaries directly without re-propagating (rowAttention.ts
