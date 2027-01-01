@@ -299,6 +299,7 @@ test("mo-fix20s R2 Blocker 1: live event arriving during a partial refresh still
       canApplySnapshot: true,
       canSkipQuestions: false,
       canSkipFeed: false,
+      outageSurfacedRef: { current: false },
       pendingSseRefreshRef: { current: false },
       streamErrorIsAuthRef: { current: false },
       isMountedRef: { current: true },
@@ -326,18 +327,28 @@ test("mo-fix20s R2 Blocker 1: live event arriving during a partial refresh still
   // Partial refresh (adrsOnly / questionsOnly: canSkipFeed=true) with an SSE event pending.
   const partialFeed = runBranch({ canSkipFeed: true, pendingSseRefreshRef: { current: true } });
   assert.equal(partialFeed.calls.refreshData.length, 1, "pending SSE event during partial feed-skipped refresh must trigger follow-up refresh");
-  assert.equal(partialFeed.calls.resetOutageGraceState, 0, "partial refresh must not reset outage grace state");
+  assert.equal(partialFeed.calls.resetOutageGraceState, 1, "unsurfaced partial refresh must reset outage grace state");
   assert.deepEqual(partialFeed.calls.setLoadError, [], "partial refresh must not clear loadError");
   assert.equal(partialFeed.pendingAfter, false, "pendingSseRefreshRef must be cleared when follow-up is scheduled");
 
   // Partial refresh (canSkipQuestions=true) with an SSE event pending.
   const partialQ = runBranch({ canSkipQuestions: true, pendingSseRefreshRef: { current: true } });
   assert.equal(partialQ.calls.refreshData.length, 1, "pending SSE event during partial questions-skipped refresh must trigger follow-up refresh");
-  assert.equal(partialQ.calls.resetOutageGraceState, 0, "partial refresh must not reset outage grace state");
+  assert.equal(partialQ.calls.resetOutageGraceState, 1, "unsurfaced partial refresh must reset outage grace state");
   assert.deepEqual(partialQ.calls.setLoadError, [], "partial refresh must not clear loadError");
 
+  // Partial refresh while an outage IS surfaced keeps outage grace & loadError until a full refresh.
+  const partialSurfaced = runBranch({
+    canSkipFeed: true,
+    outageSurfacedRef: { current: true },
+    pendingSseRefreshRef: { current: true },
+  });
+  assert.equal(partialSurfaced.calls.refreshData.length, 1, "surfaced partial refresh must still run pending follow-up refresh");
+  assert.equal(partialSurfaced.calls.resetOutageGraceState, 0, "surfaced partial refresh must not reset outage grace state");
+  assert.deepEqual(partialSurfaced.calls.setLoadError, [], "surfaced partial refresh must keep loadError until full refresh");
+
   // Full refresh clears outage state and triggers follow-up when pending.
-  const full = runBranch({ canSkipQuestions: false, canSkipFeed: false, pendingSseRefreshRef: { current: true } });
+  const full = runBranch({ canSkipQuestions: false, canSkipFeed: false, outageSurfacedRef: { current: true }, pendingSseRefreshRef: { current: true } });
   assert.equal(full.calls.refreshData.length, 1);
   assert.equal(full.calls.resetOutageGraceState, 1);
   assert.deepEqual(full.calls.setLoadError, [null]);

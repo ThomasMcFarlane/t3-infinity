@@ -685,63 +685,57 @@ export function InfinityPill(props: Props) {
     ],
     [props.projectIcons, hookProjectIcons],
   );
-  const projectCatalog = useMemo(
-    () =>
-      isInboxPill
-        ? buildInboxProjectCatalog(
-            rows
-              .filter((row) => row.tab === "ready_for_test" || row.tab === "input" || row.tab === "approval" || row.tab === "adr")
-              .map((row) => ({
-                projectKey: row.project || null,
-                iconUrl:
-                  row.question?.project_icon_url ??
-                  row.question?.icon_url ??
-                  row.task?.project_icon_url ??
-                  row.task?.icon_url ??
-                  null,
-                tab: row.tab,
-              })),
-            {
-              selectedKeys: activeSelectedProjects,
-              iconSources: mergedIconSources,
-              sanitizeIconUrl: resolveMobileIconUrl,
-            },
-          )
-        : [],
-    [isInboxPill, rows, activeSelectedProjects, mergedIconSources, resolveMobileIconUrl],
-  );
-  const filteredCatalog = useMemo(
-    () => (isInboxPill ? filterInboxProjectsByQuery(projectCatalog, projectSearchQuery) : []),
-    [isInboxPill, projectCatalog, projectSearchQuery],
-  );
-  const displayRows = useMemo(() => {
-    if (!hasActiveProjectFilter) return rows;
-    const matchesDeepLinkRow = (
-      row: Item,
-      target: { readonly questionId: string; readonly approvalId?: string | null } | null,
-    ): boolean => {
-      if (!target) return false;
-      if (row.id === `question:${target.questionId}`) return true;
-      if (target.approvalId) {
-        return (
-          row.id === `approval:${target.approvalId}` ||
-          row.id === `host:${target.approvalId}` ||
-          row.id === `question:${target.approvalId}`
-        );
-      }
-      return false;
-    };
-    return rows.filter((row) => {
-      if (row.tab !== "ready_for_test" && row.tab !== "input" && row.tab !== "approval" && row.tab !== "adr") return true;
-      if (
-        matchesDeepLinkRow(row, pendingTarget) ||
-        (drawer?.selected ? matchesDeepLinkRow(row, pinnedDeepLinkTarget) : false)
-      ) {
-        return true;
-      }
-      return matchesSelectedProjects(row.project || null, activeSelectedProjects);
-    });
-  }, [hasActiveProjectFilter, rows, pendingTarget, drawer, pinnedDeepLinkTarget, activeSelectedProjects]);
+  const projectCatalog = isInboxPill
+    ? buildInboxProjectCatalog(
+        rows
+          .filter((row) => row.tab === "ready_for_test" || row.tab === "input" || row.tab === "approval" || row.tab === "adr")
+          .map((row) => ({
+            projectKey: row.project || null,
+            iconUrl:
+              row.question?.project_icon_url ??
+              row.question?.icon_url ??
+              row.task?.project_icon_url ??
+              row.task?.icon_url ??
+              null,
+            tab: row.tab,
+          })),
+        {
+          selectedKeys: activeSelectedProjects,
+          iconSources: mergedIconSources,
+          sanitizeIconUrl: resolveMobileIconUrl,
+        },
+      )
+    : [];
+  const filteredCatalog = isInboxPill
+    ? filterInboxProjectsByQuery(projectCatalog, projectSearchQuery)
+    : [];
+  const matchesDeepLinkRow = (
+    row: Item,
+    target: { readonly questionId: string; readonly approvalId?: string | null } | null,
+  ): boolean => {
+    if (!target) return false;
+    if (row.id === `question:${target.questionId}`) return true;
+    if (target.approvalId) {
+      return (
+        row.id === `approval:${target.approvalId}` ||
+        row.id === `host:${target.approvalId}` ||
+        row.id === `question:${target.approvalId}`
+      );
+    }
+    return false;
+  };
+  const displayRows = hasActiveProjectFilter
+    ? rows.filter((row) => {
+        if (row.tab !== "ready_for_test" && row.tab !== "input" && row.tab !== "approval" && row.tab !== "adr") return true;
+        if (
+          matchesDeepLinkRow(row, pendingTarget) ||
+          (drawer?.selected ? matchesDeepLinkRow(row, pinnedDeepLinkTarget) : false)
+        ) {
+          return true;
+        }
+        return matchesSelectedProjects(row.project || null, activeSelectedProjects);
+      })
+    : rows;
   const counts = useMemo(() => {
     const next = { own: 0, waiting: 0, ready_for_test: 0, input: 0, approval: 0, adr: 0 };
     for (const row of displayRows) next[row.tab]++;
@@ -916,10 +910,7 @@ export function InfinityPill(props: Props) {
     () => (current ? displayRows.filter((row) => row.tab === current.tab) : EMPTY_ITEMS),
     [current, displayRows],
   );
-  const selected = useMemo(
-    () => (current?.selected ? visible.find((row) => row.id === current.selected) : undefined),
-    [visible, current?.selected],
-  );
+  const selected = current?.selected ? visible.find((row) => row.id === current.selected) : undefined;
   const selectedIndex = useMemo(
     () => (selected ? visible.findIndex((row) => row.id === selected.id) : -1),
     [visible, selected],
@@ -929,13 +920,10 @@ export function InfinityPill(props: Props) {
   );
   const activePillLocale = showInboxFilterHeader ? filterLocale : formattingLocale;
   const pillCopy = useMemo(() => getPillCopy(activePillLocale), [activePillLocale]);
-  const approvalMeta = useMemo(
-    () =>
-      selected?.question && isApprovalQuestion(selected.question)
-        ? parseApprovalCard(selected.question, threadShells, resolveApprovalThreadLineage)
-        : null,
-    [selected?.question, threadShells],
-  );
+  const approvalMeta =
+    selected?.question && isApprovalQuestion(selected.question)
+      ? parseApprovalCard(selected.question, threadShells, resolveApprovalThreadLineage)
+      : null;
   const toggleInboxProject = useCallback((canonicalKey: string) => {
     setSelectedProjects((prev) => {
       const next = toggleSelectedProjectKey(prev, canonicalKey);

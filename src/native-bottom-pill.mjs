@@ -14629,8 +14629,13 @@ export function NativeBottomPill({
         if (!streamErrorIsAuthRef.current) {
           setStreamError(null);
         }
-      } else if (shouldRunPending) {
-        pendingSseRefreshRef.current = false;
+      } else {
+        if (!outageSurfacedRef.current) {
+          resetOutageGraceState();
+        }
+        if (shouldRunPending) {
+          pendingSseRefreshRef.current = false;
+        }
       }
       if (
         shouldRunPending
