@@ -1,6 +1,6 @@
 import { File, Paths } from "expo-file-system";
 import { VideoView, useVideoPlayer } from "expo-video";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Image,
   Modal,
@@ -12,20 +12,10 @@ import {
   useWindowDimensions,
 } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
+import { useSharedValue } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { AppText } from "../../components/ui/AppText";
 import { uuidv4 } from "../../lib/uuid";
-import {
-  LIGHTBOX_ZOOM_MAX,
-  LIGHTBOX_ZOOM_MIN,
-  clampPanOffset,
-  createInitialZoomState,
-  formatZoomPercent,
-  isZoomed,
-  stepZoomScale,
-  zoomAtPoint,
-  type LightboxZoomState,
-} from "./lightbox-zoom.mjs";
 import { LightboxGalleryPager, ZoomableLightboxImage, isSvgImageUri } from "./ZoomableLightboxImage";
 import {
   collectAuthorizedMediaEntries,
@@ -293,74 +283,36 @@ export function ImageGalleryLightbox({
     : Math.max(0, Math.min(items.length - 1, fallbackIndex));
   const current = items[safeIndex];
   const hasMultiple = items.length > 1;
-  const [zoom, setZoom] = useState<LightboxZoomState>(() => createInitialZoomState());
-  const zoomRef = useRef<LightboxZoomState>(zoom);
-
-  useEffect(() => {
-    zoomRef.current = zoom;
-  }, [zoom]);
+  const isZoomedShared = useSharedValue(false);
 
   const stageHeight = Math.max(200, height - topInset - bottomInset - 140);
   const stageWidth = Math.max(100, width - 24);
-  const zoomed = isZoomed(zoom.scale);
-
-  useEffect(() => {
-    setZoom((cur) => {
-      if (!isZoomed(cur.scale)) return cur;
-      const clamped = clampPanOffset(cur.offsetX, cur.offsetY, cur.scale, stageWidth, stageHeight);
-      if (clamped.offsetX === cur.offsetX && clamped.offsetY === cur.offsetY) return cur;
-      return { scale: cur.scale, offsetX: clamped.offsetX, offsetY: clamped.offsetY };
-    });
-  }, [stageWidth, stageHeight]);
-
-  const applyZoom = useCallback((next: LightboxZoomState) => {
-    zoomRef.current = next;
-    setZoom(next);
-  }, []);
-
-  const resetZoom = useCallback(() => {
-    applyZoom(createInitialZoomState());
-  }, [applyZoom]);
 
   const handleClose = useCallback(() => {
-    resetZoom();
+    isZoomedShared.set(false);
     onClose();
-  }, [resetZoom, onClose]);
-
-  const handleZoomStep = useCallback(
-    (direction: number) => {
-      const cur = zoomRef.current;
-      const nextScale = stepZoomScale(cur.scale, direction);
-      applyZoom(
-        zoomAtPoint(cur, nextScale, {
-          viewportWidth: stageWidth,
-          viewportHeight: stageHeight,
-        }),
-      );
-    },
-    [applyZoom, stageWidth, stageHeight],
-  );
+  }, [isZoomedShared, onClose]);
 
   const selectIndex = useCallback(
     (page: number) => {
       if (page < 0 || page >= items.length) return;
-      if (page !== safeIndex) resetZoom();
+      if (page !== safeIndex) isZoomedShared.set(false);
       const targetItem = items[page];
       if (targetItem) setActiveKey(getLightboxItemKey(targetItem));
       setFallbackIndex(page);
     },
-    [items, safeIndex, resetZoom],
+    [items, safeIndex, isZoomedShared],
   );
 
   const goTo = useCallback(
     (nextIdx: number) => {
       const wrapped = (nextIdx + items.length) % items.length;
       const targetItem = items[wrapped];
-      resetZoom();
+      isZoomedShared.set(false);
       if (targetItem) setActiveKey(getLightboxItemKey(targetItem));
       setFallbackIndex(wrapped);
     },
-    [items, resetZoom],
+    [items, isZoomedShared],
   );
 
   if (!current) return null;
@@ -401,40 +353,6 @@ export function ImageGalleryLightbox({
           <View className="shrink-0 flex-row items-center gap-1.5">
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={pillCopy.galleryZoomOut}
-              disabled={zoom.scale <= LIGHTBOX_ZOOM_MIN}
-              onPress={() => handleZoomStep(-1)}
-              className="rounded-full border border-white/25 bg-white/10 px-2.5 py-1 active:opacity-75"
-              style={{ opacity: zoom.scale <= LIGHTBOX_ZOOM_MIN ? 0.45 : 1 }}
-            >
-              <AppText className="font-mono text-xs font-t3-bold text-white">
-                −
-              </AppText>
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={pillCopy.galleryZoomReset}
-              onPress={resetZoom}
-              className="rounded-full border border-white/25 bg-white/10 px-2.5 py-1 active:opacity-75"
-            >
-              <AppText className="font-mono text-xs font-t3-medium text-white">
-                {zoomed ? formatZoomPercent(zoom.scale) : pillCopy.galleryZoomFit}
-              </AppText>
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={pillCopy.galleryZoomIn}
-              disabled={zoom.scale >= LIGHTBOX_ZOOM_MAX}
-              onPress={() => handleZoomStep(1)}
-              className="rounded-full border border-white/25 bg-white/10 px-2.5 py-1 active:opacity-75"
-              style={{ opacity: zoom.scale >= LIGHTBOX_ZOOM_MAX ? 0.45 : 1 }}
-            >
-              <AppText className="font-mono text-xs font-t3-bold text-white">
-                +
-              </AppText>
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
               accessibilityLabel={pillCopy.galleryClose}
               onPress={handleClose}
               className="rounded-full border border-white/30 bg-white/10 px-3 py-1.5 active:opacity-75"
@@ -453,7 +371,8 @@ export function ImageGalleryLightbox({
               activeIndex={safeIndex}
               width={width}
               height={stageHeight}
-              enabled={hasMultiple && !zoomed}
+              enabled={hasMultiple}
+              zoomedShared={isZoomedShared}
               onIndexChange={selectIndex}
               keyExtractor={(idx) => {
                 const item = items[idx];
@@ -473,11 +392,11 @@ export function ImageGalleryLightbox({
                         accessibilityLabel={item.alt || item.label || pillCopy.galleryLabel}
                         width={stageWidth}
                         height={stageHeight}
-                        zoom={isActiveSlide ? zoom : createInitialZoomState()}
                         active={isActiveSlide}
+                        resetKey={safeIndex}
+                        zoomedShared={isActiveSlide ? isZoomedShared : undefined}
                         isSvg={isSvgImageUri(item.uri)}
                         errorLabel={pillCopy.galleryUnavailable}
-                        onZoomChange={applyZoom}
                       />
                     ) : (
                       <AppText className="text-sm text-white/70">
@@ -499,11 +418,11 @@ export function ImageGalleryLightbox({
                   accessibilityLabel={current.alt || current.label || pillCopy.galleryLabel}
                   width={stageWidth}
                   height={stageHeight}
-                  zoom={zoom}
                   active
+                  resetKey={safeIndex}
+                  zoomedShared={isZoomedShared}
                   isSvg={isSvgImageUri(current.uri)}
                   errorLabel={pillCopy.galleryUnavailable}
-                  onZoomChange={applyZoom}
                 />
               ) : (
                 <AppText className="text-sm text-white/70">
@@ -514,47 +433,49 @@ export function ImageGalleryLightbox({
           )}
         </View>
 
-        <View className="min-w-0 gap-2 border-t border-white/15 px-4 py-3">
-          {!!current.caption && (
-            <AppText className="min-w-0 text-center text-xs leading-4 text-white/80">
-              {current.caption}
-            </AppText>
-          )}
-          {hasMultiple && (
-            <View className="min-w-0 flex-row items-center justify-between gap-2">
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={pillCopy.galleryPrev}
-                onPress={() => goTo(safeIndex - 1)}
-                className="shrink-0 rounded-lg border border-white/25 bg-white/10 px-3 py-1.5 active:opacity-75"
-              >
-                <AppText className="text-xs font-t3-medium text-white">
-                  {pillCopy.galleryPrev}
-                </AppText>
-              </Pressable>
-              <View className="flex-row flex-wrap items-center justify-center gap-1.5">
-                {items.map((_, dotIdx) => (
-                  <View
-                    key={dotIdx}
-                    className={`size-2 rounded-full ${
-                      dotIdx === safeIndex ? "bg-white" : "bg-white/30"
-                    }`}
-                  />
-                ))}
+        {(Boolean(current.caption) || hasMultiple) && (
+          <View className="min-w-0 gap-2 border-t border-white/15 px-4 py-3">
+            {!!current.caption && (
+              <AppText className="min-w-0 text-center text-xs leading-4 text-white/80">
+                {current.caption}
+              </AppText>
+            )}
+            {hasMultiple && (
+              <View className="min-w-0 flex-row items-center justify-between gap-2">
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={pillCopy.galleryPrev}
+                  onPress={() => goTo(safeIndex - 1)}
+                  className="shrink-0 rounded-lg border border-white/25 bg-white/10 px-3 py-1.5 active:opacity-75"
+                >
+                  <AppText className="text-xs font-t3-medium text-white">
+                    {pillCopy.galleryPrev}
+                  </AppText>
+                </Pressable>
+                <View className="flex-row flex-wrap items-center justify-center gap-1.5">
+                  {items.map((_, dotIdx) => (
+                    <View
+                      key={dotIdx}
+                      className={`size-2 rounded-full ${
+                        dotIdx === safeIndex ? "bg-white" : "bg-white/30"
+                      }`}
+                    />
+                  ))}
+                </View>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={pillCopy.galleryNext}
+                  onPress={() => goTo(safeIndex + 1)}
+                  className="shrink-0 rounded-lg border border-white/25 bg-white/10 px-3 py-1.5 active:opacity-75"
+                >
+                  <AppText className="text-xs font-t3-medium text-white">
+                    {pillCopy.galleryNext}
+                  </AppText>
+                </Pressable>
               </View>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={pillCopy.galleryNext}
-                onPress={() => goTo(safeIndex + 1)}
-                className="shrink-0 rounded-lg border border-white/25 bg-white/10 px-3 py-1.5 active:opacity-75"
-              >
-                <AppText className="text-xs font-t3-medium text-white">
-                  {pillCopy.galleryNext}
-                </AppText>
-              </Pressable>
-            </View>
-          )}
-        </View>
+            )}
+          </View>
+        )}
       </View>
       </GestureHandlerRootView>
     </Modal>
