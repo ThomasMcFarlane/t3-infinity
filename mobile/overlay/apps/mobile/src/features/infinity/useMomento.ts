@@ -12,6 +12,7 @@ import {
   filterQuestionsByScope,
   hasConflictingQuestionEnvs,
   isApprovalQuestion,
+  isPendingAdrSignOff,
   isQuestionExpired,
   isReadyForTestQuestion,
   isTransientMomentoSyncError,
@@ -69,6 +70,7 @@ export const clearMomentoFeeds = inbox.clearFeeds;
 export const isMomentoFeedStale = inbox.isFeedStale;
 export const upsertMomentoQuestion = inbox.upsertQuestion;
 export const refreshMomento = inbox.refresh;
+export const subscribeMomentoAdrRefresh = inbox.subscribeAdrRefresh;
 export { makeFeedScopeKey };
 
 const ICON_FETCH_CONCURRENCY = 4;
@@ -151,6 +153,7 @@ const rowAttentionDeps = {
   hasConflictingQuestionEnvs,
   isApprovalQuestion,
   isReadyForTestQuestion,
+  isPendingAdrSignOff,
   isQuestionExpired,
   parseThreadRef,
   parseT3ThreadHref,
@@ -575,7 +578,7 @@ export function useMomento({
   const adrs = useMemo(
     () =>
       filterAdrsByScope(
-        rawAdrs.filter((a) => String(a.status ?? "").toLowerCase() === "proposed"),
+        rawAdrs.filter(isPendingAdrSignOff),
         {
           scope: derivedScope,
           projectKey,

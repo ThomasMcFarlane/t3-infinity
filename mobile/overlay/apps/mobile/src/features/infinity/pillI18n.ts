@@ -54,6 +54,21 @@ export type PillCopy = {
   adrCommentPlaceholder: string;
   adrCommentRequired: string;
   adrConflictsTitle: string;
+  adrCommentsTitle: string;
+  adrCommentsEmpty: string;
+  adrCommentKindQuestion: string;
+  adrCommentKindReply: string;
+  adrCommentKindComment: string;
+  adrCommentHumanRole: string;
+  adrCommentAgentRole: string;
+  adrAskPlaceholder: string;
+  adrAskSubmit: string;
+  adrAskSubmitting: string;
+  adrAskError: string;
+  adrCommentsRefresh: string;
+  adrJustNow: string;
+  adrMinutesAgo: (n: number) => string;
+  adrHoursAgo: (n: number) => string;
   adrSupersedes: string;
   adrSupersededBy: string;
   adrSourcePath: string;
@@ -183,6 +198,21 @@ const COPY: Record<PillLocale, PillCopy> = {
     adrCommentPlaceholder: "Optional comment (required for Request changes unless inline comments are added)...",
     adrCommentRequired: "Add a review comment or at least one inline comment before requesting changes.",
     adrConflictsTitle: "Conflicts with",
+    adrCommentsTitle: "Questions & comments",
+    adrCommentsEmpty: "No questions or comments yet.",
+    adrCommentKindQuestion: "Question",
+    adrCommentKindReply: "Reply",
+    adrCommentKindComment: "Comment",
+    adrCommentHumanRole: "You",
+    adrCommentAgentRole: "Agent",
+    adrAskPlaceholder: "Ask a question about this ADR…",
+    adrAskSubmit: "Ask question",
+    adrAskSubmitting: "Sending…",
+    adrAskError: "Failed to post question.",
+    adrCommentsRefresh: "Refresh",
+    adrJustNow: "just now",
+    adrMinutesAgo: (n) => `${n}m ago`,
+    adrHoursAgo: (n) => `${n}h ago`,
     adrSupersedes: "Supersedes",
     adrSupersededBy: "Superseded by",
     adrSourcePath: "Source",
@@ -310,6 +340,21 @@ const COPY: Record<PillLocale, PillCopy> = {
     adrCommentPlaceholder: "ความคิดเห็นเพิ่มเติม (จำเป็นเมื่อเลือกขอแก้ไข หากไม่มีความคิดเห็นในเอกสาร)...",
     adrCommentRequired: "กรุณาเพิ่มความคิดเห็นหรือความคิดเห็นในเอกสารอย่างน้อยหนึ่งรายการก่อนขอแก้ไข",
     adrConflictsTitle: "ขัดแย้งกับ",
+    adrCommentsTitle: "คำถามและความคิดเห็น",
+    adrCommentsEmpty: "ยังไม่มีคำถามหรือความคิดเห็น",
+    adrCommentKindQuestion: "คำถาม",
+    adrCommentKindReply: "ตอบกลับ",
+    adrCommentKindComment: "ความคิดเห็น",
+    adrCommentHumanRole: "คุณ",
+    adrCommentAgentRole: "เอเจนต์",
+    adrAskPlaceholder: "ถามคำถามเกี่ยวกับ ADR นี้…",
+    adrAskSubmit: "ถามคำถาม",
+    adrAskSubmitting: "กำลังส่ง…",
+    adrAskError: "ไม่สามารถส่งคำถามได้",
+    adrCommentsRefresh: "รีเฟรช",
+    adrJustNow: "เมื่อสักครู่",
+    adrMinutesAgo: (n) => `${n} นาทีที่แล้ว`,
+    adrHoursAgo: (n) => `${n} ชั่วโมงที่แล้ว`,
     adrSupersedes: "แทนที่",
     adrSupersededBy: "ถูกแทนที่โดย",
     adrSourcePath: "ไฟล์ต้นทาง",

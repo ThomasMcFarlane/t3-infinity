@@ -5146,6 +5146,69 @@ const ADR_STATUS_SET = new Set(ADR_STATUSES);
 const ADR_IMPLEMENTATION_STATUS_SET = new Set(ADR_IMPLEMENTATION_STATUSES);
 const ADR_DECISION_SET = new Set(ADR_DECISIONS);
 
+const ADR_PENDING_STATUS_SET = new Set([
+  "proposed",
+  "draft",
+  "pending",
+  "under_review",
+  "open",
+]);
+
+const ADR_FINISHED_STATUS_SET = new Set([
+  "approved",
+  "accepted",
+  "implemented",
+  "verified",
+  "done",
+  "closed",
+  "superseded",
+  "deprecated",
+  "rejected",
+  "changes_requested",
+]);
+
+const ADR_FINISHED_IMPL_STATUS_SET = new Set([
+  "implemented",
+  "verified",
+  "done",
+  "completed",
+  "complete",
+  "closed",
+]);
+
+/**
+ * Determine whether an ADR genuinely requires owner sign-off.
+ * Excludes finished, accepted, approved, implemented, verified, done, closed,
+ * superseded, deprecated, rejected, or 100%-complete ADRs across desktop, web,
+ * Android, and iOS.
+ */
+export function isPendingAdrSignOff(adr) {
+  if (!adr || typeof adr !== "object" || Array.isArray(adr)) return false;
+
+  const status = String(adr.status ?? adr.state ?? adr.lifecycle ?? "").trim().toLowerCase();
+  if (status) {
+    if (ADR_FINISHED_STATUS_SET.has(status)) return false;
+    if (!ADR_PENDING_STATUS_SET.has(status)) return false;
+  }
+
+  const decision = String(adr.decision ?? "").trim().toLowerCase();
+  if (decision && ADR_FINISHED_STATUS_SET.has(decision)) return false;
+
+  const implStatus = String(adr.implementation_status ?? "").trim().toLowerCase();
+  if (implStatus && ADR_FINISHED_IMPL_STATUS_SET.has(implStatus)) return false;
+
+  if (adr.implemented === true || adr.verified === true) return false;
+  if (adr.closed_at || adr.approved_at || adr.signed_off_at) return false;
+  if (adr.superseded_by && String(adr.superseded_by).trim()) return false;
+
+  const rawProgress = adr.implementation_progress ?? adr.progress;
+  if (typeof rawProgress === "number" && Number.isFinite(rawProgress) && rawProgress >= 100) {
+    return false;
+  }
+
+  return true;
+}
+
 export function createEmptyAdrCounts() {
   return {
     proposed: 0,
@@ -5163,6 +5226,117 @@ export function createEmptyAdrCounts() {
 export function isAdrRefreshEvent(evt, eventName = null) {
   const kind = String(evt?.kind || evt?.type || eventName || "").trim().toLowerCase();
   return kind.startsWith("adr.");
+}
+
+export function normalizeAdrConflictDetail(raw) {
+  if (typeof raw === "string") {
+    const adrId = raw.trim();
+    if (!adrId) return null;
+    return {
+      adr_id: adrId,
+      adr_number: null,
+      title: "",
+      status: null,
+      project: "",
+      reason: "",
+    };
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const adrId = typeof raw.adr_id === "string" && raw.adr_id.trim()
+    ? raw.adr_id.trim()
+    : (typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : "");
+  const rawNum = raw.adr_number;
+  let adrNumber = null;
+  if (typeof rawNum === "number" && Number.isFinite(rawNum) && rawNum >= 0) {
+    adrNumber = Math.floor(rawNum);
+  } else if (typeof rawNum === "string" && rawNum.trim() && /^\d+$/.test(rawNum.trim())) {
+    adrNumber = Number.parseInt(rawNum.trim(), 10);
+  }
+  const title = typeof raw.title === "string" ? raw.title.trim() : "";
+  const rawStatus = typeof raw.status === "string" ? raw.status.trim().toLowerCase() : "";
+  const status = rawStatus || null;
+  const project = typeof raw.project === "string" ? raw.project.trim() : "";
+  const reason = typeof raw.reason === "string" && raw.reason.trim()
+    ? raw.reason.trim()
+    : (typeof raw.message === "string" && raw.message.trim() ? raw.message.trim() : "");
+  if (!adrId && !title && !reason && adrNumber === null) return null;
+  return {
+    adr_id: adrId,
+    adr_number: adrNumber,
+    title,
+    status,
+    project,
+    reason,
+  };
+}
+
+export function formatAdrConflictLabel(conflict) {
+  if (!conflict || typeof conflict !== "object") return "";
+  const title = typeof conflict.title === "string" ? conflict.title.trim() : "";
+  const hasNumber = typeof conflict.adr_number === "number" && Number.isFinite(conflict.adr_number);
+  const padded = hasNumber ? String(Math.floor(conflict.adr_number)).padStart(4, "0") : null;
+  if (padded && title) {
+    const startsWithNumRe = new RegExp(`^(?:ADR[-\\s]*)?0*${Math.floor(conflict.adr_number)}(?:[.:—–\\-\\s]|$)`, "i");
+    if (startsWithNumRe.test(title)) {
+      return title;
+    }
+    return `ADR ${padded} — ${title}`;
+  }
+  if (padded) return `ADR ${padded}`;
+  if (title) return title;
+  if (typeof conflict.adr_id === "string" && conflict.adr_id.trim()) return conflict.adr_id.trim();
+  return "";
+}
+
+export function normalizeAdrConflicts(adr) {
+  if (!adr || typeof adr !== "object") return [];
+  const currentProject = typeof adr.project === "string" ? adr.project.trim().toLowerCase() : "";
+  const detailsRaw = Array.isArray(adr.conflict_details) ? adr.conflict_details : [];
+  const fallbackRaw = Array.isArray(adr.conflicts_with) ? adr.conflicts_with : [];
+  const sourceList = detailsRaw.length > 0 ? detailsRaw : fallbackRaw;
+  const out = [];
+  for (const item of sourceList) {
+    const norm = normalizeAdrConflictDetail(item);
+    if (!norm) continue;
+    const isCrossProject = Boolean(
+      norm.project && (!currentProject || norm.project.toLowerCase() !== currentProject),
+    );
+    out.push({
+      ...norm,
+      label: formatAdrConflictLabel(norm),
+      cross_project: isCrossProject,
+    });
+  }
+  return out;
+}
+
+export function normalizeAdrComment(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const id = typeof raw.id === "number" && Number.isFinite(raw.id)
+    ? Math.floor(raw.id)
+    : (typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : null);
+  const body = typeof raw.body === "string" ? raw.body : "";
+  if (id === null && !body.trim()) return null;
+  const rawKind = typeof raw.kind === "string" && raw.kind.trim() ? raw.kind.trim().toLowerCase() : "comment";
+  const replyTo = typeof raw.reply_to === "number" && Number.isFinite(raw.reply_to)
+    ? Math.floor(raw.reply_to)
+    : null;
+  const author = typeof raw.author === "string" && raw.author.trim() ? raw.author.trim() : "";
+  const authorKind = typeof raw.author_kind === "string" && raw.author_kind.trim()
+    ? raw.author_kind.trim().toLowerCase()
+    : (raw.author_is_human ? "human" : "agent");
+  const authorIsHuman = Boolean(raw.author_is_human);
+  return {
+    id: id ?? 0,
+    adr_id: typeof raw.adr_id === "string" ? raw.adr_id.trim() : "",
+    author,
+    author_kind: authorKind,
+    author_is_human: authorIsHuman,
+    kind: rawKind,
+    reply_to: replyTo,
+    body,
+    created_at: typeof raw.created_at === "string" ? raw.created_at : "",
+  };
 }
 
 export function buildAdrIdempotencyKey(prefix = "adr") {
@@ -5218,6 +5392,9 @@ export function normalizeAdrSummary(raw) {
   const conflictsWith = Array.isArray(raw.conflicts_with)
     ? raw.conflicts_with.filter((c) => c && (typeof c === "string" || typeof c === "object"))
     : [];
+  const conflictDetails = Array.isArray(raw.conflict_details)
+    ? raw.conflict_details.map(normalizeAdrConflictDetail).filter(Boolean)
+    : [];
   const source = raw.source && typeof raw.source === "object" && !Array.isArray(raw.source)
     ? {
       ...raw.source,
@@ -5228,6 +5405,9 @@ export function normalizeAdrSummary(raw) {
   const inlineCommentsCount = typeof raw.inline_comments_count === "number" && Number.isFinite(raw.inline_comments_count) && raw.inline_comments_count >= 0
     ? Math.floor(raw.inline_comments_count)
     : (Array.isArray(raw.inline_comments) ? raw.inline_comments.length : 0);
+  const commentCount = typeof raw.comment_count === "number" && Number.isFinite(raw.comment_count) && raw.comment_count >= 0
+    ? Math.floor(raw.comment_count)
+    : (Array.isArray(raw.comments) ? raw.comments.length : 0);
 
   return {
     id,
@@ -5243,9 +5423,17 @@ export function normalizeAdrSummary(raw) {
     implementation_status: implementationStatus,
     implementation_progress: implementationProgress,
     implementation_notes: typeof raw.implementation_notes === "string" ? raw.implementation_notes : "",
+    ...(raw.implemented === true ? { implemented: true } : {}),
+    ...(raw.verified === true ? { verified: true } : {}),
+    ...(typeof raw.decision === "string" && raw.decision.trim() ? { decision: raw.decision.trim().toLowerCase() } : {}),
+    ...(typeof raw.closed_at === "string" && raw.closed_at.trim() ? { closed_at: raw.closed_at.trim() } : {}),
+    ...(typeof raw.approved_at === "string" && raw.approved_at.trim() ? { approved_at: raw.approved_at.trim() } : {}),
+    ...(typeof raw.signed_off_at === "string" && raw.signed_off_at.trim() ? { signed_off_at: raw.signed_off_at.trim() } : {}),
     supersedes,
     superseded_by: typeof raw.superseded_by === "string" && raw.superseded_by.trim() ? raw.superseded_by.trim() : null,
     conflicts_with: conflictsWith,
+    conflict_details: conflictDetails,
+    comment_count: commentCount,
     inline_comments_count: inlineCommentsCount,
     created_at: typeof raw.created_at === "string" ? raw.created_at : null,
     updated_at: typeof raw.updated_at === "string" ? raw.updated_at : null,
@@ -5261,6 +5449,9 @@ export function normalizeAdrDetail(raw) {
   const inlineComments = Array.isArray(source.inline_comments)
     ? source.inline_comments.map((c, idx) => normalizeAdrInlineComment(c, idx)).filter(Boolean)
     : [];
+  const comments = Array.isArray(source.comments)
+    ? source.comments.map(normalizeAdrComment).filter(Boolean)
+    : [];
   return {
     ...summary,
     body_markdown: typeof source.body_markdown === "string" ? source.body_markdown : "",
@@ -5270,6 +5461,8 @@ export function normalizeAdrDetail(raw) {
       : utf8ByteLength(typeof source.body_markdown === "string" ? source.body_markdown : ""),
     inline_comments: inlineComments,
     inline_comments_count: inlineComments.length,
+    comments,
+    comment_count: Array.isArray(source.comments) ? comments.length : summary.comment_count,
   };
 }
 
@@ -6840,6 +7033,66 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     });
   }
 
+  async function listAdrComments(adrId, { limit = null, cursor = null } = {}, signal) {
+    const cleanId = typeof adrId === "string" ? adrId.trim() : "";
+    if (!cleanId) {
+      throw new Error("ADR ID is required.");
+    }
+    const params = new URLSearchParams();
+    if (typeof limit === "number" && Number.isFinite(limit) && limit > 0) params.set("limit", String(Math.floor(limit)));
+    if (typeof cursor === "string" && cursor.trim()) params.set("cursor", cursor.trim());
+    const qs = params.toString();
+    const path = `/api/v1/adrs/${encodeURIComponent(cleanId)}/comments${qs ? `?${qs}` : ""}`;
+    const data = await readJsonResponse(
+      await authedFetch(path, { method: "GET", signal }),
+      200,
+    );
+    const rawComments = Array.isArray(data?.comments) ? data.comments : (Array.isArray(data) ? data : []);
+    return {
+      comments: rawComments.map(normalizeAdrComment).filter(Boolean),
+      next_cursor: typeof data?.next_cursor === "string" && data.next_cursor.trim() ? data.next_cursor.trim() : null,
+    };
+  }
+
+  async function addAdrComment(adrId, body, { idempotencyKey = null, signal } = {}) {
+    const cleanId = typeof adrId === "string" ? adrId.trim() : "";
+    if (!cleanId) {
+      throw new Error("ADR ID is required.");
+    }
+    const cleanBody = typeof body?.body === "string" ? body.body.trim() : "";
+    if (!cleanBody) {
+      const err = new Error("Comment body is required.");
+      err.code = "ADR_COMMENT_REQUIRED";
+      throw err;
+    }
+    const payload = { body: cleanBody };
+    const rawKind = typeof body?.kind === "string" ? body.kind.trim().toLowerCase() : "";
+    if (rawKind === "question" || rawKind === "reply" || rawKind === "comment") {
+      payload.kind = rawKind;
+    }
+    if (Number.isInteger(body?.reply_to) && body.reply_to > 0) {
+      payload.reply_to = body.reply_to;
+    }
+    const key = typeof idempotencyKey === "string" && idempotencyKey.trim()
+      ? idempotencyKey.trim()
+      : buildAdrIdempotencyKey(`adr-comment-${cleanId}`);
+    const data = await readJsonResponse(
+      await authedFetch(`/api/v1/adrs/${encodeURIComponent(cleanId)}/comments`, {
+        method: "POST",
+        body: payload,
+        extraHeaders: { "Idempotency-Key": key },
+        signal,
+      }),
+      201,
+    );
+    const rawComment = data?.comment && typeof data.comment === "object" ? data.comment : data;
+    const normalized = normalizeAdrComment(rawComment);
+    if (!normalized) {
+      throw new Error("Invalid Momento ADR comment response.");
+    }
+    return { comment: normalized };
+  }
+
   async function getOrchestratorStatus(project, query = undefined, signal = undefined, onEarlyError = null) {
     if (!isOwnerRepo(project) || (projectDirectory && !projectDirectory.keys.has(project.trim().toLowerCase()))) {
       return null;
@@ -7569,6 +7822,8 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     getAdr,
     decideAdr,
     patchAdr,
+    listAdrComments,
+    addAdrComment,
     listIssues,
     listActiveAndWaitingIssues,
     fetchWatchedIssues,

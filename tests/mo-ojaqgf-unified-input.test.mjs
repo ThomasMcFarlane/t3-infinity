@@ -480,8 +480,9 @@ test("B2+B3+B6 behavioural: Web ADR dictation uses live ref, blocks submit while
   const adrTa2 = findOne(tree, (n) => n.type === "textarea" && n.props?.["data-t3-adr-comment"] === "adr-1");
   assert.equal(adrTa2.props.value, "Typed while recording and dictated", "B2: ADR dictation must read live ref");
 
-  // B6: Upload project attachment on ADR composer
-  const adrComposer = findOne(tree, (n) => n.props?.["data-unified-composer-surface"] === "adr");
+  // B6: Upload project attachment on ADR decision composer
+  const adrCommentBox = findOne(tree, (n) => typeof n.props?.className === "string" && n.props.className.includes("mo-adr-comment-box"));
+  const adrComposer = findOne(adrCommentBox, (n) => n.props?.["data-unified-composer-surface"] === "adr");
   const fileInput = findOne(adrComposer, (n) => n.type === "input" && n.props?.type === "file");
   assert.ok(fileInput, "B6: ADR composer must have enabled file input");
   fileInput.props.onChange({
