@@ -57,10 +57,11 @@ test("mo-xbvq52: isPendingAdrSignOff keeps genuinely pending ADRs and excludes f
   assert.equal(isPendingAdrSignOff({ id: "f7", status: "proposed", decision: "approved" }), false);
   assert.equal(isPendingAdrSignOff({ id: "f8", status: "proposed", decision: "accepted" }), false);
 
-  // Title completion tags excluded
-  assert.equal(isPendingAdrSignOff({ id: "t1", status: "proposed", title: "Cache policy [IMPLEMENTED]" }), false);
-  assert.equal(isPendingAdrSignOff({ id: "t2", status: "proposed", title: "Queue design (verified)" }), false);
-  assert.equal(isPendingAdrSignOff({ id: "t3", status: "proposed", title: "Old auth - done" }), false);
+  // Proposed ADRs with hyphenated/percent words in titles MUST stay visible (structured fields govern)
+  assert.equal(isPendingAdrSignOff({ id: "t1", status: "proposed", title: "Auth gateway must fail-closed" }), true);
+  assert.equal(isPendingAdrSignOff({ id: "t2", status: "proposed", title: "Commands run only when pre-approved" }), true);
+  assert.equal(isPendingAdrSignOff({ id: "t3", status: "proposed", title: "Images must be digest-verified" }), true);
+  assert.equal(isPendingAdrSignOff({ id: "t4", status: "proposed", title: "Sampling rate (100%)" }), true);
 
   // Non-objects rejected
   assert.equal(isPendingAdrSignOff(null), false);

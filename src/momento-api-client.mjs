@@ -5176,8 +5176,6 @@ const ADR_FINISHED_IMPL_STATUS_SET = new Set([
   "closed",
 ]);
 
-const ADR_FINISHED_TITLE_TAG_RE = /(?:\[(?:done|implemented|verified|accepted|approved|superseded|deprecated|rejected|closed)\]|(?:\(|—|–|-)\s*(?:done|implemented|verified|accepted|approved|superseded|deprecated|rejected|closed|100%\s*(?:done|implemented|verified)?)\s*\)?\s*$)/i;
-
 /**
  * Determine whether an ADR genuinely requires owner sign-off.
  * Excludes finished, accepted, approved, implemented, verified, done, closed,
@@ -5205,10 +5203,6 @@ export function isPendingAdrSignOff(adr) {
 
   const rawProgress = adr.implementation_progress ?? adr.progress;
   if (typeof rawProgress === "number" && Number.isFinite(rawProgress) && rawProgress >= 100) {
-    return false;
-  }
-
-  if (typeof adr.title === "string" && ADR_FINISHED_TITLE_TAG_RE.test(adr.title.trim())) {
     return false;
   }
 
