@@ -66,6 +66,9 @@ export type PillCopy = {
   adrAskSubmitting: string;
   adrAskError: string;
   adrCommentsRefresh: string;
+  adrJustNow: string;
+  adrMinutesAgo: (n: number) => string;
+  adrHoursAgo: (n: number) => string;
   adrSupersedes: string;
   adrSupersededBy: string;
   adrSourcePath: string;
@@ -196,6 +199,9 @@ const COPY: Record<PillLocale, PillCopy> = {
     adrAskSubmitting: "Sending…",
     adrAskError: "Failed to post question.",
     adrCommentsRefresh: "Refresh",
+    adrJustNow: "just now",
+    adrMinutesAgo: (n) => `${n}m ago`,
+    adrHoursAgo: (n) => `${n}h ago`,
     adrSupersedes: "Supersedes",
     adrSupersededBy: "Superseded by",
     adrSourcePath: "Source",
@@ -324,6 +330,9 @@ const COPY: Record<PillLocale, PillCopy> = {
     adrAskSubmitting: "กำลังส่ง…",
     adrAskError: "ไม่สามารถส่งคำถามได้",
     adrCommentsRefresh: "รีเฟรช",
+    adrJustNow: "เมื่อสักครู่",
+    adrMinutesAgo: (n) => `${n} นาทีที่แล้ว`,
+    adrHoursAgo: (n) => `${n} ชั่วโมงที่แล้ว`,
     adrSupersedes: "แทนที่",
     adrSupersededBy: "ถูกแทนที่โดย",
     adrSourcePath: "ไฟล์ต้นทาง",

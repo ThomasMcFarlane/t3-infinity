@@ -3847,6 +3847,9 @@ const PILL_COPY_BY_LOCALE = {
     adrAskSubmitting: "Sending…",
     adrAskError: "Failed to post question.",
     adrCommentsRefresh: "Refresh",
+    adrJustNow: "just now",
+    adrMinutesAgo: (n) => `${n}m ago`,
+    adrHoursAgo: (n) => `${n}h ago`,
     adrSupersedes: "Supersedes",
     adrSupersededBy: "Superseded by",
     adrSourcePath: "Source",
@@ -4000,6 +4003,9 @@ const PILL_COPY_BY_LOCALE = {
     adrAskSubmitting: "กำลังส่ง…",
     adrAskError: "ไม่สามารถส่งคำถามได้",
     adrCommentsRefresh: "รีเฟรช",
+    adrJustNow: "เมื่อสักครู่",
+    adrMinutesAgo: (n) => `${n} นาทีที่แล้ว`,
+    adrHoursAgo: (n) => `${n} ชั่วโมงที่แล้ว`,
     adrSupersedes: "แทนที่",
     adrSupersededBy: "ถูกแทนที่โดย",
     adrSourcePath: "ไฟล์ต้นทาง",
@@ -9246,6 +9252,9 @@ export function NativeBottomPill({
   const [adrQuestionDraftById, setAdrQuestionDraftById] = useState(() => ({}));
   const [adrQuestionSubmittingId, setAdrQuestionSubmittingId] = useState(null);
   const [adrQuestionErrorById, setAdrQuestionErrorById] = useState(() => ({}));
+  const adrQuestionDraftByIdRef = useRef(adrQuestionDraftById);
+  adrQuestionDraftByIdRef.current = adrQuestionDraftById;
+  const adrQuestionIdempotencyKeyByIdRef = useRef({});
   const expandedAdrIdRef = useRef(null);
   expandedAdrIdRef.current = expandedAdrId;
   const adrDetailByIdRef = useRef(adrDetailById);
@@ -14941,6 +14950,11 @@ export function NativeBottomPill({
       setAdrQuestionErrorById((prev) => ({ ...prev, [cleanId]: pillCopy.adrAskError }));
       return;
     }
+    const existingEntry = adrQuestionIdempotencyKeyByIdRef.current[cleanId];
+    const idempotencyKey = existingEntry && existingEntry.text === text
+      ? existingEntry.key
+      : `adr-comment-${cleanId}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    adrQuestionIdempotencyKeyByIdRef.current[cleanId] = { text, key: idempotencyKey };
     setAdrQuestionSubmittingId(cleanId);
     setAdrQuestionErrorById((prev) => {
       if (!(cleanId in prev)) return prev;
@@ -14949,8 +14963,9 @@ export function NativeBottomPill({
       return next;
     });
     try {
-      const res = await client.addAdrComment(cleanId, { body: text, kind: "question" });
+      const res = await client.addAdrComment(cleanId, { body: text, kind: "question" }, { idempotencyKey });
       if (!isMountedRef.current) return;
+      delete adrQuestionIdempotencyKeyByIdRef.current[cleanId];
       const created = normalizeAdrComment(res?.comment ?? res);
       if (created) {
         setAdrDetailById((prev) => {
@@ -19934,7 +19949,6 @@ export function NativeBottomPill({
         };
         const synthDraft = { markdownReview: draft };
         const adrProjIcon = resolveProjectIconUrl(adr.project);
-        const conflicts = Array.isArray(adr.conflicts_with) ? adr.conflicts_with : [];
         const supersedesList = Array.isArray(adr.supersedes) ? adr.supersedes : [];
         const adrUrl = momentoOrigin ? `${momentoOrigin}/adrs/${encodeURIComponent(adr.id)}` : null;
 
@@ -19948,9 +19962,9 @@ export function NativeBottomPill({
           const ts = Date.parse(iso);
           if (!Number.isFinite(ts)) return iso;
           const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-          if (diffSec < 60) return "just now";
-          if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
-          if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+          if (diffSec < 60) return pillCopy.adrJustNow;
+          if (diffSec < 3600) return pillCopy.adrMinutesAgo(Math.floor(diffSec / 60));
+          if (diffSec < 86400) return pillCopy.adrHoursAgo(Math.floor(diffSec / 3600));
           return new Date(ts).toISOString().slice(0, 10);
         };
         const formatAdrCommentKind = (kind) => {
@@ -20221,6 +20235,10 @@ export function NativeBottomPill({
                         value: adrQuestionDraft,
                         onChange: (e) => {
                           const val = e?.target?.value ?? "";
+                          const curEntry = adrQuestionIdempotencyKeyByIdRef.current[adr.id];
+                          if (curEntry && curEntry.text !== val.trim()) {
+                            delete adrQuestionIdempotencyKeyByIdRef.current[adr.id];
+                          }
                           setAdrQuestionErrorById((prev) => {
                             if (!(adr.id in prev)) return prev;
                             const next = { ...prev };

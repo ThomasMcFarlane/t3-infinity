@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Pressable, ScrollView, TextInput, View } from "react-native";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useControlTheme } from "../../components/ui/useControlTheme";
@@ -53,14 +53,14 @@ function makeInlineCommentId(): string {
   return `c-${Date.now().toString(36)}-${inlineCommentSeq}`;
 }
 
-function formatAdrCommentTime(iso: string): string {
+function formatAdrCommentTime(iso: string, copy: ReturnType<typeof getPillCopy>): string {
   if (!iso.trim()) return "";
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return iso;
   const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (diffSec < 60) return "just now";
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  if (diffSec < 60) return copy.adrJustNow;
+  if (diffSec < 3600) return copy.adrMinutesAgo(Math.floor(diffSec / 60));
+  if (diffSec < 86400) return copy.adrHoursAgo(Math.floor(diffSec / 3600));
   return new Date(ts).toISOString().slice(0, 10);
 }
 
@@ -75,8 +75,9 @@ function formatAdrCommentKind(kind: string, copy: ReturnType<typeof getPillCopy>
 async function submitAdrQuestionRequest(
   adrId: string,
   body: string,
+  idempotencyKey?: string,
 ): Promise<{ ok: true; comment: AdrComment | null } | { ok: false; error: unknown }> {
-  return client.addAdrComment(adrId, { body, kind: "question" }).then(
+  return client.addAdrComment(adrId, { body, kind: "question" }, idempotencyKey ? { idempotencyKey } : undefined).then(
     (res) => ({ ok: true as const, comment: normalizeAdrComment(res?.comment ?? res) }),
     (err) => ({ ok: false as const, error: err }),
   );
@@ -114,6 +115,8 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
   const [editing, setEditing] = useState(false);
   const [editedMarkdown, setEditedMarkdown] = useState<string>(detail?.body_markdown ?? "");
   const [inlineComments, setInlineComments] = useState<AdrInlineComment[]>(detail?.inline_comments ?? []);
+  const editedMarkdownRef = useRef<string>(editedMarkdown);
+  editedMarkdownRef.current = editedMarkdown;
   const [quoteDraft, setQuoteDraft] = useState("");
   const [inlineCommentDraft, setInlineCommentDraft] = useState("");
   const [comment, setComment] = useState("");
@@ -123,27 +126,43 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
   const [questionDraft, setQuestionDraft] = useState("");
   const [questionSubmitting, setQuestionSubmitting] = useState(false);
   const [questionError, setQuestionError] = useState<string | null>(null);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+  const detailRef = useRef<AdrDetailModel | null>(detail);
+  detailRef.current = detail;
+  const questionIdempotencyRef = useRef<{ adrId: string; text: string; key: string } | null>(null);
 
-  const fetchDetail = async (adrId: string, signal?: AbortSignal, options?: { notifyRevisionReset?: boolean; previousRevision?: number; silent?: boolean }) => {
+  const fetchDetail = async (adrId: string, signal?: AbortSignal, options?: { notifyRevisionReset?: boolean; previousRevision?: number; silent?: boolean; manual?: boolean }) => {
     if (!options?.silent) {
       setLoading(true);
       setLoadError(null);
+    }
+    if (options?.manual) {
+      setRefreshError(null);
     }
     const result = await fetchAdrDetailRequest(adrId, signal);
     if (signal?.aborted) return;
     if (result.ok) {
       const norm = result.detail;
       if (norm) {
+        const prev = detailRef.current;
+        const previousRevision = options?.previousRevision ?? prev?.revision;
+        const revisionChanged = previousRevision !== undefined && norm.revision !== previousRevision;
+        detailRef.current = norm;
         setDetail(norm);
-        if (!options?.silent) {
+        if (!options?.silent || revisionChanged || !prev) {
           setEditedMarkdown(norm.body_markdown);
+          setInlineComments(norm.inline_comments ?? []);
         }
-        setInlineComments(norm.inline_comments ?? []);
-        if (options?.notifyRevisionReset && options.previousRevision !== undefined && norm.revision !== options.previousRevision) {
+        if (revisionChanged && (options?.silent || options?.notifyRevisionReset)) {
           setEditing(false);
           setActionNotice(copy.adrUpdatedRemotely);
         }
+        if (options?.manual) {
+          setRefreshError(null);
+        }
       }
+    } else if (options?.manual) {
+      setRefreshError(result.error instanceof Error ? result.error.message : copy.adrLoadError);
     } else if (!options?.silent) {
       setLoadError(result.error instanceof Error ? result.error.message : copy.adrLoadError);
     }
@@ -155,9 +174,12 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
   useEffect(() => {
     setQuestionDraft("");
     setQuestionError(null);
+    setRefreshError(null);
+    questionIdempotencyRef.current = null;
     if ("body_markdown" in initialAdr && typeof initialAdr.body_markdown === "string") {
       const norm = normalizeAdrDetail(initialAdr);
       if (norm) {
+        detailRef.current = norm;
         setDetail(norm);
         setEditedMarkdown(norm.body_markdown);
         setInlineComments(norm.inline_comments ?? []);
@@ -196,10 +218,16 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
   const handleAskQuestion = async () => {
     const text = questionDraft.trim();
     if (!text || questionSubmitting) return;
+    const existing = questionIdempotencyRef.current;
+    const idempotencyKey = existing && existing.adrId === active.id && existing.text === text
+      ? existing.key
+      : `adr-comment-${active.id}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    questionIdempotencyRef.current = { adrId: active.id, text, key: idempotencyKey };
     setQuestionSubmitting(true);
     setQuestionError(null);
-    const result = await submitAdrQuestionRequest(active.id, text);
+    const result = await submitAdrQuestionRequest(active.id, text, idempotencyKey);
     if (result.ok) {
+      questionIdempotencyRef.current = null;
       const created = result.comment;
       if (created) {
         setDetail((prev) => {
@@ -242,18 +270,20 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
   const handleSaveEdit = async () => {
     if (!detail || submitting) return;
     const prevRevision = detail.revision;
+    const markdownToSave = editedMarkdownRef.current;
     setSubmitting(true);
     setActionError(null);
     setActionNotice(null);
     const result = await client.patchAdr(detail.id, {
-      body_markdown: editedMarkdown,
+      body_markdown: markdownToSave,
       expected_revision: prevRevision,
     }).then(
       (res) => ({ ok: true as const, res }),
       (err) => ({ ok: false as const, err }),
     );
     if (result.ok) {
-      const norm = normalizeAdrDetail(result.res) ?? { ...detail, body_markdown: editedMarkdown, revision: prevRevision + 1 };
+      const norm = normalizeAdrDetail(result.res) ?? { ...detail, body_markdown: markdownToSave, revision: prevRevision + 1 };
+      detailRef.current = norm;
       setDetail(norm);
       setEditedMarkdown(norm.body_markdown);
       setEditing(false);
@@ -279,7 +309,7 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
       comment: comment.trim() || undefined,
       inline_comments: sanitizedInlineComments,
       expected_revision: prevRevision,
-      ...(isModified ? { edited_markdown: editedMarkdown } : {}),
+      ...(isModified ? { edited_markdown: editedMarkdownRef.current } : {}),
     };
     const validation = validateAdrDecisionPayload(payload);
     if (!validation.valid) {
@@ -556,12 +586,13 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
           </Text>
           <Pressable
             disabled={loading}
-            onPress={() => void fetchDetail(active.id, undefined, { silent: true })}
+            onPress={() => void fetchDetail(active.id, undefined, { silent: true, manual: true })}
             style={{ paddingHorizontal: 6, paddingVertical: 2, opacity: loading ? 0.5 : 1 }}
           >
             <Text className="text-[11px] text-foreground-muted">{copy.adrCommentsRefresh}</Text>
           </Pressable>
         </View>
+        {refreshError ? <Text className="text-xs text-red-500">{refreshError}</Text> : null}
         {comments.length === 0 ? (
           <Text className="text-xs text-foreground-muted">{copy.adrCommentsEmpty}</Text>
         ) : (
@@ -586,7 +617,7 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
                     <Text className="text-[10px] text-foreground-muted">{formatAdrCommentKind(item.kind, copy)}</Text>
                   </View>
                   {item.created_at ? (
-                    <Text className="ml-auto text-[11px] text-foreground-muted">{formatAdrCommentTime(item.created_at)}</Text>
+                    <Text className="ml-auto text-[11px] text-foreground-muted">{formatAdrCommentTime(item.created_at, copy)}</Text>
                   ) : null}
                 </View>
                 <Text className="text-xs text-foreground">{item.body}</Text>
@@ -598,6 +629,9 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
           <TextInput
             value={questionDraft}
             onChangeText={(val) => {
+              if (questionIdempotencyRef.current && questionIdempotencyRef.current.text !== val.trim()) {
+                questionIdempotencyRef.current = null;
+              }
               setQuestionDraft(val);
               if (questionError) setQuestionError(null);
             }}
