@@ -42,9 +42,9 @@ Test a single item and multiple items on each tab, incoming questions while typi
 
 ## Organise Chats on Android and iOS
 
-Select **Order** to choose Groups, Projects or the native list. Choose Custom, Status, Alphabetical, Last updated or Date created. Each section also has its own order. Use the options beside a chat or section to pin it or move it up or down. Tap a heading to expand or collapse it. A selected chat stays visible.
+Select **Order** to choose Groups, Projects or the native list. Choose Custom, Status, Alphabetical, Last updated or Date created. Each section also has its own order. Long-press a chat and choose **Organise…**, or use the options beside a section, to pin it or move it up or down. Tap a heading to expand or collapse it. A selected chat stays visible.
 
-Select **+ Group** to create an empty group. The options beside a chat let you assign it, move it to another group or remove it. The options beside a group let you rename or delete it. Deleting a group keeps the chats. Select **Keep pending in group** to leave chats that need a reply in that group.
+Select **+ Group** to create an empty group. Long-press a chat and choose **Organise…** to assign it, move it to another group, remove it, or hide it. The options beside a group let you rename or delete it. Deleting a group keeps the chats. Select **Keep pending in group** to leave chats that need a reply in that group.
 
 The existing search, environment and project filters still apply. Use the bottom pill bar to view chats with open questions or pending approvals.
 

@@ -574,8 +574,39 @@ function normaliseAttentionItemKind(rawItem, approvalId) {
   if (lower === "approval" || lower === "secret_request" || rawItem?.isApproval === true || approvalId) {
     return "approval";
   }
+  if (lower === "adr" || lower === "widget_adr") return "adr";
+  if (lower === "ready_for_test" || lower === "sign_off" || lower === "widget_ready_for_test") return "ready_for_test";
   if (lower === "question") return "question";
   return null;
+}
+
+function normaliseAttentionLineageKeys(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    let candidate = null;
+    if (typeof item === "string" && item.trim()) {
+      candidate = item.trim();
+    } else if (item && typeof item === "object") {
+      candidate = typeof item.id === "string" && item.id.trim()
+        ? item.id.trim()
+        : typeof item.thread_id === "string" && item.thread_id.trim()
+          ? item.thread_id.trim()
+          : typeof item.threadId === "string" && item.threadId.trim()
+            ? item.threadId.trim()
+            : typeof item.link === "string" && item.link.trim()
+              ? item.link.trim()
+              : null;
+    }
+    if (!candidate || candidate.length > MAX_FEED_ID_LENGTH || UNSAFE_ID_PATTERN.test(candidate)) continue;
+    if (!seen.has(candidate)) {
+      seen.add(candidate);
+      out.push(candidate);
+      if (out.length >= 16) break;
+    }
+  }
+  return out.length > 0 ? Object.freeze(out) : null;
 }
 
 function extractAttentionItemMeta(rawItem) {
@@ -623,10 +654,14 @@ export function parseWidgetAttentionMessage(data, { defaultChatKey = null, resol
         ? { sourceThreadKey: normaliseSourceThreadKeyValue(rawItem.sourceThreadKey) }
         : {};
       const itemSourceThreadKeys = normaliseItemSourceThreadKeys(rawItem.itemSourceThreadKeys);
+      const lineageKeys = normaliseAttentionLineageKeys(
+        rawItem.lineageKeys ?? rawItem.lineage ?? rawItem.approval?.subject?.lineage_links ?? rawItem.approval?.subject?.lineage,
+      );
       items.push({
         ...target,
         ...explicitSourceThreadKey,
         ...(itemSourceThreadKeys ? { itemSourceThreadKeys } : {}),
+        ...(lineageKeys ? { lineageKeys } : {}),
         exactProject: hasExplicitNullProject,
         ...extractAttentionItemMeta(rawItem),
         state: nextState,
@@ -654,12 +689,16 @@ export function parseWidgetAttentionMessage(data, { defaultChatKey = null, resol
     ? { sourceThreadKey: normaliseSourceThreadKeyValue(data.sourceThreadKey) }
     : {};
   const itemSourceThreadKeys = normaliseItemSourceThreadKeys(data.itemSourceThreadKeys);
+  const lineageKeys = normaliseAttentionLineageKeys(
+    data.lineageKeys ?? data.lineage ?? data.approval?.subject?.lineage_links ?? data.approval?.subject?.lineage,
+  );
   return {
     kind: "single",
     item: {
       ...target,
       ...explicitSourceThreadKey,
       ...(itemSourceThreadKeys ? { itemSourceThreadKeys } : {}),
+      ...(lineageKeys ? { lineageKeys } : {}),
       exactProject: hasExplicitNullProject,
       ...extractAttentionItemMeta(data),
       state,
@@ -837,6 +876,7 @@ export function createWidgetAttentionStore({
           ...(entry.rawThreadId ? { rawThreadId: entry.rawThreadId } : {}),
           ...(entry.sourceThreadKey ? { sourceThreadKey: entry.sourceThreadKey } : {}),
           ...(entry.itemSourceThreadKeys ? { itemSourceThreadKeys: entry.itemSourceThreadKeys } : {}),
+          ...(entry.lineageKeys ? { lineageKeys: entry.lineageKeys } : {}),
           ...(entry.project ? { project: entry.project } : {}),
           ...(entry.expiresAt ? { expiresAt: entry.expiresAt } : {}),
           ...(Array.isArray(entry.members) && entry.members.length > 0 ? { members: entry.members } : {}),
@@ -896,6 +936,7 @@ export function createWidgetAttentionStore({
         ? item.sourceThreadKey.trim()
         : null;
       const persistedItemSourceThreadKeys = normaliseItemSourceThreadKeys(item.itemSourceThreadKeys);
+      const persistedLineageKeys = normaliseAttentionLineageKeys(item.lineageKeys);
       const itemMeta = extractAttentionItemMeta(item);
       const storedState = normalizeStoredAttentionState(item.state);
       const resolvedSourceFallback = target.sourceThreadKey ?? persistedSourceThreadKey ?? null;
@@ -909,6 +950,7 @@ export function createWidgetAttentionStore({
         rawThreadId: target.rawThreadId ?? persistedAlias ?? null,
         sourceThreadKey: deriveSourceThreadKeyFromItemMap(persistedItemSourceThreadKeys, resolvedSourceFallback),
         itemSourceThreadKeys: persistedItemSourceThreadKeys,
+        ...(persistedLineageKeys ? { lineageKeys: persistedLineageKeys } : {}),
         project: target.project ?? null,
         expiresAt,
         members: storedMembers,
@@ -1055,6 +1097,7 @@ export function createWidgetAttentionStore({
     const itemSourceThreadKeys = item.itemSourceThreadKeys
       ? normaliseItemSourceThreadKeys(item.itemSourceThreadKeys)
       : (itemId ? normaliseItemSourceThreadKeys({ [itemId]: incomingSourceThreadKey }) : null);
+    const lineageKeys = normaliseAttentionLineageKeys(item.lineageKeys ?? prev?.lineageKeys);
     const sourceThreadKey = deriveSourceThreadKeyFromItemMap(itemSourceThreadKeys, incomingSourceThreadKey);
     const storedState = normalizeStoredAttentionState(item.state);
     const itemMembers = normaliseAttentionMembers(item.members);
@@ -1066,6 +1109,7 @@ export function createWidgetAttentionStore({
       rawThreadId,
       sourceThreadKey,
       itemSourceThreadKeys,
+      ...(lineageKeys ? { lineageKeys } : {}),
       project,
       expiresAt: itemExpiresAt,
       members: itemMembers,
@@ -1197,6 +1241,10 @@ export function createWidgetAttentionStore({
         const itemSourceThreadKeys = Object.keys(mergedSourceMapObj).length > 0
           ? normaliseItemSourceThreadKeys(mergedSourceMapObj)
           : null;
+        const mergedLineageKeys = normaliseAttentionLineageKeys([
+          ...(existingInBatch?.lineageKeys ?? []),
+          ...(item.lineageKeys ?? []),
+        ]);
         const sourceThreadKey = itemSourceThreadKeys
           ? deriveSourceThreadKeyFromItemMap(itemSourceThreadKeys, null)
           : existingInBatch
@@ -1210,6 +1258,7 @@ export function createWidgetAttentionStore({
           rawThreadId,
           sourceThreadKey,
           itemSourceThreadKeys,
+          ...(mergedLineageKeys ? { lineageKeys: mergedLineageKeys } : {}),
           project,
           expiresAt: mergedExpiresAt,
           members: mergedMembers,

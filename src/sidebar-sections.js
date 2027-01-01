@@ -2508,13 +2508,65 @@ function toTimestampMs(value) {
   return 0;
 }
 
+// Unified attention importance ranking (lower sorts first):
+// 1 = Approvals (yellow)
+// 2 = Questions / Input (blue)
+// 3 = ADRs (purple)
+// 4 = Ready for Test (green)
+// 5 = None
+export function getSidebarAttentionRank({
+  hasApproval = false,
+  hasInput = false,
+  hasAdr = false,
+  hasReadyForTest = false,
+} = {}) {
+  if (hasApproval) return 1;
+  if (hasInput) return 2;
+  if (hasAdr) return 3;
+  if (hasReadyForTest) return 4;
+  return 5;
+}
+
+export function getThreadAttentionFlags(thread, key, attentionKeys = null) {
+  const hasApproval = Boolean(
+    (attentionKeys?.approval && key != null && attentionKeys.approval.has(key))
+    || thread?.hasPendingApprovals,
+  );
+  const hasInput = Boolean(
+    (attentionKeys?.input && key != null && attentionKeys.input.has(key))
+    || thread?.hasPendingUserInput,
+  );
+  const hasAdr = Boolean(
+    (attentionKeys?.adr && key != null && attentionKeys.adr.has(key))
+    || thread?.hasPendingAdrs,
+  );
+  const hasReadyForTest = Boolean(
+    (attentionKeys?.readyForTest && key != null && attentionKeys.readyForTest.has(key))
+    || thread?.hasPendingReadyForTest,
+  );
+  return { hasApproval, hasInput, hasAdr, hasReadyForTest };
+}
+
+function compareAttentionFlags(a, b) {
+  const rankA = getSidebarAttentionRank(a);
+  const rankB = getSidebarAttentionRank(b);
+  if (rankA !== rankB) return rankA - rankB;
+  if (Boolean(a.hasApproval) !== Boolean(b.hasApproval)) return a.hasApproval ? -1 : 1;
+  if (Boolean(a.hasInput) !== Boolean(b.hasInput)) return a.hasInput ? -1 : 1;
+  if (Boolean(a.hasAdr) !== Boolean(b.hasAdr)) return a.hasAdr ? -1 : 1;
+  if (Boolean(a.hasReadyForTest) !== Boolean(b.hasReadyForTest)) return a.hasReadyForTest ? -1 : 1;
+  return 0;
+}
+
 // Status priority buckets (lower sorts first):
-// 0 = input required / pending
+// 0 = input required / pending (sub-sorted by unified 4-bucket rank: Yellow > Blue > Purple > Green)
 // 1 = failed / error
 // 2 = working / running
 // 3 = done / idle
-export function getThreadStatusBucket(thread, key, pendingKeys = null) {
-  if (pendingKeys ? pendingKeys.has(key) : thread?.hasPendingApprovals || thread?.hasPendingUserInput) {
+export function getThreadStatusBucket(thread, key, pendingKeys = null, attentionKeys = null) {
+  const flags = getThreadAttentionFlags(thread, key, attentionKeys);
+  const hasAttention = flags.hasApproval || flags.hasInput || flags.hasAdr || flags.hasReadyForTest;
+  if (hasAttention || (pendingKeys ? pendingKeys.has(key) : false)) {
     return 0;
   }
   const latestRunStatus = String(thread?.latestRun?.status ?? thread?.runtime?.latestRun?.status ?? "").toLowerCase();
@@ -2579,6 +2631,7 @@ export function applySectionSortMode(
     pinnedThreads = state.pinnedThreads,
     threadOrder = state.threadOrder,
     pendingKeys = null,
+    attentionKeys = null,
     hideOrchestratorSuffix = false,
     getKey = (item) => item?.key ?? `${item.environmentId}:${item.id}`,
     getThread = (item) => item?.thread ?? item,
@@ -2592,7 +2645,35 @@ export function applySectionSortMode(
       : getSectionSortMode(sectionId, sectionSortModes);
 
   if (effectiveMode === "custom") {
-    return applyPinnedAndManualThreadOrder(items, sectionId, pinnedThreads, threadOrder, getKey);
+    const ordered = applyPinnedAndManualThreadOrder(items, sectionId, pinnedThreads, threadOrder, getKey);
+    const pinnedSet = new Set(getPinnedThreadsForSection(sectionId, pinnedThreads));
+    const pinned = [];
+    const floated = [];
+    const rest = [];
+    ordered.forEach((item, index) => {
+      const key = String(getKey(item) ?? "");
+      if (pinnedSet.has(key)) {
+        pinned.push(item);
+        return;
+      }
+      const thread = getThread(item);
+      const flags = getThreadAttentionFlags(thread, key, attentionKeys);
+      const rank = getSidebarAttentionRank(flags);
+      if (rank < 5 || (pendingKeys && pendingKeys.has(key))) {
+        floated.push({ item, flags, rank, index });
+      } else {
+        rest.push(item);
+      }
+    });
+    if (floated.length <= 1 && rest.length === 0) return ordered;
+    if (floated.length > 0) {
+      floated.sort((a, b) => {
+        const cmp = compareAttentionFlags(a.flags, b.flags);
+        return cmp !== 0 ? cmp : a.index - b.index;
+      });
+      return [...pinned, ...floated.map((f) => f.item), ...rest];
+    }
+    return ordered;
   }
 
   const pinnedKeys = getPinnedThreadsForSection(sectionId, pinnedThreads);
@@ -2611,26 +2692,39 @@ export function applySectionSortMode(
   const decorated = unpinnedItems.map((item) => {
     const key = String(getKey(item) ?? "");
     const thread = getThread(item);
+    const attentionFlags = getThreadAttentionFlags(thread, key, attentionKeys);
     if (effectiveMode === "alphabetical") {
       return {
         item,
         key,
+        attentionFlags,
         title: getThreadSortTitle(thread, hideOrchestratorSuffix),
       };
     }
-    const bucket = getThreadStatusBucket(thread, key, pendingKeys);
+    const bucket = getThreadStatusBucket(thread, key, pendingKeys, attentionKeys);
     const changedAt = getThreadStatusChangedAt(thread, key, bucket, statusChangedMap);
-    return { item, key, bucket, changedAt };
+    return { item, key, bucket, changedAt, attentionFlags };
   });
 
   if (effectiveMode === "alphabetical") {
     decorated.sort((a, b) => {
+      const aHasAttn = getSidebarAttentionRank(a.attentionFlags) < 5 || (pendingKeys ? pendingKeys.has(a.key) : false);
+      const bHasAttn = getSidebarAttentionRank(b.attentionFlags) < 5 || (pendingKeys ? pendingKeys.has(b.key) : false);
+      if (aHasAttn !== bHasAttn) return aHasAttn ? -1 : 1;
+      if (aHasAttn) {
+        const attnCmp = compareAttentionFlags(a.attentionFlags, b.attentionFlags);
+        if (attnCmp !== 0) return attnCmp;
+      }
       const cmp = a.title.localeCompare(b.title, undefined, { sensitivity: "base" });
       return cmp !== 0 ? cmp : a.key.localeCompare(b.key);
     });
   } else {
     decorated.sort((a, b) => {
       if (a.bucket !== b.bucket) return a.bucket - b.bucket;
+      if (a.bucket === 0) {
+        const attnCmp = compareAttentionFlags(a.attentionFlags, b.attentionFlags);
+        if (attnCmp !== 0) return attnCmp;
+      }
       if (a.changedAt !== b.changedAt) return b.changedAt - a.changedAt;
       return a.key.localeCompare(b.key);
     });
@@ -3948,6 +4042,7 @@ export function partitionSidebarThreads({
   isSnoozed = () => false,
   pendingKeys = new Set(),
   openQuestionKeys = null,
+  attentionKeys = null,
   customGroups = { groups: [], assignments: {} },
   sectionOrder = null,
   pinnedGroups = null,
@@ -4583,6 +4678,7 @@ export function partitionSidebarThreads({
         pinnedThreads,
         threadOrder,
         pendingKeys: rawPendingSet,
+        attentionKeys,
         hideOrchestratorSuffix: shouldHideOrchestratorSuffix(secId, hideOrchestratorSuffix),
         getKey: (e) => e.key,
         getThread: (e) => e.thread,
@@ -4595,6 +4691,7 @@ export function partitionSidebarThreads({
     pinnedThreads,
     threadOrder,
     pendingKeys: placedPendingKeys,
+    attentionKeys,
     hideOrchestratorSuffix: shouldHideOrchestratorSuffix("snoozed", hideOrchestratorSuffix),
     getKey,
   });
@@ -4603,6 +4700,7 @@ export function partitionSidebarThreads({
     pinnedThreads,
     threadOrder,
     pendingKeys: placedPendingKeys,
+    attentionKeys,
     hideOrchestratorSuffix: shouldHideOrchestratorSuffix("settled", hideOrchestratorSuffix),
     getKey,
   });
@@ -5190,7 +5288,20 @@ export function partitionSidebarThreads({
         }
       }
       if (pendingEntries.length > 0) {
-        customGroupThreads.set(groupId, [...pendingEntries, ...nonPendingEntries]);
+        if (pendingEntries.length > 1) {
+          const indexedPending = pendingEntries.map((entry, index) => ({
+            entry,
+            index,
+            flags: getThreadAttentionFlags(entry.thread, entry.key, attentionKeys),
+          }));
+          indexedPending.sort((a, b) => {
+            const cmp = compareAttentionFlags(a.flags, b.flags);
+            return cmp !== 0 ? cmp : a.index - b.index;
+          });
+          customGroupThreads.set(groupId, [...indexedPending.map((p) => p.entry), ...nonPendingEntries]);
+        } else {
+          customGroupThreads.set(groupId, [...pendingEntries, ...nonPendingEntries]);
+        }
       }
     }
   }
@@ -5202,6 +5313,7 @@ export function partitionSidebarThreads({
       pinnedThreads,
       threadOrder,
       pendingKeys: placedPendingKeys,
+      attentionKeys,
       hideOrchestratorSuffix: shouldHideOrchestratorSuffix("orchestrators", hideOrchestratorSuffix),
       getKey: (g) => g.key,
       getThread: (g) => g.thread,
@@ -5228,6 +5340,7 @@ export function partitionSidebarThreads({
       pinnedThreads,
       threadOrder,
       pendingKeys: placedPendingKeys,
+      attentionKeys,
       hideOrchestratorSuffix: shouldHideOrchestratorSuffix("everything", hideOrchestratorSuffix),
       getKey,
     },
@@ -5244,6 +5357,7 @@ export function partitionSidebarThreads({
       pinnedThreads,
       threadOrder,
       pendingKeys: placedPendingKeys,
+      attentionKeys,
       hideOrchestratorSuffix: shouldHideOrchestratorSuffix("working", hideOrchestratorSuffix),
       getKey,
     },
@@ -6073,13 +6187,28 @@ export function orchestratorChildrenGroup(jsx, orchestratorKey, children) {
   }, `orch-branch:${orchestratorKey}`);
 }
 
-export function classifySidebarAttention({ hasApproval = false, hasInput = false } = {}) {
+export function classifySidebarAttention({
+  hasApproval = false,
+  hasInput = false,
+  hasAdr = false,
+  hasReadyForTest = false,
+} = {}) {
   const approval = Boolean(hasApproval);
   const input = Boolean(hasInput);
-  if (approval && input) return "both";
-  if (approval) return "approval";
-  if (input) return "input";
-  return "none";
+  const adr = Boolean(hasAdr);
+  const rft = Boolean(hasReadyForTest);
+  if (!approval && !input && !adr && !rft) return "none";
+  if (!adr && !rft) {
+    if (approval && input) return "both";
+    if (approval) return "approval";
+    return "input";
+  }
+  const parts = [];
+  if (approval) parts.push("approval");
+  if (input) parts.push("input");
+  if (adr) parts.push("adr");
+  if (rft) parts.push("ready_for_test");
+  return parts.join("+");
 }
 
 let sidebarAttentionMaskCounter = 0;
@@ -6087,6 +6216,41 @@ let sidebarAttentionMaskCounter = 0;
 function renderNativeCutoutAttentionIcon(jsx, kind) {
   const maskId = `t3-attn-mask-${++sidebarAttentionMaskCounter}`;
   const isApproval = kind === "approval";
+  const isAdr = kind === "adr";
+  const isRft = kind === "ready_for_test";
+  if (isRft) {
+    return jsx("svg", {
+      viewBox: "0 0 24 24",
+      fill: "none",
+      stroke: "currentColor",
+      strokeWidth: "2.2",
+      strokeLinecap: "round",
+      strokeLinejoin: "round",
+      "aria-hidden": true,
+      className: "size-3.5 shrink-0",
+      children: [
+        jsx("path", { d: "M9 3h6M10 3v5.5L4.5 19a2 2 0 0 0 1.8 2.9h11.4a2 2 0 0 0 1.8-2.9L14 8.5V3" }, "flask"),
+        jsx("path", { d: "M7.5 15h9" }, "liquid"),
+      ],
+    }, `icon-${kind}`);
+  }
+  if (isAdr) {
+    return jsx("svg", {
+      viewBox: "0 0 24 24",
+      fill: "none",
+      stroke: "currentColor",
+      strokeWidth: "2.2",
+      strokeLinecap: "round",
+      strokeLinejoin: "round",
+      "aria-hidden": true,
+      className: "size-3.5 shrink-0",
+      children: [
+        jsx("path", { d: "M15 11V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h5" }, "scroll"),
+        jsx("circle", { cx: "17", cy: "17", r: "3.5" }, "seal"),
+        jsx("path", { d: "M15.6 17l1 1 2-2" }, "check"),
+      ],
+    }, `icon-${kind}`);
+  }
   const shape = isApproval
     ? jsx("path", {
         d: "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z",
@@ -6158,58 +6322,96 @@ export function reconcileSidebarAttention(thread, props) {
 export function sidebarRequestKeys(requests, toKey) {
   const approval = new Set();
   const input = new Set();
+  const adr = new Set();
+  const readyForTest = new Set();
   for (const item of requests) {
     const key = toKey(item.ref);
-    if (item.isApproval || ["approval", "widget_approval", "secret_request"].includes(item.kind)) {
+    const kind = String(item.kind ?? "");
+    const itemKind = String(item.itemKind ?? "").toLowerCase();
+    if (item.isApproval || ["approval", "widget_approval", "secret_request"].includes(kind)) {
       approval.add(key);
-    } else if (["question", "input", "widget_attention", "link_request", "feedback_request", "handoff_request"].includes(item.kind)) {
+    } else if (kind === "widget_adr" || kind === "adr" || itemKind === "adr") {
+      adr.add(key);
+    } else if (
+      kind === "widget_ready_for_test"
+      || kind === "ready_for_test"
+      || kind === "sign_off"
+      || itemKind === "ready_for_test"
+      || itemKind === "sign_off"
+    ) {
+      readyForTest.add(key);
+    } else if (["question", "input", "widget_attention", "link_request", "feedback_request", "handoff_request"].includes(kind)) {
       input.add(key);
     }
   }
-  return { approval, input };
+  return { approval, input, adr, readyForTest };
 }
+
+const ATTENTION_ICON_META = Object.freeze({
+  ready_for_test: {
+    label: "Ready for test",
+    className: "t3-attention-icon t3-attention-icon-ready_for_test inline-flex items-center text-emerald-700 dark:text-emerald-300",
+    zIndex: 1,
+  },
+  adr: {
+    label: "Pending ADR",
+    className: "t3-attention-icon t3-attention-icon-adr inline-flex items-center text-violet-700 dark:text-violet-300",
+    zIndex: 2,
+  },
+  input: {
+    label: "Needs input",
+    className: "t3-attention-icon t3-attention-icon-input inline-flex items-center text-indigo-600 dark:text-indigo-300",
+    zIndex: 3,
+  },
+  approval: {
+    label: "Pending approval",
+    className: "t3-attention-icon t3-attention-icon-approval inline-flex items-center text-warning-foreground",
+    zIndex: 4,
+  },
+});
 
 export function renderSidebarAttentionIcons(jsx, {
   hasApproval = false,
   hasInput = false,
+  hasAdr = false,
+  hasReadyForTest = false,
   renderIcon = null,
 } = {}) {
-  const kind = classifySidebarAttention({ hasApproval, hasInput });
+  const kind = classifySidebarAttention({ hasApproval, hasInput, hasAdr, hasReadyForTest });
   if (kind === "none") return null;
   const makeIcon = (iconName) => (
-    typeof renderIcon === "function"
-      ? renderIcon(iconName)
-      : renderNativeCutoutAttentionIcon(jsx, iconName)
+    (typeof renderIcon === "function" ? renderIcon(iconName) : undefined)
+      ?? renderNativeCutoutAttentionIcon(jsx, iconName)
   );
-  const icons = [];
-  if (hasApproval) {
-    icons.push(jsx("span", {
-      className: "t3-attention-icon t3-attention-icon-approval inline-flex items-center text-warning-foreground",
-      "data-t3-attention-icon": "approval",
+  // Visual stacking order (left-to-right / back-to-front):
+  // Green (ready_for_test, z=1) -> Purple (adr, z=2) -> Blue (input, z=3) -> Yellow (approval, z=4 on top).
+  const orderedKinds = [
+    ...(hasReadyForTest ? ["ready_for_test"] : []),
+    ...(hasAdr ? ["adr"] : []),
+    ...(hasInput ? ["input"] : []),
+    ...(hasApproval ? ["approval"] : []),
+  ];
+  const icons = orderedKinds.map((iconKind) => {
+    const meta = ATTENTION_ICON_META[iconKind];
+    return jsx("span", {
+      className: meta.className,
+      "data-t3-attention-icon": iconKind,
+      "data-t3-attention-z": String(meta.zIndex),
+      style: { zIndex: meta.zIndex },
       role: "img",
-      title: "Pending approval",
-      "aria-label": "Pending approval",
-      children: makeIcon("approval"),
-    }, "attention-approval"));
-  }
-  if (hasInput) {
-    icons.push(jsx("span", {
-      className: "t3-attention-icon t3-attention-icon-input inline-flex items-center text-indigo-600 dark:text-indigo-300",
-      "data-t3-attention-icon": "input",
-      role: "img",
-      title: "Needs input",
-      "aria-label": "Needs input",
-      children: makeIcon("input"),
-    }, "attention-input"));
-  }
+      title: meta.label,
+      "aria-label": meta.label,
+      children: makeIcon(iconKind),
+    }, `attention-${iconKind}`);
+  });
+  const ariaParts = orderedKinds.map((iconKind) => ATTENTION_ICON_META[iconKind].label);
+  const ariaLabel = kind === "both"
+    ? "Pending approval and needs input"
+    : ariaParts.join(", ");
   return jsx("span", {
-    className: "t3-attention-icons inline-flex items-center gap-1",
+    className: "t3-attention-icons inline-flex items-center",
     "data-t3-attention-kind": kind,
-    "aria-label": kind === "both"
-      ? "Pending approval and needs input"
-      : kind === "approval"
-        ? "Pending approval"
-        : "Needs input",
+    "aria-label": ariaLabel,
     children: icons,
   }, "attention-icons");
 }

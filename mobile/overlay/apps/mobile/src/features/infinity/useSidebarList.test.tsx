@@ -75,6 +75,23 @@ vi.mock("./useMomento", () => ({
   useMomento: () => ({
     questions: [{ status: "open", thread_id: "child", environment_id: fixture.childEnvironment }],
   }),
+  useMomentoThreadAttentionMap: () => {
+    const map = new Map();
+    map.set(`${fixture.childEnvironment}:child`, {
+      kind: "input",
+      rank: 2,
+      inputCount: 1,
+      approvalCount: 0,
+      adrCount: 0,
+      readyForTestCount: 0,
+      totalInput: 1,
+      totalApproval: 0,
+      totalAdr: 0,
+      totalReadyForTest: 0,
+      fromChild: false,
+    });
+    return map;
+  },
 }));
 
 async function mountSidebar({ restart = false, sameEnvironment = false } = {}) {

@@ -23,7 +23,17 @@ const labels = {
   handoff_request: "Move request",
   widget_attention: "Needs input",
   widget_approval: "Approval",
+  widget_adr: "ADR",
+  widget_ready_for_test: "Ready for test",
 };
+
+const WIDGET_ATTENTION_KINDS = new Set([
+  "widget_attention",
+  "widget_approval",
+  "widget_adr",
+  "widget_ready_for_test",
+]);
+const isWidgetAttentionKind = (kind) => WIDGET_ATTENTION_KINDS.has(kind);
 
 const internalKinds = new Set(["auth_refresh", "dynamic_tool_call"]);
 const activeRunStatuses = new Set(["preparing", "starting", "running", "waiting"]);
@@ -830,7 +840,7 @@ export function createTrialPendingAtom(
     // Only the latest connected, unarchived shells can supply a row.
     const watchKeys = new Set();
     for (const request of previous) {
-      if (request.kind === "widget_attention" || request.kind === "widget_approval") continue;
+      if (isWidgetAttentionKind(request.kind)) continue;
       watchKeys.add(request.threadKey);
     }
     for (const card of visibleCards) watchKeys.add(card.threadKey);
@@ -1091,6 +1101,7 @@ export function createTrialPendingAtom(
       byProjectId: new Map(),
       byOrgRepo: new Map(),
       byBareNoOrg: new Map(),
+      byBareAll: new Map(),
     });
     const registerShellInProjectIndex = (index, shell, key) => {
       const pid = shell?.projectId ?? shell?.source?.projectId ?? null;
@@ -1108,13 +1119,13 @@ export function createTrialPendingAtom(
         if (token.includes("/")) orgRepoTokens.push(token);
         else bareTokens.push(token);
       }
-      const pushIndexEntry = (map, mapKey) => {
+      const pushIndexEntry = (map, mapKey, value = shell) => {
         let list = map.get(mapKey);
         if (!list) {
           list = [];
           map.set(mapKey, list);
         }
-        list.push(shell);
+        list.push(value);
       };
       if (pidStr) {
         pushIndexEntry(index.byProjectId, pidStr);
@@ -1122,8 +1133,13 @@ export function createTrialPendingAtom(
       for (const token of orgRepoTokens) {
         pushIndexEntry(index.byOrgRepo, token);
       }
-      // Only register bare repo names for targets that have no org/repo identity so
-      // an OrgB/repo question can never match an OrgA/repo target.
+      // Track bare repo names on all shells (with their org/repo identity) so a bare
+      // project query (e.g. "HoardDB" with no org) can match an unambiguous unique
+      // org/repo orchestrator without ever leaking across orgs when ambiguous.
+      for (const token of bareTokens) {
+        pushIndexEntry(index.byBareAll, token, { shell, orgRepos: orgRepoTokens });
+      }
+      // Only register bare repo names in byBareNoOrg for targets that have no org/repo identity.
       if (orgRepoTokens.length === 0) {
         for (const token of bareTokens) {
           pushIndexEntry(index.byBareNoOrg, token);
@@ -1158,8 +1174,7 @@ export function createTrialPendingAtom(
           if (token.includes("/")) queryOrgRepos.push(token);
           else queryBare.push(token);
         }
-        // If either side has an org/repo identity, require org/repo to match.
-        // Fall back to bare repo name only when neither side has an organisation.
+        // If query has an org/repo identity, require exact org/repo match (never leak across orgs).
         if (queryOrgRepos.length > 0) {
           for (const token of queryOrgRepos) {
             const match = pickFirst(index.byOrgRepo.get(token));
@@ -1170,6 +1185,23 @@ export function createTrialPendingAtom(
         for (const token of queryBare) {
           const match = pickFirst(index.byBareNoOrg.get(token));
           if (match) return match;
+        }
+        // For bare project names (e.g. "HoardDB" with no org/repo), allow matching a live
+        // orchestrator only when all matching org/repo identities are unambiguous (at most 1 org/repo).
+        for (const token of queryBare) {
+          const entries = index.byBareAll.get(token);
+          if (!Array.isArray(entries) || entries.length === 0) continue;
+          const filtered = cleanReqEnv
+            ? entries.filter((e) => e.shell.environmentId === cleanReqEnv)
+            : entries;
+          if (filtered.length === 0) continue;
+          const distinctOrgRepos = new Set();
+          for (const e of filtered) {
+            for (const orgRepo of e.orgRepos) distinctOrgRepos.add(orgRepo);
+          }
+          if (distinctOrgRepos.size <= 1) {
+            return filtered[0].shell;
+          }
         }
       }
       return null;
@@ -1226,6 +1258,83 @@ export function createTrialPendingAtom(
           return nextParent;
         }
         cursor = nextParent;
+      }
+      return null;
+    };
+
+    const shellCompatibleWithLineageProject = (shell, shellKey, projectString) => {
+      if (!shell || typeof projectString !== "string" || !projectString.trim()) return true;
+      const queryTokens = new Set();
+      addProjectTokensFromString(projectString, queryTokens);
+      if (queryTokens.size === 0) return true;
+      const shellTokens = collectShellProjectTokens(shell, projectById, metadataMap.get(shellKey) ?? extractShellMetadataCached(shell));
+      if (shellTokens.size === 0) return true;
+      const queryOrgRepos = [];
+      const queryBare = [];
+      for (const token of queryTokens) {
+        if (token.includes("/")) queryOrgRepos.push(token);
+        else queryBare.push(token);
+      }
+      const shellOrgRepos = [];
+      const shellBare = [];
+      for (const token of shellTokens) {
+        if (token.includes("/")) shellOrgRepos.push(token);
+        else shellBare.push(token);
+      }
+      if (queryOrgRepos.length > 0 && shellOrgRepos.length > 0) {
+        const shellOrgRepoSet = new Set(shellOrgRepos);
+        return queryOrgRepos.some((token) => shellOrgRepoSet.has(token));
+      }
+      if (queryBare.length > 0 && shellBare.length > 0) {
+        const shellBareSet = new Set(shellBare);
+        return queryBare.some((token) => shellBareSet.has(token));
+      }
+      return false;
+    };
+
+    const findLiveEntryLineageAncestor = (entry) => {
+      const rawList = Array.isArray(entry?.lineageKeys)
+        ? entry.lineageKeys
+        : Array.isArray(entry?.lineage)
+          ? entry.lineage
+          : null;
+      if (!rawList || rawList.length === 0) return null;
+      const entryProject = typeof entry?.project === "string" && entry.project.trim()
+        ? entry.project.trim()
+        : null;
+      const seen = new Set();
+      // lineageKeys is normalised to nearest-ancestor-first order (by extractQuestionLineageKeys).
+      for (let i = 0; i < rawList.length; i += 1) {
+        const raw = rawList[i];
+        if (typeof raw !== "string" || !raw.trim()) continue;
+        const trimmed = raw.trim();
+        let candidateKey = shellByKey.has(trimmed) ? trimmed : null;
+        if (!candidateKey) {
+          candidateKey = resolveShellKey(trimmed, {
+            allowWorktreeSlugs: false,
+            environmentId: entry?.environmentId ?? null,
+          });
+        }
+        if (!candidateKey || seen.has(candidateKey)) continue;
+        seen.add(candidateKey);
+        const found = shellByKey.get(candidateKey);
+        if (!found) continue;
+        if (entryProject && !shellCompatibleWithLineageProject(found, candidateKey, entryProject)) {
+          continue;
+        }
+        const isFoundArchived = archived.has(candidateKey)
+          || (found.source?.archivedAt ?? found.archivedAt ?? null) !== null;
+        const isFoundKnown = known.has(found.environmentId) || connected.has(found.environmentId);
+        if (!isFoundArchived && isFoundKnown && !isShellSettled(found)) {
+          return found;
+        }
+        const ancestor = findLiveLineageAncestor(found);
+        if (ancestor) {
+          const ancKey = keyFor({ environmentId: ancestor.environmentId, threadId: ancestor.id });
+          if (!entryProject || shellCompatibleWithLineageProject(ancestor, ancKey, entryProject)) {
+            return ancestor;
+          }
+        }
       }
       return null;
     };
@@ -1380,12 +1489,33 @@ export function createTrialPendingAtom(
         }
       }
 
-      // Only unscoped external sources can use the project fallback. A
-      // scoped target cannot turn into a project-wide question just
-      // because its owner disappeared or a bare ID became ambiguous.
-      if (entry.threadId && !targetShell && (
-        entry.environmentId || latestShellKeyByThreadId.has(entry.threadId)
-      )) continue;
+      // Root-cause fix (mo-18klbe): when an approval/ADR/ready_for_test/lineage-bearing
+      // attention entry points to an ephemeral child pod or missing subagent shell,
+      // walk its declared lineage first and then fall back to the project's live
+      // orchestrator instead of dropping the attention badge on the floor.
+      if (!targetShell) {
+        const entryAncestor = findLiveEntryLineageAncestor(entry);
+        if (entryAncestor) {
+          targetShell = entryAncestor;
+          targetRef = { environmentId: entryAncestor.environmentId, threadId: entryAncestor.id };
+          targetWasRolledUp = true;
+        }
+      }
+      const isUnifiedBubbledKind =
+        entry.state === "needs_approval"
+        || entry.state === "both"
+        || entry.itemKind === "approval"
+        || entry.itemKind === "adr"
+        || entry.itemKind === "ready_for_test"
+        || (Array.isArray(entry.lineageKeys) && entry.lineageKeys.length > 0);
+      const isUnresolvedScopedThread = Boolean(
+        entry.threadId && !targetShell && (
+          entry.environmentId || latestShellKeyByThreadId.has(entry.threadId)
+        )
+      );
+      if (isUnresolvedScopedThread) {
+        if (!isUnifiedBubbledKind || !entry.project) continue;
+      }
       const emitTargets = [];
       const seenTargetKeys = new Set();
       const pushTarget = (shell, tRef, { isProjectRouted = false } = {}) => {
@@ -1414,7 +1544,9 @@ export function createTrialPendingAtom(
           : null)
           ?? targetRef?.environmentId
           ?? null;
-        const projectTarget = findProjectAttentionTarget(entry.project, null, null, entryEnv);
+        const projectTarget = isUnresolvedScopedThread
+          ? findLiveProjectTarget(entry.project, null, null, entryEnv)
+          : findProjectAttentionTarget(entry.project, null, null, entryEnv);
         if (projectTarget && (!entryEnv || projectTarget.environmentId === entryEnv)) {
           const projRef = { environmentId: projectTarget.environmentId, threadId: projectTarget.id };
           const alreadySameProject = targetShell && targetRef
@@ -1427,14 +1559,36 @@ export function createTrialPendingAtom(
 
       if (emitTargets.length === 0) continue;
 
-      const emitKinds = entry.state === "both"
-        ? [
-            { id: `widget-attention:${entry.sourceId}`, kind: "widget_attention" },
-            { id: `widget-approval:${entry.sourceId}`, kind: "widget_approval" },
-          ]
-        : entry.state === "needs_approval"
-          ? [{ id: `widget-approval:${entry.sourceId}`, kind: "widget_approval" }]
-          : [{ id: `widget-attention:${entry.sourceId}`, kind: "widget_attention" }];
+      const inputKindForEntry = (mKind) => {
+        if (mKind === "adr") return { id: `widget-adr:${entry.sourceId}`, kind: "widget_adr" };
+        if (mKind === "ready_for_test") return { id: `widget-ready-for-test:${entry.sourceId}`, kind: "widget_ready_for_test" };
+        return { id: `widget-attention:${entry.sourceId}`, kind: "widget_attention" };
+      };
+      const memberList = Array.isArray(entry.members) && entry.members.length > 0 ? entry.members : null;
+      let emitKinds;
+      if (memberList) {
+        const seenEmitIds = new Set();
+        emitKinds = [];
+        for (const m of memberList) {
+          if (!m) continue;
+          const spec = m.state === "needs_approval"
+            ? { id: `widget-approval:${entry.sourceId}`, kind: "widget_approval" }
+            : inputKindForEntry(m.itemKind);
+          if (!seenEmitIds.has(spec.id)) {
+            seenEmitIds.add(spec.id);
+            emitKinds.push(spec);
+          }
+        }
+      } else {
+        emitKinds = entry.state === "both"
+          ? [
+              inputKindForEntry(entry.itemKind),
+              { id: `widget-approval:${entry.sourceId}`, kind: "widget_approval" },
+            ]
+          : entry.state === "needs_approval"
+            ? [{ id: `widget-approval:${entry.sourceId}`, kind: "widget_approval" }]
+            : [inputKindForEntry(entry.itemKind)];
+      }
 
       for (const target of emitTargets) {
         if (target.isProjectRouted) {
@@ -1578,7 +1732,7 @@ function entryMatches(entry, request) {
 
 export function revealTrialTimelineRequest(React, request, threadKey, rows, hasFallback, listRef, viewportRef, toggleGroup) {
   const revealed = React.useRef(null);
-  const index = request && request.kind !== "question" && request.kind !== "widget_attention" && request.kind !== "widget_approval" ? rows.findIndex(row =>
+  const index = request && request.kind !== "question" && !isWidgetAttentionKind(request.kind) ? rows.findIndex(row =>
     row.projectedItem?.item.id === request.id ||
     (row.kind === "work" && row.groupedEntries.some(entry => entryMatches(entry, request))) ||
     (row.kind === "work-live" && entryMatches(row.entry, request))) : -1;
@@ -1588,7 +1742,7 @@ export function revealTrialTimelineRequest(React, request, threadKey, rows, hasF
         row.groupedEntries.some(entry => entryMatches(entry, request)))
     : undefined;
   React.useEffect(() => {
-    if (!request || request.kind === "widget_attention" || request.kind === "widget_approval" || revealed.current === request || (index < 0 && !hasFallback && !group)) return;
+    if (!request || isWidgetAttentionKind(request.kind) || revealed.current === request || (index < 0 && !hasFallback && !group)) return;
     if (group) {
       if (typeof toggleGroup === "function") toggleGroup(group.groupId, group.id);
       return;
@@ -1640,7 +1794,9 @@ function isSyntheticPendingId(id) {
   if (!trimmed) return true;
   return trimmed.startsWith("shell-pending:")
     || trimmed.startsWith("widget-attention:")
-    || trimmed.startsWith("widget-approval:");
+    || trimmed.startsWith("widget-approval:")
+    || trimmed.startsWith("widget-adr:")
+    || trimmed.startsWith("widget-ready-for-test:");
 }
 
 function resolvePendingJumpItemId(request) {
@@ -1700,7 +1856,7 @@ export function hasOpenPendingQuestion(refOrKey) {
   const isRealQuestion = (item) => (
     !item?.synthetic
     && !String(item?.id ?? "").startsWith("shell-pending:")
-    && (item.kind === "widget_attention" || item.kind === "widget_approval" || item.kind === "question")
+    && (isWidgetAttentionKind(item.kind) || item.kind === "question")
   );
   if (typeof refOrKey === "object") {
     const envId = refOrKey.environmentId;
@@ -1717,14 +1873,14 @@ export function hasOpenPendingQuestion(refOrKey) {
 }
 
 function requestSummary(requests) {
-  if (requests.length === 1 && (requests[0].kind === "widget_attention" || requests[0].kind === "widget_approval")) {
+  if (requests.length === 1 && isWidgetAttentionKind(requests[0].kind)) {
     const req = requests[0];
     const defaultLabel = labels[req.kind] ?? labels.widget_attention;
     if (req.label) return req.label;
     return req.count > 1 ? `${defaultLabel} (${req.count})` : defaultLabel;
   }
   const kinds = [...new Set(requests.map((request) =>
-    ((request.kind === "widget_attention" || request.kind === "widget_approval") && request.label)
+    (isWidgetAttentionKind(request.kind) && request.label)
       ? request.label
       : (labels[request.kind] ?? "Input request")))];
   return requests.length > 1 ? `${requests.length} requests` : kinds[0];

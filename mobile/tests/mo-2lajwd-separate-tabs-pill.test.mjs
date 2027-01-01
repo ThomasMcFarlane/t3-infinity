@@ -11,12 +11,12 @@ const infinityDir = path.join(repoRoot, "mobile/overlay/apps/mobile/src/features
 test("Android attention.ts defines ready_for_test and adr as distinct first-class Tabs", () => {
   const src = fs.readFileSync(path.join(infinityDir, "attention.ts"), "utf8");
   assert.match(src, /export type Tab = "own" \| "waiting" \| "ready_for_test" \| "input" \| "approval" \| "adr";/);
-  assert.match(src, /DEFAULT_TAB_PRIORITY: readonly Tab\[\] = \["approval", "ready_for_test", "input", "adr", "own", "waiting"\];/);
+  assert.match(src, /DEFAULT_TAB_PRIORITY: readonly Tab\[\] = \["approval", "input", "adr", "ready_for_test", "own", "waiting"\];/);
 });
 
 test("Android PillBar renders separate segments for waiting, ready_for_test, input, approval, and adr", () => {
   const src = fs.readFileSync(path.join(infinityDir, "PillBar.tsx"), "utf8");
-  assert.match(src, /const segments = \["waiting", "ready_for_test", "input", "approval", "adr"\] as const;/);
+  assert.match(src, /const segments = \["waiting", "ready_for_test", "adr", "input", "approval"\] as const;/);
   assert.match(src, /if \(tab === "ready_for_test"\) \{\s*return <ReadyForTestIcon size=\{13\} \/>;/);
   assert.match(src, /if \(tab === "adr"\) \{\s*return <AdrIcon size=\{13\} \/>;/);
   assert.match(src, /const selected = expanded && current === tab;/);

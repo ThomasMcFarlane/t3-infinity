@@ -2,6 +2,7 @@ import type { EnvironmentThreadShell as Thread } from "@t3tools/client-runtime/s
 import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
 import type { ThreadListRowItem } from "../threads/threadList";
 import type { MobileSidebarStrings } from "./mobile-sidebar-parity.mjs";
+import type { RowAttentionSummary } from "./rowAttention";
 
 const ORCHESTRATOR_TITLE_RE = /\bOrchestrator$/i;
 function formatOrchestratorDisplayTitle(title: string): string {
@@ -244,7 +245,13 @@ export const keyOf = (t: Pick<Thread, "environmentId" | "id">) => t.environmentI
 export const projectKeyOf = (t: Pick<Thread, "environmentId" | "projectId">) =>
   t.environmentId + ":" + t.projectId;
 export const groupKey = (group: ThreadGroup) => "custom:" + group.id;
-export type Attention = { input: boolean; approval: boolean; question?: boolean };
+export type Attention = {
+  input: boolean;
+  approval: boolean;
+  adr?: boolean;
+  readyForTest?: boolean;
+  question?: boolean;
+};
 export function attentionFor(thread: Thread, question?: Attention): Attention {
   return {
     input: !!(
@@ -257,21 +264,115 @@ export function attentionFor(thread: Thread, question?: Attention): Attention {
       thread.hasPendingApprovals ||
       thread.pendingSubagentRequest === "approval"
     ),
+    adr: !!question?.adr,
+    readyForTest: !!question?.readyForTest,
     question: !!question,
   };
 }
 export function attentionStatus(a?: Attention) {
   if (a?.approval) return "approval";
   if (a?.input) return "input";
+  if (a?.adr) return "adr";
+  if (a?.readyForTest) return "ready_for_test";
   return undefined;
 }
+export function attentionRank(a?: Attention): number {
+  if (a?.approval) return 1;
+  if (a?.input) return 2;
+  if (a?.adr) return 3;
+  if (a?.readyForTest) return 4;
+  return 5;
+}
+export function compareAttention(a?: Attention, b?: Attention): number {
+  const rankDiff = attentionRank(a) - attentionRank(b);
+  if (rankDiff !== 0) return rankDiff;
+  if (Boolean(a?.approval) !== Boolean(b?.approval)) return a?.approval ? -1 : 1;
+  if (Boolean(a?.input) !== Boolean(b?.input)) return a?.input ? -1 : 1;
+  if (Boolean(a?.adr) !== Boolean(b?.adr)) return a?.adr ? -1 : 1;
+  if (Boolean(a?.readyForTest) !== Boolean(b?.readyForTest)) return a?.readyForTest ? -1 : 1;
+  return 0;
+}
 export function needsInput(a: Attention) {
-  return a.approval || a.input;
+  return !!(a.approval || a.input || a.adr || a.readyForTest);
 }
 
 // A bare ID is safe only when it identifies a single connected environment.
 // Follow delegated work back to the visible parent, including cross-machine links.
-type QuestionRef = { env: string | null; bare: string; approval: boolean };
+export type QuestionRef = {
+  env: string | null;
+  bare: string;
+  approval?: boolean;
+  input?: boolean;
+  adr?: boolean;
+  readyForTest?: boolean;
+};
+export function buildSidebarAttentionMap(
+  allThreads: ReadonlyMap<string, Thread>,
+  rowAttentionMap: ReadonlyMap<string, RowAttentionSummary>,
+): Map<string, Attention> {
+  const alerts = new Map<string, Attention>();
+  const queue: string[] = [];
+  function merge(key: string, incoming: Attention, enqueue: boolean) {
+    const thread = allThreads.get(key);
+    if (!thread || thread.archivedAt) return;
+    const previous = alerts.get(key);
+    const flags: Attention = {
+      input: incoming.input || !!previous?.input,
+      approval: incoming.approval || !!previous?.approval,
+      adr: !!(incoming.adr || previous?.adr),
+      readyForTest: !!(incoming.readyForTest || previous?.readyForTest),
+      question: !!(incoming.question || previous?.question),
+    };
+    if (
+      previous &&
+      previous.input === flags.input &&
+      previous.approval === flags.approval &&
+      !!previous.adr === flags.adr &&
+      !!previous.readyForTest === flags.readyForTest &&
+      !!previous.question === flags.question
+    ) {
+      return;
+    }
+    alerts.set(key, flags);
+    if (enqueue) queue.push(key);
+  }
+  // 1. Seed and roll up native T3 prompt flags across delegated/subagent parents.
+  for (const [key, thread] of allThreads) {
+    if (thread.archivedAt) continue;
+    const nativeFlags = attentionFor(thread);
+    if (needsInput(nativeFlags)) merge(key, nativeFlags, true);
+  }
+  for (const key of queue) {
+    const thread = allThreads.get(key);
+    if (!thread) continue;
+    const current = alerts.get(key);
+    if (!current) continue;
+    const remote = thread.delegatedFrom;
+    if (remote) merge(`${remote.environmentId}:${remote.threadId}`, current, true);
+    const lineage = thread.lineage;
+    if (lineage?.relationshipToParent === "subagent" && lineage.parentThreadId) {
+      merge(`${thread.environmentId}:${lineage.parentThreadId}`, current, true);
+    }
+  }
+  // 2. Merge Momento attention summaries directly without re-propagating (rowAttention.ts
+  //    already applied settled-parent and cross-org guards when rolling up Momento items).
+  for (const [key, summary] of rowAttentionMap) {
+    if (summary.kind === "none") continue;
+    merge(
+      key,
+      {
+        input: summary.totalInput > 0,
+        approval: summary.totalApproval > 0,
+        adr: summary.totalAdr > 0,
+        readyForTest: summary.totalReadyForTest > 0,
+        question: true,
+      },
+      false,
+    );
+  }
+  return alerts;
+}
+
 export function attentionIndex(threads: Map<string, Thread>, questions: QuestionRef[]) {
   const alerts = new Map<string, Attention>();
   const unique = new Map<string, string | null>();
@@ -283,12 +384,16 @@ export function attentionIndex(threads: Map<string, Thread>, questions: Question
     const flags = {
       input: incoming.input || !!previous?.input,
       approval: incoming.approval || !!previous?.approval,
+      adr: !!(incoming.adr || previous?.adr),
+      readyForTest: !!(incoming.readyForTest || previous?.readyForTest),
       question: !!(incoming.question || previous?.question),
     };
     if (
       previous &&
       previous.input === flags.input &&
       previous.approval === flags.approval &&
+      !!previous.adr === flags.adr &&
+      !!previous.readyForTest === flags.readyForTest &&
       previous.question === flags.question
     )
       return;
@@ -301,9 +406,14 @@ export function attentionIndex(threads: Map<string, Thread>, questions: Question
     const flags = attentionFor(thread);
     if (needsInput(flags)) merge(key, flags);
   }
-  for (const { env, bare, approval } of questions) {
-    const key = env ? env + ":" + bare : unique.get(bare);
-    if (key) merge(key, { approval, input: !approval, question: true });
+  for (const ref of questions) {
+    const key = ref.env ? ref.env + ":" + ref.bare : unique.get(ref.bare);
+    if (!key) continue;
+    const approval = Boolean(ref.approval);
+    const adr = Boolean(ref.adr);
+    const readyForTest = Boolean(ref.readyForTest);
+    const input = ref.input !== undefined ? Boolean(ref.input) : (!approval && !adr && !readyForTest);
+    merge(key, { approval, input, adr, readyForTest, question: true });
   }
   for (const key of queue) {
     const thread = threads.get(key)!;
@@ -559,7 +669,12 @@ export function createStatusObserver() {
   };
 }
 
-function sortRows(section: Section, settings: SectionSettings, times: StatusTimes) {
+function sortRows(
+  section: Section,
+  settings: SectionSettings,
+  times: StatusTimes,
+  attention: Map<string, Attention>,
+) {
   const pin = rank(settings.pins ?? []);
   const manual = rank(settings.order ?? []);
   section.rows.sort(({ item: a }, { item: b }) => {
@@ -569,8 +684,13 @@ function sortRows(section: Section, settings: SectionSettings, times: StatusTime
       y = keyOf(right);
     const priority = pin(x) - pin(y) || Number(b.pinned) - Number(a.pinned);
     if (priority) return priority;
+    if (a.pinned && b.pinned) return section.mode === "custom" ? manual(x) - manual(y) : 0;
+    const attnCmp = compareAttention(
+      attentionFor(left, attention.get(x)),
+      attentionFor(right, attention.get(y)),
+    );
+    if (attnCmp !== 0) return attnCmp;
     if (section.mode === "custom") return manual(x) - manual(y);
-    if (a.pinned && b.pinned) return 0;
     const tie = () => x.localeCompare(y);
     if (section.mode === "alphabetical") {
       const leftTitle = settings.hideOrchestratorSuffix
@@ -729,7 +849,7 @@ export function organise(
   for (const s of ordered) {
     s.count = s.key === "settled" ? effectiveSettledCount : s.rows.length;
     const settings = prefs.sections[s.key] ?? {};
-    sortRows(s, settings, times);
+    sortRows(s, settings, times, attention);
     rows.push(s);
     for (const row of s.rows) {
       const key = keyOf(row.item.thread);

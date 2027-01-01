@@ -13,6 +13,7 @@ import {
   hasConflictingQuestionEnvs,
   isApprovalQuestion,
   isQuestionExpired,
+  isReadyForTestQuestion,
   isTransientMomentoSyncError,
   parseThreadRef,
   resolveProjectKey,
@@ -143,22 +144,28 @@ const rowAttentionDeps = {
   extractThreadIdFromLink,
   hasConflictingQuestionEnvs,
   isApprovalQuestion,
+  isReadyForTestQuestion,
   isQuestionExpired,
   parseThreadRef,
   parseT3ThreadHref,
 };
 
 const getQuestionsSnapshot = () => inbox.getSnapshot().questions;
+const getAdrsSnapshot = () => inbox.getAdrs();
 
 export function useMomentoQuestions() {
   return useSyncExternalStore(inbox.subscribe, getQuestionsSnapshot);
 }
 
-export function useMomentoThreadAttentionMap(threads: ReadonlyArray<ThreadAttentionCandidate>) {
+export function useMomentoThreadAttentionMap(
+  threads: ReadonlyArray<ThreadAttentionCandidate>,
+  now: number,
+) {
   const questions = useMomentoQuestions();
+  const adrs = useSyncExternalStore(inbox.subscribeAdrs, getAdrsSnapshot);
   return useMemo(
-    () => buildThreadAttentionMap(questions, threads, rowAttentionDeps),
-    [questions, threads],
+    () => buildThreadAttentionMap(questions, threads, rowAttentionDeps, now, adrs),
+    [questions, adrs, threads, now],
   );
 }
 

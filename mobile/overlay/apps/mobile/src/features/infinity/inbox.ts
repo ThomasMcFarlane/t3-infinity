@@ -1,4 +1,4 @@
-import type { createMomentoApiClient, filterQuestionsByScope, Question } from "./momento-api-client.mjs";
+import type { AdrSummary, createMomentoApiClient, filterQuestionsByScope, Question } from "./momento-api-client.mjs";
 
 function isAdrRefreshEvent(evt: unknown, eventName?: string | null): boolean {
   const e = evt && typeof evt === "object" ? (evt as Record<string, unknown>) : null;
@@ -12,7 +12,7 @@ function isAdrRefreshEvent(evt: unknown, eventName?: string | null): boolean {
 type Client = Pick<
   ReturnType<typeof createMomentoApiClient>,
   "listQuestions" | "startLiveUpdates" | "resetAuthBackoff"
->;
+> & Partial<Pick<ReturnType<typeof createMomentoApiClient>, "listAdrs">>;
 type Snapshot = { questions: Question[]; paused?: string; retrying?: boolean };
 type Listener = () => void;
 type RefreshSource = "poll" | "retry";
@@ -326,14 +326,18 @@ export function createInbox(
   const staleMs = options.staleMs ?? DEFAULT_FEED_STALE_MS;
   const maxFeeds = options.maxFeeds && options.maxFeeds > 0 ? Math.floor(options.maxFeeds) : DEFAULT_MAX_FEEDS;
   const listeners = new Set<Listener>();
+  const adrListeners = new Set<Listener>();
   const feedListeners = new Set<Listener>();
   const adrRefreshListeners = new Set<Listener>();
   const feedByKey = new Map<string, FeedEntry>();
   const feeds = new Set<(signal: AbortSignal, source?: RefreshSource) => void>();
   let snapshot: Snapshot = { questions: [] };
+  let adrsSnapshot: AdrSummary[] = [];
+  let adrSubscribers = 0;
   let synced = false;
   let session: AbortController | undefined;
   let refresh: (retry?: boolean) => void = () => {};
+  let refreshAdrs: () => void = () => {};
   const settled = new Set<string>();
 
   function touchFeedLru(key: string, entry: FeedEntry) {
@@ -432,11 +436,35 @@ export function createInbox(
       }
     }
 
+    let adrPending = false;
+    let adrQueued = false;
+    async function readAdrs() {
+      if (signal.aborted || adrSubscribers === 0 || typeof client.listAdrs !== "function") return;
+      if (adrPending) {
+        adrQueued = true;
+        return;
+      }
+      adrQueued = false;
+      adrPending = true;
+      try {
+        const res = await client.listAdrs({ status: "proposed", limit: 100 }, signal);
+        if (signal.aborted) return;
+        adrsSnapshot = Array.isArray(res?.adrs) ? res.adrs : [];
+        for (const listener of adrListeners) listener();
+      } catch {
+        // Graceful fallback: missing/failing /api/v1/adrs must never pause Momento sync.
+      } finally {
+        adrPending = false;
+        if (adrQueued && !signal.aborted) void readAdrs();
+      }
+    }
+
     function update(source?: RefreshSource) {
       if (signal.aborted) return;
       if (source === "poll") waitingForPoll = false;
       // Each scope coalesces its own reads, independently of question retries.
       void readQuestions();
+      void readAdrs();
       for (const feed of feeds) feed(signal, source);
     }
     refresh = (retry) => {
@@ -451,6 +479,9 @@ export function createInbox(
       }
       update(retry ? "retry" : undefined);
     };
+    refreshAdrs = () => {
+      void readAdrs();
+    };
     update();
     const stop = client.startLiveUpdates({
       onOpen() {
@@ -462,6 +493,7 @@ export function createInbox(
       onEvent(evt, _id, eventName) {
         if (signal.aborted) return;
         if (isAdrRefreshEvent(evt, eventName)) {
+          void readAdrs();
           for (const listener of adrRefreshListeners) listener();
         }
       },
@@ -479,12 +511,24 @@ export function createInbox(
       clearTimeout(timer);
       session = undefined;
       refresh = () => {};
+      refreshAdrs = () => {};
     };
   }
 
   return {
     start,
     getSnapshot: () => snapshot,
+    getAdrs: () => adrsSnapshot,
+    subscribeAdrs(listener: Listener) {
+      adrListeners.add(listener);
+      adrSubscribers += 1;
+      if (adrSubscribers === 1) refreshAdrs();
+      return () => {
+        if (adrListeners.delete(listener)) {
+          adrSubscribers = Math.max(0, adrSubscribers - 1);
+        }
+      };
+    },
     hasSynced: () => synced,
     subscribe(listener: Listener) {
       listeners.add(listener);

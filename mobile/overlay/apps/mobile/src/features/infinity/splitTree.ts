@@ -77,9 +77,9 @@ export function edgeAt(box: Box, x: number, y: number): Edge | null {
 }
 
 export const grip = 44;
-// Reserve the split controls, pane header, composer chrome and one transcript line.
+// Reserve the pane header, composer chrome and one transcript line.
 // The expanded editor can reach four lines, so its 184 dp row is included here.
-export const minimumPaneHeight = 46 + 75 + 184 + 1;
+export const minimumPaneHeight = 75 + 184 + 1;
 const divider = 12;
 type Pane = { thread: Thread; box: Box };
 export type Divider = {

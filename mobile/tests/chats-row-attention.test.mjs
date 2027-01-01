@@ -8,6 +8,7 @@ import {
   hasConflictingQuestionEnvs,
   isApprovalQuestion,
   isQuestionExpired,
+  isReadyForTestQuestion,
   parseThreadRef,
 } from "../../src/momento-api-client.mjs";
 import { parseT3ThreadHref } from "../../src/t3-composer-bridge.mjs";
@@ -24,6 +25,7 @@ const deps = {
   hasConflictingQuestionEnvs,
   isApprovalQuestion,
   isQuestionExpired,
+  isReadyForTestQuestion,
   parseThreadRef,
   parseT3ThreadHref,
 };
@@ -190,12 +192,16 @@ test("buildThreadAttentionIndex skips conflicting envs and deduplicates same-que
 });
 
 test("ThreadRowAttentionBadges matches Desktop amber approval and blue/indigo input palette", () => {
-  assert.match(badgesSource, /#fbbf24/);
-  assert.match(badgesSource, /#a16207/);
-  assert.match(badgesSource, /#7ba7ff/);
-  assert.match(badgesSource, /#2563eb/);
+  assert.match(badgesSource, /#fde047/);
+  assert.match(badgesSource, /#92400e/);
+  assert.match(badgesSource, /#93c5fd/);
+  assert.match(badgesSource, /#1d4ed8/);
+  assert.match(badgesSource, /#c4b5fd/);
+  assert.match(badgesSource, /#6d28d9/);
+  assert.match(badgesSource, /#4ade80/);
+  assert.match(badgesSource, /#15803d/);
   assert.match(badgesSource, /min-w-0 shrink-0/);
-  assert.match(badgesSource, /numberOfLines=\{1\}/);
+  assert.match(badgesSource, /marginLeft:\s*index > 0 \? -6 : 0/);
 });
 
 test("mo-9i6m65: secret_request approval rolls up to project orchestrator and Inbox row alongside questions", () => {
@@ -476,4 +482,248 @@ test("mo-z8x8s9: Android routes SSH approval cards strictly to approval badge, n
   const mixedMap = buildThreadAttentionMap([...questions, ...ordinaryQuestions], threads, deps, now);
   assert.equal(mixedMap.get("hq0:t3-orch")?.totalApproval, 4);
   assert.equal(mixedMap.get("hq0:t3-orch")?.totalInput, 3);
+});
+
+test("mo-18klbe R2 Blocker 3, 4, 6 & Should-Fix 3: Android sidebar organise, 4-bucket attentionIndex, dedup, and cross-org guard", async () => {
+  const sidebar = await import("../overlay/apps/mobile/src/features/infinity/sidebar.ts");
+  const now = Date.parse("2026-03-15T00:00:00Z");
+  const t = (id, extra = {}) => ({
+    environmentId: "h",
+    projectId: "p",
+    id,
+    title: id,
+    createdAt: "2026-02-01T00:00:00Z",
+    updatedAt: "2026-02-01T00:00:00Z",
+    ...extra,
+  });
+
+  // (a) organise() sorts Yellow > Blue > Purple > Green in status, custom, alphabetical, and updated_at modes
+  const ths = [
+    t("idle", { title: "Alpha idle", updatedAt: "2026-03-10T00:00:00Z" }),
+    t("rft", { title: "Beta rft", updatedAt: "2026-03-09T00:00:00Z" }),
+    t("adr", { title: "Gamma adr", updatedAt: "2026-03-08T00:00:00Z" }),
+    t("input", { title: "Delta input", updatedAt: "2026-03-07T00:00:00Z" }),
+    t("appr", { title: "Zeta appr", updatedAt: "2026-03-01T00:00:00Z" }),
+  ];
+  const map = new Map(ths.map((x) => [sidebar.keyOf(x), x]));
+  const at = sidebar.attentionIndex(map, [
+    { env: "h", bare: "rft", approval: false, input: false, readyForTest: true },
+    { env: "h", bare: "adr", approval: false, input: false, adr: true },
+    { env: "h", bare: "input", approval: false, input: true },
+    { env: "h", bare: "appr", approval: true, input: false },
+  ]);
+  assert.equal(at.get("h:rft")?.readyForTest, true);
+  assert.equal(at.get("h:rft")?.input, false);
+  assert.equal(at.get("h:adr")?.adr, true);
+  assert.equal(at.get("h:adr")?.input, false);
+  assert.equal(sidebar.attentionStatus(at.get("h:rft")), "ready_for_test");
+  assert.equal(sidebar.attentionStatus(at.get("h:adr")), "adr");
+
+  for (const mode of ["status", "custom", "alphabetical", "updated_at"]) {
+    const prefs = { ...sidebar.defaults(), mode };
+    const r = sidebar.organise(
+      ths.map((x) => ({ type: "list-thread", key: sidebar.keyOf(x), item: { thread: x, pinned: false } })),
+      map,
+      prefs,
+      sidebar.groupsFor(prefs, ths),
+      at,
+      null,
+      null,
+      0,
+    );
+    const ids = r.rows.filter((x) => x.item).map((x) => x.item.thread.id);
+    assert.deepEqual(ids, ["appr", "input", "adr", "rft", "idle"], `Android organise mode=${mode}`);
+  }
+
+  // (b) No double-count when parent appears in both lineage and shell parent
+  const ap = (subjectExtra = {}, project) => ({
+    id: "a1",
+    status: "open",
+    ...(project ? { project } : {}),
+    thread_key: "h:child",
+    approval: {
+      action: "pod_raise",
+      source: "agent-resource-broker",
+      subject: { thread: "h:child", ...subjectExtra },
+    },
+  });
+  const lin = { parentThreadId: "orch", relationshipToParent: "subagent" };
+  const dedupMap = buildThreadAttentionMap(
+    [ap({ lineage: ["h:orch", "h:child"] })],
+    [t("orch"), t("child", { lineage: lin })],
+    deps,
+    now,
+  );
+  assert.equal(dedupMap.get("h:orch")?.totalApproval, 1, "parent in both lineage and shell parent must not double-count");
+  assert.equal(dedupMap.get("h:child")?.totalApproval, 1);
+
+  // (c) Settled parent in lineage is skipped
+  const settledMap = buildThreadAttentionMap(
+    [ap({ lineage: ["h:orch", "h:child"] })],
+    [t("orch", { settledAt: "2026-01-01", settledOverride: "settled" }), t("child")],
+    deps,
+    now,
+  );
+  assert.equal(settledMap.has("h:orch"), false, "settled parent in lineage must not receive approval badge");
+
+  // (d) Cross-org thread in lineage is blocked
+  const crossOrgMap = buildThreadAttentionMap(
+    [ap({ lineage: ["h:other", "h:child"] }, "DynacomSolutions/HoardDB")],
+    [t("other", { projectName: "OrgB/secret" }), t("child")],
+    deps,
+    now,
+  );
+  assert.equal(crossOrgMap.has("h:other"), false, "unrelated OrgB thread in lineage must not receive HoardDB approval");
+
+  // (e) No orchestrator -> does not fall back to unrelated non-orchestrator thread
+  const noOrchMap = buildThreadAttentionMap(
+    [{
+      id: "a2",
+      status: "open",
+      project: "DynacomSolutions/HoardDB",
+      thread_key: "h:ephemeral-pod",
+      approval: { action: "pod_raise", source: "agent-resource-broker", subject: { thread: "h:ephemeral-pod" } },
+    }],
+    [t("random", { title: "Fix typo", projectName: "DynacomSolutions/HoardDB" })],
+    deps,
+    now,
+  );
+  assert.equal(noOrchMap.has("h:random"), false, "must not fall back to unrelated non-orchestrator thread");
+
+  // (f) R3 Finding 1: Leaf-first broker lineage [child, worker, orch, root] picks nearest ancestor (worker)
+  const leafFirstMap = buildThreadAttentionMap(
+    [ap({ lineage: ["h:child", "h:worker", "h:orch", "h:root"] })],
+    [t("worker"), t("orch"), t("root")],
+    deps,
+    now,
+  );
+  assert.equal(leafFirstMap.get("h:worker")?.totalApproval, 1, "nearest live ancestor (worker) must receive badge");
+  assert.equal(leafFirstMap.has("h:root"), false, "root must not shadow nearest live ancestor");
+
+  // (g) R3 Finding 3: Opaque projectId on shell (no projectName) does not drop parent badge when question has org/repo project
+  const opaqueParentMap = buildThreadAttentionMap(
+    [ap({}, "DynacomSolutions/HoardDB")],
+    [
+      t("worker", { projectId: "550e8400-e29b-41d4-a716-446655440000" }),
+      t("child", { projectId: "550e8400-e29b-41d4-a716-446655440000", lineage: { parentThreadId: "worker", relationshipToParent: "subagent" } }),
+    ],
+    deps,
+    now,
+  );
+  assert.equal(opaqueParentMap.get("h:worker")?.totalApproval, 1, "parent with opaque projectId must keep its approval badge");
+
+  // (h) R4 Finding 1-4: buildSidebarAttentionMap + resolveProjectNameForAttention + shared rowAttentionMap patch
+  const projectIconMatch = await import("../overlay/apps/mobile/src/features/infinity/projectIconMatch.ts");
+  assert.equal(
+    projectIconMatch.resolveProjectNameForAttention({
+      title: "HoardDB",
+      repositoryIdentity: { canonicalKey: "DynacomSolutions/HoardDB" },
+    }),
+    "dynacomsolutions/hoarddb",
+  );
+  assert.equal(
+    projectIconMatch.resolveProjectNameForAttention({ title: "HoardDB" }),
+    "HoardDB",
+  );
+  const allThreadsMap = new Map([
+    ["h:appr", t("appr", { settledAt: "2026-01-01", settledOverride: "settled" })],
+    ["h:input", t("input")],
+    ["h:adr", t("adr")],
+    ["h:rft", t("rft")],
+    ["h:native-parent", t("native-parent")],
+    ["h:native-child", t("native-child", {
+      hasPendingUserInput: true,
+      lineage: { parentThreadId: "native-parent", relationshipToParent: "subagent" },
+    })],
+  ]);
+  const r4RowMap = buildThreadAttentionMap(
+    [
+      { id: "q-appr", status: "open", thread_key: "h:appr", approval: { action: "pod_raise", source: "broker", subject: { thread: "h:appr" } } },
+      { id: "q-input", status: "open", thread_key: "h:input", prompts: [{ id: "p", prompt: "choose", options: [{ id: "a", label: "A" }] }] },
+      { id: "q-rft", status: "open", kind: "sign_off", thread_key: "h:rft", prompts: [{ id: "s", prompt: "ok?" }] },
+    ],
+    [...allThreadsMap.values()],
+    deps,
+    now,
+    [{ id: "adr-1", status: "proposed", thread_key: "h:adr" }],
+  );
+  const sidebarAttn = sidebar.buildSidebarAttentionMap(allThreadsMap, r4RowMap);
+  assert.equal(sidebarAttn.get("h:input")?.input, true, "questions must set input=true");
+  assert.equal(sidebarAttn.get("h:input")?.question, true);
+  assert.equal(sidebar.attentionRank(sidebarAttn.get("h:input")), 2);
+  assert.equal(sidebarAttn.get("h:appr")?.approval, true);
+  assert.equal(sidebarAttn.get("h:appr")?.question, true, "settled thread with approval must set question=true so it unparks");
+  assert.equal(sidebarAttn.get("h:adr")?.adr, true);
+  assert.equal(sidebarAttn.get("h:adr")?.question, true);
+  assert.equal(sidebarAttn.get("h:rft")?.readyForTest, true);
+  assert.equal(sidebarAttn.get("h:rft")?.question, true);
+  assert.equal(sidebarAttn.get("h:native-child")?.input, true, "native prompt must keep sidebar attention");
+  assert.equal(sidebarAttn.get("h:native-parent")?.input, true, "native prompt must roll up to parent");
+  assert.equal(sidebar.attentionRank(sidebarAttn.get("h:appr")) < sidebar.attentionRank(sidebarAttn.get("h:input")), true);
+  assert.equal(sidebar.attentionRank(sidebarAttn.get("h:input")) < sidebar.attentionRank(sidebarAttn.get("h:adr")), true);
+  assert.equal(sidebar.attentionRank(sidebarAttn.get("h:adr")) < sidebar.attentionRank(sidebarAttn.get("h:rft")), true);
+
+  // Verify HomeScreen patch wires sidebar.rowAttentionMap into ThreadListRow with NO fallback to threadAttentionMap
+  const patch09 = readFileSync(new URL("../patches/09-mobile-sidebar-parity.patch", import.meta.url), "utf8");
+  assert.match(patch09, /attention=\{sidebar\.rowAttentionMap\.get\(threadKey\) \?\? null\}/);
+  assert.match(patch09, /-\s*const threadAttentionMap = useMomentoThreadAttentionMap\(props\.threads\);/);
+
+  // (j) R5 Blocker 1: ISO `now` parsed via Date.parse clears expired approvals
+  const useSidebarListSrc = readFileSync(
+    new URL("../overlay/apps/mobile/src/features/infinity/useSidebarList.ts", import.meta.url),
+    "utf8",
+  );
+  assert.match(useSidebarListSrc, /Date\.parse\(now\)/);
+  const isoNow = "2026-03-15T12:00:00Z";
+  const expiredMap = buildThreadAttentionMap(
+    [{
+      id: "q-exp",
+      status: "open",
+      thread_key: "h:input",
+      expires_at: "2026-03-15T11:00:00Z",
+      approval: { action: "pod_raise", source: "broker", subject: { thread: "h:input" } },
+    }],
+    [t("input")],
+    deps,
+    Date.parse(isoNow),
+  );
+  assert.equal(expiredMap.has("h:input"), false, "expired approval must clear when numeric Date.parse(isoNow) is passed");
+
+  // (k) R5 Blocker 3: Momento attention does NOT re-propagate to settled or cross-org parents in buildSidebarAttentionMap
+  const guardedThreads = new Map([
+    ["h:settled-orch", t("settled-orch", { settledAt: "2026-01-01", settledOverride: "settled", projectName: "DynacomSolutions/HoardDB" })],
+    ["h:settled-child", t("settled-child", { projectName: "DynacomSolutions/HoardDB", lineage: { parentThreadId: "settled-orch", relationshipToParent: "subagent" } })],
+    ["h:orgA-orch", t("orgA-orch", { projectName: "OrgA/HoardDB" })],
+    ["h:orgB-child", t("orgB-child", { projectName: "OrgB/HoardDB", lineage: { parentThreadId: "orgA-orch", relationshipToParent: "subagent" } })],
+  ]);
+  const guardedRowMap = buildThreadAttentionMap(
+    [
+      { id: "q-rft-child", status: "open", kind: "sign_off", project: "DynacomSolutions/HoardDB", thread_key: "h:settled-child", prompts: [{ id: "s", prompt: "ok?" }] },
+      { id: "q-orgB", status: "open", project: "OrgB/HoardDB", thread_key: "h:orgB-child", approval: { action: "pod_raise", source: "broker", subject: { thread: "h:orgB-child" } } },
+    ],
+    [...guardedThreads.values()],
+    deps,
+    now,
+  );
+  const guardedSidebar = sidebar.buildSidebarAttentionMap(guardedThreads, guardedRowMap);
+  assert.equal(guardedSidebar.has("h:settled-orch"), false, "settled parent must not receive child Momento ready_for_test");
+  assert.equal(guardedSidebar.has("h:orgA-orch"), false, "cross-org parent must not receive OrgB child Momento approval");
+  assert.equal(guardedSidebar.get("h:settled-child")?.readyForTest, true);
+  assert.equal(guardedSidebar.get("h:orgB-child")?.approval, true);
+
+  // (i) R4 Should-Fix 2: root-first lineage_links [root, worker, child] still picks nearest ancestor (worker)
+  const rootFirstLinksMap = buildThreadAttentionMap(
+    [ap({
+      lineage_links: [
+        { thread_id: "h:root", title: "Root" },
+        { thread_id: "h:worker", title: "Worker" },
+        { thread_id: "h:child", title: "Child" },
+      ],
+    })],
+    [t("worker"), t("root")],
+    deps,
+    now,
+  );
+  assert.equal(rootFirstLinksMap.get("h:worker")?.totalApproval, 1, "root-first lineage_links must pick nearest ancestor (worker)");
+  assert.equal(rootFirstLinksMap.has("h:root"), false, "root-first lineage_links must not pick root over worker");
 });

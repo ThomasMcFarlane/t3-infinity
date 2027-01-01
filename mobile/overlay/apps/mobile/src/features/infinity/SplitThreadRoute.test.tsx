@@ -1,4 +1,4 @@
-import { act, useState, type ReactNode } from "react";
+import { createContext, use, act, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { expect, it, vi } from "vite-plus/test";
@@ -72,8 +72,15 @@ vi.mock("react-native", () => ({
   },
   Platform: { OS: process.env.T3_MOBILE_TEST_PLATFORM ?? "android" },
 }));
-vi.mock("react-native-safe-area-context", () => ({
-  useSafeAreaInsets: () => ({ top: 24, bottom: 0, left: 0, right: 0 }),
+vi.mock("react-native-safe-area-context", () => {
+  const Context = createContext({ top: 24, bottom: 0, left: 0, right: 0 });
+  return {
+    SafeAreaInsetsContext: Context,
+    useSafeAreaInsets: () => use(Context),
+  };
+});
+vi.mock("../layout/useSidebarToggle", () => ({
+  useSidebarToggle: () => null,
 }));
 vi.mock("./useSidebarList", () => ({
   readSidebarLocale: () => "en-GB",
@@ -201,7 +208,8 @@ function setup(width: number) {
   act(() => {
     expect(openThreadInSplit({ environmentId: "local", threadId: "B" }, "right")).toBe(true);
   });
-  expect((container.firstElementChild as HTMLElement)?.dataset.paddingTop).toBe("24");
+  // No double top safe-area inset applied by SplitThreadRoute (headers handle their own insets).
+  expect((container.firstElementChild as HTMLElement)?.dataset.paddingTop).toBe("0");
   return {
     container,
     press,

@@ -2401,10 +2401,10 @@ console.log("ok");
         patch_pending = (SRC / "patch-pending.py").read_text()
         css = (SRC / "chat-splits.css").read_text()
 
-        # A 21px slot with opposite-aligned 14px icons gives 7px of overlap.
-        self.assertRegex(css, r"\.t3-attention-icon\s*\{[^}]*width: 14px;[^}]*height: 14px;")
-        self.assertRegex(css, r'\.t3-attention-icons\[data-t3-attention-kind="both"\]\s*\{[^}]*width: 21px;[^}]*height: 18px;')
-        self.assertRegex(css, r'\.t3-attention-icon-approval\s*\{[^}]*inset: 0 0 auto auto;[^}]*z-index: 1;')
+        # 4-bucket stacked circular icons: 16px circles with -6px overlap and approval on top (z-index: 4).
+        self.assertRegex(css, r"\.t3-attention-icon\s*\{[^}]*width: 16px;[^}]*height: 16px;")
+        self.assertRegex(css, r"\.t3-attention-icon \+ \.t3-attention-icon\s*\{[^}]*margin-left: -6px;")
+        self.assertRegex(css, r"\.t3-attention-icon-approval\s*\{[^}]*z-index: 4;")
         self.assertIn(":has(.t3-attention-icons) > :first-child", css)
         # mo-kmqbl4: keep attention icons visible on row and thread-group hover even when 0.1.19
         # omits data-t3-attention-kind or hides via group-any-hover/sidebar-row:opacity-0 or
@@ -2435,13 +2435,13 @@ console.log("ok");
         # patch-pending imports renderSidebarAttentionIcons into main bundle
         self.assertIn("renderSidebarAttentionIcons", patch_pending)
 
-        # Both 0.1.17 (In/Ee/C/bY/_Y) and 0.1.19 (Bn/Te/S/tK/QG) wire dual icons via native _Y/QG + icon-only labels + native status slot marker
+        # Both 0.1.17 (In/Ee/C/bY/_Y) and 0.1.19 (Bn/Te/S/tK/QG) wire 4-bucket attention icons via native _Y/QG + icon-only labels + native status slot marker
         self.assertIn(
-            'In=N?(0,Q.jsx)(nY,{}):(e.trialNeedsApproval||e.trialNeedsInput)?renderSidebarAttentionIcons(Q.jsx,{hasApproval:e.trialNeedsApproval,hasInput:e.trialNeedsInput,renderIcon:icon=>(0,Q.jsx)(_Y,{icon})}):Ee?(0,Q.jsx)(bY,{topStatus:(Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`)?{...Ee,label:null,tooltip:Ee.label}:Ee,status:we,thread:C}):null',
+            'In=N?(0,Q.jsx)(nY,{}):(e.trialNeedsApproval||e.trialNeedsInput||e.trialNeedsAdr||e.trialNeedsReadyForTest)?renderSidebarAttentionIcons(Q.jsx,{hasApproval:e.trialNeedsApproval,hasInput:e.trialNeedsInput,hasAdr:e.trialNeedsAdr,hasReadyForTest:e.trialNeedsReadyForTest,renderIcon:icon=>(icon===`adr`||icon===`ready_for_test`)?void 0:(0,Q.jsx)(_Y,{icon})}):Ee?(0,Q.jsx)(bY,{topStatus:(Ee.icon===`approval`||Ee.icon===`input`||Ee.icon===`action`)?{...Ee,label:null,tooltip:Ee.label}:Ee,status:we,thread:C}):null',
             build_assets,
         )
         self.assertIn(
-            'Bn=N?(0,Q.jsx)(SG,{}):(e.trialNeedsApproval||e.trialNeedsInput)?renderSidebarAttentionIcons(Q.jsx,{hasApproval:e.trialNeedsApproval,hasInput:e.trialNeedsInput,renderIcon:icon=>(0,Q.jsx)(QG,{icon})}):Te?(0,Q.jsx)(tK,{topStatus:(Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`)?{...Te,label:null,tooltip:Te.label}:Te,status:Ce,thread:S}):null',
+            'Bn=N?(0,Q.jsx)(SG,{}):(e.trialNeedsApproval||e.trialNeedsInput||e.trialNeedsAdr||e.trialNeedsReadyForTest)?renderSidebarAttentionIcons(Q.jsx,{hasApproval:e.trialNeedsApproval,hasInput:e.trialNeedsInput,hasAdr:e.trialNeedsAdr,hasReadyForTest:e.trialNeedsReadyForTest,renderIcon:icon=>(icon===`adr`||icon===`ready_for_test`)?void 0:(0,Q.jsx)(QG,{icon})}):Te?(0,Q.jsx)(tK,{topStatus:(Te.icon===`approval`||Te.icon===`input`||Te.icon===`action`)?{...Te,label:null,tooltip:Te.label}:Te,status:Ce,thread:S}):null',
             build_assets,
         )
         self.assertIn(
@@ -2516,13 +2516,13 @@ assert.equal(ordWorkingSlim.props.children[1], "Working");
 // (c) Ordinary thread: BOTH approval + input -> stacked dual native icons (_Y / QG) in both card and slim
 const ordBothCard = eval0117Card({ trialNeedsApproval: true, trialNeedsInput: true }, { hasPendingApprovals: true, hasPendingUserInput: true }, apprStatus);
 assert.equal(ordBothCard.props["data-t3-attention-kind"], "both");
-assert.deepEqual(ordBothCard.props.children.map((c) => c.props["data-t3-attention-icon"]), ["approval", "input"]);
+assert.deepEqual(ordBothCard.props.children.map((c) => c.props["data-t3-attention-icon"]), ["input", "approval"]);
 assert.equal(ordBothCard.props.children[0].props.children.type, _Y);
 assert.equal(ordBothCard.props.children[1].props.children.type, _Y);
 
 const ordBothSlim = eval0119Slim({ trialNeedsApproval: true, trialNeedsInput: true }, { hasPendingApprovals: true, hasPendingUserInput: true }, apprStatus);
 assert.equal(ordBothSlim.props["data-t3-attention-kind"], "both");
-assert.deepEqual(ordBothSlim.props.children.map((c) => c.props["data-t3-attention-icon"]), ["approval", "input"]);
+assert.deepEqual(ordBothSlim.props.children.map((c) => c.props["data-t3-attention-icon"]), ["input", "approval"]);
 assert.equal(ordBothSlim.props.children[0].props.children.type, QG);
 assert.equal(ordBothSlim.props.children[1].props.children.type, QG);
 

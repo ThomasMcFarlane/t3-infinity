@@ -18,7 +18,7 @@ test("mo-5423ni Android: PillBar renders Beaker icon for ready_for_test and Scro
   assert.match(src, /<Circle cx=\{17\} cy=\{17\} r=\{3\.5\} \/>/);
   assert.match(src, /#a78bfa/);
   assert.match(src, /#7c3aed/);
-  assert.match(src, /const segments = \["waiting", "ready_for_test", "input", "approval", "adr"\] as const;/);
+  assert.match(src, /const segments = \["waiting", "ready_for_test", "adr", "input", "approval"\] as const;/);
 });
 
 test("mo-5423ni Android: InfinityPill shows AdrIcon via SymbolIcon in header only and RowProjectAvatar on ADR list rows", () => {

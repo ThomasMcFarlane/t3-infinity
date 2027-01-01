@@ -47,7 +47,8 @@ assert.match(source("src/features/settings/SettingsAboutRouteScreen.tsx"), /<Uno
 assert.match(source("src/features/threads/ThreadDetailScreen.tsx"), /<InfinityPill\b/);
 assert.match(source("src/features/infinity/InfinityPill.tsx"), /useInboxHostApprovals\(/);
 assert.match(source("src/features/infinity/useInboxHostApprovals.tsx"), /environmentThreadShells\.liveNavigationThreadShellsAtom/);
-assert.match(source("src/features/home/HomeScreen.tsx"), /useMomentoThreadAttentionMap/);
+assert.match(source("src/features/home/HomeScreen.tsx"), /sidebar\.rowAttentionMap\.get\(threadKey\)/);
+assert.match(source("src/features/infinity/useSidebarList.ts"), /useMomentoThreadAttentionMap/);
 assert.match(source("src/features/threads/thread-list-items.tsx"), /<ThreadRowAttentionBadges/);
 assert.match(config, /permissions:\s*\["android\.permission\.POST_NOTIFICATIONS"\]/);
 assert.match(source("src/App.tsx"), /useEffect\(startInfinityNotifications,\s*\[\]\)/);
@@ -121,11 +122,16 @@ assert.match(
   readFileSync(join(out, "packages/client-runtime/src/work-log/presentation.ts"), "utf8"),
   /function resolveProviderErrorDetail\(/,
 );
+assert.match(source("src/features/infinity/ZoomableLightboxImage.tsx"), /\busePinchGesture\b/);
+assert.match(source("src/features/infinity/ZoomableLightboxImage.tsx"), /\buseAnimatedStyle\b/);
+assert.doesNotMatch(source("src/features/infinity/ZoomableLightboxImage.tsx"), /Gesture\.Pinch\(/);
 assert.match(source("src/features/infinity/QuestionMedia.tsx"), /<GestureHandlerRootView/);
 assert.match(source("src/features/infinity/QuestionMedia.tsx"), /<ZoomableLightboxImage/);
 assert.doesNotMatch(source("src/features/infinity/QuestionMedia.tsx"), /PanResponder/);
+assert.doesNotMatch(source("src/features/infinity/QuestionMedia.tsx"), /galleryZoomIn|galleryZoomOut/);
 assert.match(source("src/components/ui/FilePreviewModal.android.tsx"), /<GestureHandlerRootView/);
 assert.match(source("src/components/ui/FilePreviewModal.android.tsx"), /<ZoomableLightboxImage/);
 assert.doesNotMatch(source("src/components/ui/FilePreviewModal.android.tsx"), /react-native-image-viewing/);
+assert.doesNotMatch(source("src/components/ui/FilePreviewModal.android.tsx"), /Zoom in|Zoom out/);
 
 console.log("Verified Android and iOS identity, native screens and shared Momento payloads");
