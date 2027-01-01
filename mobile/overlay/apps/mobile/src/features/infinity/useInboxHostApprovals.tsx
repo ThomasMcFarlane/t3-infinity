@@ -246,6 +246,8 @@ export type ResolvedInboxHostApproval = InboxHostApprovalEntry<ThreadPendingAppr
   };
 };
 
+const EMPTY_RESOLVED_APPROVALS: ReadonlyArray<ResolvedInboxHostApproval> = [];
+
 export function useInboxHostApprovals({
   enabled,
   ownEnvironmentId,
@@ -273,7 +275,7 @@ export function useInboxHostApprovals({
   }, [nextExpiryMs]);
 
   return useMemo(() => {
-    if (!enabled || raw.length === 0) return [];
+    if (!enabled || raw.length === 0) return EMPTY_RESOLVED_APPROVALS;
     const ownEnv = ownEnvironmentId?.trim() ?? "";
     const ownTid = ownThreadId?.trim() ?? "";
     const external = raw

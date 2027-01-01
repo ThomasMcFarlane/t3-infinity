@@ -694,6 +694,34 @@ export function resolveThreadRowAttention(
   };
 }
 
+export function areAttentionMapsEqual(
+  prev: ReadonlyMap<string, RowAttentionSummary>,
+  next: ReadonlyMap<string, RowAttentionSummary>,
+): boolean {
+  if (prev === next) return true;
+  if (prev.size !== next.size) return false;
+  for (const [key, a] of prev) {
+    const b = next.get(key);
+    if (!b) return false;
+    if (
+      a.kind !== b.kind ||
+      a.rank !== b.rank ||
+      a.inputCount !== b.inputCount ||
+      a.approvalCount !== b.approvalCount ||
+      a.adrCount !== b.adrCount ||
+      a.readyForTestCount !== b.readyForTestCount ||
+      a.totalInput !== b.totalInput ||
+      a.totalApproval !== b.totalApproval ||
+      a.totalAdr !== b.totalAdr ||
+      a.totalReadyForTest !== b.totalReadyForTest ||
+      a.fromChild !== b.fromChild
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function buildThreadAttentionMap(
   questions: ReadonlyArray<Question>,
   threads: ReadonlyArray<ThreadAttentionCandidate>,

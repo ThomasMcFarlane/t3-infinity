@@ -23,6 +23,7 @@ import {
   type AdrSummary,
   type Context,
   type Feed,
+  type Question,
 } from "./momento-api-client.mjs";
 import { deriveWidgetScope, parseT3ThreadHref } from "./t3-composer-bridge.mjs";
 import {
@@ -34,7 +35,12 @@ import {
   selectScopedQuestions,
 } from "./inbox";
 import { syncDelay } from "./attention";
-import { buildThreadAttentionMap, type ThreadAttentionCandidate } from "./rowAttention";
+import {
+  areAttentionMapsEqual,
+  buildThreadAttentionMap,
+  type RowAttentionSummary,
+  type ThreadAttentionCandidate,
+} from "./rowAttention";
 
 export const MOMENTO_ORIGIN = process.env.EXPO_PUBLIC_MOMENTO_ORIGIN || DEFAULT_MOMENTO_BASE_URL;
 const origin = MOMENTO_ORIGIN;
@@ -152,11 +158,48 @@ const rowAttentionDeps = {
   parseT3ThreadHref,
 };
 
+function areAdrSummariesEqual(a: ReadonlyArray<AdrSummary>, b: ReadonlyArray<AdrSummary>): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const aa = a[i];
+    const ab = b[i];
+    if (aa === ab) continue;
+    if (!aa || !ab) return false;
+    if (
+      aa.id !== ab.id ||
+      aa.status !== ab.status ||
+      aa.revision !== ab.revision ||
+      aa.updated_at !== ab.updated_at ||
+      aa.title !== ab.title
+    ) {
+      return false;
+    }
+    if (JSON.stringify(aa) !== JSON.stringify(ab)) return false;
+  }
+  return true;
+}
+
 const getQuestionsSnapshot = () => inbox.getSnapshot().questions;
 const getAdrsSnapshot = () => inbox.getAdrs();
 
 export function useMomentoQuestions() {
   return useSyncExternalStore(inbox.subscribe, getQuestionsSnapshot);
+}
+
+function computeExpiredFingerprint(
+  questions: ReadonlyArray<Question>,
+  now: number,
+): string {
+  let count = 0;
+  let fingerprint = "";
+  for (const q of questions) {
+    if (isQuestionExpired(q, now)) {
+      count += 1;
+      fingerprint += (fingerprint ? "\0" : "") + String(q.id);
+    }
+  }
+  return count === 0 ? "0" : `${count}:${fingerprint}`;
 }
 
 export function useMomentoThreadAttentionMap(
@@ -165,10 +208,28 @@ export function useMomentoThreadAttentionMap(
 ) {
   const questions = useMomentoQuestions();
   const adrs = useSyncExternalStore(inbox.subscribeAdrs, getAdrsSnapshot);
-  return useMemo(
-    () => buildThreadAttentionMap(questions, threads, rowAttentionDeps, now, adrs),
-    [questions, adrs, threads, now],
+  const lastAttentionMapRef = useRef<{ map: ReadonlyMap<string, RowAttentionSummary> } | null>(null);
+  const expiredFingerprint = useMemo(
+    () => computeExpiredFingerprint(questions, now),
+    [questions, now],
   );
+  const nextMap = useMemo(
+    () => buildThreadAttentionMap(questions, threads, rowAttentionDeps, now, adrs),
+    // Depend on expiredFingerprint instead of raw `now` so 1s clock ticks never trigger
+    // full O(Q * T) attention rebuilds when no question has crossed its expiry boundary,
+    // while passing the real `now` whenever an expiry boundary is actually crossed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [questions, adrs, threads, expiredFingerprint],
+  );
+  const existing = lastAttentionMapRef.current;
+  if (
+    existing &&
+    areAttentionMapsEqual(existing.map, nextMap)
+  ) {
+    return existing.map;
+  }
+  lastAttentionMapRef.current = { map: nextMap };
+  return nextMap;
 }
 
 export function startMomento() {
@@ -495,7 +556,8 @@ export function useMomento({
         signal,
       );
       if (signal?.aborted) return;
-      setRawAdrs(Array.isArray(res?.adrs) ? res.adrs : []);
+      const nextAdrs = Array.isArray(res?.adrs) ? res.adrs : [];
+      setRawAdrs((prev) => (areAdrSummariesEqual(prev, nextAdrs) ? prev : nextAdrs));
     } catch {
       // Graceful fallback: missing/failing /api/v1/adrs must never pause Momento sync.
     }
@@ -524,5 +586,9 @@ export function useMomento({
       ),
     [rawAdrs, derivedScope, projectKey, projectAliases],
   );
-  return { ...snapshot, questions, adrs, refreshAdrs: fetchAdrs, feed, focused, refresh: inbox.retry, resolve: inbox.resolve, projectIcons };
+  const refresh = inbox.retry;
+  const resolve = inbox.resolve;
+  return useMemo(() => {
+    return { ...snapshot, questions, adrs, refreshAdrs: fetchAdrs, feed, focused, refresh, resolve, projectIcons };
+  }, [snapshot, questions, adrs, fetchAdrs, feed, focused, refresh, resolve, projectIcons]);
 }

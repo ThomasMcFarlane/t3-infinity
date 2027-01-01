@@ -124,8 +124,10 @@ assert.match(
   readFileSync(join(out, "packages/client-runtime/src/work-log/presentation.ts"), "utf8"),
   /function resolveProviderErrorDetail\(/,
 );
-assert.match(source("src/features/infinity/ZoomableLightboxImage.tsx"), /\busePinchGesture\b/);
+assert.match(source("src/features/infinity/ZoomableLightboxImage.tsx"), /\buseManualGesture\b/);
+assert.match(source("src/features/infinity/ZoomableLightboxImage.tsx"), /\bGestureStateManager\b/);
 assert.match(source("src/features/infinity/ZoomableLightboxImage.tsx"), /\buseAnimatedStyle\b/);
+assert.doesNotMatch(source("src/features/infinity/ZoomableLightboxImage.tsx"), /\busePinchGesture\b/);
 assert.doesNotMatch(source("src/features/infinity/ZoomableLightboxImage.tsx"), /Gesture\.Pinch\(/);
 assert.match(source("src/features/infinity/QuestionMedia.tsx"), /<GestureHandlerRootView/);
 assert.match(source("src/features/infinity/QuestionMedia.tsx"), /<ZoomableLightboxImage/);

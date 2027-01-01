@@ -6477,21 +6477,190 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     return normalizeMomentoQuestion(data);
   }
 
-  async function uploadQuestionAttachment(id, file, filename = undefined, signal = undefined) {
+  const MIN_UPLOAD_TIMEOUT_MS = 120_000;
+  // Match Momento's server-side attachment deadline (60s + size / 128 KiB/s) plus margin
+  // so large mobile uploads (e.g. 100 MiB+ videos) do not hit a fixed 120s OkHttp callTimeout.
+  const UPLOAD_MIN_THROUGHPUT_BYTES_PER_SEC = 128 * 1024;
+  const UPLOAD_TIMEOUT_BASE_MS = 90_000;
+  const MAX_UPLOAD_TIMEOUT_MS = 3_600_000;
+
+  function computeUploadTimeoutMs(file, explicitTimeoutMs) {
+    if (typeof explicitTimeoutMs === "number" && Number.isFinite(explicitTimeoutMs) && explicitTimeoutMs > 0) {
+      return explicitTimeoutMs;
+    }
+    const sizeBytes = typeof file?.size === "number" && Number.isFinite(file.size) && file.size > 0
+      ? file.size
+      : 0;
+    if (sizeBytes <= 0) {
+      return MIN_UPLOAD_TIMEOUT_MS;
+    }
+    const scaledMs = UPLOAD_TIMEOUT_BASE_MS + Math.ceil((sizeBytes / UPLOAD_MIN_THROUGHPUT_BYTES_PER_SEC) * 1000);
+    return Math.min(MAX_UPLOAD_TIMEOUT_MS, Math.max(MIN_UPLOAD_TIMEOUT_MS, scaledMs));
+  }
+
+  function isReactNativeFilePart(file) {
+    return (
+      Boolean(file) &&
+      typeof file === "object" &&
+      typeof file.uri === "string" &&
+      file.uri.trim().length > 0 &&
+      !(typeof Blob === "function" && file instanceof Blob)
+    );
+  }
+
+  function appendUploadFile(form, file, filename) {
+    const resolvedName = filename ?? file?.name ?? "attachment";
+    if (isReactNativeFilePart(file)) {
+      const part = {
+        uri: file.uri,
+        name: resolvedName,
+        type: (typeof file.type === "string" && file.type.trim())
+          ? file.type.trim()
+          : "application/octet-stream",
+      };
+      form.append("file", part);
+      return part;
+    }
+    form.append("file", file, resolvedName);
+    return file;
+  }
+
+  function uploadFormWithXhr(url, form, token, { signal, onProgress, timeoutMs, XhrCtor }) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XhrCtor();
+      let settled = false;
+      const cleanup = () => {
+        if (signal && typeof signal.removeEventListener === "function") {
+          signal.removeEventListener("abort", onAbort);
+        }
+      };
+      const finishResolve = (res) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(res);
+      };
+      const finishReject = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+      const onAbort = () => {
+        try {
+          xhr.abort();
+        } catch {
+          // Ignore abort errors.
+        }
+        const abortErr = typeof DOMException === "function"
+          ? new DOMException("Upload aborted.", "AbortError")
+          : Object.assign(new Error("Upload aborted."), { name: "AbortError" });
+        finishReject(abortErr);
+      };
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      if (signal && typeof signal.addEventListener === "function") {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      xhr.open("POST", url, true);
+      xhr.withCredentials = false;
+      const effectiveTimeoutMs =
+        typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+          ? timeoutMs
+          : MIN_UPLOAD_TIMEOUT_MS;
+      xhr.timeout = effectiveTimeoutMs;
+      xhr.setRequestHeader("Accept", "application/json");
+      xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+      xhr.setRequestHeader("X-Momento-Client", "t3-infinity-pill");
+      if (typeof onProgress === "function" && xhr.upload) {
+        xhr.upload.onprogress = (evt) => {
+          if (!evt) return;
+          const loaded = typeof evt.loaded === "number" && Number.isFinite(evt.loaded) ? Math.max(0, evt.loaded) : 0;
+          const total = evt.lengthComputable && typeof evt.total === "number" && Number.isFinite(evt.total) && evt.total > 0
+            ? evt.total
+            : 0;
+          const percent = total > 0 ? Math.max(0, Math.min(100, Math.round((loaded / total) * 100))) : 0;
+          try {
+            onProgress({ loaded, total, percent });
+          } catch {
+            // Ignore listener errors.
+          }
+        };
+      }
+      xhr.onload = () => {
+        const status = typeof xhr.status === "number" ? xhr.status : 0;
+        const ok = status >= 200 && status < 300;
+        const text = typeof xhr.responseText === "string" ? xhr.responseText : "";
+        finishResolve({
+          ok,
+          status,
+          text: async () => text,
+        });
+      };
+      xhr.onerror = () => {
+        finishReject(new TypeError("Network request failed."));
+      };
+      xhr.ontimeout = () => {
+        const timeoutErr = Object.assign(
+          new Error(`Upload timed out after ${Math.round(effectiveTimeoutMs / 1000)}s.`),
+          { name: "TimeoutError", code: "ETIMEDOUT" },
+        );
+        finishReject(timeoutErr);
+      };
+      xhr.onabort = () => {
+        const abortErr = typeof DOMException === "function"
+          ? new DOMException("Upload aborted.", "AbortError")
+          : Object.assign(new Error("Upload aborted."), { name: "AbortError" });
+        finishReject(abortErr);
+      };
+      try {
+        xhr.send(form);
+      } catch (err) {
+        finishReject(err);
+      }
+    });
+  }
+
+  async function uploadQuestionAttachment(id, file, filename = undefined, signal = undefined, options = undefined) {
     if (typeof id !== "string" || !id.trim()) {
       throw new Error("Question ID is required.");
     }
     if (!file) {
       throw new Error("Attachment file is required.");
     }
+    const onProgress = typeof options === "function"
+      ? options
+      : (typeof options?.onProgress === "function" ? options.onProgress : null);
+    const explicitTimeoutMs = typeof options === "object" && options !== null ? options.timeoutMs : undefined;
+    const timeoutMs = computeUploadTimeoutMs(file, explicitTimeoutMs);
     const form = new FormData();
-    form.append("file", file, filename ?? file.name ?? "attachment");
-    const response = await authedFetch(`/api/v1/questions/${encodeURIComponent(id.trim())}/attachments`, {
-      method: "POST",
-      rawBody: form,
-      accept: "application/json",
-      signal,
-    });
+    appendUploadFile(form, file, filename);
+    const uploadPath = `/api/v1/questions/${encodeURIComponent(id.trim())}/attachments`;
+    const XhrCtor = typeof globalThis.XMLHttpRequest === "function" ? globalThis.XMLHttpRequest : null;
+    let response;
+    if (onProgress && XhrCtor) {
+      const resolvedUrl = uploadPath.startsWith("http://") || uploadPath.startsWith("https://")
+        ? uploadPath
+        : `${validOrigin}${uploadPath}`;
+      let token = await ensureToken({ signal });
+      response = await uploadFormWithXhr(resolvedUrl, form, token, { signal, onProgress, timeoutMs, XhrCtor });
+      if (response.status === 401) {
+        invalidateToken(token);
+        token = await ensureToken({ forceRefresh: true, signal });
+        const retryForm = new FormData();
+        appendUploadFile(retryForm, file, filename);
+        response = await uploadFormWithXhr(resolvedUrl, retryForm, token, { signal, onProgress, timeoutMs, XhrCtor });
+      }
+    } else {
+      response = await authedFetch(uploadPath, {
+        method: "POST",
+        rawBody: form,
+        accept: "application/json",
+        signal,
+      });
+    }
     const raw = await response.text();
     let parsed = null;
     if (raw) {
@@ -6512,6 +6681,16 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       const err = new Error(message);
       err.status = response.status;
       throw err;
+    }
+    if (onProgress) {
+      const size = typeof file?.size === "number" && Number.isFinite(file.size) && file.size > 0
+        ? file.size
+        : (typeof parsed?.size_bytes === "number" && Number.isFinite(parsed.size_bytes) && parsed.size_bytes > 0 ? parsed.size_bytes : 0);
+      try {
+        onProgress({ loaded: size, total: size, percent: 100 });
+      } catch {
+        // Ignore listener errors.
+      }
     }
     return parsed ?? {};
   }

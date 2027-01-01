@@ -27,7 +27,7 @@ const attAbs = (id) => `${ORIGIN}${attPath(id)}`;
 function loadStripExcludedMarkdownImages() {
   const tsx = readFileSync(join(infinityDir, "QuestionText.tsx"), "utf8");
   const start = tsx.indexOf("function stripMarkdownImageTitle(");
-  const end = tsx.indexOf("\nexport function QuestionText(");
+  const end = tsx.indexOf("\nexport const QuestionText =");
   assert.ok(start !== -1 && end > start, "Expected stripExcludedMarkdownImages block in QuestionText.tsx");
   const snippet = tsx.slice(start, end);
   const js = stripTypeScriptTypes(snippet).replace(/^export /m, "");
