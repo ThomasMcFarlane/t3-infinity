@@ -25,26 +25,27 @@ import {
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { AppText as Text, AppTextInput as Input } from "../../components/ui/AppText";
 import { uuidv4 } from "../../lib/uuid";
-import { File } from "expo-file-system";
+import { File, Paths } from "expo-file-system";
 import { getDocumentAsync } from "expo-document-picker";
 import Storage from "expo-sqlite/kv-store";
 import { removeDocumentPickerCacheFiles } from "../../lib/composerImages";
 import { useGlobalVoiceInput } from "../voice-input/VoiceInputProvider";
-import { AttachmentStrip } from "./QuestionAttachmentStrip";
+import { AttachmentStrip, PaperclipButton } from "./QuestionAttachmentStrip";
 import {
   collectCacheUrisToClean,
   createPendingAttachmentItems,
   getAttachmentSubmitGate,
-  isImageAttachment,
   markAttachmentError,
-  markAttachmentProgress,
-  markAttachmentReady,
   markAttachmentUploading,
   markUploadingAttachmentsInterrupted,
+  removeAttachmentCacheFiles,
   removeAttachmentItem,
+  runAttachmentUploadLifecycle,
+  shouldFallbackContentUriUpload,
   toUploadedAttachmentsPayload,
   type QuestionAttachmentItem,
 } from "./attachmentState";
+export { shouldFallbackContentUriUpload };
 import { QuestionText } from "./QuestionText";
 import { UnifiedCardComposer, type UnifiedCardAttachment } from "./UnifiedCardComposer";
 import { InlineAudioPlayer } from "./InlineAudioPlayer";
@@ -965,9 +966,10 @@ const PromptEditor = memo(function PromptEditor({
           })}
         </View>
       )}
-      {(prompt.allow_free_text !== false || options.length > 0) && (
+      {(prompt.allow_free_text !== false || options.length > 0 || Boolean(onAttachFiles)) && (
         <UnifiedCardComposer
           surface={surface}
+          showInput={prompt.allow_free_text !== false || options.length > 0}
           multiline
           placeholder={options.length ? "Add a note or custom answer…" : "Your reply"}
           accessibilityLabel={options.length ? "Add a note or custom answer…" : "Your reply"}
@@ -1053,6 +1055,22 @@ interface RunAttachmentUploadArgs {
   ) => QuestionAttachmentItem[];
 }
 
+async function copyContentUriToCacheFile(uri: string, filename: string): Promise<string> {
+  const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, "_") || "attachment";
+  const dest = new File(Paths.cache, `qatt-${uuidv4()}-${safeName}`);
+  const src = new File(uri);
+  await src.copy(dest);
+  return dest.uri;
+}
+
+async function cleanupAttachmentCacheFiles(uris: ReadonlyArray<string | null | undefined>): Promise<void> {
+  await removeAttachmentCacheFiles(uris, {
+    cacheDirUri: Paths.cache.uri,
+    createFile: (uri) => new File(uri),
+    removePickerCacheFiles: (pickerUris) => removeDocumentPickerCacheFiles(pickerUris),
+  });
+}
+
 async function runAttachmentUpload({
   questionId,
   item,
@@ -1061,73 +1079,20 @@ async function runAttachmentUpload({
   removedIds,
   commitFiles,
 }: RunAttachmentUploadArgs): Promise<void> {
-  const assetUri = item.assetUri;
-  if (!assetUri) {
-    commitFiles((prev) => markAttachmentError(prev, item.localId, "Attachment file is unavailable."));
-    return;
-  }
-  const mimeType = (item.content_type || item.mimeType || "application/octet-stream").trim()
-    || "application/octet-stream";
-  const uploadPart = {
-    uri: assetUri,
-    name: item.filename,
-    type: mimeType,
-    ...(item.size_bytes > 0 ? { size: item.size_bytes } : {}),
-  };
-  let cleanupCache = false;
-  try {
-    const result = await client.uploadQuestionAttachment(
-      questionId,
-      uploadPart,
-      item.filename,
-      controller.signal,
-      {
-        onProgress: ({ percent }) => {
-          if (controller.signal.aborted || removedIds.has(item.localId)) return;
-          commitFiles((prev) => markAttachmentProgress(prev, item.localId, percent));
-        },
-      },
-    );
-    const uploadedId = result?.id ?? result?.attachment_id ?? null;
-    if (controller.signal.aborted || removedIds.has(item.localId)) {
-      if (uploadedId) {
-        try {
-          await client.deleteQuestionAttachment(questionId, uploadedId);
-        } catch {
-          // Best-effort cleanup of orphaned upload after cancel/remove race.
-        }
-      }
-      return;
-    }
-    const next = commitFiles((prev) => markAttachmentReady(prev, item.localId, result));
-    const stillPresent = next.some((entry) => entry.localId === item.localId);
-    if (!stillPresent && uploadedId) {
-      try {
-        await client.deleteQuestionAttachment(questionId, uploadedId);
-      } catch {
-        // Best-effort cleanup if item disappeared during commit.
-      }
-      return;
-    }
-    if (!isImageAttachment(item)) {
-      cleanupCache = true;
-    }
-  } catch (e) {
-    if (controller.signal.aborted || removedIds.has(item.localId)) return;
-    const msg = e instanceof Error && e.message ? e.message : "Upload failed.";
-    commitFiles((prev) => markAttachmentError(prev, item.localId, msg));
-  } finally {
-    if (controllers.get(item.localId) === controller) {
-      controllers.delete(item.localId);
-    }
-    if (cleanupCache) {
-      try {
-        await removeDocumentPickerCacheFiles([assetUri]);
-      } catch {
-        // Best-effort cleanup of staged non-image cache copy after upload success.
-      }
-    }
-  }
+  await runAttachmentUploadLifecycle({
+    questionId,
+    item,
+    controller,
+    controllers,
+    removedIds,
+    commitFiles,
+    upload: (qid, part, filename, signal, options) =>
+      client.uploadQuestionAttachment(qid, part, filename, signal, options),
+    deleteRemote: (qid, attachmentId) =>
+      client.deleteQuestionAttachment(qid, attachmentId),
+    copyToCache: (uri, filename) => copyContentUriToCacheFile(uri, filename),
+    removeCacheFiles: (uris) => cleanupAttachmentCacheFiles(uris),
+  });
 }
 const approvalReasonDraftKeyPrefix = "infinity.approvalReasonDraft.v1:";
 const approvalReasonDraftMaxAgeMs = 7 * 24 * 60 * 60 * 1000;
@@ -1565,13 +1530,16 @@ function Editor({
   const handlePickAttachments = useCallback(async () => {
     setError("");
     try {
+      // copyToCacheDirectory: false returns content:// URIs immediately without
+      // synchronously blocking the Android UI/bridge copying multi-select files.
       const picked = await getDocumentAsync({
-        copyToCacheDirectory: true,
+        copyToCacheDirectory: false,
         multiple: true,
       });
       if (picked.canceled || !picked.assets?.length) return;
       const pending = createPendingAttachmentItems(picked.assets);
       if (!pending.length) return;
+      // Commit optimistic uploading chips synchronously before kicking off any upload work.
       commitFiles((prev) => [...prev, ...pending]);
       // Limit concurrent uploads so picking multiple files does not saturate the JS bridge or network.
       const queue = [...pending];
@@ -1622,7 +1590,7 @@ function Editor({
       }
       if (target.assetUri) {
         try {
-          await removeDocumentPickerCacheFiles([target.assetUri]);
+          await cleanupAttachmentCacheFiles([target.assetUri]);
         } catch {
           // Best-effort cleanup of picker cache copy.
         }
@@ -1656,6 +1624,7 @@ function Editor({
         status: item.status,
         progress: item.progress,
         error: item.error ?? undefined,
+        item,
       })),
     [files],
   );
@@ -2149,7 +2118,7 @@ function Editor({
       }
       const cacheUris = collectCacheUrisToClean(filesRef.current);
       if (cacheUris.length > 0) {
-        void removeDocumentPickerCacheFiles(cacheUris).catch(() => {});
+        void cleanupAttachmentCacheFiles(cacheUris).catch(() => {});
       }
       uploads.delete(q.id);
       edited.delete(q.id);
@@ -2159,7 +2128,7 @@ function Editor({
       if (isAlreadyResolvedError(e)) {
         const cacheUris = collectCacheUrisToClean(filesRef.current);
         if (cacheUris.length > 0) {
-          void removeDocumentPickerCacheFiles(cacheUris).catch(() => {});
+          void cleanupAttachmentCacheFiles(cacheUris).catch(() => {});
         }
         uploads.delete(q.id);
         edited.delete(q.id);
@@ -3144,15 +3113,30 @@ function Editor({
               />
             </View>
           )}
-          <AttachmentStrip
-            items={files}
-            uploadingCount={attachmentGate.uploadingCount}
-            readyCount={attachmentGate.readyCount}
-            disabled={busy}
-            onPickFiles={handlePickFilesPress}
-            onRetry={handleRetryAttachment}
-            onRemove={handleRemoveAttachmentPress}
-          />
+          {!pagination?.currentPrompt && (
+            <View
+              testID="composer-input-box"
+              className="min-w-0 overflow-hidden rounded-xl border border-input-border bg-subtle/40"
+            >
+              <AttachmentStrip
+                items={files}
+                disabled={busy}
+                onRetry={handleRetryAttachment}
+                onRemove={handleRemoveAttachmentPress}
+              />
+              <View
+                testID="composer-toolbar"
+                className="flex-row items-center justify-between px-2 py-1.5"
+              >
+                <PaperclipButton
+                  uploadingCount={attachmentGate.uploadingCount}
+                  readyCount={attachmentGate.readyCount}
+                  disabled={busy}
+                  onPress={handlePickFilesPress}
+                />
+              </View>
+            </View>
+          )}
           {!attachmentGate.canSubmit && attachmentGate.reason && (
             <Text
               accessibilityRole="alert"

@@ -6,6 +6,8 @@ import { useControlTheme } from "../../components/ui/useControlTheme";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { useGlobalVoiceInput } from "../voice-input/VoiceInputProvider";
 import { createVoiceInputTarget } from "../voice-input/voiceInputSession";
+import { AttachmentStrip } from "./QuestionAttachmentStrip";
+import type { QuestionAttachmentItem } from "./attachmentState";
 import { getPillCopy } from "./pillI18n";
 
 export type UnifiedCardAttachment = {
@@ -15,6 +17,8 @@ export type UnifiedCardAttachment = {
   status?: "uploading" | "ready" | "error";
   progress?: number;
   error?: string;
+  /** Optional rich attachment item for square 64×64 image thumbnails / file chips. */
+  item?: QuestionAttachmentItem;
 };
 
 export type UnifiedCardComposerProps = {
@@ -24,6 +28,8 @@ export type UnifiedCardComposerProps = {
   placeholder?: string;
   accessibilityLabel?: string;
   editable?: boolean;
+  /** When false, hides the text input while keeping the outer box, attachment strip, and toolbar. */
+  showInput?: boolean;
   multiline?: boolean;
   minHeight?: number;
   numberOfLines?: number;
@@ -85,6 +91,7 @@ export function UnifiedCardComposer({
   placeholder,
   accessibilityLabel,
   editable = true,
+  showInput = true,
   multiline = true,
   minHeight = 40,
   numberOfLines,
@@ -225,6 +232,13 @@ export function UnifiedCardComposer({
     voice,
   ]);
 
+  const richItems: QuestionAttachmentItem[] = [];
+  const compactAttachments: UnifiedCardAttachment[] = [];
+  for (const att of attachments) {
+    if (att.item) richItems.push(att.item);
+    else compactAttachments.push(att);
+  }
+
   return (
     <View
       testID={testID ?? `unified-composer-${surface}`}
@@ -235,12 +249,23 @@ export function UnifiedCardComposer({
         backgroundColor: bgColor,
       }}
     >
-      {attachments.length > 0 && (
+      {richItems.length > 0 && (
+        <AttachmentStrip
+          items={richItems}
+          disabled={!editable}
+          onRetry={(localId) => {
+            const match = attachments.find((a) => a.id === localId);
+            if (match && onRetryAttachment) onRetryAttachment(match);
+          }}
+          onRemove={(localId) => onRemoveAttachment?.(localId)}
+        />
+      )}
+      {compactAttachments.length > 0 && (
         <View
           testID="unified-composer-attachments"
           className="min-w-0 flex-row flex-wrap gap-1.5"
         >
-          {attachments.map((att) => {
+          {compactAttachments.map((att) => {
             const label = att.filename ?? att.name ?? att.id;
             const pct = typeof att.progress === "number" && Number.isFinite(att.progress)
               ? Math.max(0, Math.min(100, Math.round(att.progress)))
@@ -303,26 +328,28 @@ export function UnifiedCardComposer({
           })}
         </View>
       )}
-      <Input
-        multiline={multiline}
-        numberOfLines={numberOfLines}
-        editable={editable}
-        placeholder={placeholder}
-        accessibilityLabel={accessibilityLabel ?? placeholder}
-        value={value}
-        onChangeText={onChangeText}
-        onFocus={handleFocus}
-        onBlur={handleBlur}
-        onSubmitEditing={onSubmitShortcut}
-        style={{
-          minHeight,
-          borderWidth: 0,
-          backgroundColor: "transparent",
-          paddingHorizontal: 0,
-          paddingVertical: 2,
-          textAlignVertical: multiline ? "top" : "center",
-        }}
-      />
+      {showInput && (
+        <Input
+          multiline={multiline}
+          numberOfLines={numberOfLines}
+          editable={editable}
+          placeholder={placeholder}
+          accessibilityLabel={accessibilityLabel ?? placeholder}
+          value={value}
+          onChangeText={onChangeText}
+          onFocus={handleFocus}
+          onBlur={handleBlur}
+          onSubmitEditing={onSubmitShortcut}
+          style={{
+            minHeight,
+            borderWidth: 0,
+            backgroundColor: "transparent",
+            paddingHorizontal: 0,
+            paddingVertical: 2,
+            textAlignVertical: multiline ? "top" : "center",
+          }}
+        />
+      )}
       <View className="min-w-0 flex-row items-center justify-between gap-2">
         <View className="flex-row items-center gap-1">
           <Pressable
@@ -345,25 +372,27 @@ export function UnifiedCardComposer({
             )}
           </Pressable>
         </View>
-        <View className="flex-row items-center gap-1">
-          <Pressable
-            testID="unified-composer-mic"
-            accessibilityRole="button"
-            accessibilityLabel={resolvedVoiceLabel}
-            accessibilityState={{ selected: isListening, disabled: voiceDisabled }}
-            disabled={voiceDisabled}
-            onPress={handleToggleVoice}
-            className="h-7 w-7 items-center justify-center rounded-full"
-            style={{
-              backgroundColor: isListening ? "rgba(59,130,246,0.16)" : "transparent",
-              borderWidth: isListening ? 1 : 0,
-              borderColor: isListening ? iconActive : "transparent",
-              opacity: voiceDisabled ? 0.4 : 1,
-            }}
-          >
-            <MicIcon color={isListening ? iconActive : iconMuted} />
-          </Pressable>
-        </View>
+        {showInput && (
+          <View className="flex-row items-center gap-1">
+            <Pressable
+              testID="unified-composer-mic"
+              accessibilityRole="button"
+              accessibilityLabel={resolvedVoiceLabel}
+              accessibilityState={{ selected: isListening, disabled: voiceDisabled }}
+              disabled={voiceDisabled}
+              onPress={handleToggleVoice}
+              className="h-7 w-7 items-center justify-center rounded-full"
+              style={{
+                backgroundColor: isListening ? "rgba(59,130,246,0.16)" : "transparent",
+                borderWidth: isListening ? 1 : 0,
+                borderColor: isListening ? iconActive : "transparent",
+                opacity: voiceDisabled ? 0.4 : 1,
+              }}
+            >
+              <MicIcon color={isListening ? iconActive : iconMuted} />
+            </Pressable>
+          </View>
+        )}
       </View>
     </View>
   );

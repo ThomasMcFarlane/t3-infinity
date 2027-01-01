@@ -45,7 +45,13 @@ import {
   subscribePendingNotificationTarget,
 } from "./useNotifications";
 import { parseApprovalCard } from "./approvalCard";
-import { formatHostApprovalTitle, hostApprovalRowId } from "./hostApprovals";
+import {
+  formatHostApprovalTitle,
+  hostApprovalRowId,
+  isHostApprovalThreadArchived,
+  isHostApprovalThreadSettled,
+  type HostApprovalThreadCandidate,
+} from "./hostApprovals";
 import { InboxHostApprovalCard, useInboxHostApprovals } from "./useInboxHostApprovals";
 import {
   resolveApprovalThreadLineage,
@@ -59,6 +65,11 @@ import {
   type Task,
   type Question,
 } from "./momento-api-client.mjs";
+import {
+  HOST_WORK_STATUSES,
+  resolvePillRunningState,
+  type HostWorkRow,
+} from "./thread-running-state.mjs";
 import {
   createSeenStore,
   latchWorkingIdentity,
@@ -111,6 +122,15 @@ type Props = {
   activity?: string | null;
   provider?: string;
   startedAt?: string | null;
+  pendingBackgroundTasks?: ReadonlyArray<any> | null;
+  projectedSubagents?: ReadonlyArray<any> | null;
+  childSubagentShells?: ReadonlyArray<any> | null;
+  reopenedRemoteTaskIds?: ReadonlySet<string> | null;
+  runningSubagentCount?: number | null;
+  turnStatus?: string | null;
+  blockedOnThreadWait?: boolean | null;
+  hasPendingChildRuns?: boolean | null;
+  remoteWorking?: boolean | null;
   input?: RequestCard;
   approvals?: RequestCard[];
   bottom?: number;
@@ -120,6 +140,7 @@ type Props = {
 };
 type Item = Row & {
   task?: Task;
+  hostWork?: HostWorkRow["hostWork"];
   question?: Question;
   adr?: AdrSummary;
   detail?: ReactNode;
@@ -400,14 +421,92 @@ export function InfinityPill(props: Props) {
     setProjectSearchQuery("");
     setPinnedDeepLinkTarget(null);
   }, [threadKey, props.scope]);
+  const currentThreadShell = useMemo(() => {
+    if (!props.threadId) return null;
+    return threadShells.find(
+      (shell) =>
+        shell.id === props.threadId &&
+        (!props.environmentId || shell.environmentId === props.environmentId),
+    ) ?? null;
+  }, [threadShells, props.threadId, props.environmentId]);
+  const derivedChildSubagentShells = useMemo(() => {
+    const isVisibleChild = (shell: unknown): boolean => {
+      const candidate = shell as unknown as HostApprovalThreadCandidate;
+      return !isHostApprovalThreadArchived(candidate) && !isHostApprovalThreadSettled(candidate);
+    };
+    if (Array.isArray(props.childSubagentShells) && props.childSubagentShells.length > 0) {
+      return props.childSubagentShells.filter(isVisibleChild);
+    }
+    if (!props.threadId) return [];
+    return threadShells.filter((shell) => {
+      if (shell.id === props.threadId && shell.environmentId === props.environmentId) return false;
+      if (!isVisibleChild(shell)) return false;
+      const delegatedParent =
+        shell.delegatedFrom &&
+        shell.delegatedFrom.threadId === props.threadId &&
+        (!props.environmentId || shell.delegatedFrom.environmentId === props.environmentId);
+      const lineageParent =
+        shell.lineage?.parentThreadId === props.threadId &&
+        shell.lineage?.relationshipToParent === "subagent" &&
+        (!props.environmentId || shell.environmentId === props.environmentId);
+      return Boolean(delegatedParent || lineageParent);
+    });
+  }, [props.childSubagentShells, props.threadId, props.environmentId, threadShells]);
+  const pillRunningState = useMemo(() => {
+    const mergedPendingBgTasks = [
+      ...(Array.isArray((currentThreadShell as { pendingBackgroundTasks?: ReadonlyArray<any> } | null)?.pendingBackgroundTasks)
+        ? ((currentThreadShell as { pendingBackgroundTasks?: ReadonlyArray<any> }).pendingBackgroundTasks ?? [])
+        : []),
+      ...(Array.isArray(props.pendingBackgroundTasks) ? props.pendingBackgroundTasks : []),
+    ];
+    const shellRunningSubagentCount =
+      (currentThreadShell as { runningSubagentCount?: number | null } | null)?.runningSubagentCount ?? null;
+    const effectiveRunningSubagentCount =
+      typeof props.runningSubagentCount === "number"
+        ? Math.max(props.runningSubagentCount, shellRunningSubagentCount ?? 0)
+        : shellRunningSubagentCount;
+    const effectiveTurnRunning =
+      Boolean(props.running) ||
+      Boolean(props.remoteWorking) ||
+      Boolean((currentThreadShell as { remoteWorking?: boolean } | null)?.remoteWorking);
+    return resolvePillRunningState({
+      isThreadRunning: effectiveTurnRunning,
+      context: {
+        environmentId: props.environmentId ?? null,
+        threadId: props.threadId ?? null,
+        pendingBackgroundTasks: mergedPendingBgTasks,
+        projectedSubagents: props.projectedSubagents ?? null,
+        childSubagentShells: derivedChildSubagentShells,
+        reopenedRemoteTaskIds: props.reopenedRemoteTaskIds ?? null,
+        runningSubagentCount: effectiveRunningSubagentCount,
+      },
+      activeTasksCount: feed?.activeTasks.length ?? 0,
+      isMomentoUnavailable: Boolean(paused && !feed?.activeTasks.length),
+    });
+  }, [
+    currentThreadShell,
+    props.pendingBackgroundTasks,
+    props.runningSubagentCount,
+    props.running,
+    props.remoteWorking,
+    props.environmentId,
+    props.threadId,
+    props.projectedSubagents,
+    props.reopenedRemoteTaskIds,
+    derivedChildSubagentShells,
+    feed?.activeTasks.length,
+    paused,
+  ]);
+  const isCurrentThreadActive = pillRunningState.isCurrentThreadActive;
+  const hostWorkRows = pillRunningState.hostWork;
   useEffect(() => {
     setLatchedWorking((prev) => {
       const next = latchWorkingIdentity(prev, {
         key: threadKey,
         provider: props.provider,
-        running: props.running,
+        running: isCurrentThreadActive,
         startedAt: props.startedAt,
-        nowIso: props.running ? new Date().toISOString() : undefined,
+        nowIso: isCurrentThreadActive ? new Date().toISOString() : undefined,
       });
       if (
         prev.key === next.key &&
@@ -418,11 +517,11 @@ export function InfinityPill(props: Props) {
       }
       return next;
     });
-  }, [threadKey, props.provider, props.running, props.startedAt]);
+  }, [threadKey, props.provider, isCurrentThreadActive, props.startedAt]);
   const activeProvider =
     (typeof props.provider === "string" && props.provider.trim() ? props.provider.trim() : undefined) ??
     (latchedWorking.key === threadKey ? latchedWorking.provider : undefined);
-  const activeStartedAt = props.running
+  const activeStartedAt = isCurrentThreadActive
     ? props.startedAt || (latchedWorking.key === threadKey ? latchedWorking.startedAt : undefined)
     : undefined;
   const widgetScope = deriveWidgetScope({ scope: props.scope, threadTitle: props.threadTitle });
@@ -505,25 +604,42 @@ export function InfinityPill(props: Props) {
       });
     };
     for (const task of feed?.waitingTasks ?? []) taskRow(task, "waiting");
+    for (const hw of hostWorkRows) {
+      nextRows.push({
+        id: hw.id,
+        tab: "own",
+        title: hw.title,
+        severity: "Normal",
+        project: hw.hostWork.meta,
+        revision: hw.status,
+        hostWork: hw.hostWork,
+        ...(hw.hostWork.target ? { threadRef: hw.hostWork.target } : {}),
+      });
+    }
     for (const task of feed?.activeTasks ?? []) taskRow(task, "own");
-    if (props.running && !feed?.activeTasks.length)
+    if (props.running && !hostWorkRows.length && !feed?.activeTasks.length) {
+      const turnStatus = HOST_WORK_STATUSES.get(props.turnStatus ?? "") ?? "Running";
       nextRows.push({
         id: "run:" + props.environmentId + ":" + props.threadId,
         tab: "own",
-        title: props.activity || "Working",
+        title: props.activity || props.threadTitle?.trim() || "Working",
         severity: "Normal",
-        project,
+        project: [turnStatus, project].filter(Boolean).join(" · "),
         revision: props.startedAt ?? "running",
       });
+    }
     return nextRows;
   }, [
     props.approvals,
     props.environmentId,
     props.threadId,
+    props.threadTitle,
     props.input,
     props.running,
     props.activity,
     props.startedAt,
+    props.turnStatus,
+    hostWorkRows,
     inboxHostApprovals,
     project,
     questions,
@@ -1026,6 +1142,7 @@ export function InfinityPill(props: Props) {
   const bar = (
     <PillBar
       {...props}
+      running={isCurrentThreadActive}
       provider={activeProvider}
       startedAt={activeStartedAt}
       counts={unfilteredCounts}

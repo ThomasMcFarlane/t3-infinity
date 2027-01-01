@@ -24,7 +24,12 @@ import {
 } from "./inbox-project-filter.mjs";
 import { getMobileSidebarStrings } from "./mobile-sidebar-parity.mjs";
 import {
+  isThreadShellActive,
+  resolveThreadBackgroundStatus,
+} from "./thread-running-state.mjs";
+import {
   buildSidebarAttentionMap,
+  buildSidebarBackgroundStatusMap,
   buildSidebarRowAttentionMap,
   createStatusObserver,
   defaults,
@@ -120,7 +125,7 @@ export function useSidebarList(
   const strings = useMemo(() => getMobileSidebarStrings(locale), [locale]);
   const [menu, open] = useState<Menu | null>(null);
   const { threads, now, selectedThreadKey, searchQuery } = options;
-  const [observe] = useState(createStatusObserver);
+  const [observe] = useState(() => createStatusObserver(isThreadShellActive));
   const shells = useThreadShells();
   const visibleShells = useVisibleThreadShells(visible && !!prefs.needsInput);
   const connectedEnvironmentIds = useAtomValue(connectedEnvironmentIdsAtom);
@@ -187,6 +192,10 @@ export function useSidebarList(
         hostPendingRequests,
       }),
     [allThreadsByKey, momentoRowAttentionMap, connectedEnvSet, hostPendingRequests],
+  );
+  const backgroundStatusMap = useMemo(
+    () => buildSidebarBackgroundStatusMap(allThreadsByKey, { resolveThreadBackgroundStatus }),
+    [allThreadsByKey],
   );
   const view = prefs.view ?? (options.projectFolders ? "native" : "groups");
   const searching = !!searchQuery.trim();
@@ -387,6 +396,7 @@ export function useSidebarList(
     menu,
     groups,
     attention,
+    backgroundStatusMap,
     rowAttentionMap,
     owners,
     ordered,

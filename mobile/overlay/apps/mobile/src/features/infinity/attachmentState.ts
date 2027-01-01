@@ -117,6 +117,11 @@ export function markAttachmentUploading(
   items: ReadonlyArray<QuestionAttachmentItem>,
   localId: string,
 ): QuestionAttachmentItem[] {
+  const existing = items.find((item) => item.localId === localId);
+  if (!existing) return items as QuestionAttachmentItem[];
+  if (existing.status === "uploading" && existing.progress === 0 && existing.error === null) {
+    return items as QuestionAttachmentItem[];
+  }
   return patchAttachmentItem(items, localId, {
     status: "uploading",
     progress: 0,
@@ -130,6 +135,11 @@ export function markAttachmentProgress(
   percent: number,
 ): QuestionAttachmentItem[] {
   const clamped = clampUploadPercent(percent);
+  const existing = items.find((item) => item.localId === localId);
+  if (!existing) return items as QuestionAttachmentItem[];
+  if (existing.status === "uploading" && existing.progress === clamped && existing.error === null) {
+    return items as QuestionAttachmentItem[];
+  }
   return patchAttachmentItem(items, localId, {
     status: "uploading",
     progress: clamped,
@@ -268,9 +278,264 @@ export function collectCacheUrisToClean(
 ): string[] {
   const uris = new Set<string>();
   for (const item of items) {
-    if (item.assetUri) {
+    if (item.assetUri && item.assetUri.startsWith("file://")) {
       uris.add(item.assetUri);
     }
   }
   return [...uris];
+}
+
+export const STAGED_ATTACHMENT_CACHE_PREFIX = "qatt-";
+
+export function shouldFallbackContentUriUpload(err: unknown, uri: string | null | undefined): boolean {
+  if (typeof uri !== "string" || !uri.startsWith("content://")) {
+    return false;
+  }
+  if (!err || typeof err !== "object") {
+    return true;
+  }
+  const record = err as { status?: unknown; name?: unknown; code?: unknown; message?: unknown };
+  if (typeof record.status === "number" && Number.isFinite(record.status) && record.status >= 400) {
+    return false;
+  }
+  const name = typeof record.name === "string" ? record.name : "";
+  if (name === "AbortError" || name === "TimeoutError") {
+    return false;
+  }
+  const code = typeof record.code === "string" ? record.code : "";
+  if (code === "ETIMEDOUT" || code === "ABORT_ERR") {
+    return false;
+  }
+  const message = typeof record.message === "string" ? record.message : "";
+  if (/\b(?:timed?\s*out|aborted)\b/i.test(message)) {
+    return false;
+  }
+  return true;
+}
+
+export function isStagedAttachmentCacheUri(
+  uri: string | null | undefined,
+  cacheDirUri: string | null | undefined,
+): boolean {
+  if (typeof uri !== "string" || typeof cacheDirUri !== "string") return false;
+  if (!uri.startsWith("file://") || !cacheDirUri.startsWith("file://")) return false;
+  const normalizedUri = uri.split(/[?#]/, 1)[0];
+  if (!normalizedUri || normalizedUri.includes("\\")) return false;
+  let decodedPath: string;
+  let decodedCache: string;
+  try {
+    decodedPath = decodeURIComponent(normalizedUri.slice("file://".length));
+    decodedCache = decodeURIComponent(cacheDirUri.slice("file://".length));
+  } catch {
+    return false;
+  }
+  const cacheBase = decodedCache.endsWith("/") ? decodedCache : `${decodedCache}/`;
+  if (!decodedPath.startsWith(cacheBase)) return false;
+  const relative = decodedPath.slice(cacheBase.length);
+  if (!relative || relative.includes("/") || relative.includes("..")) return false;
+  return relative.startsWith(STAGED_ATTACHMENT_CACHE_PREFIX);
+}
+
+export interface StagedCacheFileHandle {
+  uri: string;
+  exists?: boolean;
+  delete: () => void | Promise<void>;
+}
+
+export async function removeAttachmentCacheFiles(
+  uris: ReadonlyArray<string | null | undefined>,
+  deps: {
+    cacheDirUri: string;
+    createFile: (uri: string) => StagedCacheFileHandle;
+    removePickerCacheFiles?: (uris: string[]) => Promise<unknown>;
+  },
+): Promise<{ deletedStaged: string[]; forwardedPicker: string[] }> {
+  const unique = new Set<string>();
+  for (const uri of uris) {
+    if (typeof uri === "string" && uri.trim()) unique.add(uri);
+  }
+  const deletedStaged: string[] = [];
+  const forwardedPicker: string[] = [];
+  for (const uri of unique) {
+    if (isStagedAttachmentCacheUri(uri, deps.cacheDirUri)) {
+      try {
+        const handle = deps.createFile(uri);
+        if (handle.exists !== false) {
+          await handle.delete();
+          deletedStaged.push(uri);
+        }
+      } catch {
+        // Best-effort cleanup of staged qatt-* cache file.
+      }
+    } else {
+      forwardedPicker.push(uri);
+    }
+  }
+  if (forwardedPicker.length > 0 && deps.removePickerCacheFiles) {
+    try {
+      await deps.removePickerCacheFiles(forwardedPicker);
+    } catch {
+      // Best-effort cleanup of DocumentPicker cache files.
+    }
+  }
+  return { deletedStaged, forwardedPicker };
+}
+
+export interface AttachmentUploadLifecycleDeps<TResult extends {
+  id?: string | null;
+  attachment_id?: string | null;
+  filename?: string | null;
+  content_type?: string | null;
+  size_bytes?: number | null;
+}> {
+  questionId: string;
+  item: QuestionAttachmentItem;
+  controller: AbortController;
+  controllers: Map<string, AbortController>;
+  removedIds: Set<string>;
+  commitFiles: (
+    updater: (prev: QuestionAttachmentItem[]) => QuestionAttachmentItem[],
+  ) => QuestionAttachmentItem[];
+  upload: (
+    questionId: string,
+    part: { uri: string; name: string; type: string; size?: number },
+    filename: string,
+    signal: AbortSignal,
+    options: { onProgress: (evt: { percent: number }) => void },
+  ) => Promise<TResult>;
+  deleteRemote: (questionId: string, attachmentId: string) => Promise<unknown>;
+  copyToCache: (uri: string, filename: string) => Promise<string>;
+  removeCacheFiles: (uris: string[]) => Promise<unknown>;
+}
+
+export async function runAttachmentUploadLifecycle<TResult extends {
+  id?: string | null;
+  attachment_id?: string | null;
+  filename?: string | null;
+  content_type?: string | null;
+  size_bytes?: number | null;
+}>({
+  questionId,
+  item,
+  controller,
+  controllers,
+  removedIds,
+  commitFiles,
+  upload,
+  deleteRemote,
+  copyToCache,
+  removeCacheFiles,
+}: AttachmentUploadLifecycleDeps<TResult>): Promise<void> {
+  let effectiveUri = item.assetUri;
+  if (!effectiveUri) {
+    commitFiles((prev) => markAttachmentError(prev, item.localId, "Attachment file is unavailable."));
+    return;
+  }
+  const mimeType = (item.content_type || item.mimeType || "application/octet-stream").trim()
+    || "application/octet-stream";
+  const uploadOnce = (uri: string) => {
+    const uploadPart = {
+      uri,
+      name: item.filename,
+      type: mimeType,
+      ...(item.size_bytes > 0 ? { size: item.size_bytes } : {}),
+    };
+    return upload(
+      questionId,
+      uploadPart,
+      item.filename,
+      controller.signal,
+      {
+        onProgress: ({ percent }) => {
+          if (controller.signal.aborted || removedIds.has(item.localId)) return;
+          commitFiles((prev) => markAttachmentProgress(prev, item.localId, percent));
+        },
+      },
+    );
+  };
+  let cleanupCache = false;
+  let cachedFallbackUri: string | null = null;
+  try {
+    let result: TResult;
+    try {
+      result = await uploadOnce(effectiveUri);
+    } catch (directError) {
+      if (controller.signal.aborted || removedIds.has(item.localId)) {
+        if (removedIds.has(item.localId) && effectiveUri.startsWith("file://")) {
+          cleanupCache = true;
+        }
+        return;
+      }
+      if (!shouldFallbackContentUriUpload(directError, effectiveUri)) {
+        throw directError;
+      }
+      // Streamed/pipe content:// URIs (e.g. Google Drive) can fail direct OkHttp upload
+      // when content-length is unknown. Copy asynchronously to cache after chips render
+      // and retry with the file:// URI.
+      cachedFallbackUri = await copyToCache(effectiveUri, item.filename);
+      effectiveUri = cachedFallbackUri;
+      commitFiles((prev) =>
+        patchAttachmentItem(prev, item.localId, { assetUri: cachedFallbackUri }),
+      );
+      if (controller.signal.aborted || removedIds.has(item.localId)) {
+        if (removedIds.has(item.localId)) {
+          cleanupCache = true;
+        }
+        return;
+      }
+      result = await uploadOnce(cachedFallbackUri);
+    }
+    const uploadedId = result?.id ?? result?.attachment_id ?? null;
+    if (controller.signal.aborted || removedIds.has(item.localId)) {
+      if (removedIds.has(item.localId) && (cachedFallbackUri || effectiveUri.startsWith("file://"))) {
+        cleanupCache = true;
+      }
+      if (uploadedId) {
+        try {
+          await deleteRemote(questionId, uploadedId);
+        } catch {
+          // Best-effort cleanup of orphaned upload after cancel/remove race.
+        }
+      }
+      return;
+    }
+    const next = commitFiles((prev) => markAttachmentReady(prev, item.localId, result));
+    const stillPresent = next.some((entry) => entry.localId === item.localId);
+    if (!stillPresent) {
+      if (cachedFallbackUri || effectiveUri.startsWith("file://")) {
+        cleanupCache = true;
+      }
+      if (uploadedId) {
+        try {
+          await deleteRemote(questionId, uploadedId);
+        } catch {
+          // Best-effort cleanup if item disappeared during commit.
+        }
+      }
+      return;
+    }
+    if (!isImageAttachment(item)) {
+      cleanupCache = true;
+    }
+  } catch (e) {
+    if (controller.signal.aborted || removedIds.has(item.localId)) {
+      if (removedIds.has(item.localId) && (cachedFallbackUri || effectiveUri.startsWith("file://"))) {
+        cleanupCache = true;
+      }
+      return;
+    }
+    const msg = e instanceof Error && e.message ? e.message : "Upload failed.";
+    commitFiles((prev) => markAttachmentError(prev, item.localId, msg));
+  } finally {
+    if (controllers.get(item.localId) === controller) {
+      controllers.delete(item.localId);
+    }
+    if (cleanupCache && effectiveUri.startsWith("file://")) {
+      try {
+        await removeCacheFiles([effectiveUri]);
+      } catch {
+        // Best-effort cleanup of staged cache copy.
+      }
+    }
+  }
 }

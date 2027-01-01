@@ -9169,58 +9169,12 @@ export function selectDefaultPillTab({
   return currentTab ?? "input";
 }
 
-// ChatView exposes the same work through its projection, background queue and
-// active child shells. A task can acquire a child ID after it first appears.
-const HOST_WORK_STATUSES = new Map([
-  ["pending", "Pending"], ["preparing", "Preparing"], ["starting", "Starting"], ["queued", "Queued"],
-  ["running", "Running"], ["in_progress", "Running"], ["waiting", "Waiting"], ["blocked", "Waiting"],
-]);
-
-export function collectHostWork(context) {
-  const rows = new Map();
-  const taskKeys = new Map();
-  const kinds = { subagent: "Subagent", command: "Command", monitor: "Monitor", background_task: "Background task" };
-  const add = (task, kind, taskId, childId, environmentId, title, status) => {
-    const targetId = childId ?? task.sourceThreadId ?? context.threadId;
-    const target = targetId && environmentId ? { environmentId, threadId: targetId } : null;
-    const id = childId ? `host:child:${environmentId}:${childId}` : `host:task:${taskId}`;
-    const previous = rows.get(id);
-    if (taskId) taskKeys.set(taskId, id);
-    const label = previous?.title || (typeof title === "string" ? title.trim() : "") || kinds[kind] || "Background task";
-    const meta = [status, kinds[kind] ?? "Background task", environmentId].filter(Boolean).join(" · ");
-    rows.set(id, { id, title: label, status, kind, hostWork: { meta, target } });
-  };
-
-  for (const agent of context.projectedSubagents ?? []) {
-    const reopened = context.reopenedRemoteTaskIds?.has?.(agent.id) === true;
-    const status = reopened ? "Running" : HOST_WORK_STATUSES.get(agent.status);
-    if (!status) continue;
-    add(agent, "subagent", agent.id, agent.remoteChild?.threadId ?? agent.childThreadId,
-      agent.remoteChild?.environmentId ?? context.environmentId, agent.title || agent.remoteChild?.label, status);
-    for (const member of agent.workflow?.agents ?? []) {
-      if (member.state !== "running" && member.state !== "queued") continue;
-      add(member, "subagent", `${agent.id}:${member.index}`, member.childThreadId,
-        context.environmentId, member.label, member.state === "queued" ? "Queued" : "Running");
-    }
-  }
-  for (const child of context.childSubagentShells ?? []) {
-    const status = HOST_WORK_STATUSES.get(child.activityRunStatus ?? child.status ?? child.runtime?.status);
-    if (status) add(child, "subagent", null, child.id, child.environmentId ?? context.environmentId, child.title, status);
-  }
-  for (const task of context.pendingBackgroundTasks ?? []) {
-    const previous = rows.get(taskKeys.get(task.taskId));
-    if (previous && (!task.childThreadId || previous.id.startsWith("host:child:"))) continue;
-    if (previous) rows.delete(previous.id);
-    add(task, task.kind, task.taskId, task.childThreadId, context.environmentId,
-      previous?.title || task.description || task.command, task.needsUserAction ? "Waiting" : "Running");
-  }
-  const missing = (context.runningSubagentCount ?? 0) - [...rows.values()].filter((row) => row.kind === "subagent").length;
-  if (missing > 0) {
-    add({}, "subagent", "unresolved", null, context.environmentId,
-      missing === 1 ? "1 active subagent" : `${missing} active subagents`, "Running");
-  }
-  return [...rows.values()];
-}
+import {
+  HOST_WORK_STATUSES,
+  collectHostWork,
+  resolvePillRunningState,
+} from "./thread-running-state.mjs";
+export { HOST_WORK_STATUSES, collectHostWork };
 
 const EMPTY_CONTEXT = Object.freeze({});
 const UTF8_TEXT_ENCODER = typeof TextEncoder === "function" ? new TextEncoder() : null;
@@ -14140,11 +14094,15 @@ export function NativeBottomPill({
     return activeTasks.find((task) => doesTaskMatchThread(task, { threadId, chatKey, environmentId })) ?? null;
   }, [activeTasks, threadId, chatKey, environmentId]);
 
-  const hasActiveTurn = typeof context.isThreadRunning === "boolean"
-    ? context.isThreadRunning
-    : Boolean(currentThreadActiveTask);
-  const hostWork = collectHostWork(context);
-  const isCurrentThreadActive = hasActiveTurn || hostWork.length > 0;
+  const {
+    hostWork,
+    hasActiveTurn,
+    isCurrentThreadActive,
+  } = resolvePillRunningState({
+    isThreadRunning: context.isThreadRunning,
+    hasCurrentThreadActiveTask: Boolean(currentThreadActiveTask),
+    context,
+  });
   const currentThreadActivity = extractCurrentThreadActivityFromContext(context);
   if (context.isThreadRunning === true) {
     const activity = resolveOwnActivityLabel(currentThreadActivity, null);

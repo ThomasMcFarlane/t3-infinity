@@ -2601,26 +2601,8 @@ function safePostToEmbed(iframeWindow, widgetOrigin, message) {
   }
 }
 
-const ACTIVE_THREAD_RUN_STATUSES = new Set(["running", "working", "in_progress"]);
-
-export function isThreadShellActive(thread) {
-  if (!thread || typeof thread !== "object") return false;
-  if ((thread.activeRunId ?? thread.runtime?.activeRunId) != null) return true;
-  if (thread.isWorking === true || thread.runtime?.isWorking === true) return true;
-  const statuses = [
-    thread.latestRun?.status,
-    thread.runtime?.latestRun?.status,
-    thread.status,
-    thread.runtime?.status,
-    thread.session?.status,
-  ];
-  for (const raw of statuses) {
-    if (typeof raw === "string" && ACTIVE_THREAD_RUN_STATUSES.has(raw.trim().toLowerCase())) {
-      return true;
-    }
-  }
-  return false;
-}
+export { isThreadForegroundActive, isThreadShellActive } from "./thread-running-state.mjs";
+import { isThreadForegroundActive, isThreadShellActive } from "./thread-running-state.mjs";
 
 const THREAD_LINEAGE_ROW_CACHE = new WeakMap();
 const THREAD_LINEAGE_GRAPH_CACHE = new WeakMap();
@@ -2920,7 +2902,7 @@ function resolveCurrentThreadShell(threadShells, { chatKey = null, threadId = nu
 
 export function resolveCurrentThreadRunning(threadShells, identity) {
   const matched = resolveCurrentThreadShell(threadShells, identity);
-  return matched ? isThreadShellActive(matched) : null;
+  return matched ? isThreadForegroundActive(matched) : null;
 }
 
 const lastEmbedNeedsInputByKey = new Map();
@@ -6054,7 +6036,7 @@ export function ComposerWidgetSlot({
   }
   const resolvedIsThreadRunning = typeof isThreadRunning === "boolean"
     ? isThreadRunning
-    : isWorking || (currentShell ? isThreadShellActive(currentShell) : null);
+    : isWorking || (currentShell ? isThreadForegroundActive(currentShell) : null);
 
   const threadChainKeys = useMemoHook(
     () => collectThreadChainKeys(latestRenderDataRef.current.threadShells, { chatKey, threadId, environmentId }),
