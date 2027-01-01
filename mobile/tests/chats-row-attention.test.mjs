@@ -663,9 +663,53 @@ test("mo-18klbe R2 Blocker 3, 4, 6 & Should-Fix 3: Android sidebar organise, 4-b
   assert.equal(sidebar.attentionRank(sidebarAttn.get("h:input")) < sidebar.attentionRank(sidebarAttn.get("h:adr")), true);
   assert.equal(sidebar.attentionRank(sidebarAttn.get("h:adr")) < sidebar.attentionRank(sidebarAttn.get("h:rft")), true);
 
-  // Verify HomeScreen patch wires sidebar.rowAttentionMap into ThreadListRow so sort and badge share one map
+  // Verify HomeScreen patch wires sidebar.rowAttentionMap into ThreadListRow with NO fallback to threadAttentionMap
   const patch09 = readFileSync(new URL("../patches/09-mobile-sidebar-parity.patch", import.meta.url), "utf8");
-  assert.match(patch09, /attention=\{sidebar\.rowAttentionMap\.get\(threadKey\)/);
+  assert.match(patch09, /attention=\{sidebar\.rowAttentionMap\.get\(threadKey\) \?\? null\}/);
+  assert.match(patch09, /-\s*const threadAttentionMap = useMomentoThreadAttentionMap\(props\.threads\);/);
+
+  // (j) R5 Blocker 1: ISO `now` parsed via Date.parse clears expired approvals
+  const useSidebarListSrc = readFileSync(
+    new URL("../overlay/apps/mobile/src/features/infinity/useSidebarList.ts", import.meta.url),
+    "utf8",
+  );
+  assert.match(useSidebarListSrc, /Date\.parse\(now\)/);
+  const isoNow = "2026-03-15T12:00:00Z";
+  const expiredMap = buildThreadAttentionMap(
+    [{
+      id: "q-exp",
+      status: "open",
+      thread_key: "h:input",
+      expires_at: "2026-03-15T11:00:00Z",
+      approval: { action: "pod_raise", source: "broker", subject: { thread: "h:input" } },
+    }],
+    [t("input")],
+    deps,
+    Date.parse(isoNow),
+  );
+  assert.equal(expiredMap.has("h:input"), false, "expired approval must clear when numeric Date.parse(isoNow) is passed");
+
+  // (k) R5 Blocker 3: Momento attention does NOT re-propagate to settled or cross-org parents in buildSidebarAttentionMap
+  const guardedThreads = new Map([
+    ["h:settled-orch", t("settled-orch", { settledAt: "2026-01-01", settledOverride: "settled", projectName: "DynacomSolutions/HoardDB" })],
+    ["h:settled-child", t("settled-child", { projectName: "DynacomSolutions/HoardDB", lineage: { parentThreadId: "settled-orch", relationshipToParent: "subagent" } })],
+    ["h:orgA-orch", t("orgA-orch", { projectName: "OrgA/HoardDB" })],
+    ["h:orgB-child", t("orgB-child", { projectName: "OrgB/HoardDB", lineage: { parentThreadId: "orgA-orch", relationshipToParent: "subagent" } })],
+  ]);
+  const guardedRowMap = buildThreadAttentionMap(
+    [
+      { id: "q-rft-child", status: "open", kind: "sign_off", project: "DynacomSolutions/HoardDB", thread_key: "h:settled-child", prompts: [{ id: "s", prompt: "ok?" }] },
+      { id: "q-orgB", status: "open", project: "OrgB/HoardDB", thread_key: "h:orgB-child", approval: { action: "pod_raise", source: "broker", subject: { thread: "h:orgB-child" } } },
+    ],
+    [...guardedThreads.values()],
+    deps,
+    now,
+  );
+  const guardedSidebar = sidebar.buildSidebarAttentionMap(guardedThreads, guardedRowMap);
+  assert.equal(guardedSidebar.has("h:settled-orch"), false, "settled parent must not receive child Momento ready_for_test");
+  assert.equal(guardedSidebar.has("h:orgA-orch"), false, "cross-org parent must not receive OrgB child Momento approval");
+  assert.equal(guardedSidebar.get("h:settled-child")?.readyForTest, true);
+  assert.equal(guardedSidebar.get("h:orgB-child")?.approval, true);
 
   // (i) R4 Should-Fix 2: root-first lineage_links [root, worker, child] still picks nearest ancestor (worker)
   const rootFirstLinksMap = buildThreadAttentionMap(

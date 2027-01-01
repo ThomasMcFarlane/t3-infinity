@@ -473,6 +473,20 @@ test("mo-18klbe R2 Blocker 6: nearest ancestor, no cross-org leakage, no unrelat
       }),
     ]));
     assert.deepEqual([...sidebarRequestKeys(fParentRoot.read(), keyOf).approval], ["h:worker"]);
+
+    // (g) Root-first lineage_links [inbox, orch, worker, child] still picks nearest ancestor (worker) on Desktop
+    const fRootFirstLinks = createPendingFixture(t, [worker, orch, inbox], ["h"]);
+    fRootFirstLinks.send("momento-questions", buildQuestionAttentionItems([
+      q("DynacomSolutions/HoardDB", {
+        lineage_links: [
+          { thread_id: "h:inbox", title: "Inbox" },
+          { thread_id: "h:orch", title: "HoardDB Orchestrator" },
+          { thread_id: "h:worker", title: "Worker" },
+          { thread_id: "h:agent-run-8444a4dcef", title: "Child" },
+        ],
+      }),
+    ]));
+    assert.deepEqual([...sidebarRequestKeys(fRootFirstLinks.read(), keyOf).approval], ["h:worker"]);
   }
 });
 

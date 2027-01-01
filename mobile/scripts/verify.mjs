@@ -45,7 +45,8 @@ assert.match(source("src/features/home/HomeRouteScreen.tsx"), /<UnofficialNotice
 assert.doesNotMatch(source("src/features/home/HomeRouteScreen.tsx"), /<InfinityPill\b/);
 assert.match(source("src/features/settings/SettingsAboutRouteScreen.tsx"), /<UnofficialNotice/);
 assert.match(source("src/features/threads/ThreadDetailScreen.tsx"), /<InfinityPill\b/);
-assert.match(source("src/features/home/HomeScreen.tsx"), /useMomentoThreadAttentionMap/);
+assert.match(source("src/features/home/HomeScreen.tsx"), /sidebar\.rowAttentionMap\.get\(threadKey\)/);
+assert.match(source("src/features/infinity/useSidebarList.ts"), /useMomentoThreadAttentionMap/);
 assert.match(source("src/features/threads/thread-list-items.tsx"), /<ThreadRowAttentionBadges/);
 assert.match(config, /permissions:\s*\["android\.permission\.POST_NOTIFICATIONS"\]/);
 assert.match(source("src/App.tsx"), /useEffect\(startInfinityNotifications,\s*\[\]\)/);

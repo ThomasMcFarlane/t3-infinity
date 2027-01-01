@@ -145,7 +145,11 @@ export function useSidebarList(
       };
     });
   }, [allThreadsByKey, projectByKey]);
-  const rowAttentionMap = useMomentoThreadAttentionMap(attentionCandidates, now);
+  const nowMs = useMemo(() => {
+    const parsed = Date.parse(now);
+    return Number.isFinite(parsed) ? parsed : Date.now();
+  }, [now]);
+  const rowAttentionMap = useMomentoThreadAttentionMap(attentionCandidates, nowMs);
   const attention = useMemo(
     () => buildSidebarAttentionMap(allThreadsByKey, rowAttentionMap),
     [allThreadsByKey, rowAttentionMap],

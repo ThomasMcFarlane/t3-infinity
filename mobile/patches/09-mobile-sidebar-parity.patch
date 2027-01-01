@@ -40,8 +40,8 @@ diff --git a/apps/mobile/src/features/home/HomeScreen.tsx b/apps/mobile/src/feat
 index 1ae2bbc..ebbe7b0 100644
 --- a/apps/mobile/src/features/home/HomeScreen.tsx
 +++ b/apps/mobile/src/features/home/HomeScreen.tsx
-@@ -1,4 +1,7 @@
- import { useMomentoThreadAttentionMap } from "../infinity/useMomento";
+@@ -1,4 +1,6 @@
+-import { useMomentoThreadAttentionMap } from "../infinity/useMomento";
 +import { SidebarBar, SectionHeader, ThreadTools } from "../infinity/SidebarControls";
 +import { useSidebarList } from "../infinity/useSidebarList";
 +import { attentionStatus, keyOf, type Section } from "../infinity/sidebar";
@@ -65,7 +65,7 @@ index 1ae2bbc..ebbe7b0 100644
  // Rows away from the viewport skip their swipe actions (see
  // swipe-row-activation), so render further ahead: a fast fling then reaches
  // rows that are already built instead of rows still being rebuilt.
-@@ -280,7 +282,7 @@ export function HomeScreen(props: HomeScreenProps) {
+@@ -280,14 +281,13 @@ export function HomeScreen(props: HomeScreenProps) {
    const sidebarSurface = usePaneRole() === "sidebar" && primaryColumn !== null;
    const contentBackground = sidebarSurface ? "bg-drawer" : "bg-screen";
    const containerClassName = cn(
@@ -74,6 +74,13 @@ index 1ae2bbc..ebbe7b0 100644
      Platform.OS === "android" ? "bg-header" : contentBackground,
    );
    const columnMetrics = useNativeColumnLayoutMetrics();
+   const selectedThreadKey = activeNewTask ? null : sidebarRowThreadKey;
+   const fullSwipeWidth = primaryColumn && columnMetrics ? columnMetrics.width - 20 : undefined;
+   const queuedThreadKeys = useQueuedThreadKeys();
+-  const threadAttentionMap = useMomentoThreadAttentionMap(props.threads);
+   const openSwipeableRef = useRef<SwipeableMethods | null>(null);
+   const homeScrollGesture = useNativeGesture();
+   const insets = useSafeAreaInsets();
 @@ -555,7 +557,8 @@ export function HomeScreen(props: HomeScreenProps) {
      contentOnlyThreadKeys,
      olderSettledShelf,
@@ -126,11 +133,11 @@ index 1ae2bbc..ebbe7b0 100644
      if (item.type === "list-shelf-spacer") {
        return <ThreadListShelfSpacer store={shelfAnchor.store} />;
      }
-@@ -839,6 +848,7 @@ export function HomeScreen(props: HomeScreenProps) {
+@@ -839,6 +846,7 @@ export function HomeScreen(props: HomeScreenProps) {
      return (
        <ThreadListRow
 -        attention={threadAttentionMap.get(threadKey) ?? null}
-+        attention={sidebar.rowAttentionMap.get(threadKey) ?? threadAttentionMap.get(threadKey) ?? null}
++        attention={sidebar.rowAttentionMap.get(threadKey) ?? null}
 +        attentionStatus={attentionStatus(sidebar.attention.get(keyOf(thread)))}
          threadSwipes={threadSwipes}
          rowLayout={rowLayout}

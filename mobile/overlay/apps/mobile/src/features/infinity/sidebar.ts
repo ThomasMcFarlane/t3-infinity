@@ -312,7 +312,7 @@ export function buildSidebarAttentionMap(
 ): Map<string, Attention> {
   const alerts = new Map<string, Attention>();
   const queue: string[] = [];
-  function merge(key: string, incoming: Attention) {
+  function merge(key: string, incoming: Attention, enqueue: boolean) {
     const thread = allThreads.get(key);
     if (!thread || thread.archivedAt) return;
     const previous = alerts.get(key);
@@ -334,22 +334,13 @@ export function buildSidebarAttentionMap(
       return;
     }
     alerts.set(key, flags);
-    queue.push(key);
+    if (enqueue) queue.push(key);
   }
+  // 1. Seed and roll up native T3 prompt flags across delegated/subagent parents.
   for (const [key, thread] of allThreads) {
     if (thread.archivedAt) continue;
     const nativeFlags = attentionFor(thread);
-    if (needsInput(nativeFlags)) merge(key, nativeFlags);
-  }
-  for (const [key, summary] of rowAttentionMap) {
-    if (summary.kind === "none") continue;
-    merge(key, {
-      input: summary.totalInput > 0,
-      approval: summary.totalApproval > 0,
-      adr: summary.totalAdr > 0,
-      readyForTest: summary.totalReadyForTest > 0,
-      question: true,
-    });
+    if (needsInput(nativeFlags)) merge(key, nativeFlags, true);
   }
   for (const key of queue) {
     const thread = allThreads.get(key);
@@ -357,11 +348,27 @@ export function buildSidebarAttentionMap(
     const current = alerts.get(key);
     if (!current) continue;
     const remote = thread.delegatedFrom;
-    if (remote) merge(`${remote.environmentId}:${remote.threadId}`, current);
+    if (remote) merge(`${remote.environmentId}:${remote.threadId}`, current, true);
     const lineage = thread.lineage;
     if (lineage?.relationshipToParent === "subagent" && lineage.parentThreadId) {
-      merge(`${thread.environmentId}:${lineage.parentThreadId}`, current);
+      merge(`${thread.environmentId}:${lineage.parentThreadId}`, current, true);
     }
+  }
+  // 2. Merge Momento attention summaries directly without re-propagating (rowAttention.ts
+  //    already applied settled-parent and cross-org guards when rolling up Momento items).
+  for (const [key, summary] of rowAttentionMap) {
+    if (summary.kind === "none") continue;
+    merge(
+      key,
+      {
+        input: summary.totalInput > 0,
+        approval: summary.totalApproval > 0,
+        adr: summary.totalAdr > 0,
+        readyForTest: summary.totalReadyForTest > 0,
+        question: true,
+      },
+      false,
+    );
   }
   return alerts;
 }
