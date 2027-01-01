@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell as Thread,
@@ -10,8 +11,10 @@ import { buildThreadListRowItems } from "@t3tools/client-runtime/state/thread-li
 import { useMessages } from "gt-react-native";
 import { scopedProjectKey } from "../../lib/scopedEntities";
 import { useThreadShells, useVisibleThreadShells } from "../../state/entities";
+import { connectedEnvironmentIdsAtom } from "../../state/presentation";
 import { useThreadList } from "../threads/useThreadList";
 import { useMomento, useMomentoThreadAttentionMap } from "./useMomento";
+import { useSidebarHostPendingRequests } from "./useInboxHostApprovals";
 import { resolveProjectNameForAttention } from "./projectIconMatch";
 import type { ThreadAttentionCandidate } from "./rowAttention";
 import {
@@ -22,6 +25,7 @@ import {
 import { getMobileSidebarStrings } from "./mobile-sidebar-parity.mjs";
 import {
   buildSidebarAttentionMap,
+  buildSidebarRowAttentionMap,
   createStatusObserver,
   defaults,
   filterNativeThreads,
@@ -120,6 +124,11 @@ export function useSidebarList(
   const [observe] = useState(createStatusObserver);
   const shells = useThreadShells();
   const visibleShells = useVisibleThreadShells(visible && !!prefs.needsInput);
+  const connectedEnvironmentIds = useAtomValue(connectedEnvironmentIdsAtom);
+  const connectedEnvSet = useMemo(
+    () => new Set<string>(connectedEnvironmentIds),
+    [connectedEnvironmentIds],
+  );
   const resolve = useMessages();
   const byKey = useMemo(() => new Map(threads.map((t) => [keyOf(t), t])), [threads]);
   const projectByKey = useMemo(() => {
@@ -149,10 +158,23 @@ export function useSidebarList(
     const parsed = Date.parse(now);
     return Number.isFinite(parsed) ? parsed : Date.now();
   }, [now]);
-  const rowAttentionMap = useMomentoThreadAttentionMap(attentionCandidates, nowMs);
+  const momentoRowAttentionMap = useMomentoThreadAttentionMap(attentionCandidates, nowMs);
+  const hostPendingRequests = useSidebarHostPendingRequests(nowMs);
+  const rowAttentionMap = useMemo(
+    () =>
+      buildSidebarRowAttentionMap(allThreadsByKey, momentoRowAttentionMap, {
+        connectedEnvironmentIds: connectedEnvSet,
+        hostPendingRequests,
+      }),
+    [allThreadsByKey, momentoRowAttentionMap, connectedEnvSet, hostPendingRequests],
+  );
   const attention = useMemo(
-    () => buildSidebarAttentionMap(allThreadsByKey, rowAttentionMap),
-    [allThreadsByKey, rowAttentionMap],
+    () =>
+      buildSidebarAttentionMap(allThreadsByKey, momentoRowAttentionMap, {
+        connectedEnvironmentIds: connectedEnvSet,
+        hostPendingRequests,
+      }),
+    [allThreadsByKey, momentoRowAttentionMap, connectedEnvSet, hostPendingRequests],
   );
   const view = prefs.view ?? (options.projectFolders ? "native" : "groups");
   const searching = !!searchQuery.trim();

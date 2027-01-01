@@ -30,8 +30,11 @@ import {
   resolveHostApprovalExpiryMs,
   resolveHostApprovalProjectLabel,
   selectInboxApprovalThreads,
+  summarizeHostPendingRequests,
   type BridgedApprovalUserInputResponse,
+  type HostPendingRequestItem,
   type InboxHostApprovalEntry,
+  type ResolvedHostPendingCounts,
 } from "./hostApprovals";
 
 type RawInboxHostApproval = {
@@ -46,15 +49,36 @@ type RawInboxHostApproval = {
   readonly expiresAtMs?: number | null;
 };
 
+type HostPendingSnapshot = {
+  readonly loadedThreadKeys: ReadonlySet<string>;
+  readonly approvals: ReadonlyArray<RawInboxHostApproval>;
+  readonly userInputs: ReadonlyArray<HostPendingRequestItem>;
+};
+
 const EMPTY_RAW_APPROVALS: ReadonlyArray<RawInboxHostApproval> = [];
+const EMPTY_RAW_USER_INPUTS: ReadonlyArray<HostPendingRequestItem> = [];
+const EMPTY_LOADED_KEYS: ReadonlySet<string> = new Set<string>();
+const EMPTY_SNAPSHOT: HostPendingSnapshot = {
+  loadedThreadKeys: EMPTY_LOADED_KEYS,
+  approvals: EMPTY_RAW_APPROVALS,
+  userInputs: EMPTY_RAW_USER_INPUTS,
+};
 
 const emptyRawApprovalsAtom = Atom.make<ReadonlyArray<RawInboxHostApproval>>(EMPTY_RAW_APPROVALS);
 
-let previousRawApprovals: ReadonlyArray<RawInboxHostApproval> = EMPTY_RAW_APPROVALS;
+let previousSnapshot: HostPendingSnapshot = EMPTY_SNAPSHOT;
 
 const MAX_EXPIRY_TIMER_MS = 2_147_483_647;
 
-const allThreadsPendingApprovalsAtom = Atom.make((get) => {
+function sameStringSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const key of a) {
+    if (!b.has(key)) return false;
+  }
+  return true;
+}
+
+const allThreadsHostPendingSnapshotAtom = Atom.make((get): HostPendingSnapshot => {
   // Use the unfiltered threadShellsAtom (matching Desktop src/patch-pending.py) so
   // subagents, delegated tasks, side chats, workflow steps, and scratch threads are included.
   const threads = get(environmentThreadShells.threadShellsAtom);
@@ -62,15 +86,26 @@ const allThreadsPendingApprovalsAtom = Atom.make((get) => {
   const candidates = selectInboxApprovalThreads(threads, null, {
     connectedEnvironmentIds: new Set(connectedEnvironmentIds),
   });
-  const next: RawInboxHostApproval[] = [];
+  const loadedThreadKeys = new Set<string>();
+  const nextApprovals: RawInboxHostApproval[] = [];
+  const nextUserInputs: HostPendingRequestItem[] = [];
   for (const thread of candidates) {
     const ref = { environmentId: thread.environmentId, threadId: thread.id };
     // Only threads actively asking for approval or user input trigger a detail subscription.
     const pendingRequests = get(environmentThreadDetails.pendingRequestsAtom(ref));
     if (!pendingRequests) continue;
+    const detailStatus = get(environmentThreadDetails.statusAtom(ref));
+    const hasAnyRequest =
+      (pendingRequests.approvals?.length ?? 0) > 0 ||
+      (pendingRequests.userInputs?.length ?? 0) > 0;
+    // Treat empty pendingRequests as authoritative only when the detail subscription is live,
+    // so a stale cached/synchronizing detail cannot hide a newly arrived approval.
+    if (detailStatus === "live" || hasAnyRequest) {
+      loadedThreadKeys.add(`${thread.environmentId}:${thread.id}`);
+    }
     const summary = thread.source?.pendingRuntimeRequest ?? null;
     for (const approval of pendingRequests.approvals ?? []) {
-      next.push({
+      nextApprovals.push({
         thread: ref,
         title: thread.title,
         projectId: thread.projectId,
@@ -90,7 +125,18 @@ const allThreadsPendingApprovalsAtom = Atom.make((get) => {
         },
         summary,
       );
-      if (!bridged) continue;
+      if (!bridged) {
+        nextUserInputs.push({
+          thread: ref,
+          requestId: userInput.requestId,
+          status:
+            "status" in userInput && typeof userInput.status === "string"
+              ? userInput.status
+              : null,
+          expiresAtMs: resolveHostApprovalExpiryMs(userInput, summary),
+        });
+        continue;
+      }
       const syntheticApproval: ThreadPendingApproval = {
         requestId: userInput.requestId as RuntimeRequestId,
         requestKind: "permission",
@@ -101,7 +147,7 @@ const allThreadsPendingApprovalsAtom = Atom.make((get) => {
         options: bridged.approval.options as ReadonlyArray<ProviderApprovalOption>,
         responseCapability: bridged.approval.responseCapability,
       };
-      next.push({
+      nextApprovals.push({
         thread: ref,
         title: thread.title,
         projectId: thread.projectId,
@@ -111,14 +157,14 @@ const allThreadsPendingApprovalsAtom = Atom.make((get) => {
       });
     }
   }
-  if (next.length === 0) {
-    previousRawApprovals = EMPTY_RAW_APPROVALS;
-    return EMPTY_RAW_APPROVALS;
+  if (loadedThreadKeys.size === 0 && nextApprovals.length === 0 && nextUserInputs.length === 0) {
+    previousSnapshot = EMPTY_SNAPSHOT;
+    return EMPTY_SNAPSHOT;
   }
-  if (
-    next.length === previousRawApprovals.length &&
-    next.every((entry, idx) => {
-      const old = previousRawApprovals[idx]!;
+  const sameApprovals =
+    nextApprovals.length === previousSnapshot.approvals.length &&
+    nextApprovals.every((entry, idx) => {
+      const old = previousSnapshot.approvals[idx]!;
       const sameApproval =
         old.userInputResponse === null && entry.userInputResponse === null
           ? old.approval === entry.approval
@@ -136,13 +182,62 @@ const allThreadsPendingApprovalsAtom = Atom.make((get) => {
         old.thread.environmentId === entry.thread.environmentId &&
         old.thread.threadId === entry.thread.threadId
       );
-    })
+    });
+  const sameUserInputs =
+    nextUserInputs.length === previousSnapshot.userInputs.length &&
+    nextUserInputs.every((entry, idx) => {
+      const old = previousSnapshot.userInputs[idx]!;
+      return (
+        old.requestId === entry.requestId &&
+        old.status === entry.status &&
+        old.expiresAtMs === entry.expiresAtMs &&
+        old.thread.environmentId === entry.thread.environmentId &&
+        old.thread.threadId === entry.thread.threadId
+      );
+    });
+  if (
+    sameApprovals &&
+    sameUserInputs &&
+    sameStringSet(loadedThreadKeys, previousSnapshot.loadedThreadKeys)
   ) {
-    return previousRawApprovals;
+    return previousSnapshot;
   }
-  previousRawApprovals = next;
-  return next;
+  const snapshot: HostPendingSnapshot = {
+    loadedThreadKeys,
+    approvals: sameApprovals ? previousSnapshot.approvals : nextApprovals,
+    userInputs: sameUserInputs ? previousSnapshot.userInputs : nextUserInputs,
+  };
+  previousSnapshot = snapshot;
+  return snapshot;
 });
+
+const allThreadsPendingApprovalsAtom = Atom.make(
+  (get) => get(allThreadsHostPendingSnapshotAtom).approvals,
+);
+
+export function useSidebarHostPendingRequests(nowMs: number): ResolvedHostPendingCounts {
+  const snapshot = useAtomValue(allThreadsHostPendingSnapshotAtom);
+  const [tickNowMs, setTickNowMs] = useState(() => Date.now());
+  const effectiveNowMs = Math.max(nowMs, tickNowMs);
+  const nextExpiryMs = useMemo(() => {
+    if (snapshot.approvals.length === 0 && snapshot.userInputs.length === 0) return null;
+    return earliestHostApprovalExpiryMs(
+      [...snapshot.approvals, ...snapshot.userInputs],
+      effectiveNowMs,
+    );
+  }, [snapshot, effectiveNowMs]);
+  useEffect(() => {
+    if (nextExpiryMs === null) return undefined;
+    const delay = Math.max(0, Math.min(MAX_EXPIRY_TIMER_MS, nextExpiryMs - Date.now()));
+    const timer = setTimeout(() => setTickNowMs(Date.now()), delay);
+    return () => clearTimeout(timer);
+  }, [nextExpiryMs]);
+
+  return useMemo(
+    () => summarizeHostPendingRequests(snapshot, effectiveNowMs),
+    [snapshot, effectiveNowMs],
+  );
+}
 
 export type ResolvedInboxHostApproval = InboxHostApprovalEntry<ThreadPendingApproval> & {
   readonly thread: {

@@ -63,6 +63,12 @@ vi.mock("../../state/threads", () => ({
   olderSettledThreads: { shelfAtom: vi.fn() },
   threadFamilies: { mountRows: () => () => {} },
 }));
+vi.mock("../../state/presentation", () => ({
+  connectedEnvironmentIdsAtom: Atom.make<ReadonlyArray<EnvironmentId>>([
+    EnvironmentId.make("one"),
+    EnvironmentId.make("two"),
+  ]),
+}));
 vi.mock("../../state/atom-registry", () => ({ appAtomRegistry: undefined }));
 vi.mock("expo-sqlite/kv-store", () => ({
   default: {
@@ -71,6 +77,13 @@ vi.mock("expo-sqlite/kv-store", () => ({
   },
 }));
 vi.mock("./QuestionDetail", () => ({ expired: () => false }));
+vi.mock("./useInboxHostApprovals", () => ({
+  useSidebarHostPendingRequests: () => ({
+    loadedThreadKeys: new Set<string>(),
+    approvalCountsByThread: new Map<string, number>(),
+    userInputCountsByThread: new Map<string, number>(),
+  }),
+}));
 vi.mock("./useMomento", () => ({
   useMomento: () => ({
     questions: [{ status: "open", thread_id: "child", environment_id: fixture.childEnvironment }],
