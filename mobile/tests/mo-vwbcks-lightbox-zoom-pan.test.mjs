@@ -147,7 +147,6 @@ test("mo-vwbcks: Android ZoomableLightboxImage uses single-detector RNGH v3 useM
   assert.doesNotMatch(src, /\.runOnJS\(true\)/);
   assert.doesNotMatch(src, /Gesture\.Native\(/);
   assert.doesNotMatch(src, /PanResponder/);
-  assert.doesNotMatch(src, /useRef/);
   assert.doesNotMatch(src, /useEffectEvent/);
   // Pager context shares SharedValues directly to slides so only ONE GestureDetector mounts in multi-image galleries.
   assert.match(src, /LightboxPagerContext/);

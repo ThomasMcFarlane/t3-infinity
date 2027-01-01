@@ -2,10 +2,12 @@ import { Image as ExpoImage } from "expo-image";
 import {
   createContext,
   type ReactNode,
+  useCallback,
   useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import { ActivityIndicator, Image, Text, View } from "react-native";
@@ -123,21 +125,15 @@ function useLightboxMultiTouchGesture({
   zoomedShared,
   onCommitIndex,
 }: UseLightboxMultiTouchGestureParams) {
-  const [commitHolder] = useState<{ call: ((nextIndex: number) => void) | undefined }>(() => ({
-    call: onCommitIndex,
-  }));
+  const commitRef = useRef(onCommitIndex);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps stable JS commit callback reference without rebuilding RNGH gesture config
   useEffect(() => {
-    commitHolder.call = onCommitIndex;
-  }, [commitHolder, onCommitIndex]);
+    commitRef.current = onCommitIndex;
+  }, [onCommitIndex]);
 
-  const dispatchCommitIndex = useMemo(
-    () => (nextIndex: number) => {
-      commitHolder.call?.(nextIndex);
-    },
-    [commitHolder],
-  );
+  const dispatchCommitIndex = useCallback((nextIndex: number) => {
+    commitRef.current?.(nextIndex);
+  }, []);
 
   const manualConfig = useMemo(() => {
     const readContext = (): LightboxGestureContext => {
