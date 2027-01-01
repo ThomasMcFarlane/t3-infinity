@@ -119,9 +119,8 @@ index 54ebf6e..deb2e4e 100644
        if (nativeEvent.event === "new-thread-on-branch") onNewThreadOnBranch(thread);
        if (nativeEvent.event === "group:new") addThreadToNewGroup(thread, m);
        if (nativeEvent.event === "group:remove") removeThreadFromGroup(thread, m);
-@@ -2360,10 +2426,12 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
-   const swipeButton = (action: ThreadSwipeAction | null) =>
-     action ? swipeButtonProps(action, thread, isPinned, m, gt, swipeHandlers, onOpenGroupMenu) : null;
+@@ -2361,8 +2427,9 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
+   }
 -  const primaryAction = swipeButton(buttons.primary ?? buttons.secondary);
 -  const secondaryAction = buttons.primary === null ? null : swipeButton(buttons.secondary);
 -  const canUseMenu =
@@ -133,7 +132,7 @@ index 54ebf6e..deb2e4e 100644
  
    const projectIconFallbacks = props.projectIconFallbacks ?? [];
    const muteTitle =
-@@ -2888,9 +2954,11 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
+@@ -2888,9 +2955,11 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
          {...accessibility}
          accessibilityLabel={rowAccessibilityLabel}
          actions={
