@@ -104,11 +104,11 @@ export function resolveHostApprovalProjectLabel(
  * current thread's own approvals (and against each other) by requestId.
  */
 export function filterExternalInboxHostApprovals<
-  TApproval extends HostApprovalSummary,
+  TEntry extends InboxHostApprovalEntry<HostApprovalSummary>,
 >(
   ownApprovals: ReadonlyArray<{ readonly id: string }> | null | undefined,
-  externalEntries: ReadonlyArray<InboxHostApprovalEntry<TApproval>> | null | undefined,
-): InboxHostApprovalEntry<TApproval>[] {
+  externalEntries: ReadonlyArray<TEntry> | null | undefined,
+): TEntry[] {
   if (!Array.isArray(externalEntries) || externalEntries.length === 0) return [];
   const seen = new Set<string>();
   if (Array.isArray(ownApprovals)) {
@@ -117,7 +117,7 @@ export function filterExternalInboxHostApprovals<
       if (id) seen.add(id);
     }
   }
-  const merged: InboxHostApprovalEntry<TApproval>[] = [];
+  const merged: TEntry[] = [];
   for (const entry of externalEntries) {
     const reqId = clean(entry?.approval?.requestId);
     if (!reqId || seen.has(reqId)) continue;
