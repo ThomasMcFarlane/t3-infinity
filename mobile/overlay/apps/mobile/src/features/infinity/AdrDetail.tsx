@@ -14,6 +14,7 @@ import {
 } from "./momento-api-client.mjs";
 import { getPillCopy } from "./pillI18n";
 import { QuestionText } from "./QuestionText";
+import { UnifiedCardComposer } from "./UnifiedCardComposer";
 import { client } from "./useMomento";
 
 function formatAdrStatus(status: string | undefined, copy: ReturnType<typeof getPillCopy>): string {
@@ -386,29 +387,27 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
                     color: dark ? "#f4f4f5" : "#18181b",
                   }}
                 />
-                <View className="flex-row items-center gap-2">
-                  <TextInput
+                <View className="gap-1.5">
+                  <UnifiedCardComposer
+                    surface="markdown_review"
                     value={inlineCommentDraft}
                     onChangeText={setInlineCommentDraft}
                     placeholder={copy.mdrCommentPlaceholder}
-                    placeholderTextColor={dark ? "#71717a" : "#a1a1aa"}
-                    style={{
-                      flex: 1,
-                      borderWidth: 1,
-                      borderColor: mutedBorder,
-                      borderRadius: 8,
-                      paddingHorizontal: 8,
-                      paddingVertical: 6,
-                      fontSize: 12,
-                      color: dark ? "#f4f4f5" : "#18181b",
-                    }}
+                    accessibilityLabel={copy.mdrInlineCommentLabel}
+                    editable={isProposed && !actionsDisabled}
+                    isDark={dark}
+                    voiceTargetId={`adr-inline:${active.id}`}
+                    onSubmitShortcut={handleAddInlineComment}
+                    minHeight={36}
                   />
-                  <Pressable
-                    onPress={handleAddInlineComment}
-                    style={{ borderWidth: 1, borderColor: mutedBorder, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6 }}
-                  >
-                    <Text className="text-xs text-foreground">{copy.mdrAddComment}</Text>
-                  </Pressable>
+                  <View className="flex-row justify-end">
+                    <Pressable
+                      onPress={handleAddInlineComment}
+                      style={{ borderWidth: 1, borderColor: mutedBorder, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6 }}
+                    >
+                      <Text className="text-xs text-foreground">{copy.mdrAddComment}</Text>
+                    </Pressable>
+                  </View>
                 </View>
               </View>
             ) : null}
@@ -420,7 +419,8 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
         <>
           <View className="gap-1">
             <Text className="text-xs font-t3-bold text-foreground-muted">{copy.adrCommentLabel}</Text>
-            <TextInput
+            <UnifiedCardComposer
+              surface="adr"
               value={comment}
               onChangeText={(val) => {
                 setComment(val);
@@ -428,18 +428,11 @@ export function AdrDetail({ adr: initialAdr, onSelectAdr, onDone }: AdrDetailPro
               }}
               editable={!actionsDisabled}
               multiline
+              minHeight={56}
               placeholder={copy.adrCommentPlaceholder}
-              placeholderTextColor={dark ? "#71717a" : "#a1a1aa"}
-              style={{
-                minHeight: 56,
-                borderWidth: 1,
-                borderColor: mutedBorder,
-                borderRadius: 8,
-                padding: 8,
-                fontSize: 12,
-                color: dark ? "#f4f4f5" : "#18181b",
-                textAlignVertical: "top",
-              }}
+              accessibilityLabel={copy.adrCommentLabel}
+              isDark={dark}
+              voiceTargetId={`adr-decision:${active.id}`}
             />
           </View>
 

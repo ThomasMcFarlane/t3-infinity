@@ -20,6 +20,7 @@ import { getDocumentAsync } from "expo-document-picker";
 import Storage from "expo-sqlite/kv-store";
 import { removeDocumentPickerCacheFiles } from "../../lib/composerImages";
 import { QuestionText } from "./QuestionText";
+import { UnifiedCardComposer } from "./UnifiedCardComposer";
 import { InlineAudioPlayer } from "./InlineAudioPlayer";
 import {
   ImageGalleryLightbox,
@@ -603,11 +604,15 @@ function PromptEditor({
                       value={comment.quote}
                       onChangeText={(quote) => edit({ quote })}
                     />
-                    <Input
+                    <UnifiedCardComposer
+                      surface="markdown_review"
                       multiline
                       placeholder={pillCopy.mdrCommentPlaceholder}
+                      accessibilityLabel={pillCopy.mdrInlineCommentLabel}
                       value={comment.comment}
                       onChangeText={(value) => edit({ comment: value })}
+                      voiceTargetId={`mdr-comment:${prompt.id}:${comment.id}`}
+                      minHeight={36}
                     />
                     <Choice
                       label={pillCopy.mdrRemoveComment}
@@ -731,11 +736,15 @@ function PromptEditor({
         </View>
       )}
       {(prompt.allow_free_text !== false || options.length > 0) && (
-        <Input
+        <UnifiedCardComposer
+          surface="question"
           multiline
           placeholder={options.length ? "Add a note" : "Your reply"}
+          accessibilityLabel={options.length ? "Add a note" : "Your reply"}
           value={draft.freeText}
           onChangeText={(freeText) => update({ ...draft, freeText })}
+          voiceTargetId={`question-prompt:${prompt.id}`}
+          minHeight={40}
         />
       )}
       {optionLightboxKey && readyOptionLightboxItems.length > 0 && (
@@ -2122,10 +2131,14 @@ function Editor({
               </View>
             ))}
 
-          <Input
+          <UnifiedCardComposer
+            surface="approval"
             multiline
             placeholder="Reason (optional)"
+            accessibilityLabel="Reason (optional)"
             value={reason}
+            voiceTargetId={`approval-reason:${q.id}`}
+            minHeight={40}
             onChangeText={(nextReason) => {
               const canSync = canSyncApprovalReasonDraftToServer(q);
               reasonRef.current = nextReason;
