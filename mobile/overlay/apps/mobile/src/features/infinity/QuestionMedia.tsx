@@ -123,7 +123,7 @@ function deleteEntryFile(entry: CachedAttachmentEntry | undefined): void {
   }
 }
 
-function evictAttachmentCacheOverflow(): void {
+function evictAttachmentCacheOverflow(exemptKey?: string): void {
   for (const [key, entry] of cachedAttachmentFiles.entries()) {
     if (
       cachedAttachmentFiles.size <= MAX_CACHED_ATTACHMENT_FILES
@@ -131,7 +131,7 @@ function evictAttachmentCacheOverflow(): void {
     ) {
       break;
     }
-    if (entry.refCount > 0) continue;
+    if (key === exemptKey || entry.refCount > 0) continue;
     cachedAttachmentFiles.delete(key);
     cachedAttachmentTotalBytes = Math.max(0, cachedAttachmentTotalBytes - entry.sizeBytes);
     deleteEntryFile(entry);
@@ -182,7 +182,7 @@ function storeCachedAttachmentFile(cacheKey: string, file: File, sizeBytes: numb
     refCount: carriedRefCount,
   });
   cachedAttachmentTotalBytes += safeSize;
-  evictAttachmentCacheOverflow();
+  evictAttachmentCacheOverflow(cacheKey);
   return file.uri;
 }
 

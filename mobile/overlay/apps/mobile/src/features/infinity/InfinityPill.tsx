@@ -377,7 +377,7 @@ export function InfinityPill(props: Props) {
   );
   const filterLocale = useSyncExternalStore(subscribeSidebarLocale, readSidebarLocale);
   const root = useRef<ViewInstance>(null);
-  const [anchor, setAnchor] = useState<Anchor>();
+  const [anchor, setAnchor] = useState<Anchor | undefined>(undefined);
   const pendingTarget = useSyncExternalStore(
     subscribePendingNotificationTarget,
     getPendingNotificationTarget,

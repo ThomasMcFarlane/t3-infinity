@@ -264,7 +264,7 @@ test("mo-fix20s: createSeenStore merges concurrent writes from stacked pill inst
 test("mo-fix20s: QuestionText memoizes markdown parsing and Asked shares a single minute ticker", () => {
   const src = readFeature("QuestionText.tsx");
   assert.match(src, /export const QuestionText = memo\(QuestionTextInner\);/);
-  assert.match(src, /parseMarkdownBlocks\(raw\)/);
+  assert.match(src, /parseMarkdownBlocks\(raw(?:,\s*\{\s*mdx\s*\})?\)/);
   assert.match(src, /useMemo\(\s*\(\) => stripExcludedMarkdownImages/);
   assert.match(src, /let sharedMinuteTimer:/);
   assert.match(src, /function subscribeMinuteClock\(/);
@@ -378,10 +378,65 @@ test("mo-fix20s R2 Opus blockers: inbox immutable updatedAt, 150ms question debo
   assert.match(mediaSrc, /const MEDIA_CACHE_SUBDIR = "infinity-media-cache";/);
   assert.match(mediaSrc, /const MAX_CACHED_ATTACHMENT_TOTAL_BYTES = 50 \* 1024 \* 1024;/);
   assert.match(mediaSrc, /const inFlightAttachmentFetches = new Map<string, InFlightAttachmentFetch>\(\);/);
-  assert.match(mediaSrc, /if \(entry\.refCount > 0\) continue;/);
+  assert.match(mediaSrc, /if \(key === exemptKey \|\| entry\.refCount > 0\) continue;/);
   assert.match(mediaSrc, /registerMomentoAuthCacheClearer\(clearAttachmentDiskCache\);/);
 
   const detailSrc = readFeature("QuestionDetail.tsx");
   assert.match(detailSrc, /if \(allBoundaries\.some\(\(ms\) => ms <= nowMs && expiryNow < ms\)\) \{\s*setExpiryNow\(nowMs\);/);
   assert.match(detailSrc, /cancelApprovalReasonStorageTimer\(q\.id\);\s*try \{\s*Storage\.removeItemSync\(/);
+});
+
+test("mo-fix20s R2 Blocker 2: newly stored cache entry (including > 50 MiB) is exempt from its own eviction pass", () => {
+  const mediaSrc = readFeature("QuestionMedia.tsx");
+  assert.match(mediaSrc, /function evictAttachmentCacheOverflow\(exemptKey\?: string\): void/);
+  assert.match(mediaSrc, /if \(key === exemptKey \|\| entry\.refCount > 0\) continue;/);
+  assert.match(mediaSrc, /evictAttachmentCacheOverflow\(cacheKey\);/);
+
+  // Extract the eviction + store functions and execute them with a > 50 MiB entry.
+  const evictStart = mediaSrc.indexOf("function evictAttachmentCacheOverflow(");
+  const evictEnd = mediaSrc.indexOf("function retainCachedAttachmentEntry(");
+  const storeStart = mediaSrc.indexOf("function storeCachedAttachmentFile(");
+  const storeEnd = mediaSrc.indexOf("function blobToArrayBuffer(");
+  assert.ok(evictStart > 0 && evictEnd > evictStart && storeStart > 0 && storeEnd > storeStart);
+
+  const stripTypes = (code) => code
+    .replace(/\(([^)]*)\):\s*[A-Za-z0-9_<>\[\]|&\s]+(?=\s*\{)/g, (_, params) =>
+      `(${params.replace(/:\s*[A-Za-z0-9_<>\[\]|&\s]+/g, "").replace(/\?/g, "")})`)
+    .replace(/:\s*CachedAttachmentEntry\s*\|\s*undefined/g, "");
+
+  const harness = new Function(`
+    const MAX_CACHED_ATTACHMENT_FILES = 24;
+    const MAX_CACHED_ATTACHMENT_TOTAL_BYTES = 50 * 1024 * 1024;
+    const cachedAttachmentFiles = new Map();
+    let cachedAttachmentTotalBytes = 0;
+    const deleted = [];
+    const deleteEntryFile = (entry) => { if (entry) deleted.push(entry.uri); };
+    ${stripTypes(mediaSrc.slice(evictStart, evictEnd))}
+    ${stripTypes(mediaSrc.slice(storeStart, storeEnd))}
+    return {
+      storeCachedAttachmentFile,
+      evictAttachmentCacheOverflow,
+      has: (k) => cachedAttachmentFiles.has(k),
+      size: () => cachedAttachmentFiles.size,
+      totalBytes: () => cachedAttachmentTotalBytes,
+      deleted,
+    };
+  `)();
+
+  const oldFile = { uri: "file:///old.bin", exists: true };
+  harness.storeCachedAttachmentFile("image:old", oldFile, 10 * 1024 * 1024);
+  assert.equal(harness.has("image:old"), true);
+
+  // Store a 60 MiB file (> 50 MiB cap). Old unretained file is evicted, new file is KEPT.
+  const hugeFile = { uri: "file:///huge.mp4", exists: true };
+  const storedUri = harness.storeCachedAttachmentFile("video:huge", hugeFile, 60 * 1024 * 1024);
+  assert.equal(storedUri, "file:///huge.mp4");
+  assert.equal(harness.has("video:huge"), true, "newly stored >50 MiB file must NOT be evicted before caller retains/displays it");
+  assert.equal(harness.has("image:old"), false, "older unretained file should be evicted to free space");
+  assert.deepEqual(harness.deleted, ["file:///old.bin"]);
+
+  // Once caller releases (calls eviction without exemptKey), the unretained >50 MiB file can be evicted.
+  harness.evictAttachmentCacheOverflow();
+  assert.equal(harness.has("video:huge"), false);
+  assert.deepEqual(harness.deleted, ["file:///old.bin", "file:///huge.mp4"]);
 });

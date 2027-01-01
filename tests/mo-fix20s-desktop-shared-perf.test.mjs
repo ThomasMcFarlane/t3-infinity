@@ -269,11 +269,76 @@ test("mo-fix20s R2 Opus blockers: desktop pill handles active error skip, first 
   const pillSrc = fs.readFileSync(path.join(root, "src/native-bottom-pill.mjs"), "utf8");
 
   assert.match(pillSrc, /const hasActiveErrorOrOutage = Boolean\(loadErrorRef\.current \|\| outageSurfacedRef\.current\);/);
-  assert.match(pillSrc, /else if \(qOk && iOk && !canSkipQuestions && !canSkipFeed\)/);
+  assert.match(pillSrc, /else if \(qOk && iOk\) \{[\s\S]*?if \(!canSkipQuestions && !canSkipFeed\) \{\s*resetOutageGraceState\(\);\s*setLoadError\(null\);/);
   assert.match(pillSrc, /const isFirstAdrLoad = !adrsLoadedRef\.current;/);
   assert.match(pillSrc, /if \(shouldApplyAdrs && effectiveAttentionStore && typeof effectiveAttentionStore\.applyMessage === "function"\)/);
   assert.match(pillSrc, /if \(!questionsUnchanged \|\| !pillEntryLoaded\)/);
   assert.match(pillSrc, /if \(!questionsUnchanged \|\| !inboxEntryLoaded\)/);
   assert.match(pillSrc, /if \(cached && cached\.raw === raw\)/);
   assert.match(pillSrc, /removedAttachmentLocalIdsRef\.current\.has\(entry\.localId\)/);
+});
+
+test("mo-fix20s R2 Blocker 1: live event arriving during a partial refresh still triggers its follow-up refresh", async () => {
+  const pillSrc = fs.readFileSync(path.join(root, "src/native-bottom-pill.mjs"), "utf8");
+  const start = pillSrc.indexOf("if (!firstErr && (!qOk || !iOk)) {");
+  const end = pillSrc.indexOf("} else if (firstErr) {", start);
+  assert.ok(start > 0 && end > start, "must locate refresh completion branch");
+  const branchCode = pillSrc.slice(start, end) + "}";
+
+  const runBranch = (overrides = {}) => {
+    const calls = {
+      resetOutageGraceState: 0,
+      setLoadError: [],
+      setStreamError: [],
+      refreshData: [],
+    };
+    const state = {
+      firstErr: null,
+      qOk: true,
+      iOk: true,
+      canApplySnapshot: true,
+      canSkipQuestions: false,
+      canSkipFeed: false,
+      pendingSseRefreshRef: { current: false },
+      streamErrorIsAuthRef: { current: false },
+      isMountedRef: { current: true },
+      signal: { aborted: false },
+      activeChatKeyRef: { current: "chat-1" },
+      opChatKey: "chat-1",
+      activeScopeKeyRef: { current: "scope-1" },
+      opScopeKey: "scope-1",
+      seq: 2,
+      refreshSeqRef: { current: 2 },
+      resetOutageGraceState: () => { calls.resetOutageGraceState += 1; },
+      setLoadError: (v) => { calls.setLoadError.push(v); },
+      setStreamError: (v) => { calls.setStreamError.push(v); },
+      refreshData: (sig) => { calls.refreshData.push(sig); },
+      ...overrides,
+    };
+    const fn = new Function(
+      ...Object.keys(state),
+      branchCode,
+    );
+    fn(...Object.values(state));
+    return { calls, pendingAfter: state.pendingSseRefreshRef.current };
+  };
+
+  // Partial refresh (adrsOnly / questionsOnly: canSkipFeed=true) with an SSE event pending.
+  const partialFeed = runBranch({ canSkipFeed: true, pendingSseRefreshRef: { current: true } });
+  assert.equal(partialFeed.calls.refreshData.length, 1, "pending SSE event during partial feed-skipped refresh must trigger follow-up refresh");
+  assert.equal(partialFeed.calls.resetOutageGraceState, 0, "partial refresh must not reset outage grace state");
+  assert.deepEqual(partialFeed.calls.setLoadError, [], "partial refresh must not clear loadError");
+  assert.equal(partialFeed.pendingAfter, false, "pendingSseRefreshRef must be cleared when follow-up is scheduled");
+
+  // Partial refresh (canSkipQuestions=true) with an SSE event pending.
+  const partialQ = runBranch({ canSkipQuestions: true, pendingSseRefreshRef: { current: true } });
+  assert.equal(partialQ.calls.refreshData.length, 1, "pending SSE event during partial questions-skipped refresh must trigger follow-up refresh");
+  assert.equal(partialQ.calls.resetOutageGraceState, 0, "partial refresh must not reset outage grace state");
+  assert.deepEqual(partialQ.calls.setLoadError, [], "partial refresh must not clear loadError");
+
+  // Full refresh clears outage state and triggers follow-up when pending.
+  const full = runBranch({ canSkipQuestions: false, canSkipFeed: false, pendingSseRefreshRef: { current: true } });
+  assert.equal(full.calls.refreshData.length, 1);
+  assert.equal(full.calls.resetOutageGraceState, 1);
+  assert.deepEqual(full.calls.setLoadError, [null]);
 });
