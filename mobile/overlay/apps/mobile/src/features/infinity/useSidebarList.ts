@@ -12,6 +12,7 @@ import { scopedProjectKey } from "../../lib/scopedEntities";
 import { useThreadShells, useVisibleThreadShells } from "../../state/entities";
 import { useThreadList } from "../threads/useThreadList";
 import { useMomento, useMomentoThreadAttentionMap } from "./useMomento";
+import { resolveProjectNameForAttention } from "./projectIconMatch";
 import type { ThreadAttentionCandidate } from "./rowAttention";
 import {
   readPersistedInboxFilterLocale,
@@ -20,6 +21,7 @@ import {
 } from "./inbox-project-filter.mjs";
 import { getMobileSidebarStrings } from "./mobile-sidebar-parity.mjs";
 import {
+  buildSidebarAttentionMap,
   createStatusObserver,
   defaults,
   filterNativeThreads,
@@ -33,7 +35,6 @@ import {
   projectKeyOf,
   selectFallbackInboxThread,
   usesCustomLayout,
-  type Attention,
   type Preferences,
   type Project,
   type Section,
@@ -129,33 +130,26 @@ export function useSidebarList(
     return map;
   }, [allProjects]);
   const groups = useMemo(() => groupsFor(prefs, threads), [prefs, threads]);
-  const attentionCandidates = useMemo<ThreadAttentionCandidate[]>(() => {
+  const allThreadsByKey = useMemo(() => {
     const all = new Map<string, Thread>();
     for (const thread of shells) all.set(keyOf(thread), thread);
     for (const [key, thread] of byKey) if (!all.has(key)) all.set(key, thread);
-    return [...all.values()].map((thread) => {
+    return all;
+  }, [shells, byKey]);
+  const attentionCandidates = useMemo<ThreadAttentionCandidate[]>(() => {
+    return [...allThreadsByKey.values()].map((thread) => {
       const proj = projectByKey.get(`${thread.environmentId}:${thread.projectId}`);
       return {
         ...thread,
-        projectName: proj?.name ?? null,
+        projectName: resolveProjectNameForAttention(proj),
       };
     });
-  }, [shells, byKey, projectByKey]);
-  const rowAttentionMap = useMomentoThreadAttentionMap(attentionCandidates);
-  const attention = useMemo(() => {
-    const map = new Map<string, Attention>();
-    for (const [key, summary] of rowAttentionMap) {
-      if (summary.kind === "none") continue;
-      map.set(key, {
-        question: summary.totalInput > 0,
-        approval: summary.totalApproval > 0,
-        adr: summary.totalAdr > 0,
-        readyForTest: summary.totalReadyForTest > 0,
-        fromChild: summary.fromChild,
-      });
-    }
-    return map;
-  }, [rowAttentionMap]);
+  }, [allThreadsByKey, projectByKey]);
+  const rowAttentionMap = useMomentoThreadAttentionMap(attentionCandidates, now);
+  const attention = useMemo(
+    () => buildSidebarAttentionMap(allThreadsByKey, rowAttentionMap),
+    [allThreadsByKey, rowAttentionMap],
+  );
   const view = prefs.view ?? (options.projectFolders ? "native" : "groups");
   const searching = !!searchQuery.trim();
   const totalHidden = hiddenCount(prefs);
@@ -355,6 +349,7 @@ export function useSidebarList(
     menu,
     groups,
     attention,
+    rowAttentionMap,
     owners,
     ordered,
     byKey,

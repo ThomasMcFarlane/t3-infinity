@@ -306,8 +306,31 @@ function collectQuestionThreadRefs(
   if (subject?.thread) {
     addDirect(subject.thread, fallbackEnv);
   }
-  const addLineageList = (list: unknown, isLeafFirst: boolean, envOverride: string | null = fallbackEnv) => {
+  const extractItemRef = (item: unknown): string | null => {
+    if (typeof item === "string") return item.trim() || null;
+    if (item && typeof item === "object") {
+      const rec = item as Record<string, unknown>;
+      const raw = rec.id ?? rec.thread_id ?? rec.threadId ?? rec.link;
+      return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+    }
+    return null;
+  };
+  const directBareIds = new Set(direct.map((r) => r.bare));
+  const matchesDirectLeaf = (raw: string | null): boolean => {
+    if (!raw || directBareIds.size === 0) return false;
+    const parsed = deps.parseThreadRef(raw, fallbackEnv);
+    if (parsed?.bare && directBareIds.has(parsed.bare)) return true;
+    return directBareIds.has(raw);
+  };
+  const addLineageList = (list: unknown, defaultLeafFirst: boolean, envOverride: string | null = fallbackEnv) => {
     if (!Array.isArray(list) || list.length === 0) return;
+    let isLeafFirst = defaultLeafFirst;
+    if (list.length > 1 && directBareIds.size > 0) {
+      const firstIsLeaf = matchesDirectLeaf(extractItemRef(list[0]));
+      const lastIsLeaf = matchesDirectLeaf(extractItemRef(list[list.length - 1]));
+      if (firstIsLeaf && !lastIsLeaf) isLeafFirst = true;
+      else if (lastIsLeaf && !firstIsLeaf) isLeafFirst = false;
+    }
     const pushItem = (item: unknown) => {
       if (typeof item === "string") addLineage(item, envOverride);
       else if (item && typeof item === "object") {

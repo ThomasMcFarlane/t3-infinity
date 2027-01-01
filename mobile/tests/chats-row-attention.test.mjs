@@ -8,6 +8,7 @@ import {
   hasConflictingQuestionEnvs,
   isApprovalQuestion,
   isQuestionExpired,
+  isReadyForTestQuestion,
   parseThreadRef,
 } from "../../src/momento-api-client.mjs";
 import { parseT3ThreadHref } from "../../src/t3-composer-bridge.mjs";
@@ -24,6 +25,7 @@ const deps = {
   hasConflictingQuestionEnvs,
   isApprovalQuestion,
   isQuestionExpired,
+  isReadyForTestQuestion,
   parseThreadRef,
   parseT3ThreadHref,
 };
@@ -609,4 +611,75 @@ test("mo-18klbe R2 Blocker 3, 4, 6 & Should-Fix 3: Android sidebar organise, 4-b
     now,
   );
   assert.equal(opaqueParentMap.get("h:worker")?.totalApproval, 1, "parent with opaque projectId must keep its approval badge");
+
+  // (h) R4 Finding 1-4: buildSidebarAttentionMap + resolveProjectNameForAttention + shared rowAttentionMap patch
+  const projectIconMatch = await import("../overlay/apps/mobile/src/features/infinity/projectIconMatch.ts");
+  assert.equal(
+    projectIconMatch.resolveProjectNameForAttention({
+      title: "HoardDB",
+      repositoryIdentity: { canonicalKey: "DynacomSolutions/HoardDB" },
+    }),
+    "dynacomsolutions/hoarddb",
+  );
+  assert.equal(
+    projectIconMatch.resolveProjectNameForAttention({ title: "HoardDB" }),
+    "HoardDB",
+  );
+  const allThreadsMap = new Map([
+    ["h:appr", t("appr", { settledAt: "2026-01-01", settledOverride: "settled" })],
+    ["h:input", t("input")],
+    ["h:adr", t("adr")],
+    ["h:rft", t("rft")],
+    ["h:native-parent", t("native-parent")],
+    ["h:native-child", t("native-child", {
+      hasPendingUserInput: true,
+      lineage: { parentThreadId: "native-parent", relationshipToParent: "subagent" },
+    })],
+  ]);
+  const r4RowMap = buildThreadAttentionMap(
+    [
+      { id: "q-appr", status: "open", thread_key: "h:appr", approval: { action: "pod_raise", source: "broker", subject: { thread: "h:appr" } } },
+      { id: "q-input", status: "open", thread_key: "h:input", prompts: [{ id: "p", prompt: "choose", options: [{ id: "a", label: "A" }] }] },
+      { id: "q-rft", status: "open", kind: "sign_off", thread_key: "h:rft", prompts: [{ id: "s", prompt: "ok?" }] },
+    ],
+    [...allThreadsMap.values()],
+    deps,
+    now,
+    [{ id: "adr-1", status: "proposed", thread_key: "h:adr" }],
+  );
+  const sidebarAttn = sidebar.buildSidebarAttentionMap(allThreadsMap, r4RowMap);
+  assert.equal(sidebarAttn.get("h:input")?.input, true, "questions must set input=true");
+  assert.equal(sidebarAttn.get("h:input")?.question, true);
+  assert.equal(sidebar.attentionRank(sidebarAttn.get("h:input")), 2);
+  assert.equal(sidebarAttn.get("h:appr")?.approval, true);
+  assert.equal(sidebarAttn.get("h:appr")?.question, true, "settled thread with approval must set question=true so it unparks");
+  assert.equal(sidebarAttn.get("h:adr")?.adr, true);
+  assert.equal(sidebarAttn.get("h:adr")?.question, true);
+  assert.equal(sidebarAttn.get("h:rft")?.readyForTest, true);
+  assert.equal(sidebarAttn.get("h:rft")?.question, true);
+  assert.equal(sidebarAttn.get("h:native-child")?.input, true, "native prompt must keep sidebar attention");
+  assert.equal(sidebarAttn.get("h:native-parent")?.input, true, "native prompt must roll up to parent");
+  assert.equal(sidebar.attentionRank(sidebarAttn.get("h:appr")) < sidebar.attentionRank(sidebarAttn.get("h:input")), true);
+  assert.equal(sidebar.attentionRank(sidebarAttn.get("h:input")) < sidebar.attentionRank(sidebarAttn.get("h:adr")), true);
+  assert.equal(sidebar.attentionRank(sidebarAttn.get("h:adr")) < sidebar.attentionRank(sidebarAttn.get("h:rft")), true);
+
+  // Verify HomeScreen patch wires sidebar.rowAttentionMap into ThreadListRow so sort and badge share one map
+  const patch09 = readFileSync(new URL("../patches/09-mobile-sidebar-parity.patch", import.meta.url), "utf8");
+  assert.match(patch09, /attention=\{sidebar\.rowAttentionMap\.get\(threadKey\)/);
+
+  // (i) R4 Should-Fix 2: root-first lineage_links [root, worker, child] still picks nearest ancestor (worker)
+  const rootFirstLinksMap = buildThreadAttentionMap(
+    [ap({
+      lineage_links: [
+        { thread_id: "h:root", title: "Root" },
+        { thread_id: "h:worker", title: "Worker" },
+        { thread_id: "h:child", title: "Child" },
+      ],
+    })],
+    [t("worker"), t("root")],
+    deps,
+    now,
+  );
+  assert.equal(rootFirstLinksMap.get("h:worker")?.totalApproval, 1, "root-first lineage_links must pick nearest ancestor (worker)");
+  assert.equal(rootFirstLinksMap.has("h:root"), false, "root-first lineage_links must not pick root over worker");
 });

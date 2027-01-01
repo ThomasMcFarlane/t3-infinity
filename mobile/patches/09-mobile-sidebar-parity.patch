@@ -129,7 +129,8 @@ index 1ae2bbc..ebbe7b0 100644
 @@ -839,6 +848,7 @@ export function HomeScreen(props: HomeScreenProps) {
      return (
        <ThreadListRow
-         attention={threadAttentionMap.get(threadKey) ?? null}
+-        attention={threadAttentionMap.get(threadKey) ?? null}
++        attention={sidebar.rowAttentionMap.get(threadKey) ?? threadAttentionMap.get(threadKey) ?? null}
 +        attentionStatus={attentionStatus(sidebar.attention.get(keyOf(thread)))}
          threadSwipes={threadSwipes}
          rowLayout={rowLayout}

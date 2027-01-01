@@ -2,6 +2,7 @@ import type { EnvironmentThreadShell as Thread } from "@t3tools/client-runtime/s
 import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
 import type { ThreadListRowItem } from "../threads/threadList";
 import type { MobileSidebarStrings } from "./mobile-sidebar-parity.mjs";
+import type { RowAttentionSummary } from "./rowAttention";
 
 const ORCHESTRATOR_TITLE_RE = /\bOrchestrator$/i;
 function formatOrchestratorDisplayTitle(title: string): string {
@@ -305,6 +306,66 @@ export type QuestionRef = {
   adr?: boolean;
   readyForTest?: boolean;
 };
+export function buildSidebarAttentionMap(
+  allThreads: ReadonlyMap<string, Thread>,
+  rowAttentionMap: ReadonlyMap<string, RowAttentionSummary>,
+): Map<string, Attention> {
+  const alerts = new Map<string, Attention>();
+  const queue: string[] = [];
+  function merge(key: string, incoming: Attention) {
+    const thread = allThreads.get(key);
+    if (!thread || thread.archivedAt) return;
+    const previous = alerts.get(key);
+    const flags: Attention = {
+      input: incoming.input || !!previous?.input,
+      approval: incoming.approval || !!previous?.approval,
+      adr: !!(incoming.adr || previous?.adr),
+      readyForTest: !!(incoming.readyForTest || previous?.readyForTest),
+      question: !!(incoming.question || previous?.question),
+    };
+    if (
+      previous &&
+      previous.input === flags.input &&
+      previous.approval === flags.approval &&
+      !!previous.adr === flags.adr &&
+      !!previous.readyForTest === flags.readyForTest &&
+      !!previous.question === flags.question
+    ) {
+      return;
+    }
+    alerts.set(key, flags);
+    queue.push(key);
+  }
+  for (const [key, thread] of allThreads) {
+    if (thread.archivedAt) continue;
+    const nativeFlags = attentionFor(thread);
+    if (needsInput(nativeFlags)) merge(key, nativeFlags);
+  }
+  for (const [key, summary] of rowAttentionMap) {
+    if (summary.kind === "none") continue;
+    merge(key, {
+      input: summary.totalInput > 0,
+      approval: summary.totalApproval > 0,
+      adr: summary.totalAdr > 0,
+      readyForTest: summary.totalReadyForTest > 0,
+      question: true,
+    });
+  }
+  for (const key of queue) {
+    const thread = allThreads.get(key);
+    if (!thread) continue;
+    const current = alerts.get(key);
+    if (!current) continue;
+    const remote = thread.delegatedFrom;
+    if (remote) merge(`${remote.environmentId}:${remote.threadId}`, current);
+    const lineage = thread.lineage;
+    if (lineage?.relationshipToParent === "subagent" && lineage.parentThreadId) {
+      merge(`${thread.environmentId}:${lineage.parentThreadId}`, current);
+    }
+  }
+  return alerts;
+}
+
 export function attentionIndex(threads: Map<string, Thread>, questions: QuestionRef[]) {
   const alerts = new Map<string, Attention>();
   const unique = new Map<string, string | null>();

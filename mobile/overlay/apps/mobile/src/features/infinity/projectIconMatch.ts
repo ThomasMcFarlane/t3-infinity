@@ -87,6 +87,15 @@ function ownerRepoFromWorkspacePath(raw: unknown): string | null {
   return null;
 }
 
+export function resolveProjectNameForAttention(
+  project: ProjectIconCandidate | null | undefined,
+): string | null {
+  if (!project) return null;
+  const canonicalKeys = extractCanonicalOwnerRepoKeys(project);
+  if (canonicalKeys.length > 0 && canonicalKeys[0]) return canonicalKeys[0];
+  return typeof project.title === "string" && project.title.trim() ? project.title.trim() : null;
+}
+
 export function extractCanonicalOwnerRepoKeys(project: ProjectIconCandidate | null | undefined): string[] {
   if (!project || typeof project !== "object") return [];
   const keys = new Set<string>();

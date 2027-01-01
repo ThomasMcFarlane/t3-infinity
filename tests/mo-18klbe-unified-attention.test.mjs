@@ -192,7 +192,7 @@ test("mo-18klbe: HoardDB ephemeral child-pod approval (agent-run-8444a4dcef) bub
   const items = buildQuestionAttentionItems([approvalQuestion]);
   assert.equal(items.length, 1);
   assert.equal(items[0].state, "needs_approval");
-  assert.deepEqual(items[0].lineageKeys, ["hq0:hoarddb-orch", "hq0:agent-run-8444a4dcef"]);
+  assert.deepEqual(items[0].lineageKeys, ["hq0:agent-run-8444a4dcef", "hq0:hoarddb-orch"]);
 
   f.send("momento-questions", items);
   const requests = f.read();

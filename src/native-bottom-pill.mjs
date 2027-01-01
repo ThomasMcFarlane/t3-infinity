@@ -8250,8 +8250,48 @@ function extractQuestionLineageKeys(question) {
     seen.add(val);
     out.push(val);
   };
-  const pushListNearestFirst = (list, isLeafFirst) => {
+  const extractRawRef = (raw) => {
+    if (typeof raw === "string") return raw.trim() || null;
+    if (raw && typeof raw === "object") {
+      return typeof raw.thread_id === "string" && raw.thread_id.trim()
+        ? raw.thread_id.trim()
+        : typeof raw.threadId === "string" && raw.threadId.trim()
+          ? raw.threadId.trim()
+          : typeof raw.id === "string" && raw.id.trim()
+            ? raw.id.trim()
+            : typeof raw.link === "string" && raw.link.trim()
+              ? raw.link.trim()
+              : null;
+    }
+    return null;
+  };
+  const leafCandidate = extractRawRef(
+    question?.approval?.subject?.thread
+    ?? question?.approval?.subject?.thread_id
+    ?? question?.approval?.subject?.threadId
+    ?? question?.thread_key
+    ?? question?.threadKey
+    ?? question?.thread_id
+    ?? question?.threadId,
+  );
+  const refsEqual = (a, b) => {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    const bareA = a.includes(":") ? a.slice(a.indexOf(":") + 1) : a;
+    const bareB = b.includes(":") ? b.slice(b.indexOf(":") + 1) : b;
+    return bareA === bareB;
+  };
+  const pushListNearestFirst = (list, defaultLeafFirst) => {
     if (!Array.isArray(list) || list.length === 0) return;
+    let isLeafFirst = defaultLeafFirst;
+    if (list.length > 1 && leafCandidate) {
+      const firstRef = extractRawRef(list[0]);
+      const lastRef = extractRawRef(list[list.length - 1]);
+      const firstIsLeaf = refsEqual(firstRef, leafCandidate);
+      const lastIsLeaf = refsEqual(lastRef, leafCandidate);
+      if (firstIsLeaf && !lastIsLeaf) isLeafFirst = true;
+      else if (lastIsLeaf && !firstIsLeaf) isLeafFirst = false;
+    }
     if (isLeafFirst) {
       for (let i = 0; i < list.length; i += 1) push(list[i]);
     } else {

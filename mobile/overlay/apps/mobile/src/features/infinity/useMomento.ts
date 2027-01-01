@@ -157,12 +157,16 @@ export function useMomentoQuestions() {
   return useSyncExternalStore(inbox.subscribe, getQuestionsSnapshot);
 }
 
-export function useMomentoThreadAttentionMap(threads: ReadonlyArray<ThreadAttentionCandidate>) {
+export function useMomentoThreadAttentionMap(
+  threads: ReadonlyArray<ThreadAttentionCandidate>,
+  now?: number,
+) {
   const questions = useMomentoQuestions();
   const adrs = useSyncExternalStore(inbox.subscribeAdrs, getAdrsSnapshot);
+  const effectiveNow = now ?? Date.now();
   return useMemo(
-    () => buildThreadAttentionMap(questions, threads, rowAttentionDeps, Date.now(), adrs),
-    [questions, adrs, threads],
+    () => buildThreadAttentionMap(questions, threads, rowAttentionDeps, effectiveNow, adrs),
+    [questions, adrs, threads, effectiveNow],
   );
 }
 
