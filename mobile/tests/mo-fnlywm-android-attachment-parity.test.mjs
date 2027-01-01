@@ -178,11 +178,37 @@ test("mo-fnlywm: unmount interrupts uploading attachments so reopen shows retrya
 test("mo-fnlywm: QuestionDetail uses plain RN upload object, helper outside component, unmount interrupt, and orphan delete", () => {
   const source = read("mobile/overlay/apps/mobile/src/features/infinity/QuestionDetail.tsx");
   assert.match(source, /async function runAttachmentUpload\(/);
-  assert.match(source, /uri:\s*assetUri,\s*name:\s*item\.filename,\s*type:\s*mimeType/);
+  assert.match(source, /uri,\s*name:\s*item\.filename,\s*type:\s*mimeType/);
   assert.match(source, /markUploadingAttachmentsInterrupted\(/);
   assert.match(source, /removedAttachmentIdsRef\.current\.add\(localId\)/);
   assert.match(source, /if \(!isImageAttachment\(item\)\) \{\s*cleanupCache = true;/);
-  assert.match(source, /if \(cleanupCache\)/);
+  assert.match(source, /if \(cleanupCache && effectiveUri\.startsWith\("file:\/\/"\)\)/);
+});
+
+test("mo-fnlywm: QuestionDetail gates <Input> on allow_free_text !== false || options.length > 0 so typed text is never silently dropped", () => {
+  const source = read("mobile/overlay/apps/mobile/src/features/infinity/QuestionDetail.tsx");
+  assert.match(
+    source,
+    /\{\(prompt\.allow_free_text !== false \|\| options\.length > 0\)\s*&&\s*\(\s*<Input/,
+  );
+  // Composer container still renders attachment strip and paperclip toolbar when attachmentComposer is present.
+  assert.match(
+    source,
+    /\{\(prompt\.allow_free_text !== false \|\| options\.length > 0 \|\| attachmentComposer\)\s*&&\s*\(\s*<View\s+testID="composer-input-box"/,
+  );
+});
+
+test("mo-fnlywm: QuestionDetail falls back to async Paths.cache copy when direct content:// upload fails and persists/cleans cached file:// URI", () => {
+  const source = read("mobile/overlay/apps/mobile/src/features/infinity/QuestionDetail.tsx");
+  assert.match(source, /import \{ File, Paths \} from "expo-file-system";/);
+  assert.match(source, /async function copyContentUriToCacheFile\(uri: string, filename: string\): Promise<string>/);
+  assert.match(source, /new File\(Paths\.cache,/);
+  assert.match(source, /if \(!effectiveUri\.startsWith\("content:\/\/"\)\) \{\s*throw directError;\s*\}/);
+  assert.match(source, /cachedFallbackUri = await copyContentUriToCacheFile\(effectiveUri, item\.filename\);/);
+  assert.match(source, /patchAttachmentItem\(prev, item\.localId, \{ assetUri: cachedFallbackUri \}\)/);
+  assert.match(source, /result = await uploadOnce\(cachedFallbackUri\);/);
+  assert.match(source, /if \(cleanupCache && effectiveUri\.startsWith\("file:\/\/"\)\)/);
+  assert.match(source, /await removeDocumentPickerCacheFiles\(\[effectiveUri\]\);/);
 });
 
 test("mo-fnlywm: multi-selected content:// URIs immediately populate optimistic uploading chips and skip file://-only cache cleanup", async () => {

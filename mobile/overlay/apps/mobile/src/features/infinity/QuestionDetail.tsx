@@ -15,7 +15,7 @@ import {
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { AppText as Text, AppTextInput as Input } from "../../components/ui/AppText";
 import { uuidv4 } from "../../lib/uuid";
-import { File } from "expo-file-system";
+import { File, Paths } from "expo-file-system";
 import { getDocumentAsync } from "expo-document-picker";
 import Storage from "expo-sqlite/kv-store";
 import { removeDocumentPickerCacheFiles } from "../../lib/composerImages";
@@ -30,6 +30,7 @@ import {
   markAttachmentReady,
   markAttachmentUploading,
   markUploadingAttachmentsInterrupted,
+  patchAttachmentItem,
   removeAttachmentItem,
   toUploadedAttachmentsPayload,
   type QuestionAttachmentItem,
@@ -767,14 +768,16 @@ function PromptEditor({
               onRemove={attachmentComposer.onRemove}
             />
           )}
-          <Input
-            multiline
-            placeholder={options.length ? "Add a note or custom answer…" : "Your reply"}
-            value={draft.freeText}
-            onChangeText={(freeText) => update({ ...draft, freeText })}
-            className="min-h-[40px] border-0 bg-transparent px-3 py-2 text-sm text-foreground"
-            style={{ backgroundColor: "transparent", borderWidth: 0 }}
-          />
+          {(prompt.allow_free_text !== false || options.length > 0) && (
+            <Input
+              multiline
+              placeholder={options.length ? "Add a note or custom answer…" : "Your reply"}
+              value={draft.freeText}
+              onChangeText={(freeText) => update({ ...draft, freeText })}
+              className="min-h-[40px] border-0 bg-transparent px-3 py-2 text-sm text-foreground"
+              style={{ backgroundColor: "transparent", borderWidth: 0 }}
+            />
+          )}
           {attachmentComposer && (
             <View
               testID="composer-toolbar"
@@ -862,6 +865,15 @@ interface RunAttachmentUploadArgs {
   ) => QuestionAttachmentItem[];
 }
 
+async function copyContentUriToCacheFile(uri: string, filename: string): Promise<string> {
+  const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, "_") || "attachment";
+  const dest = new File(Paths.cache, `qatt-${uuidv4()}-${safeName}`);
+  const src = new File(uri);
+  const bytes = await src.bytes();
+  dest.write(bytes);
+  return dest.uri;
+}
+
 async function runAttachmentUpload({
   questionId,
   item,
@@ -870,22 +882,21 @@ async function runAttachmentUpload({
   removedIds,
   commitFiles,
 }: RunAttachmentUploadArgs): Promise<void> {
-  const assetUri = item.assetUri;
-  if (!assetUri) {
+  let effectiveUri = item.assetUri;
+  if (!effectiveUri) {
     commitFiles((prev) => markAttachmentError(prev, item.localId, "Attachment file is unavailable."));
     return;
   }
   const mimeType = (item.content_type || item.mimeType || "application/octet-stream").trim()
     || "application/octet-stream";
-  const uploadPart = {
-    uri: assetUri,
-    name: item.filename,
-    type: mimeType,
-    ...(item.size_bytes > 0 ? { size: item.size_bytes } : {}),
-  };
-  let cleanupCache = false;
-  try {
-    const result = await client.uploadQuestionAttachment(
+  const uploadOnce = (uri: string) => {
+    const uploadPart = {
+      uri,
+      name: item.filename,
+      type: mimeType,
+      ...(item.size_bytes > 0 ? { size: item.size_bytes } : {}),
+    };
+    return client.uploadQuestionAttachment(
       questionId,
       uploadPart,
       item.filename,
@@ -897,8 +908,35 @@ async function runAttachmentUpload({
         },
       },
     );
+  };
+  let cleanupCache = false;
+  let cachedFallbackUri: string | null = null;
+  try {
+    let result;
+    try {
+      result = await uploadOnce(effectiveUri);
+    } catch (directError) {
+      if (controller.signal.aborted || removedIds.has(item.localId)) return;
+      if (!effectiveUri.startsWith("content://")) {
+        throw directError;
+      }
+      // Streamed/pipe content:// URIs (e.g. Google Drive) can fail direct OkHttp upload
+      // when content-length is unknown. Copy asynchronously to cache after chips render
+      // and retry with the file:// URI.
+      cachedFallbackUri = await copyContentUriToCacheFile(effectiveUri, item.filename);
+      effectiveUri = cachedFallbackUri;
+      commitFiles((prev) =>
+        patchAttachmentItem(prev, item.localId, { assetUri: cachedFallbackUri }),
+      );
+      if (controller.signal.aborted || removedIds.has(item.localId)) {
+        cleanupCache = true;
+        return;
+      }
+      result = await uploadOnce(cachedFallbackUri);
+    }
     const uploadedId = result?.id ?? result?.attachment_id ?? null;
     if (controller.signal.aborted || removedIds.has(item.localId)) {
+      if (cachedFallbackUri) cleanupCache = true;
       if (uploadedId) {
         try {
           await client.deleteQuestionAttachment(questionId, uploadedId);
@@ -911,6 +949,7 @@ async function runAttachmentUpload({
     const next = commitFiles((prev) => markAttachmentReady(prev, item.localId, result));
     const stillPresent = next.some((entry) => entry.localId === item.localId);
     if (!stillPresent && uploadedId) {
+      if (cachedFallbackUri) cleanupCache = true;
       try {
         await client.deleteQuestionAttachment(questionId, uploadedId);
       } catch {
@@ -922,18 +961,21 @@ async function runAttachmentUpload({
       cleanupCache = true;
     }
   } catch (e) {
-    if (controller.signal.aborted || removedIds.has(item.localId)) return;
+    if (controller.signal.aborted || removedIds.has(item.localId)) {
+      if (cachedFallbackUri) cleanupCache = true;
+      return;
+    }
     const msg = e instanceof Error && e.message ? e.message : "Upload failed.";
     commitFiles((prev) => markAttachmentError(prev, item.localId, msg));
   } finally {
     if (controllers.get(item.localId) === controller) {
       controllers.delete(item.localId);
     }
-    if (cleanupCache) {
+    if (cleanupCache && effectiveUri.startsWith("file://")) {
       try {
-        await removeDocumentPickerCacheFiles([assetUri]);
+        await removeDocumentPickerCacheFiles([effectiveUri]);
       } catch {
-        // Best-effort cleanup of staged non-image cache copy after upload success.
+        // Best-effort cleanup of staged cache copy.
       }
     }
   }
