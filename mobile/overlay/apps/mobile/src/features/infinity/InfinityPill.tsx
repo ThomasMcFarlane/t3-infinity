@@ -48,6 +48,7 @@ import {
   resolveApprovalThreadLineage,
   resolveProjectKey,
   isApprovalQuestion,
+  isPendingAdrSignOff,
   isReadyForTestQuestion,
   extractThreadIdFromLink,
   parseThreadRef,
@@ -299,6 +300,11 @@ const PillListRow = memo(function PillListRow({
           <Asked at={row.question.created_at} />
         </View>
       )}
+      {!row.question && row.adr && (row.adr.created_at || row.adr.updated_at) ? (
+        <View className="shrink-0 items-end">
+          <Asked at={row.adr.created_at ?? row.adr.updated_at ?? undefined} />
+        </View>
+      ) : null}
     </Pressable>
   );
 });
@@ -471,14 +477,14 @@ export function InfinityPill(props: Props) {
       });
     }
     for (const adr of adrs ?? []) {
-      if (String(adr.status ?? "").toLowerCase() !== "proposed") continue;
+      if (!isPendingAdrSignOff(adr)) continue;
       nextRows.push({
         id: "adr:" + adr.id,
         title: adr.adr_number ? `ADR-${adr.adr_number}: ${adr.title}` : (adr.title || adr.id),
         project: adr.project ?? "",
         tab: "adr",
         adr,
-        severity: Array.isArray(adr.conflicts_with) && adr.conflicts_with.length > 0 ? "High" : "Normal",
+        severity: "Normal",
         revision: String(adr.revision ?? adr.updated_at ?? adr.id),
       });
     }

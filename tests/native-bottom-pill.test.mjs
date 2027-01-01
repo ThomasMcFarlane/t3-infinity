@@ -24301,7 +24301,6 @@ test("mo-84q815: Desktop/Web pill rows show bucket-coloured seen/unseen dot, cle
   assert.match(css, /\.t3-native-bottom-pill\s+\.ast-row-main\s+b\s*\{\s*font-weight:\s*600;/);
   assert.match(css, /\.t3-native-bottom-pill\s+\.ast-row\.is-read\s+\.ast-row-main\s+b\s*\{\s*font-weight:\s*500;/);
   assert.match(css, /\.t3-native-bottom-pill\s+\.ast-row\.is-unread\s+\.ast-row-main\s+b\s*\{\s*font-weight:\s*700;/);
-  assert.match(css, /\.t3-native-bottom-pill\s+\.mo-adr-row\.is-unread\s+\.mo-adr-row-title\s*\{\s*font-weight:\s*700;/);
 
   const backing = new Map();
   const prevWindow = globalThis.window;

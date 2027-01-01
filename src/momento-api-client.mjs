@@ -5146,6 +5146,69 @@ const ADR_STATUS_SET = new Set(ADR_STATUSES);
 const ADR_IMPLEMENTATION_STATUS_SET = new Set(ADR_IMPLEMENTATION_STATUSES);
 const ADR_DECISION_SET = new Set(ADR_DECISIONS);
 
+const ADR_PENDING_STATUS_SET = new Set([
+  "proposed",
+  "draft",
+  "pending",
+  "under_review",
+  "open",
+]);
+
+const ADR_FINISHED_STATUS_SET = new Set([
+  "approved",
+  "accepted",
+  "implemented",
+  "verified",
+  "done",
+  "closed",
+  "superseded",
+  "deprecated",
+  "rejected",
+  "changes_requested",
+]);
+
+const ADR_FINISHED_IMPL_STATUS_SET = new Set([
+  "implemented",
+  "verified",
+  "done",
+  "completed",
+  "complete",
+  "closed",
+]);
+
+/**
+ * Determine whether an ADR genuinely requires owner sign-off.
+ * Excludes finished, accepted, approved, implemented, verified, done, closed,
+ * superseded, deprecated, rejected, or 100%-complete ADRs across desktop, web,
+ * Android, and iOS.
+ */
+export function isPendingAdrSignOff(adr) {
+  if (!adr || typeof adr !== "object" || Array.isArray(adr)) return false;
+
+  const status = String(adr.status ?? adr.state ?? adr.lifecycle ?? "").trim().toLowerCase();
+  if (status) {
+    if (ADR_FINISHED_STATUS_SET.has(status)) return false;
+    if (!ADR_PENDING_STATUS_SET.has(status)) return false;
+  }
+
+  const decision = String(adr.decision ?? "").trim().toLowerCase();
+  if (decision && ADR_FINISHED_STATUS_SET.has(decision)) return false;
+
+  const implStatus = String(adr.implementation_status ?? "").trim().toLowerCase();
+  if (implStatus && ADR_FINISHED_IMPL_STATUS_SET.has(implStatus)) return false;
+
+  if (adr.implemented === true || adr.verified === true) return false;
+  if (adr.closed_at || adr.approved_at || adr.signed_off_at) return false;
+  if (adr.superseded_by && String(adr.superseded_by).trim()) return false;
+
+  const rawProgress = adr.implementation_progress ?? adr.progress;
+  if (typeof rawProgress === "number" && Number.isFinite(rawProgress) && rawProgress >= 100) {
+    return false;
+  }
+
+  return true;
+}
+
 export function createEmptyAdrCounts() {
   return {
     proposed: 0,
@@ -5243,6 +5306,12 @@ export function normalizeAdrSummary(raw) {
     implementation_status: implementationStatus,
     implementation_progress: implementationProgress,
     implementation_notes: typeof raw.implementation_notes === "string" ? raw.implementation_notes : "",
+    ...(raw.implemented === true ? { implemented: true } : {}),
+    ...(raw.verified === true ? { verified: true } : {}),
+    ...(typeof raw.decision === "string" && raw.decision.trim() ? { decision: raw.decision.trim().toLowerCase() } : {}),
+    ...(typeof raw.closed_at === "string" && raw.closed_at.trim() ? { closed_at: raw.closed_at.trim() } : {}),
+    ...(typeof raw.approved_at === "string" && raw.approved_at.trim() ? { approved_at: raw.approved_at.trim() } : {}),
+    ...(typeof raw.signed_off_at === "string" && raw.signed_off_at.trim() ? { signed_off_at: raw.signed_off_at.trim() } : {}),
     supersedes,
     superseded_by: typeof raw.superseded_by === "string" && raw.superseded_by.trim() ? raw.superseded_by.trim() : null,
     conflicts_with: conflictsWith,
