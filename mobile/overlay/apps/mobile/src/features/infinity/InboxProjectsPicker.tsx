@@ -72,10 +72,12 @@ function MatchedT3ProjectAvatar({
   project,
   candidates,
   fallback,
+  size = 16,
 }: {
   project: Pick<InboxProjectCatalogItem, "displayKey" | "iconUrl">;
   candidates: ReadonlyArray<EnvironmentProject>;
   fallback: ReactNode;
+  size?: number;
 }) {
   const [current, ...rest] = candidates;
   const hasExplicit = current ? hasExplicitProjectIcon(current, project.displayKey) : false;
@@ -96,8 +98,8 @@ function MatchedT3ProjectAvatar({
     return (
       <View
         style={{
-          width: 16,
-          height: 16,
+          width: size,
+          height: size,
           borderRadius: 4,
           overflow: "hidden",
           flexShrink: 0,
@@ -107,7 +109,7 @@ function MatchedT3ProjectAvatar({
       >
         <ProjectFavicon
           environmentId={current.environmentId}
-          size={16}
+          size={size}
           projectTitle={current.title || project.displayKey}
           workspaceRoot={current.workspaceRoot}
           faviconPath={current.faviconPath}
@@ -123,6 +125,7 @@ function MatchedT3ProjectAvatar({
         project={project}
         candidates={rest}
         fallback={fallback}
+        size={size}
       />
     );
   }
@@ -133,10 +136,12 @@ export function ProjectAvatar({
   project,
   envProjects,
   dark,
+  size = 16,
 }: {
   project: Pick<InboxProjectCatalogItem, "displayKey" | "iconUrl">;
   envProjects: ReadonlyArray<EnvironmentProject>;
   dark: boolean;
+  size?: number;
 }) {
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
   let fallback: ReactNode;
@@ -144,7 +149,7 @@ export function ProjectAvatar({
     fallback = (
       <Image
         source={{ uri: project.iconUrl }}
-        style={{ width: 16, height: 16, borderRadius: 4, flexShrink: 0 }}
+        style={{ width: size, height: size, borderRadius: 4, flexShrink: 0 }}
         accessibilityIgnoresInvertColors
         onError={() => setFailedUrl(project.iconUrl ?? null)}
       />
@@ -153,13 +158,13 @@ export function ProjectAvatar({
     const badge = deriveProjectBadgeColors(project.displayKey, dark);
     fallback = (
       <View
-        className="size-4 shrink-0 items-center justify-center rounded-[4px]"
-        style={{ backgroundColor: badge.bg }}
+        className="shrink-0 items-center justify-center rounded-[4px]"
+        style={{ width: size, height: size, backgroundColor: badge.bg }}
       >
         <Text
           numberOfLines={1}
-          className="text-[8px] font-t3-bold"
-          style={{ color: badge.fg, letterSpacing: -0.2 }}
+          className="font-t3-bold"
+          style={{ color: badge.fg, fontSize: size <= 14 ? 7 : 8, letterSpacing: -0.2 }}
         >
           {buildProjectMonogram(project.displayKey)}
         </Text>
@@ -175,6 +180,7 @@ export function ProjectAvatar({
         project={project}
         candidates={envProjects}
         fallback={fallback}
+        size={size}
       />
     );
   }

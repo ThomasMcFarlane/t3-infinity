@@ -12,7 +12,7 @@ test("mo-84q815: Android InfinityPill accentColor maps all 4 attention buckets t
   assert.match(src, /tab === "adr"\s*\?\s*\(dark \? "#a78bfa" : "#7c3aed"\)/);
 });
 
-test("mo-84q815: Android InfinityPill renders fixed-width bucket-coloured seen/unseen dot alongside RowProjectAvatar for all 4 buckets", () => {
+test("mo-84q815: Android InfinityPill renders fixed-width bucket-coloured seen/unseen dot in left gutter and RowProjectAvatar on second line for all 4 buckets (mo-b0a5n4)", () => {
   const src = readFileSync(new URL("InfinityPill.tsx", INFINITY_DIR), "utf8");
   // Title bar retains bucket icons for all 4 buckets
   assert.match(
@@ -27,10 +27,15 @@ test("mo-84q815: Android InfinityPill renders fixed-width bucket-coloured seen/u
   // Rows render zero bucket/prompt-type icons
   assert.doesNotMatch(src, /<ReadyForTestIcon\b/);
   assert.doesNotMatch(src, /<AdrIcon\b/);
-  // Rows render fixed-width seen/unseen dot slot alongside RowProjectAvatar
+  // Left gutter renders ONLY the fixed-width seen/unseen dot slot
   assert.match(
     src,
-    /isProjectIconRow \? \(\s*<View className="shrink-0 flex-row items-center gap-1\.5">\s*<View className="w-2\.5 shrink-0 items-center justify-center">\s*\{isUnread && <RowStatusDot color=\{accentColor\(row\.tab\)\} \/>\}\s*<\/View>\s*\{rowProjectKey \? \(\s*<RowProjectAvatar/,
+    /isOwnLive \? \([\s\S]*?<ProviderIcon[\s\S]*?\) : \(\s*<View className="w-2\.5 shrink-0 items-center justify-center">\s*\{isUnread && <RowStatusDot color=\{accentColor\(row\.tab\)\} \/>\}\s*<\/View>\s*\)/,
+  );
+  // Second line renders RowProjectAvatar inline immediately to the left of the project label
+  assert.match(
+    src,
+    /<View className="min-w-0 flex-row items-center gap-1\.5">\s*\{isProjectIconRow && rowProjectKey \? \(\s*<RowProjectAvatar[\s\S]*?size=\{14\}\s*\/>\s*\) : null\}\s*<Text className="min-w-0 flex-1 text-xs text-foreground-muted" numberOfLines=\{1\}>/,
   );
   // Seen state persists under infinity.attention.seen, tracks revision, updates on open and deep-link, and toggles bold/medium title weight
   assert.match(src, /const seenKey = "infinity\.attention\.seen";/);

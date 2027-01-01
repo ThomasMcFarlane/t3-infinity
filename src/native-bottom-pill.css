@@ -5332,8 +5332,16 @@
 
 .t3-native-bottom-pill .mo-adr-proj-ico {
   flex: 0 0 auto;
+  flex-shrink: 0;
   border-radius: 3px;
   object-fit: contain;
+}
+
+.t3-native-bottom-pill .mo-adr-proj-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .t3-native-bottom-pill .mo-adr-row-title {
@@ -5367,6 +5375,7 @@
   color: var(--ast-muted);
   font-size: 11px;
   line-height: 1.4;
+  min-width: 0;
   max-width: 100%;
   overflow-wrap: anywhere;
 }

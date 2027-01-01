@@ -162,6 +162,7 @@ function RowProjectAvatar({
   canonicalProjectGroupIndex,
   resolveMobileIconUrl,
   dark,
+  size = 14,
 }: {
   projectKey: string;
   directIconUrl: unknown;
@@ -169,6 +170,7 @@ function RowProjectAvatar({
   canonicalProjectGroupIndex: ReadonlyMap<string, ReadonlyArray<EnvironmentProject>>;
   resolveMobileIconUrl: (url: unknown) => string | null;
   dark: boolean;
+  size?: number;
 }) {
   const canonicalKey = canonicalizeProjectKey(projectKey);
   const envProjects = canonicalKey
@@ -182,6 +184,7 @@ function RowProjectAvatar({
       project={{ displayKey: projectKey, iconUrl }}
       envProjects={envProjects}
       dark={dark}
+      size={size}
     />
   );
 }
@@ -1039,22 +1042,6 @@ export function InfinityPill(props: Props) {
                           <View className="size-6 shrink-0 items-center justify-center rounded-full border border-emerald-500">
                             <ProviderIcon provider={activeProvider} size={13} />
                           </View>
-                        ) : isProjectIconRow ? (
-                          <View className="shrink-0 flex-row items-center gap-1.5">
-                            <View className="w-2.5 shrink-0 items-center justify-center">
-                              {isUnread && <RowStatusDot color={accentColor(row.tab)} />}
-                            </View>
-                            {rowProjectKey ? (
-                              <RowProjectAvatar
-                                projectKey={rowProjectKey}
-                                directIconUrl={rowDirectIconUrl}
-                                iconSources={mergedIconSources}
-                                canonicalProjectGroupIndex={canonicalProjectGroupIndex}
-                                resolveMobileIconUrl={resolveMobileIconUrl}
-                                dark={dark}
-                              />
-                            ) : null}
-                          </View>
                         ) : (
                           <View className="w-2.5 shrink-0 items-center justify-center">
                             {isUnread && <RowStatusDot color={accentColor(row.tab)} />}
@@ -1067,9 +1054,24 @@ export function InfinityPill(props: Props) {
                           >
                             {row.title}
                           </Text>
-                          <Text className="text-xs text-foreground-muted" numberOfLines={1}>
-                            {metaParts.filter(Boolean).join(" · ")}
-                          </Text>
+                          {metaParts.filter(Boolean).length > 0 ? (
+                            <View className="min-w-0 flex-row items-center gap-1.5">
+                              {isProjectIconRow && rowProjectKey ? (
+                                <RowProjectAvatar
+                                  projectKey={rowProjectKey}
+                                  directIconUrl={rowDirectIconUrl}
+                                  iconSources={mergedIconSources}
+                                  canonicalProjectGroupIndex={canonicalProjectGroupIndex}
+                                  resolveMobileIconUrl={resolveMobileIconUrl}
+                                  dark={dark}
+                                  size={14}
+                                />
+                              ) : null}
+                              <Text className="min-w-0 flex-1 text-xs text-foreground-muted" numberOfLines={1}>
+                                {metaParts.filter(Boolean).join(" · ")}
+                              </Text>
+                            </View>
+                          ) : null}
                         </View>
                         {row.question && (
                           <View className="shrink-0 items-end">
