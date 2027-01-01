@@ -6449,7 +6449,10 @@ export function resolveApprovalMetadata(question, context = {}) {
     }
     const mappedLink = rawId ? resolveLineageLookupValue(lineageLinksMap, rawId, idx) : null;
     const rawSafeHref = sanitizeApprovalLinkUrl(explicitHref ?? mappedLink);
-    const rawHrefIdentity = rawSafeHref ? parseV2ThreadLinkIdentity(rawSafeHref) : null;
+    const isThreadScopedHref = Boolean(
+      rawSafeHref && (rawSafeHref.toLowerCase().startsWith("t3-thread://") || parseScopedThreadId(rawSafeHref)),
+    );
+    const rawHrefIdentity = isThreadScopedHref ? parseThreadRefIdentity(rawSafeHref) : null;
     const rawIdParsed = rawId ? parseThreadRefIdentity(rawId) : null;
     const entryExplicitEnvIdFromEntry = rawIdParsed?.envId
       ?? (entry && typeof entry === "object"
@@ -6461,11 +6464,13 @@ export function resolveApprovalMetadata(question, context = {}) {
     const isLineageHrefEnvConflict = Boolean(
       entryExplicitEnvIdFromEntry && rawHrefIdentity?.envId && rawHrefIdentity.envId !== entryExplicitEnvIdFromEntry,
     );
+    const isV2Href = Boolean(rawSafeHref && parseV2ThreadLinkIdentity(rawSafeHref));
     const isLineageHrefIdConflict = Boolean(
-      rawIdParsed?.envId
+      isThreadScopedHref
       && rawIdParsed?.threadId
       && rawHrefIdentity?.threadId
-      && rawHrefIdentity.threadId !== rawIdParsed.threadId,
+      && rawHrefIdentity.threadId !== rawIdParsed.threadId
+      && (rawIdParsed.envId || explicitHref || !isV2Href),
     );
     const safeHref = (isLineageHrefEnvConflict || isLineageHrefIdConflict) ? null : rawSafeHref;
     if (!rawId && safeHref) {
@@ -6605,16 +6610,35 @@ export function resolveApprovalMetadata(question, context = {}) {
         }
       }
       if (walkedFromTop.length > 1) {
-        const existingKeys = new Set(
-          filteredLineage
-            .map((item) => lineageDedupeKey(item.rawId))
-            .filter(Boolean),
-        );
-        const topKey = lineageDedupeKey(topNode.rawId);
+        const existingScoped = new Set();
+        const existingScopedBares = new Set();
+        const existingUnscoped = new Set();
+        const recordExisting = (rawId, envId = null) => {
+          const id = parseThreadRefIdentity(rawId);
+          if (!id?.threadId) return;
+          const effEnv = id.envId ?? envId ?? null;
+          if (effEnv) {
+            existingScoped.add(`${effEnv}:${id.threadId}`);
+            existingScopedBares.add(id.threadId);
+          } else {
+            existingUnscoped.add(id.threadId);
+          }
+        };
+        const isExisting = (rawId, envId = null) => {
+          const id = parseThreadRefIdentity(rawId);
+          if (!id?.threadId) return false;
+          const effEnv = id.envId ?? envId ?? null;
+          if (effEnv) {
+            return existingScoped.has(`${effEnv}:${id.threadId}`) || existingUnscoped.has(id.threadId);
+          }
+          return existingUnscoped.has(id.threadId) || existingScopedBares.has(id.threadId);
+        };
+        for (const item of filteredLineage) {
+          recordExisting(item.rawId, item.target?.environmentId ?? null);
+        }
         const extraAncestors = [];
         for (const node of walkedFromTop) {
-          const nodeKey = lineageDedupeKey(node.id);
-          if (nodeKey && (nodeKey === topKey || existingKeys.has(nodeKey))) continue;
+          if (isExisting(node.id, node.environmentId)) continue;
           const mapped = {
             rawId: node.id,
             label: node.title,
@@ -6624,7 +6648,7 @@ export function resolveApprovalMetadata(question, context = {}) {
           };
           if (rawThreadId && isSameLeafItem(mapped)) continue;
           extraAncestors.push(mapped);
-          if (nodeKey) existingKeys.add(nodeKey);
+          recordExisting(node.id, node.environmentId);
         }
         if (extraAncestors.length > 0) {
           filteredLineage = [...extraAncestors, ...filteredLineage];

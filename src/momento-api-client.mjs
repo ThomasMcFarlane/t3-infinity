@@ -722,7 +722,7 @@ export function parseThreadRef(raw, defaultEnv = null) {
     return parseThreadRef(rel.threadId, cleanDefaultEnv);
   }
 
-  const decoded = safeDecodeThreadId(trimmed) || trimmed;
+  const decoded = decodeLinkThreadSegment(trimmed) || trimmed;
 
   if (decoded.includes("://")) {
     const linkExtracted = extractThreadIdFromLink(decoded);
@@ -736,7 +736,7 @@ export function parseThreadRef(raw, defaultEnv = null) {
     }
     const pathMatch = decoded.match(/\/threads\/([^/?#]+)/);
     if (pathMatch) {
-      const seg = safeDecodeThreadId(pathMatch[1]);
+      const seg = decodeLinkThreadSegment(pathMatch[1]);
       if (seg && seg !== decoded && seg !== trimmed && !seg.includes("://")) {
         return parseThreadRef(seg, cleanDefaultEnv);
       }
@@ -1237,14 +1237,14 @@ export function resolveApprovalThreadLineage(question, threadLookup = null) {
     }
   }
 
-  const buildNode = ({ id, title, link, envId, index = -1 }) => {
-    const rawLink = asTrimmedNonEmpty(link) ?? (index >= 0 ? resolveLookupMapValue(lineageLinksMap, id ?? "", index) : null);
-    const rawSafeLink = sanitizeApprovalThreadLink(rawLink);
-    const rawLinkRef = rawSafeLink ? parseThreadRef(rawSafeLink, envId ?? defaultEnvId) : null;
+  const validateCandidateLink = (candidateLink, id, envId) => {
+    const rawSafe = sanitizeApprovalThreadLink(candidateLink);
+    if (!rawSafe) return null;
+    const rawLinkRef = parseThreadRef(rawSafe, envId ?? defaultEnvId);
     const rawIdRef = id ? parseThreadRef(id, envId ?? defaultEnvId) : null;
     const explicitNodeEnv = rawIdRef?.env ?? asTrimmedNonEmpty(envId) ?? defaultEnvId ?? null;
     const isThreadScopedLink = Boolean(
-      rawSafeLink && (rawSafeLink.toLowerCase().startsWith("t3-thread://") || parseScopedThreadId(rawSafeLink)),
+      rawSafe.toLowerCase().startsWith("t3-thread://") || parseScopedThreadId(rawSafe),
     );
     const isLinkEnvConflict = Boolean(
       isThreadScopedLink && explicitNodeEnv && rawLinkRef?.env && rawLinkRef.env !== explicitNodeEnv,
@@ -1252,8 +1252,13 @@ export function resolveApprovalThreadLineage(question, threadLookup = null) {
     const isLinkIdConflict = Boolean(
       isThreadScopedLink && rawIdRef?.bare && rawLinkRef?.bare && rawLinkRef.bare !== rawIdRef.bare,
     );
-    const safeLink = (isLinkEnvConflict || isLinkIdConflict) ? null : rawSafeLink;
-    const linkRef = safeLink ? rawLinkRef : null;
+    return (isLinkEnvConflict || isLinkIdConflict) ? null : rawSafe;
+  };
+
+  const buildNode = ({ id, title, link, envId, index = -1 }) => {
+    const rawLink = asTrimmedNonEmpty(link) ?? (index >= 0 ? resolveLookupMapValue(lineageLinksMap, id ?? "", index) : null);
+    const safeLink = validateCandidateLink(rawLink, id, envId);
+    const linkRef = safeLink ? parseThreadRef(safeLink, envId ?? defaultEnvId) : null;
     const rawRef = id ? parseThreadRef(id, envId ?? linkRef?.env ?? defaultEnvId) : linkRef;
     const resolvedEnv = rawRef?.env ?? linkRef?.env ?? envId ?? defaultEnvId ?? null;
     const resolvedThreadId = rawRef?.bare ?? linkRef?.bare ?? null;
@@ -1263,7 +1268,13 @@ export function resolveApprovalThreadLineage(question, threadLookup = null) {
 
     const storeHit = canonicalId ? readStore(canonicalId, resolvedEnv) : null;
     const storeTitle = storeHit ? asHumanLineageTitle(storeHit.title ?? storeHit.thread_title ?? storeHit.threadTitle ?? storeHit.label) : null;
-    const storeLink = storeHit ? sanitizeApprovalThreadLink(storeHit.link ?? storeHit.thread_link ?? storeHit.threadLink ?? storeHit.href ?? storeHit.url) : null;
+    const storeLink = storeHit
+      ? validateCandidateLink(
+        storeHit.link ?? storeHit.thread_link ?? storeHit.threadLink ?? storeHit.href ?? storeHit.url,
+        canonicalId,
+        resolvedEnv,
+      )
+      : null;
     const storeEnv = storeHit ? asTrimmedNonEmpty(storeHit.environmentId ?? storeHit.environment_id ?? storeHit.env) : null;
 
     const isLeafMatch = Boolean(leafId && canonicalId && lineageRefsMatch(canonicalId, resolvedEnv, leafId, leafEnvId));
@@ -1276,7 +1287,8 @@ export function resolveApprovalThreadLineage(question, threadLookup = null) {
       ?? (isLeafMatch ? leafTitle : null)
       ?? formatLineageFallbackLabel(canonicalId ?? resolvedThreadId ?? "Thread");
 
-    const effectiveLink = safeLink ?? storeLink ?? (isLeafMatch ? safeLeafLink : null);
+    const checkedLeafLink = isLeafMatch ? validateCandidateLink(safeLeafLink, canonicalId, resolvedEnv) : null;
+    const effectiveLink = safeLink ?? storeLink ?? checkedLeafLink ?? null;
     const effectiveEnv = resolvedEnv ?? storeEnv ?? (isLeafMatch ? leafEnvId : null);
 
     return {

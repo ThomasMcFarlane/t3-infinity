@@ -371,3 +371,172 @@ test("mo-k8xv4j S2: lineage_entries beats raw lineage and Desktop walks upward f
     ["Root Thread", "Parent Thread"],
   );
 });
+
+test("mo-k8xv4j R2 Blocker 1: S1 bypass blocked on requesting thread, storeLink, and conflicting lineage leaf + thread_link", () => {
+  const evilIdQuestion = {
+    id: "moq-r2-b1-evil-id",
+    approval: {
+      action: "pod_raise",
+      subject: {
+        thread: "hq0:leaf",
+        thread_title: "Trusted Leaf",
+        thread_link: "t3-thread://v2/hq0/evil",
+      },
+    },
+  };
+  assert.equal(resolveApprovalThreadLineage(evilIdQuestion).at(-1).link, null);
+
+  const evilEnvQuestion = {
+    id: "moq-r2-b1-evil-env",
+    approval: {
+      action: "pod_raise",
+      subject: {
+        thread: "hq0:leaf",
+        thread_title: "Trusted Leaf",
+        thread_link: "t3-thread://v2/eu2/leaf",
+      },
+    },
+  };
+  assert.equal(resolveApprovalThreadLineage(evilEnvQuestion).at(-1).link, null);
+
+  const storeConflict = new Map([
+    ["hq0:leaf", { environmentId: "hq0", threadId: "leaf", title: "Trusted Leaf", link: "t3-thread://v2/hq0/evil" }],
+  ]);
+  assert.equal(
+    resolveApprovalThreadLineage(
+      {
+        id: "moq-r2-b1-store",
+        approval: { action: "pod_raise", subject: { thread: "hq0:leaf", thread_title: "Trusted Leaf" } },
+      },
+      storeConflict,
+    ).at(-1).link,
+    null,
+  );
+
+  const leafLineageConflict = {
+    id: "moq-r2-b1-lineage-leaf",
+    approval: {
+      action: "pod_raise",
+      subject: {
+        thread: "hq0:leaf",
+        thread_title: "Trusted Leaf",
+        thread_link: "t3-thread://v2/hq0/evil-leaf",
+        lineage_links: [
+          { id: "hq0:leaf", title: "Trusted Leaf", link: "t3-thread://v2/eu2/leaf" },
+          { id: "hq0:parent", title: "Parent", link: "t3-thread://v2/hq0/parent" },
+        ],
+      },
+    },
+  };
+  const nodes = resolveApprovalThreadLineage(leafLineageConflict);
+  const leafNode = nodes.find((n) => n.id === "hq0:leaf");
+  assert.ok(leafNode);
+  assert.equal(leafNode.link, null, "conflicting leaf lineage_links entry must not fall back to bad thread_link");
+});
+
+test("mo-k8xv4j R2 Blocker 2: delegated thread IDs with literal %3A are preserved on Android and Desktop", () => {
+  const delegatedBare = "thread:delegated-task:command%3Amcp%3Alaunch%3Aabc";
+  const delegatedScoped = `hq0:${delegatedBare}`;
+  const parentBare = "thread:delegated-task:command%3Amcp%3Alaunch%3Aparent";
+  const parentScoped = `hq0:${parentBare}`;
+
+  // 1. Requester with no link
+  const requesterOnly = {
+    id: "moq-r2-b2-requester",
+    approval: {
+      action: "pod_raise",
+      subject: {
+        thread: delegatedScoped,
+        thread_title: "Delegated Worker",
+      },
+    },
+  };
+  const reqAndroid = resolveApprovalThreadLineage(requesterOnly);
+  assert.equal(reqAndroid[0].threadId, delegatedBare);
+  const reqDesktop = resolveApprovalMetadata(requesterOnly);
+  assert.equal(reqDesktop.thread?.target?.threadId, delegatedBare);
+
+  // 2. String lineage + walked parent
+  const lineageQuestion = {
+    id: "moq-r2-b2-lineage",
+    approval: {
+      action: "pod_raise",
+      subject: {
+        thread: delegatedScoped,
+        lineage: [delegatedScoped, parentScoped],
+      },
+    },
+  };
+  const grandparentBare = "thread:delegated-task:command%3Amcp%3Alaunch%3Agrandparent";
+  const threadShells = [
+    { environmentId: "hq0", threadId: grandparentBare, title: "Grandparent Delegated" },
+    { environmentId: "hq0", threadId: parentBare, title: "Parent Delegated", parentThreadId: grandparentBare },
+    { environmentId: "hq0", threadId: delegatedBare, title: "Child Delegated", parentThreadId: parentBare },
+  ];
+
+  const androidNodes = resolveApprovalThreadLineage(lineageQuestion, threadShells);
+  assert.deepEqual(
+    androidNodes.map((n) => n.threadId),
+    [grandparentBare, parentBare, delegatedBare],
+  );
+
+  const desktopMeta = resolveApprovalMetadata(lineageQuestion, { threadShells });
+  assert.deepEqual(
+    desktopMeta.lineage.map((n) => n.target?.threadId),
+    [grandparentBare, parentBare],
+  );
+  assert.equal(desktopMeta.thread?.target?.threadId, delegatedBare);
+});
+
+test("mo-k8xv4j R2 Low 3: Desktop drops conflicting links for unscoped IDs and non-/v2/ links", () => {
+  const question = {
+    id: "moq-r2-l3",
+    approval: {
+      action: "pod_raise",
+      subject: {
+        thread: "leaf",
+        lineage_links: [
+          { id: "leaf", title: "Leaf" },
+          { id: "parent", title: "Unscoped Parent", link: "t3-thread://v2/hq0/evil" },
+          { id: "root", title: "Non-v2 Root", link: "https://t3.hq0.dynacom.dev/hq0/evil" },
+          { id: "grandroot", title: "Non-v2 Scheme", link: "t3-thread://hq0/evil" },
+        ],
+      },
+    },
+  };
+  const desktopMeta = resolveApprovalMetadata(question);
+  for (const node of desktopMeta.lineage) {
+    assert.equal(node.href, null, `Desktop must drop conflicting link for ${node.rawId}`);
+  }
+});
+
+test("mo-k8xv4j R2 Low 4: Desktop cycle dedup normalises scoped vs unscoped keys", () => {
+  const question = {
+    id: "moq-r2-l4",
+    approval: {
+      action: "pod_raise",
+      subject: {
+        thread: "leaf",
+        lineage: ["leaf", "mid", "top"],
+      },
+    },
+  };
+  const threadShells = [
+    { environmentId: "hq0", threadId: "top", title: "Top", parentThreadId: "mid" },
+    { environmentId: "hq0", threadId: "mid", title: "Mid", parentThreadId: "top" },
+    { environmentId: "hq0", threadId: "leaf", title: "Leaf", parentThreadId: "mid" },
+  ];
+
+  const androidNodes = resolveApprovalThreadLineage(question, threadShells);
+  assert.deepEqual(
+    androidNodes.map((n) => n.threadId),
+    ["top", "mid", "leaf"],
+  );
+
+  const desktopMeta = resolveApprovalMetadata(question, { threadShells });
+  assert.deepEqual(
+    desktopMeta.lineage.map((n) => n.target?.threadId),
+    ["top", "mid"],
+  );
+  assert.equal(desktopMeta.thread?.target?.threadId, "leaf");
+});
