@@ -405,7 +405,7 @@ test("mo-vgzlgj: T3TranscriptRail batches initial immediate favicon loop into a 
 test("mo-vgzlgj: momento-api-client iconDataUriCache evicts LRU entries past cap and refuses oversized icons", async () => {
   const fetchCounts = new Map();
   const tinyPng = Buffer.from("tiny-png-payload");
-  const hugePng = Buffer.alloc(270 * 1024, 0x42);
+  const hugePng = Buffer.alloc(10 * 1024 * 1024 + 1, 0x42);
 
   const client = createMomentoApiClient({
     origin: "https://momento.example.test",
@@ -423,7 +423,7 @@ test("mo-vgzlgj: momento-api-client iconDataUriCache evicts LRU entries past cap
     },
   });
 
-  // Oversized (> 256 KB) icon is rejected and not pinned in memory.
+  // Oversized (> 10 MiB) icon is rejected and not pinned in memory.
   const hugeResult = await client.fetchProjectIconDataUri("/api/v1/icons/huge.png");
   assert.equal(hugeResult, null);
 
