@@ -565,10 +565,10 @@ export const InfinityPill = memo(function InfinityPill(props: Props) {
     ? props.startedAt || (latchedWorking.key === threadKey ? latchedWorking.startedAt : undefined)
     : undefined;
   const widgetScope = deriveWidgetScope({ scope: props.scope, threadTitle: props.threadTitle });
-  const isInboxPill = isInboxFilterScope(widgetScope);
+  const isInboxPill = Boolean(isInboxFilterScope(widgetScope));
   const filterStrings = getInboxFilterStrings(filterLocale);
   const activeSelectedProjects = isInboxPill ? selectedProjects : EMPTY_SELECTED_PROJECTS;
-  const hasActiveProjectFilter = isInboxPill && activeSelectedProjects.length > 0;
+  const hasActiveProjectFilter = Boolean(isInboxPill && activeSelectedProjects.length > 0);
   const project =
     resolveProjectKey({ ...props, scope: widgetScope }) ?? "";
   const hydrateApprovalDetails = Boolean(
@@ -758,19 +758,20 @@ export const InfinityPill = memo(function InfinityPill(props: Props) {
         : EMPTY_PROJECT_CATALOG,
     [isInboxPill, showProjectPicker, projectCatalog, projectSearchQuery],
   );
+  const hasSelectedDrawer = Boolean(drawer?.selected);
   const displayRows = useMemo(() => {
     if (!hasActiveProjectFilter) return rows;
     return rows.filter((row) => {
       if (row.tab !== "ready_for_test" && row.tab !== "input" && row.tab !== "approval" && row.tab !== "adr") return true;
       if (
         matchesDeepLinkRow(row, pendingTarget) ||
-        (drawer?.selected ? matchesDeepLinkRow(row, pinnedDeepLinkTarget) : false)
+        (hasSelectedDrawer ? matchesDeepLinkRow(row, pinnedDeepLinkTarget) : false)
       ) {
         return true;
       }
       return matchesSelectedProjects(row.project || null, activeSelectedProjects);
     });
-  }, [hasActiveProjectFilter, rows, pendingTarget, drawer?.selected, pinnedDeepLinkTarget, activeSelectedProjects]);
+  }, [hasActiveProjectFilter, rows, pendingTarget, hasSelectedDrawer, pinnedDeepLinkTarget, activeSelectedProjects]);
   const counts = useMemo(() => {
     const next = { own: 0, waiting: 0, ready_for_test: 0, input: 0, approval: 0, adr: 0 };
     for (const row of displayRows) next[row.tab]++;
