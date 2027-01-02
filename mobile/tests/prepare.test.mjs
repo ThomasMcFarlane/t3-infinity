@@ -140,8 +140,10 @@ test("pause toggles a separate retry tooltip without replacing the current drawe
   const dir = "mobile/overlay/apps/mobile/src/features/infinity/";
   const pill = readFileSync(dir + "InfinityPill.tsx", "utf8");
   const handler = pill.match(/onPause=\{(.*)\}/)?.[1];
-  assert.match(handler, /setShowReason\(!pauseVisible\)/);
-  assert.doesNotMatch(handler, /\bshow\(|setDrawer|setFilters/);
+  assert.match(handler, /paused \? handlePressPause : undefined/);
+  const pauseCallback = pill.match(/const handlePressPause = useCallback\(([\s\S]*?)\n  \}, \[withAnchor\]\);/)?.[1] ?? "";
+  assert.match(pauseCallback, /setShowReason\(\(prev\) => !prev\)/);
+  assert.doesNotMatch(pauseCallback, /\bshow\(|setDrawer|setFilters/);
   assert.match(pill, /close=\{pauseVisible \? hideReason : close\}/);
   assert.match(pill, /back=\{pauseVisible \? hideReason : back\}/);
   assert.match(pill, /tooltip=\{pauseVisible && [\s\S]*?\{paused\}[\s\S]*?"Retry"[\s\S]*?onPress=\{refresh\}/);

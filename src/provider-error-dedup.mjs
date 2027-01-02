@@ -26,9 +26,25 @@ const TRAILING_ERROR_CODE_RE = /\s+\(([a-z0-9_.:/-]+)\)$/i;
 
 const MAX_PROMOTED_REASON_CACHE = 500;
 const promotedReasonCache = new Map();
+let promotedReasonCacheVersion = 0;
+
+// Memoize promoted entry clones by original entry identity + cleanReason so
+// repeated renders over historical error cards keep stable object references.
+const promotedEntryCloneCache = new WeakMap();
+
+// Bounded multi-slot incremental prefix cache (active thread + split pane)
+// so tail appends / streaming deltas on 15,000-item feeds avoid rescanning
+// unchanged historical entries without retaining >2 large feeds in heap.
+const MAX_FEED_PREFIX_CACHE = 2;
+const feedPrefixCache = [];
+const exactResultCache = new WeakMap();
 
 function rememberPromotedReason(key, reason) {
   if (!key || !reason) return;
+  const previous = promotedReasonCache.get(key);
+  if (previous !== reason) {
+    promotedReasonCacheVersion += 1;
+  }
   if (promotedReasonCache.has(key)) {
     promotedReasonCache.delete(key);
   } else if (promotedReasonCache.size >= MAX_PROMOTED_REASON_CACHE) {
@@ -81,6 +97,24 @@ export function isGenericProviderErrorMessage(message) {
   return withoutCode !== normalized && GENERIC_PROVIDER_ERROR_MESSAGES.has(withoutCode);
 }
 
+function isTrimWhitespaceCode(code) {
+  if (code <= 32) {
+    return code === 32 || code === 9 || code === 10 || code === 13 || code === 11 || code === 12;
+  }
+  if (code < 160) return false;
+  return (
+    code === 0x00a0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000 ||
+    code === 0xfeff
+  );
+}
+
 /**
  * Parse a message whose ENTIRE content is a `[Turn failed: <reason>]` notice
  * (with optional trailing `"This reply was not completed..."` boilerplate).
@@ -91,8 +125,26 @@ export function isGenericProviderErrorMessage(message) {
  */
 export function parseTurnFailedNotice(text) {
   if (typeof text !== "string") return null;
-  const trimmed = text.trim();
-  if (!trimmed.endsWith("]")) return null;
+  const len = text.length;
+  // Minimum valid shape is "[turn failed:x]" (15 chars).
+  if (len < 15) return null;
+
+  // Zero-allocation boundary check: reject 99.99% of assistant messages on the
+  // very first non-whitespace character without calling text.trim().
+  let start = 0;
+  while (start < len && isTrimWhitespaceCode(text.charCodeAt(start))) {
+    start += 1;
+  }
+  if (start >= len || text.charCodeAt(start) !== 91 /* '[' */) return null;
+
+  let end = len - 1;
+  while (end > start && isTrimWhitespaceCode(text.charCodeAt(end))) {
+    end -= 1;
+  }
+  if (text.charCodeAt(end) !== 93 /* ']' */) return null;
+  if (end - start + 1 < 15) return null;
+
+  const trimmed = start === 0 && end === len - 1 ? text : text.slice(start, end + 1);
   const prefixMatch = TURN_FAILED_PREFIX_RE.exec(trimmed);
   if (!prefixMatch) return null;
 
@@ -404,10 +456,7 @@ function updateErrorObject(obj, cleanReason) {
   };
 }
 
-function applyReasonToErrorEntry(entry, info, newReason) {
-  const cleanReason = asNonEmptyString(newReason);
-  if (!cleanReason) return entry;
-
+function applyReasonToErrorEntryUncached(entry, info, cleanReason) {
   if (info.shape === "android-activity-group") {
     const activity = entry.activities[info.activityIndex];
     const item = activity.projectedItem.item;
@@ -551,6 +600,142 @@ function applyReasonToErrorEntry(entry, info, newReason) {
   return entry;
 }
 
+function applyReasonToErrorEntry(entry, info, newReason) {
+  const cleanReason = asNonEmptyString(newReason);
+  if (!cleanReason) return entry;
+
+  const cacheKey =
+    info.shape === "android-activity-group"
+      ? `${info.activityIndex}:${cleanReason}`
+      : cleanReason;
+  let byReason = promotedEntryCloneCache.get(entry);
+  if (byReason && byReason.has(cacheKey)) {
+    return byReason.get(cacheKey);
+  }
+  const result = applyReasonToErrorEntryUncached(entry, info, cleanReason);
+  if (!byReason) {
+    byReason = new Map();
+    promotedEntryCloneCache.set(entry, byReason);
+  }
+  if (byReason.size < 8) {
+    byReason.set(cacheKey, result);
+  }
+  return result;
+}
+
+function storeFeedPrefixSlot(slot) {
+  for (let i = 0; i < feedPrefixCache.length; i += 1) {
+    if (feedPrefixCache[i].entries === slot.entries) {
+      feedPrefixCache.splice(i, 1);
+      break;
+    }
+  }
+  feedPrefixCache.unshift(slot);
+  if (feedPrefixCache.length > MAX_FEED_PREFIX_CACHE) {
+    feedPrefixCache.length = MAX_FEED_PREFIX_CACHE;
+  }
+}
+
+function findReusablePrefixSlot(entries) {
+  const len = entries.length;
+  if (len === 0) return null;
+  const first = entries[0];
+  let bestSlot = null;
+  let bestCommon = 0;
+  for (let s = 0; s < feedPrefixCache.length; s += 1) {
+    const slot = feedPrefixCache[s];
+    if (slot.cacheVersion !== promotedReasonCacheVersion) continue;
+    const prevEntries = slot.entries;
+    if (prevEntries.length === 0 || prevEntries[0] !== first) continue;
+    const minLen = prevEntries.length < len ? prevEntries.length : len;
+    // Fast-path check for the common tail-append case: check the last shared
+    // index before scanning linearly from the start.
+    let common = 0;
+    if (prevEntries[minLen - 1] === entries[minLen - 1]) {
+      common = minLen;
+      for (let i = 1; i < minLen - 1; i += 1) {
+        if (prevEntries[i] !== entries[i]) {
+          common = i;
+          break;
+        }
+      }
+    } else {
+      common = 1;
+      while (common < minLen && prevEntries[common] === entries[common]) {
+        common += 1;
+      }
+    }
+    if (common > bestCommon) {
+      bestCommon = common;
+      bestSlot = slot;
+      if (common === minLen) break;
+    }
+  }
+  if (!bestSlot || bestCommon < 2) return null;
+  // Back up past the boundary so any newly appended neighbor at `common`
+  // can still pair with an error card or notice right before the split point.
+  let safePrefix = bestCommon - 1;
+  while (
+    safePrefix > 0 &&
+    (bestSlot.errorIndices?.has(safePrefix) ||
+      bestSlot.errorIndices?.has(safePrefix - 1) ||
+      bestSlot.removals?.has(safePrefix) ||
+      bestSlot.removals?.has(safePrefix - 1))
+  ) {
+    safePrefix -= 1;
+  }
+  if (safePrefix < 2) return null;
+  return { slot: bestSlot, safePrefix };
+}
+
+function enrichErrorEntryInPass1(entry, info) {
+  if (info.shape === "android-activity-group") {
+    let currentEntry = entry;
+    for (let m = 0; m < info.errorActivityIndices.length; m += 1) {
+      const actInfo = getErrorActivityInfo(currentEntry, info.errorActivityIndices[m]);
+      const currentMessage = asNonEmptyString(actInfo.item?.failure?.message);
+      const cachedReason = getPromotedReasonFromCache(actInfo.cacheKey);
+      if (
+        cachedReason &&
+        !isGenericProviderErrorMessage(cachedReason) &&
+        (actInfo.isGeneric || isNoticeMoreSpecific(actInfo.reason, cachedReason))
+      ) {
+        currentEntry = applyReasonToErrorEntry(currentEntry, actInfo, cachedReason);
+      } else if (
+        actInfo.reason &&
+        !actInfo.isGeneric &&
+        (isGenericProviderErrorMessage(currentMessage) || !currentMessage)
+      ) {
+        currentEntry = applyReasonToErrorEntry(currentEntry, actInfo, actInfo.reason);
+      }
+    }
+    return currentEntry;
+  }
+
+  const currentMessage =
+    info.shape === "desktop-work"
+      ? asNonEmptyString(info.projectedItem?.failure?.message) ||
+        asNonEmptyString(info.workEntry?.detail) ||
+        asNonEmptyString(info.payload?.failure?.message)
+      : asNonEmptyString(info.item?.failure?.message);
+  const cachedReason = getPromotedReasonFromCache(info.cacheKey);
+  if (
+    cachedReason &&
+    !isGenericProviderErrorMessage(cachedReason) &&
+    (info.isGeneric || isNoticeMoreSpecific(info.reason, cachedReason))
+  ) {
+    return applyReasonToErrorEntry(entry, info, cachedReason);
+  }
+  if (
+    info.reason &&
+    !info.isGeneric &&
+    (isGenericProviderErrorMessage(currentMessage) || !currentMessage)
+  ) {
+    return applyReasonToErrorEntry(entry, info, info.reason);
+  }
+  return entry;
+}
+
 /**
  * Enrich Provider error cards with the most specific failure reason available
  * and deduplicate paired `[Turn failed: <reason>]` messages adjacent to a
@@ -563,8 +748,53 @@ export function deduplicateProviderErrorEntries(entries) {
     return entries;
   }
 
+  const versionBefore = promotedReasonCacheVersion;
+  const exactHit = exactResultCache.get(entries);
+  if (
+    exactHit &&
+    exactHit.length === entries.length &&
+    exactHit.cacheVersion === versionBefore &&
+    exactHit.first === entries[0] &&
+    exactHit.last === entries[entries.length - 1]
+  ) {
+    return exactHit.out;
+  }
+
+  const reusable = findReusablePrefixSlot(entries);
+  const scanStart = reusable ? reusable.safePrefix : 0;
+
   let replacements = null;
   let removals = null;
+  let errorInfos = null;
+  let prefixHasChanges = false;
+  let prefixOutLen = scanStart;
+
+  if (reusable) {
+    const { slot, safePrefix } = reusable;
+    if (slot.hasChanges) {
+      let removedBefore = 0;
+      if (slot.removals) {
+        for (const idx of slot.removals) {
+          if (idx < safePrefix) {
+            if (removals === null) removals = new Set();
+            removals.add(idx);
+            removedBefore += 1;
+            prefixHasChanges = true;
+          }
+        }
+      }
+      if (slot.replacements) {
+        for (const [idx, val] of slot.replacements) {
+          if (idx < safePrefix) {
+            if (replacements === null) replacements = new Map();
+            replacements.set(idx, val);
+            prefixHasChanges = true;
+          }
+        }
+      }
+      prefixOutLen = safePrefix - removedBefore;
+    }
+  }
 
   const setReplacement = (index, nextEntry) => {
     if (nextEntry === entries[index]) return;
@@ -577,65 +807,38 @@ export function deduplicateProviderErrorEntries(entries) {
     removals.add(index);
   };
 
-  // Pass 1: enrich any Provider error card whose visible message is generic
-  // when a more specific detail field exists on the item/workEntry itself or
-  // in the bounded promoted-reason cache (survives incremental rebuilds).
-  const errorInfos = new Array(entries.length);
-  for (let i = 0; i < entries.length; i += 1) {
-    const info = inspectProviderErrorEntry(entries[i]);
-    errorInfos[i] = info;
+  // Pass 1: inspect only candidate error entries (skip plain messages inline
+  // and allocate the sparse error Map lazily only when errors exist).
+  for (let i = scanStart; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (!entry || typeof entry !== "object") continue;
+    const type = entry.type;
+    const kind = entry.kind;
+    if (type !== "activity-group" && kind !== "event" && kind !== "work") continue;
+
+    const info = inspectProviderErrorEntry(entry);
     if (!info) continue;
-
-    if (info.shape === "android-activity-group") {
-      let currentEntry = entries[i];
-      for (let m = 0; m < info.errorActivityIndices.length; m += 1) {
-        const actInfo = getErrorActivityInfo(currentEntry, info.errorActivityIndices[m]);
-        const currentMessage = asNonEmptyString(actInfo.item?.failure?.message);
-        const cachedReason = getPromotedReasonFromCache(actInfo.cacheKey);
-        if (
-          cachedReason &&
-          !isGenericProviderErrorMessage(cachedReason) &&
-          (actInfo.isGeneric || isNoticeMoreSpecific(actInfo.reason, cachedReason))
-        ) {
-          currentEntry = applyReasonToErrorEntry(currentEntry, actInfo, cachedReason);
-        } else if (
-          actInfo.reason &&
-          !actInfo.isGeneric &&
-          (isGenericProviderErrorMessage(currentMessage) || !currentMessage)
-        ) {
-          currentEntry = applyReasonToErrorEntry(currentEntry, actInfo, actInfo.reason);
-        }
-      }
-      setReplacement(i, currentEntry);
-      continue;
-    }
-
-    const currentMessage =
-      info.shape === "desktop-work"
-        ? asNonEmptyString(info.projectedItem?.failure?.message) ||
-          asNonEmptyString(info.workEntry?.detail) ||
-          asNonEmptyString(info.payload?.failure?.message)
-        : asNonEmptyString(info.item?.failure?.message);
-    const cachedReason = getPromotedReasonFromCache(info.cacheKey);
-    if (
-      cachedReason &&
-      !isGenericProviderErrorMessage(cachedReason) &&
-      (info.isGeneric || isNoticeMoreSpecific(info.reason, cachedReason))
-    ) {
-      setReplacement(i, applyReasonToErrorEntry(entries[i], info, cachedReason));
-    } else if (
-      info.reason &&
-      !info.isGeneric &&
-      (isGenericProviderErrorMessage(currentMessage) || !currentMessage)
-    ) {
-      setReplacement(i, applyReasonToErrorEntry(entries[i], info, info.reason));
-    }
+    if (errorInfos === null) errorInfos = new Map();
+    errorInfos.set(i, info);
+    setReplacement(i, enrichErrorEntryInPass1(entry, info));
   }
 
-  // Pass 2: pair standalone `[Turn failed: <reason>]` messages with an adjacent
-  // Provider error card for the same turn/run.
-  if (entries.length >= 2) {
-    for (let i = 0; i < entries.length; i += 1) {
+  // Pass 2: O(K) neighbor-only pairing. Only indices immediately adjacent to a
+  // discovered Provider error card can ever pair with it, eliminating the
+  // second O(N) full-feed scan completely (and doing zero work when K === 0).
+  if (errorInfos !== null && entries.length >= 2) {
+    const candidateNoticeSet = new Set();
+    for (const errIdx of errorInfos.keys()) {
+      if (errIdx - 1 >= scanStart) candidateNoticeSet.add(errIdx - 1);
+      if (errIdx + 1 < entries.length) candidateNoticeSet.add(errIdx + 1);
+    }
+    const candidateNoticeIndices =
+      candidateNoticeSet.size > 1
+        ? Array.from(candidateNoticeSet).sort((a, b) => a - b)
+        : Array.from(candidateNoticeSet);
+
+    for (let c = 0; c < candidateNoticeIndices.length; c += 1) {
+      const i = candidateNoticeIndices[c];
       if (removals?.has(i)) continue;
       const notice = getTurnFailedNotice(entries[i]);
       if (!notice) continue;
@@ -643,9 +846,9 @@ export function deduplicateProviderErrorEntries(entries) {
       const neighborIndices = [i + 1, i - 1];
       for (let k = 0; k < neighborIndices.length; k += 1) {
         const j = neighborIndices[k];
-        if (j < 0 || j >= entries.length) continue;
+        if (j < scanStart || j >= entries.length) continue;
         if (removals?.has(j)) continue;
-        const info = errorInfos[j];
+        const info = errorInfos.get(j);
         if (!info) continue;
         if (!runIdsCompatible(entries[i], entries[j])) continue;
 
@@ -702,14 +905,58 @@ export function deduplicateProviderErrorEntries(entries) {
     }
   }
 
-  if (replacements === null && removals === null) {
-    return entries;
+  // Merge prefix + tail error indices for future incremental reuse.
+  let mergedErrorIndices = null;
+  if (reusable?.slot.errorIndices) {
+    for (const idx of reusable.slot.errorIndices) {
+      if (idx < scanStart) {
+        if (mergedErrorIndices === null) mergedErrorIndices = new Set();
+        mergedErrorIndices.add(idx);
+      }
+    }
+  }
+  if (errorInfos !== null) {
+    if (mergedErrorIndices === null) mergedErrorIndices = new Set();
+    for (const idx of errorInfos.keys()) {
+      mergedErrorIndices.add(idx);
+    }
   }
 
-  const out = [];
-  for (let i = 0; i < entries.length; i += 1) {
-    if (removals?.has(i)) continue;
-    out.push(replacements?.has(i) ? replacements.get(i) : entries[i]);
+  let out;
+  const hasChanges = replacements !== null || removals !== null;
+  if (!hasChanges) {
+    out = entries;
+  } else if (reusable && prefixHasChanges) {
+    out = reusable.slot.out.slice(0, prefixOutLen);
+    for (let i = scanStart; i < entries.length; i += 1) {
+      if (removals?.has(i)) continue;
+      out.push(replacements?.has(i) ? replacements.get(i) : entries[i]);
+    }
+  } else {
+    out = [];
+    for (let i = 0; i < entries.length; i += 1) {
+      if (removals?.has(i)) continue;
+      out.push(replacements?.has(i) ? replacements.get(i) : entries[i]);
+    }
   }
+
+  const versionAfter = promotedReasonCacheVersion;
+  exactResultCache.set(entries, {
+    out,
+    length: entries.length,
+    cacheVersion: versionAfter,
+    first: entries[0],
+    last: entries[entries.length - 1],
+  });
+  storeFeedPrefixSlot({
+    entries,
+    out,
+    hasChanges,
+    replacements,
+    removals,
+    errorIndices: mergedErrorIndices,
+    cacheVersion: versionAfter,
+  });
+
   return out;
 }

@@ -7787,9 +7787,26 @@ function validateMarkdownReviewPayloadSize(answersMap) {
   // Panes with the same subscription share the stream and fallback poll.
   // Closing a pane removes only its callbacks, even during reconnect.
   const subscriptions = new Map();
+  function canonicalizeLiveUpdateEventTypes(eventTypes) {
+    if (Array.isArray(eventTypes)) {
+      const clean = [...new Set(eventTypes.map((t) => String(t ?? "").trim()).filter(Boolean))].sort();
+      return clean.length > 0 ? clean : null;
+    }
+    if (typeof eventTypes === "string") {
+      const clean = [...new Set(eventTypes.split(",").map((t) => t.trim()).filter(Boolean))].sort();
+      return clean.length > 0 ? clean : null;
+    }
+    return null;
+  }
+
   function startLiveUpdates(options = {}) {
-    const { eventTypes = null, intervalMs = pollIntervalMs } = options;
-    const key = JSON.stringify([eventTypes, intervalMs]);
+    const canonicalEventTypes = canonicalizeLiveUpdateEventTypes(options.eventTypes ?? null);
+    const rawInterval = options.intervalMs;
+    const normalizedIntervalMs =
+      typeof rawInterval === "number" && Number.isFinite(rawInterval) && rawInterval >= 0
+        ? rawInterval
+        : pollIntervalMs;
+    const key = JSON.stringify([canonicalEventTypes, normalizedIntervalMs]);
     let group = subscriptions.get(key);
     const listener = { ...options };
     if (!group) {
@@ -7807,7 +7824,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
         return handled;
       };
       const stop = connectLiveUpdates({
-        eventTypes, intervalMs,
+        eventTypes: canonicalEventTypes, intervalMs: normalizedIntervalMs,
         onEvent: (...args) => notify("onEvent", ...args),
         onOpen: (...args) => notify("onOpen", ...args),
         onRefresh: (...args) => notify("onRefresh", ...args),
@@ -7834,6 +7851,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
     eventTypes = null,
   } = {}) {
     let stopped = false;
+    let sseStreamingUnsupported = false;
     let sseAbort = null;
     let sseFailures = 0;
     let reconnectTimer = null;
@@ -7936,6 +7954,20 @@ function validateMarkdownReviewPayloadSize(answersMap) {
             if (trailing) parseSseChunk(trailing, sseState, handleEvent);
           }
         } else if (typeof response.text === "function") {
+          const contentType = String(response.headers?.get?.("content-type") ?? "").toLowerCase();
+          if (contentType.includes("text/event-stream")) {
+            // Non-streaming fetch (such as React Native's default fetch) cannot
+            // incrementally read an infinite SSE stream: awaiting response.text()
+            // holds the HTTP socket open forever. Abort immediately and rely on
+            // the periodic poll timer instead of spinning or pinning a socket.
+            sseStreamingUnsupported = true;
+            try {
+              sseAbort?.abort();
+            } catch {
+              // Ignore abort errors.
+            }
+            return;
+          }
           const text = await response.text();
           parseSseChunk(text, sseState, handleEvent);
         }
@@ -7952,7 +7984,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
           markHealthy();
         }
       }
-      if (!stopped) {
+      if (!stopped && !sseStreamingUnsupported) {
         const delay = sseRetryDelayMs(sseFailures, { random: sseReconnectRandom });
         sseFailures += 1;
         reconnectTimer = setTimeout(() => {

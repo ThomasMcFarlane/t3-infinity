@@ -1,5 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { Pressable, ScrollView, View } from "react-native";
 import { filterMobileSidebarThreads, normaliseMobileSidebarGroups, sortMobileSidebarThreads } from "../../features/infinity/mobile-sidebar-parity.mjs";
 import { AppText as Text, AppTextInput as TextInput } from "../../components/ui/AppText";
@@ -21,7 +21,10 @@ export function useMobileSidebarParity(threads: ReadonlyArray<MobileThread>) {
   const preferencesResult = useAtomValue(mobilePreferencesAtom) as { readonly _tag: "Success"; readonly value: MobilePrefs } | { readonly _tag: "Failure" };
   const save = useAtomCommand(saveMobilePreferences, { reportFailure: false });
   const preferences: MobilePrefs = preferencesResult._tag === "Success" ? preferencesResult.value : {};
-  const groups = normaliseMobileSidebarGroups(preferences.mobileSidebarGroups);
+  const groups = useMemo(
+    () => normaliseMobileSidebarGroups(preferences.mobileSidebarGroups),
+    [preferences.mobileSidebarGroups],
+  );
   const sortMode = preferences.mobileSidebarSortMode ?? "custom";
   const needsInputOnly = preferences.mobileSidebarNeedsInputOnly === true;
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
@@ -29,18 +32,35 @@ export function useMobileSidebarParity(threads: ReadonlyArray<MobileThread>) {
     () => sortMobileSidebarThreads(filterMobileSidebarThreads(threads, { needsInputOnly, groupId: selectedGroupId as never, assignments: groups.assignments }), sortMode),
     [threads, needsInputOnly, selectedGroupId, groups.assignments, sortMode],
   );
-  const update = (patch: Record<string, unknown>) => void save(patch);
-  return {
-    groups,
-    sortMode,
-    needsInputOnly,
-    selectedGroupId,
-    setSelectedGroupId,
-    visibleThreads,
-    setSortMode: (value: "custom" | "status" | "alphabetical") => update({ mobileSidebarSortMode: value }),
-    setNeedsInputOnly: (value: boolean) => update({ mobileSidebarNeedsInputOnly: value }),
-    setGroups: (value: typeof groups) => update({ mobileSidebarGroups: value }),
-  } as const;
+  const update = useCallback((patch: Record<string, unknown>) => {
+    void save(patch);
+  }, [save]);
+  const setSortMode = useCallback(
+    (value: "custom" | "status" | "alphabetical") => update({ mobileSidebarSortMode: value }),
+    [update],
+  );
+  const setNeedsInputOnly = useCallback(
+    (value: boolean) => update({ mobileSidebarNeedsInputOnly: value }),
+    [update],
+  );
+  const setGroups = useCallback(
+    (value: typeof groups) => update({ mobileSidebarGroups: value }),
+    [update],
+  );
+  return useMemo(
+    () => ({
+      groups,
+      sortMode,
+      needsInputOnly,
+      selectedGroupId,
+      setSelectedGroupId,
+      visibleThreads,
+      setSortMode,
+      setNeedsInputOnly,
+      setGroups,
+    } as const),
+    [groups, sortMode, needsInputOnly, selectedGroupId, visibleThreads, setSortMode, setNeedsInputOnly, setGroups],
+  );
 }
 
 export function SidebarGroupsSheet(props: {
