@@ -19,22 +19,46 @@ export const PaneHeaderControlsContext = createContext<PaneHeaderControls | null
 
 export function createPaneVisits(options: ThreadVisitTrackerOptions) {
   const shared = createThreadVisitTracker(options);
-  return function useThreadVisit(ref: Parameters<typeof shared>[0]) {
+  return function useThreadVisit(
+    ref: Parameters<typeof shared>[0],
+    screenViewingAtom?: ThreadVisitTrackerOptions["viewingAtom"],
+  ) {
     const visible = use(PaneVisibleContext);
     const registry = use(RegistryContext);
     const [pane] = useState(() => {
-      if (visible === null) return null;
-      const viewingAtom = Atom.make(false);
-      return { viewingAtom, tracker: createThreadVisitTracker({ ...options, viewingAtom }) };
+      const baseViewingAtom =
+        options.viewingAtom && screenViewingAtom
+          ? Atom.make((get) => get(options.viewingAtom!) && get(screenViewingAtom)).pipe(
+              Atom.withLabel("mobile:combined-thread-viewed"),
+            )
+          : (screenViewingAtom ?? options.viewingAtom);
+      if (visible === null) {
+        if (screenViewingAtom === undefined) return null;
+        return {
+          paneVisibleAtom: null,
+          tracker: createThreadVisitTracker({ ...options, viewingAtom: baseViewingAtom }),
+        };
+      }
+      const paneVisibleAtom = Atom.make(false);
+      const viewingAtom = baseViewingAtom
+        ? Atom.make((get) => get(paneVisibleAtom) && get(baseViewingAtom)).pipe(
+            Atom.withLabel("mobile:pane-thread-viewed"),
+          )
+        : paneVisibleAtom;
+      return {
+        paneVisibleAtom,
+        tracker: createThreadVisitTracker({ ...options, viewingAtom }),
+      };
     });
     // Atom disposal is deferred. Stop visits and pending timers at the fold commit,
     // even if a completion arrives before the next turn of the event loop.
     useLayoutEffect(() => {
-      if (!pane || !visible) return;
-      const release = registry.mount(pane.viewingAtom);
-      registry.set(pane.viewingAtom, true);
+      const paneVisibleAtom = pane?.paneVisibleAtom ?? null;
+      if (!paneVisibleAtom || !visible) return;
+      const release = registry.mount(paneVisibleAtom);
+      registry.set(paneVisibleAtom, true);
       return () => {
-        registry.set(pane.viewingAtom, false);
+        registry.set(paneVisibleAtom, false);
         release();
       };
     }, [pane, registry, visible]);

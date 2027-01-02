@@ -1,4 +1,5 @@
 diff --git a/apps/mobile/src/features/layout/workspace/useAndroidWorkspaceNavigation.ts b/apps/mobile/src/features/layout/workspace/useAndroidWorkspaceNavigation.ts
+index 0165634f0..bb054c18b 100644
 --- a/apps/mobile/src/features/layout/workspace/useAndroidWorkspaceNavigation.ts
 +++ b/apps/mobile/src/features/layout/workspace/useAndroidWorkspaceNavigation.ts
 @@ -1,29 +1,35 @@
@@ -41,30 +42,11 @@ diff --git a/apps/mobile/src/features/layout/workspace/useAndroidWorkspaceNaviga
    );
    return goBack;
  }
-diff --git a/apps/mobile/src/features/threads/ThreadRouteScreen.tsx b/apps/mobile/src/features/threads/ThreadRouteScreen.tsx
---- a/apps/mobile/src/features/threads/ThreadRouteScreen.tsx
-+++ b/apps/mobile/src/features/threads/ThreadRouteScreen.tsx
-@@ -162,6 +162,7 @@
- } from "./thread-route-hydration";
- import { ThreadHeader } from "./ThreadHeader";
- import { resumeThread } from "@t3tools/client-runtime/state/resume-thread";
-+import { PaneVisibleContext } from "../infinity/paneVisits";
- import {
-   useAndroidWorkspaceBack,
-   useWorkspaceBackNavigation,
-@@ -500,7 +501,7 @@
- 
- function LiveThreadRouteController(props: ThreadRouteScreenProps) {
-   const gt = useGT();
--  useAndroidWorkspaceBack();
-+  useAndroidWorkspaceBack(use(PaneVisibleContext) === null);
-   const connectionsReady = useConnectionsReady();
-   const { selectedThread, selectedThreadListed } = useThreadSelection();
-   const params = props.route.params ?? {};
 diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
+index 10c22d6dc..0018c20ce 100644
 --- a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
 +++ b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
-@@ -21,7 +21,7 @@
+@@ -31,7 +31,7 @@ import * as Dialog from "../../components/ui/Dialog";
  import { useAtomMount, useAtomValue } from "@effect/atom-react";
  import { mobilePreferencesAtom } from "../../state/preferences";
  import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
@@ -73,7 +55,7 @@ diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobi
  import {
    useChildThreadInputs,
    useEnvironmentServerConfig,
-@@ -113,6 +113,7 @@
+@@ -121,6 +121,7 @@ import type { FollowUpBehavior } from "../../lib/followUpBehavior";
  import type { ActiveTurnComposerAction } from "@t3tools/client-runtime/state/composer-dispatch";
  import * as Haptics from "expo-haptics";
  import {
@@ -81,9 +63,9 @@ diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobi
    useCallback,
    useEffect,
    useEffectEvent,
-@@ -404,8 +405,10 @@
- // The native stack keeps covered screens mounted, so gate on focus too.
- function ThreadViewEffects(props: { readonly threadRef: ScopedThreadRef | null }) {
+@@ -424,8 +425,10 @@ function ThreadViewEffects(props: {
+   readonly visitRef: ScopedThreadRef | null;
+ }) {
    const screenIsFocused = useIsFocused();
 +  const paneVisible = use(PaneVisibleContext);
    const appIsActive = useAppActive();
@@ -93,7 +75,7 @@ diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobi
    const config = useEnvironmentServerConfig(threadRef?.environmentId ?? null);
    const theme = useHtmlRenderTheme();
    useAtomMount(threadStreamHaptics(threadRef));
-@@ -742,8 +745,10 @@
+@@ -863,8 +866,10 @@ function ThreadDetailBody(
    const [sendingWithKeyboard, setSendingWithKeyboard] = useState(false);
    if (sendingWithKeyboard && !isKeyboardVisible) setSendingWithKeyboard(false);
    const hasSidebarTabBar = useSidebarWorkspaceTabs() === "picker";
@@ -104,7 +86,7 @@ diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobi
    const contentPresentationKind = props.contentPresentation.kind;
    const interruptThreadTurn = useAtomCommand(threadEnvironment.interruptTurn, {
      reportFailure: false,
-@@ -1318,8 +1323,8 @@
+@@ -1456,8 +1461,8 @@ function ThreadDetailBody(
    // A height React sets from keyboard state lags the sticky translation by a Yoga pass and
    // flashes over the nav header on the way up, so the usage panel reserves the keyboard instead.
    const [lastKnownKeyboardHeight, setLastKnownKeyboardHeight] = useState(0);
@@ -115,7 +97,7 @@ diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobi
    }
    const reservedKeyboardHeight =
      lastKnownKeyboardHeight > 0 ? lastKnownKeyboardHeight : ESTIMATED_KEYBOARD_HEIGHT;
-@@ -1346,18 +1351,25 @@
+@@ -1484,18 +1489,25 @@ function ThreadDetailBody(
      );
    };
    const screenAreaHeight = screenHeight ?? windowHeight;
@@ -145,7 +127,7 @@ diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobi
    // A send keeps the JS thread busy, so the composer's layout events arrive late, and the feed
    // caught up on its collapse in one jump after the keyboard had closed. Follow the editor row's
    // animated height on the UI thread instead; it leads the measured layout by a frame.
-@@ -1384,7 +1396,9 @@
+@@ -1525,7 +1537,9 @@ function ThreadDetailBody(
    const pendingUserInputMaxHeight = useDerivedValue(() =>
      derivePendingUserInputMaxHeight({
        windowHeight: screenAreaHeight,
@@ -154,9 +136,9 @@ diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobi
 +        ? Math.max(0, -keyboardTranslation.value - paneBottomGap)
 +        : 0,
        navigationHeaderHeight,
-       // An in-flow question shares the room above it with the floating control.
-       composerOverlapHeight:
-@@ -1883,7 +1897,7 @@
+       composerOverlapHeight: composerBottomInset + inFlowControlReserve,
+       // Reserved even while no control shows: resizing when scroll-to-end appears could loop.
+@@ -2021,7 +2035,7 @@ function ThreadDetailBody(
      jumpToMessageId: jumpMessageLoaded ? jumpMessageId : null,
      onJumpedToMessage: () => finishThreadMessageJump(selectedThreadKey),
      contentInsetEndAdjustment: combinedContentInsetEndAdjustment,
@@ -165,7 +147,7 @@ diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobi
      sendingWithKeyboard,
      fitShortFeedToViewport: questionInFlow && !isKeyboardVisible,
      contentBottomInset: questionInFlow
-@@ -1918,7 +1932,7 @@
+@@ -2064,7 +2078,7 @@ function ThreadDetailBody(
        {props.draftMode ? (
          props.draftMode.content(
            navigationHeaderHeight,
@@ -174,7 +156,7 @@ diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobi
            draftViewportHeight,
          )
        ) : showContent ? (
-@@ -1980,20 +1994,29 @@
+@@ -2128,20 +2142,29 @@ function ThreadDetailBody(
        ) : null}
  
        {showContent ? (
@@ -210,7 +192,7 @@ diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobi
            <ComposerPopoverHost
              hidden={composerSlotHidden}
              popoverHeight={composerPopoverHeight}
-@@ -2414,6 +2437,7 @@
+@@ -2604,6 +2627,7 @@ function ThreadDetailBody(
              </Animated.View>
            </ComposerPopoverHost>
          </KeyboardStickyView>
@@ -218,3 +200,24 @@ diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobi
        ) : null}
        {goalSheetOpen ? (
          <ThreadGoalSheet
+diff --git a/apps/mobile/src/features/threads/ThreadRouteScreen.tsx b/apps/mobile/src/features/threads/ThreadRouteScreen.tsx
+index 93e572fcd..beca94f35 100644
+--- a/apps/mobile/src/features/threads/ThreadRouteScreen.tsx
++++ b/apps/mobile/src/features/threads/ThreadRouteScreen.tsx
+@@ -162,6 +162,7 @@ import {
+ } from "./thread-route-hydration";
+ import { ThreadHeader } from "./ThreadHeader";
+ import { resumeThread } from "@t3tools/client-runtime/state/resume-thread";
++import { PaneVisibleContext } from "../infinity/paneVisits";
+ import {
+   useAndroidWorkspaceBack,
+   useWorkspaceBackNavigation,
+@@ -500,7 +501,7 @@ export function ThreadRouteScreen(props: ThreadRouteScreenProps) {
+ 
+ function LiveThreadRouteController(props: ThreadRouteScreenProps) {
+   const gt = useGT();
+-  useAndroidWorkspaceBack();
++  useAndroidWorkspaceBack(use(PaneVisibleContext) === null);
+   const connectionsReady = useConnectionsReady();
+   const { selectedThread, selectedThreadListed } = useThreadSelection();
+   const params = props.route.params ?? {};

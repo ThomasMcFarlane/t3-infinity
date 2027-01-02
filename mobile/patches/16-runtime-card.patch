@@ -1,22 +1,19 @@
+diff --git a/apps/mobile/src/features/threads/ThreadAgentsSheet.tsx b/apps/mobile/src/features/threads/ThreadAgentsSheet.tsx
+index 14d7dbfda..ff37aa748 100644
 --- a/apps/mobile/src/features/threads/ThreadAgentsSheet.tsx
 +++ b/apps/mobile/src/features/threads/ThreadAgentsSheet.tsx
-@@ -57,11 +57,13 @@
- } from "./SubagentRow";
- import { SUBAGENT_TONE_TEXT_CLASS, SubagentStatusDot } from "./SubagentStatusDot";
+@@ -78,6 +78,8 @@ import { SUBAGENT_TONE_TEXT_CLASS, SubagentStatusDot } from "./SubagentStatusDot
  import { resolveSubagentRowPresentation } from "./threadAgentsPresentation";
+ import { CaptainUndoToast } from "./CaptainUndoToast";
+ import { moveThreadToCaptain } from "./threadCaptainActions";
 +import { RuntimeCard } from "../infinity/RuntimeCard";
 +import { resolveRuntimeLimitsBaseUrl } from "../infinity/runtimeLimits";
  import { WatchedTasksPanel } from "../infinity/WatchedTasksPanel";
  import { useVisibleElapsedClock } from "./use-visible-second-clock";
  import { useSubagentStop } from "./useSubagentStop";
- import { MetaSeparator, ThreadWorkflowGroup } from "./ThreadWorkflowGroup";
- import { ScreenContent } from "../../components/ui/ScreenContent";
- import { useLinkedThreadReach } from "../../state/linkedThread";
- 
- import { useOpenThreadInspector } from "./thread-inspector-navigation";
-@@ -323,9 +325,19 @@
-   const descendantShells = useAtomValue(environmentThreadShells.descendantSubagentsAtom(target));
-   const parentShell = useQuietThreadShell(target)?.source ?? null;
+@@ -321,9 +323,19 @@ export function ThreadAgentsSheet(props: ThreadAgentsSheetProps) {
+   const parentShell = parent?.source ?? null;
+   const captain = parent?.captain ? parent : null;
    const serverConfig = useEnvironmentServerConfig(target.environmentId);
 +  const limitsBaseUrl = resolveRuntimeLimitsBaseUrl();
    const allProjects = useProjects();
@@ -34,7 +31,7 @@
    const projectsById = new Map<ProjectId, OrchestrationProjectShell>();
    for (const project of allProjects) {
      if (project.environmentId === target.environmentId) {
-@@ -429,7 +441,14 @@
+@@ -468,7 +480,14 @@ export function ThreadAgentsSheet(props: ThreadAgentsSheetProps) {
        nestedScrollEnabled
        data={listItems}
        ListHeaderComponent={

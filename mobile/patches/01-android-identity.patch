@@ -1,37 +1,82 @@
+diff --git a/apps/mobile/app.config.test.ts b/apps/mobile/app.config.test.ts
+index 518875bc2..269b679e0 100644
+--- a/apps/mobile/app.config.test.ts
++++ b/apps/mobile/app.config.test.ts
+@@ -1,9 +1,5 @@
+-import { DEFAULT_HOSTED_APP_URL } from "@t3tools/shared/connectAuth";
+ import { afterEach, expect, it, vi } from "vite-plus/test";
+ 
+-import appleAppSiteAssociation from "../web/public/.well-known/apple-app-site-association.json";
+-import assetLinks from "../web/public/.well-known/assetlinks.json";
+-
+ // Keep config parsing independent of local env files and build credentials.
+ vi.mock("../../scripts/lib/public-config.ts", () => ({
+   loadRepoEnv: () => ({ APP_VARIANT: process.env.APP_VARIANT }),
+@@ -25,21 +21,12 @@ it.each(["prod"])("rejects APP_VARIANT=%j before selecting production IDs", asyn
+   );
+ });
+ 
+-it.each([
+-  [undefined, "com.t3tools.t3code"],
+-  ["production", "com.t3tools.t3code"],
+-])("keeps the iOS and Android identifiers for APP_VARIANT=%j", async (value, identifier) => {
++it.each([undefined, "production"])("uses Infinity identifiers for APP_VARIANT=%j", async (value) => {
+   const config = await loadConfig(value);
+-  expect(config.ios?.bundleIdentifier).toBe(identifier);
+-  expect(config.android?.package).toBe(identifier);
+-  // Copied thread links open this app only while app.t3.codes lists it.
+-  const host = new URL(DEFAULT_HOSTED_APP_URL).host;
+-  expect(config.ios?.associatedDomains).toContain(`applinks:${host}`);
+-  expect(appleAppSiteAssociation.applinks.details[0]?.appIDs).toContain(
+-    `${config.ios?.appleTeamId}.${identifier}`,
+-  );
+-  expect(config.android?.intentFilters?.[0]?.data).toEqual([
+-    { scheme: "https", host, pathPrefix: "/threads/" },
+-  ]);
+-  expect(assetLinks.map((link) => link.target.package_name)).toContain(identifier);
++  expect(config.platforms).toEqual(["ios", "android"]);
++  expect(config.ios?.bundleIdentifier).toBe("dev.dynacom.t3infinity");
++  expect(config.android?.package).toBe(config.ios?.bundleIdentifier);
++  expect(config.ios?.appleTeamId).toBeUndefined();
++  expect(config.ios?.associatedDomains).toBeUndefined();
++  expect(config.android?.intentFilters).toBeUndefined();
+ });
+diff --git a/apps/mobile/app.config.ts b/apps/mobile/app.config.ts
+index 326bc8a7b..5d2aef237 100644
 --- a/apps/mobile/app.config.ts
 +++ b/apps/mobile/app.config.ts
-@@ -18,12 +18,6 @@
-
+@@ -19,12 +19,6 @@ const runtimeVersionPolicy =
  const personalTeamBundleIdentifier = repoEnv.T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID?.trim();
  const IOS_BUNDLE_IDENTIFIER_PATTERN = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/;
--
+ 
 -// Compiled into the native project. Without a relay, Observe's native side could dispatch to
 -// Expo's own ingest before observe.ts turns it off; `.invalid` never resolves (RFC 6761).
 -const observeEndpointUrl = repoEnv.T3CODE_RELAY_URL?.trim()
 -  ? new URL("/v1/mobile/observe", repoEnv.T3CODE_RELAY_URL.trim()).toString()
 -  : "https://observe.invalid";
-
+-
  const fromRepoRoot = (relativePath: string) => `../../${relativePath}`;
  const androidAdaptiveForeground = "./assets/android-icon-foreground.png";
-@@ -112,8 +106,6 @@
+ 
+@@ -112,8 +106,6 @@ function resolveAppVariant(value: string | undefined): AppVariant {
  }
-
+ 
  const variant = VARIANT_CONFIG[APP_VARIANT];
 -// Copied thread links open the app. app.t3.codes/.well-known lists every variant's identifiers.
 -const HOSTED_APP_HOST = "app.t3.codes";
  const iosBundleIdentifier = isIosPersonalTeamBuild
    ? personalTeamBundleIdentifier!
    : variant.iosBundleIdentifier;
-@@ -234,7 +226,7 @@
+@@ -234,7 +226,7 @@ const sharingPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
  // Match iOS PostScript names on Android so RN and the native composer share fonts before runtime loading.
-
+ 
  const microphonePermission =
 -  "Allow T3 Code to use your microphone for voice input and video recording.";
 +  "Allow T3 Infinity to use your microphone for voice input and video recording.";
-
+ 
  const config: ExpoConfig = {
    name: variant.appName,
-@@ -249,24 +241,12 @@
+@@ -249,24 +241,12 @@ const config: ExpoConfig = {
    orientation: "portrait",
    icon: variant.assets.appIcon,
    userInterfaceStyle: "automatic",
@@ -57,7 +102,7 @@
      entitlements: {
        "keychain-access-groups": [`$(AppIdentifierPrefix)${iosBundleIdentifier}`],
      },
-@@ -280,11 +260,11 @@
+@@ -280,11 +260,11 @@ const config: ExpoConfig = {
          NSAllowsArbitraryLoads: true,
        },
        NSLocalNetworkUsageDescription:
@@ -71,7 +116,7 @@
        // System picture in picture needs background audio to start and survive outside the app.
        UIBackgroundModes: ["audio"],
        ITSAppUsesNonExemptEncryption: false,
-@@ -304,29 +284,16 @@
+@@ -304,29 +284,16 @@ const config: ExpoConfig = {
    android: {
      icon: variant.assets.appIcon,
      package: variant.androidPackage,
@@ -102,7 +147,7 @@
    },
    web: {
      favicon: variant.assets.appIcon,
-@@ -419,7 +386,7 @@
+@@ -419,7 +386,7 @@ const config: ExpoConfig = {
        "expo-camera",
        {
          cameraPermission:
@@ -111,7 +156,7 @@
          microphonePermission,
          barcodeScannerEnabled: true,
          recordAudioAndroid: true,
-@@ -512,12 +479,7 @@
+@@ -517,12 +484,7 @@ const config: ExpoConfig = {
        tracesDataset: repoEnv.EXPO_PUBLIC_OTLP_TRACES_DATASET ?? null,
        tracesToken: repoEnv.EXPO_PUBLIC_OTLP_TRACES_TOKEN ?? null,
      },
@@ -119,15 +164,31 @@
 -      projectId: "d763fcb8-d37c-41ea-a773-b54a0ab4a454",
 -      observe: { endpointUrl: observeEndpointUrl },
 -    },
--  },
+   },
 -  owner: "pingdotgg",
-+  },
    experiments: {
      // Metro only runs babel-plugin-react-compiler when this is set; see src/reactCompilerCoverage.test.ts.
      reactCompiler: true,
+diff --git a/apps/mobile/index.ts b/apps/mobile/index.ts
+index bd60ff22e..22855e04a 100644
+--- a/apps/mobile/index.ts
++++ b/apps/mobile/index.ts
+@@ -7,9 +7,7 @@ import "./src/launch-reads-entry";
+ import "./src/i18n/intl-polyfills";
+ import "./src/features/files/text-decoder-polyfill";
+ import "./src/i18n/initializeI18n";
+-// Record errors thrown while the rest of the app loads. Importing expo-observe installs its handler,
+-// and only a bare import loads here (see `metro.base.js`).
+-import "expo-observe";
++// expo-observe is disabled in T3 Infinity builds because EAS projectId is removed.
+ import "./src/features/observability/observe";
+ import { runWhenFibersWait } from "@t3tools/client-runtime/platform";
+ // Pin the splash screen and start storage/connection startup before evaluating App's UI graph.
+diff --git a/apps/mobile/package.json b/apps/mobile/package.json
+index 1382b58cd..9cae38a81 100644
 --- a/apps/mobile/package.json
 +++ b/apps/mobile/package.json
-@@ -188,6 +188,12 @@
+@@ -189,8 +189,14 @@
          "expo-network",
          "expo-sharing"
        ],
@@ -140,6 +201,10 @@
          "exclude": [
 +          "expo-observe",
            "react-native-pdf-jsi"
+         ]
+       }
+diff --git a/apps/mobile/src/components/RenderErrorBoundary.tsx b/apps/mobile/src/components/RenderErrorBoundary.tsx
+index e052e333d..e726aa45a 100644
 --- a/apps/mobile/src/components/RenderErrorBoundary.tsx
 +++ b/apps/mobile/src/components/RenderErrorBoundary.tsx
 @@ -1,4 +1,3 @@
@@ -156,15 +221,113 @@
      this.setState({ componentStack: info.componentStack });
    }
  
+diff --git a/apps/mobile/src/components/T3Wordmark.tsx b/apps/mobile/src/components/T3Wordmark.tsx
+index d7cac80d8..6a4fde1f3 100644
+--- a/apps/mobile/src/components/T3Wordmark.tsx
++++ b/apps/mobile/src/components/T3Wordmark.tsx
+@@ -1,28 +1,17 @@
+ import type { ColorValue } from "react-native";
+-import Svg, { Path } from "react-native-svg";
+-import { withUniwind } from "uniwind";
+-
+-const ThemedPath = withUniwind(Path);
++import { Image } from "expo-image";
++import { T3_CODE_BRAND_MARK_SOURCE } from "./brandAssets";
+ 
+ export function T3Wordmark(props: {
+   readonly height: number;
+   readonly color?: ColorValue;
+   readonly colorClassName?: string;
+ }) {
+-  const aspectRatio = 94.3941 / 56.96;
+   return (
+-    <Svg
+-      accessibilityLabel="T3"
+-      height={props.height}
+-      width={props.height * aspectRatio}
+-      viewBox="15.5309 37 94.3941 56.96"
+-    >
+-      <ThemedPath
+-        d="M33.4509 93V47.56H15.5309V37H64.3309V47.56H46.4109V93H33.4509ZM86.7253 93.96C82.832 93.96 78.9653 93.4533 75.1253 92.44C71.2853 91.3733 68.032 89.88 65.3653 87.96L70.4053 78.04C72.5386 79.5867 75.0186 80.8133 77.8453 81.72C80.672 82.6267 83.5253 83.08 86.4053 83.08C89.6586 83.08 92.2186 82.44 94.0853 81.16C95.952 79.88 96.8853 78.12 96.8853 75.88C96.8853 73.7467 96.0586 72.0667 94.4053 70.84C92.752 69.6133 90.0853 69 86.4053 69H80.4853V60.44L96.0853 42.76L97.5253 47.4H68.1653V37H107.365V45.4L91.8453 63.08L85.2853 59.32H89.0453C95.9253 59.32 101.125 60.8667 104.645 63.96C108.165 67.0533 109.925 71.0267 109.925 75.88C109.925 79.0267 109.099 81.9867 107.445 84.76C105.792 87.48 103.259 89.6933 99.8453 91.4C96.432 93.1067 92.0586 93.96 86.7253 93.96Z"
+-        color={props.color}
+-        colorClassName={props.colorClassName}
+-        fill="currentColor"
+-      />
+-    </Svg>
++    <Image
++      accessibilityLabel="T3 Infinity"
++      source={T3_CODE_BRAND_MARK_SOURCE}
++      style={{ width: props.height, height: props.height, borderRadius: props.height / 4 }}
++    />
+   );
+ }
+diff --git a/apps/mobile/src/components/brandAssets.ts b/apps/mobile/src/components/brandAssets.ts
+index 98febbc2b..4a82e463e 100644
+--- a/apps/mobile/src/components/brandAssets.ts
++++ b/apps/mobile/src/components/brandAssets.ts
+@@ -1,10 +1 @@
+-import Constants from "expo-constants";
+-
+-const appVariant = Constants.expoConfig?.extra?.appVariant;
+-
+-export const T3_CODE_BRAND_MARK_SOURCE =
+-  appVariant === "development"
+-    ? require("../../../../assets/dev/blueprint-web-apple-touch-180.png")
+-    : appVariant === "preview"
+-      ? require("../../../../assets/nightly/nightly-web-apple-touch-180.png")
+-      : require("../../../../assets/prod/t3-black-web-apple-touch-180.png");
++export const T3_CODE_BRAND_MARK_SOURCE = require("../../assets/infinity/logo.png");
+diff --git a/apps/mobile/src/components/ui/WelcomeIntro.tsx b/apps/mobile/src/components/ui/WelcomeIntro.tsx
+index c6bd20da8..f3ecbdbf2 100644
+--- a/apps/mobile/src/components/ui/WelcomeIntro.tsx
++++ b/apps/mobile/src/components/ui/WelcomeIntro.tsx
+@@ -35,7 +35,7 @@ const sources = {
+   dark: {
+     horizon: require("../../../assets/welcome-motion/horizon.jpg"),
+     orbits: require("../../../assets/welcome-motion/orbits.png"),
+-    mark: require("../../../assets/welcome-motion/mark.png"),
++    mark: require("../../../assets/infinity/monochrome-mark.png"),
+     light: require("../../../assets/welcome-motion/light.png"),
+     trail: require("../../../assets/welcome-motion/trail.png"),
+     spark: require("../../../assets/welcome-motion/spark.png"),
+@@ -43,7 +43,7 @@ const sources = {
+   light: {
+     horizon: require("../../../assets/welcome-motion/light/horizon.jpg"),
+     orbits: require("../../../assets/welcome-motion/light/orbits.png"),
+-    mark: require("../../../assets/welcome-motion/light/mark.png"),
++    mark: require("../../../assets/infinity/monochrome-mark.png"),
+     light: require("../../../assets/welcome-motion/light/light.png"),
+     trail: require("../../../assets/welcome-motion/light/trail.png"),
+     spark: require("../../../assets/welcome-motion/light/spark.png"),
+diff --git a/apps/mobile/src/features/connection/WelcomeRouteScreen.tsx b/apps/mobile/src/features/connection/WelcomeRouteScreen.tsx
+index 93c9e230f..88df0d4a0 100644
+--- a/apps/mobile/src/features/connection/WelcomeRouteScreen.tsx
++++ b/apps/mobile/src/features/connection/WelcomeRouteScreen.tsx
+@@ -1,3 +1,4 @@
++import { UnofficialNotice } from "../infinity/UnofficialNotice";
+ import { useAuth } from "@clerk/expo";
+ import { useAtomValue } from "@effect/atom-react";
+ import { useIsFocused, useNavigation } from "@react-navigation/native";
+@@ -125,6 +126,7 @@ export function WelcomeRouteScreen() {
+           >
+             {gt`Sign in once to connect to all your computers.`}
+           </Text>
++          <UnofficialNotice />
+           <Pressable
+             accessibilityRole="button"
+             accessibilityLabel={signIn}
+diff --git a/apps/mobile/src/features/observability/observe.ts b/apps/mobile/src/features/observability/observe.ts
+index 63dd7f1cb..21bfe253d 100644
 --- a/apps/mobile/src/features/observability/observe.ts
 +++ b/apps/mobile/src/features/observability/observe.ts
-@@ -1,63 +1,6 @@
+@@ -1,64 +1,6 @@
 -import Constants from "expo-constants";
 -import { Observe } from "expo-observe";
 +// expo-observe is disabled in T3 Infinity builds because EAS projectId is removed.
 +export const crashReportingAvailable = false;
  
--// Importing expo-observe installs its global JS error handler; reports leave only through the relay.
+-// `index.ts` imports expo-observe, which installs its global JS error handler; reports leave only
+-// through the relay.
 -const relayUrl: unknown = Constants.expoConfig?.extra?.relay?.url;
 -const appVariant: unknown = Constants.expoConfig?.extra?.appVariant;
 -
@@ -226,103 +389,19 @@
 +export async function setCrashReportsEnabled(_enabled: boolean) {
 +  return;
  }
---- a/apps/mobile/src/components/brandAssets.ts
-+++ b/apps/mobile/src/components/brandAssets.ts
-@@ -1,10 +1 @@
--import Constants from "expo-constants";
--
--const appVariant = Constants.expoConfig?.extra?.appVariant;
--
--export const T3_CODE_BRAND_MARK_SOURCE =
--  appVariant === "development"
--    ? require("../../../../assets/dev/blueprint-web-apple-touch-180.png")
--    : appVariant === "preview"
--      ? require("../../../../assets/nightly/nightly-web-apple-touch-180.png")
--      : require("../../../../assets/prod/t3-black-web-apple-touch-180.png");
-+export const T3_CODE_BRAND_MARK_SOURCE = require("../../assets/infinity/logo.png");
---- a/apps/mobile/src/components/T3Wordmark.tsx
-+++ b/apps/mobile/src/components/T3Wordmark.tsx
-@@ -1,28 +1,17 @@
- import type { ColorValue } from "react-native";
--import Svg, { Path } from "react-native-svg";
--import { withUniwind } from "uniwind";
--
--const ThemedPath = withUniwind(Path);
-+import { Image } from "expo-image";
-+import { T3_CODE_BRAND_MARK_SOURCE } from "./brandAssets";
-
- export function T3Wordmark(props: {
-   readonly height: number;
-   readonly color?: ColorValue;
-   readonly colorClassName?: string;
- }) {
--  const aspectRatio = 94.3941 / 56.96;
-   return (
--    <Svg
--      accessibilityLabel="T3"
--      height={props.height}
--      width={props.height * aspectRatio}
--      viewBox="15.5309 37 94.3941 56.96"
--    >
--      <ThemedPath
--        d="M33.4509 93V47.56H15.5309V37H64.3309V47.56H46.4109V93H33.4509ZM86.7253 93.96C82.832 93.96 78.9653 93.4533 75.1253 92.44C71.2853 91.3733 68.032 89.88 65.3653 87.96L70.4053 78.04C72.5386 79.5867 75.0186 80.8133 77.8453 81.72C80.672 82.6267 83.5253 83.08 86.4053 83.08C89.6586 83.08 92.2186 82.44 94.0853 81.16C95.952 79.88 96.8853 78.12 96.8853 75.88C96.8853 73.7467 96.0586 72.0667 94.4053 70.84C92.752 69.6133 90.0853 69 86.4053 69H80.4853V60.44L96.0853 42.76L97.5253 47.4H68.1653V37H107.365V45.4L91.8453 63.08L85.2853 59.32H89.0453C95.9253 59.32 101.125 60.8667 104.645 63.96C108.165 67.0533 109.925 71.0267 109.925 75.88C109.925 79.0267 109.099 81.9867 107.445 84.76C105.792 87.48 103.259 89.6933 99.8453 91.4C96.432 93.1067 92.0586 93.96 86.7253 93.96Z"
--        color={props.color}
--        colorClassName={props.colorClassName}
--        fill="currentColor"
--      />
--    </Svg>
-+    <Image
-+      accessibilityLabel="T3 Infinity"
-+      source={T3_CODE_BRAND_MARK_SOURCE}
-+      style={{ width: props.height, height: props.height, borderRadius: props.height / 4 }}
-+    />
-   );
- }
---- a/apps/mobile/src/components/ui/WelcomeIntro.tsx
-+++ b/apps/mobile/src/components/ui/WelcomeIntro.tsx
-@@ -35,7 +35,7 @@
-   dark: {
-     horizon: require("../../../assets/welcome-motion/horizon.jpg"),
-     orbits: require("../../../assets/welcome-motion/orbits.png"),
--    mark: require("../../../assets/welcome-motion/mark.png"),
-+    mark: require("../../../assets/infinity/monochrome-mark.png"),
-     light: require("../../../assets/welcome-motion/light.png"),
-     trail: require("../../../assets/welcome-motion/trail.png"),
-     spark: require("../../../assets/welcome-motion/spark.png"),
-@@ -43,7 +43,7 @@
-   light: {
-     horizon: require("../../../assets/welcome-motion/light/horizon.jpg"),
-     orbits: require("../../../assets/welcome-motion/light/orbits.png"),
--    mark: require("../../../assets/welcome-motion/light/mark.png"),
-+    mark: require("../../../assets/infinity/monochrome-mark.png"),
-     light: require("../../../assets/welcome-motion/light/light.png"),
-     trail: require("../../../assets/welcome-motion/light/trail.png"),
-     spark: require("../../../assets/welcome-motion/light/spark.png"),
---- a/apps/mobile/src/features/connection/WelcomeRouteScreen.tsx
-+++ b/apps/mobile/src/features/connection/WelcomeRouteScreen.tsx
-@@ -1,3 +1,4 @@
-+import { UnofficialNotice } from "../infinity/UnofficialNotice";
- import { useAuth } from "@clerk/expo";
- import { useAtomValue } from "@effect/atom-react";
- import { useIsFocused, useNavigation } from "@react-navigation/native";
-@@ -125,6 +126,7 @@
-           >
-             {gt`Sign in once to connect to all your computers.`}
-           </Text>
-+          <UnofficialNotice />
-           <Pressable
-             accessibilityRole="button"
-             accessibilityLabel={signIn}
+diff --git a/apps/mobile/src/features/settings/SettingsAboutRouteScreen.tsx b/apps/mobile/src/features/settings/SettingsAboutRouteScreen.tsx
+index 3febbc7b5..ec48118f5 100644
 --- a/apps/mobile/src/features/settings/SettingsAboutRouteScreen.tsx
 +++ b/apps/mobile/src/features/settings/SettingsAboutRouteScreen.tsx
-@@ -1,5 +1,5 @@
+@@ -1,6 +1,6 @@
  import { useAtomValue } from "@effect/atom-react";
+ import { appCommitUrl, COMMIT_TAP_COUNT } from "@t3tools/client-runtime/app-commit";
 -import { storeReviewUrl } from "@t3tools/client-runtime/app-store";
 +import { UnofficialNotice } from "../infinity/UnofficialNotice";
  import { T, useGT } from "gt-react-native";
  import * as Dialog from "../../components/ui/Dialog";
  import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
-@@ -14,7 +14,7 @@
+@@ -16,7 +16,7 @@ import { AppText as Text } from "../../components/ui/AppText";
  import { SymbolView } from "../../components/ui/AppSymbol";
  import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
  import { useDeadlinePassed } from "../../lib/clock";
@@ -330,8 +409,8 @@
 +import { openStorePage, storeUpdateAtom } from "../app-store/storeUpdate";
  import {
    type AppUpdateCheckState,
-   isAppUpdateCheckAvailable,
-@@ -38,6 +38,7 @@
+   registerHiddenUpdateTap,
+@@ -39,6 +39,7 @@ export function SettingsAboutRouteScreen() {
          contentContainerClassName="gap-6 px-5 pt-4"
          contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
        >
@@ -339,7 +418,7 @@
          <AppSettingsSection />
        </ScrollView>
      </SettingsScreen>
-@@ -143,8 +144,8 @@
+@@ -145,8 +146,8 @@ function AppSettingsSection() {
        )}
        <SettingsRow
          icon="star"
@@ -350,43 +429,24 @@
        />
        <SettingsRow icon="internaldrive" label={gt`Client Storage`} target="SettingsClientStorage" />
        <SettingsRow icon="stethoscope" label={gt`Diagnostics`} target="SettingsDiagnostics" />
---- a/apps/mobile/app.config.test.ts
-+++ b/apps/mobile/app.config.test.ts
-@@ -1,8 +1,4 @@
--import { DEFAULT_HOSTED_APP_URL } from "@t3tools/shared/connectAuth";
- import { afterEach, expect, it, vi } from "vite-plus/test";
--
--import appleAppSiteAssociation from "../web/public/.well-known/apple-app-site-association.json";
--import assetLinks from "../web/public/.well-known/assetlinks.json";
-
- // Keep config parsing independent of local env files and build credentials.
- vi.mock("../../scripts/lib/public-config.ts", () => ({
-@@ -25,21 +21,12 @@
-   );
- });
-
--it.each([
--  [undefined, "com.t3tools.t3code"],
--  ["production", "com.t3tools.t3code"],
--])("keeps the iOS and Android identifiers for APP_VARIANT=%j", async (value, identifier) => {
-+it.each([undefined, "production"])("uses Infinity identifiers for APP_VARIANT=%j", async (value) => {
-   const config = await loadConfig(value);
--  expect(config.ios?.bundleIdentifier).toBe(identifier);
--  expect(config.android?.package).toBe(identifier);
--  // Copied thread links open this app only while app.t3.codes lists it.
--  const host = new URL(DEFAULT_HOSTED_APP_URL).host;
--  expect(config.ios?.associatedDomains).toContain(`applinks:${host}`);
--  expect(appleAppSiteAssociation.applinks.details[0]?.appIDs).toContain(
--    `${config.ios?.appleTeamId}.${identifier}`,
--  );
--  expect(config.android?.intentFilters?.[0]?.data).toEqual([
--    { scheme: "https", host, pathPrefix: "/threads/" },
--  ]);
--  expect(assetLinks.map((link) => link.target.package_name)).toContain(identifier);
-+  expect(config.platforms).toEqual(["ios", "android"]);
-+  expect(config.ios?.bundleIdentifier).toBe("dev.dynacom.t3infinity");
-+  expect(config.android?.package).toBe(config.ios?.bundleIdentifier);
-+  expect(config.ios?.appleTeamId).toBeUndefined();
-+  expect(config.ios?.associatedDomains).toBeUndefined();
-+  expect(config.android?.intentFilters).toBeUndefined();
- });
+diff --git a/apps/mobile/src/startup.ts b/apps/mobile/src/startup.ts
+index d54df7ede..533d81735 100644
+--- a/apps/mobile/src/startup.ts
++++ b/apps/mobile/src/startup.ts
+@@ -7,7 +7,6 @@ import {
+ import { createFirstListReadAtom } from "@t3tools/client-runtime/state/shell";
+ import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+ import * as AsyncResult from "effect/reactivity/AsyncResult";
+-import { Observe } from "expo-observe";
+ import * as SplashScreen from "expo-splash-screen";
+ import { setLocale } from "gt-react-native";
+ import { AppState, Dimensions, Platform } from "react-native";
+@@ -229,7 +228,7 @@ export function waitForEarlyStartup(): Promise<void> {
+               showStartupShells(shells);
+             } catch (error) {
+               // The limit has ended, so only `done` loads App. Its own reads bring the rows.
+-              Observe.reportError(error);
++              console.warn("[startup] failed to show startup shells", error);
+             }
+             done();
+           }),

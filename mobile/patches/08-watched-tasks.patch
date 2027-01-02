@@ -1,14 +1,16 @@
+diff --git a/apps/mobile/src/features/threads/ThreadAgentsSheet.tsx b/apps/mobile/src/features/threads/ThreadAgentsSheet.tsx
+index 7790f92a1..14d7dbfda 100644
 --- a/apps/mobile/src/features/threads/ThreadAgentsSheet.tsx
 +++ b/apps/mobile/src/features/threads/ThreadAgentsSheet.tsx
-@@ -57,6 +57,7 @@
- } from "./SubagentRow";
- import { SUBAGENT_TONE_TEXT_CLASS, SubagentStatusDot } from "./SubagentStatusDot";
+@@ -78,6 +78,7 @@ import { SUBAGENT_TONE_TEXT_CLASS, SubagentStatusDot } from "./SubagentStatusDot
  import { resolveSubagentRowPresentation } from "./threadAgentsPresentation";
+ import { CaptainUndoToast } from "./CaptainUndoToast";
+ import { moveThreadToCaptain } from "./threadCaptainActions";
 +import { WatchedTasksPanel } from "../infinity/WatchedTasksPanel";
  import { useVisibleElapsedClock } from "./use-visible-second-clock";
  import { useSubagentStop } from "./useSubagentStop";
  import { MetaSeparator, ThreadWorkflowGroup } from "./ThreadWorkflowGroup";
-@@ -427,8 +428,13 @@
+@@ -466,8 +467,13 @@ export function ThreadAgentsSheet(props: ThreadAgentsSheetProps) {
        renderScrollComponent={NativeScrollView}
        nestedScrollEnabled
        data={listItems}
@@ -20,27 +22,24 @@
        ListEmptyComponent={
 -        <Text className="pt-6 text-center text-sm text-foreground-muted">
 +        <Text className="pt-2 text-center text-xs text-foreground-muted">
-           <T>No agents yet</T>
+           {captain ? gt`No threads yet` : gt`No agents yet`}
          </Text>
        }
-@@ -502,7 +508,7 @@
-   if (isInspector) {
-     return (
-       <SheetPane surface="screen">
--        <AppBar title={gt`Agents`} subtitle={subtitle} />
-+        <AppBar title={listItems.length > 0 ? gt`Agents & Tasks` : gt`Tasks`} subtitle={subtitle} />
-         <ScreenContent insetHorizontal>{content}</ScreenContent>
-       </SheetPane>
-     );
-@@ -510,7 +516,7 @@
- 
-   return (
-     <View collapsable={false} className="flex-1 bg-sheet">
--      <SheetHeader title={gt`Agents`} subtitle={subtitle} onClose={() => navigation.goBack()} />
-+      <SheetHeader title={listItems.length > 0 ? gt`Agents & Tasks` : gt`Tasks`} subtitle={subtitle} onClose={() => navigation.goBack()} />
-       <ScreenContent>{content}</ScreenContent>
-     </View>
+@@ -533,7 +539,11 @@ export function ThreadAgentsSheet(props: ThreadAgentsSheetProps) {
    );
+ 
+   const count = overview.liveCount;
+-  const title = captain ? gt`Threads` : gt`Agents`;
++  const title = captain
++    ? gt`Threads`
++    : listItems.length > 0
++      ? gt`Agents & Tasks`
++      : gt`Tasks`;
+   const subtitle = captain
+     ? [captainCountsText(captainCounts(captain, requestThreads), messages), sharedModel?.label]
+         .filter((text) => text != null)
+diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
+index b4d1960ea..643218e05 100644
 --- a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
 +++ b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
 @@ -1,4 +1,5 @@
@@ -49,19 +48,169 @@
  import { leadingBoundary } from "@t3tools/client-runtime/composer-editor/inline-context-references";
  import { ChildThreadApprovals } from "./ChildThreadApprovals";
  import { useFormattingLocale } from "../../i18n/formattingLocale";
-@@ -693,7 +694,14 @@
-   const queuedCount = useThreadQueuedCount(props.selectedThreadDetailRef);
-   const hasSubagents = useThreadHasSubagents(props.selectedThreadDetailRef);
-   const turnSubagents = useThreadTurnSubagents(props.selectedThreadDetailRef);
--  const agentsSegment = hasSubagents ? resolveSubagentPillSegment(turnSubagents, messages) : null;
+@@ -785,6 +786,31 @@ function ThreadDetailBody(
+       ? NO_WORKFLOW_AGENTS_ATOM
+       : environmentThreadDetails.workflowAgentCountsAtom(props.selectedThreadDetailRef),
+   );
 +  const watchedTasksCopy = getWatchedTasksCopy(resolveWatchedTasksLocale(formattingLocale));
++  const totalWorkflowAgents = workflowAgents
++    ? [...workflowAgents.values()].reduce((sum, counts) => sum + counts.total, 0)
++    : 0;
 +  const agentsSegment =
 +    props.draftMode || !props.selectedThreadDetailRef
 +      ? null
-+      : (hasSubagents ? resolveSubagentPillSegment(turnSubagents, messages) : null) ?? {
-+          label: watchedTasksCopy.tasksPillLabel,
-+          accessibilityLabel: watchedTasksCopy.tasksPillAccessibilityLabel,
-+        };
++      : hasSubagents && activeAgentCount > 0
++        ? {
++            label:
++              totalWorkflowAgents > activeAgentCount
++                ? `${activeAgentCount}/${totalWorkflowAgents}`
++                : `${activeAgentCount}`,
++            accessibilityLabel: gt`${plural(
++              { count: activeAgentCount },
++              {
++                one: part`${{ count: activeAgentCount }} agent working`,
++                other: part`${{ count: activeAgentCount }} agents working`,
++              },
++            )}`,
++          }
++        : {
++            label: watchedTasksCopy.tasksPillLabel,
++            accessibilityLabel: watchedTasksCopy.tasksPillAccessibilityLabel,
++          };
    const defaultComposerEditorRef = useRef<ComposerEditorHandle>(null);
    const composerEditorRef = props.draftMode?.editorRef ?? defaultComposerEditorRef;
    const isProviderSubagent = isProviderNativeSubagentThread(props.selectedThread.source);
+@@ -1218,7 +1244,11 @@ function ThreadDetailBody(
+   })();
+   const showWorkingControl = floatingStatus !== null;
+   const showFloatingStatus =
+-    showWorkingControl || queuedCount > 0 || devicePreviewCount > 0 || browserTabCount > 0;
++    showWorkingControl ||
++    queuedCount > 0 ||
++    agentsSegment !== null ||
++    devicePreviewCount > 0 ||
++    browserTabCount > 0;
+   const selectedThreadFeed = props.selectedThreadFeed;
+   const rowsRef = selectedThreadFeed === undefined ? props.selectedThreadDetailRef : null;
+   // A palette message result opens the thread at that message: earlier
+@@ -2181,6 +2211,18 @@ function ThreadDetailBody(
+                     }
+                     showScrollToEnd={showScrollToEndButton}
+                     onScrollToEnd={handleScrollToEnd}
++                    agents={agentsSegment}
++                    onOpenAgents={() => {
++                      Keyboard.dismiss();
++                      if (props.onOpenAgentsInspector) {
++                        props.onOpenAgentsInspector();
++                        return;
++                      }
++                      navigation.navigate("ThreadAgents", {
++                        environmentId: props.environmentId,
++                        threadId: props.selectedThread.id,
++                      });
++                    }}
+                     queuedCount={queuedCount}
+                     onOpenQueue={() => {
+                       Keyboard.dismiss();
+diff --git a/apps/mobile/src/features/threads/floating-working-control.tsx b/apps/mobile/src/features/threads/floating-working-control.tsx
+index 809ef7a01..f9e714d89 100644
+--- a/apps/mobile/src/features/threads/floating-working-control.tsx
++++ b/apps/mobile/src/features/threads/floating-working-control.tsx
+@@ -67,6 +67,8 @@ export function FloatingWorkingControl(props: {
+   readonly browserPreview: { readonly count: number; readonly onPress: () => void } | null;
+   readonly showScrollToEnd: boolean;
+   readonly onScrollToEnd: () => void;
++  readonly agents?: { readonly label: string; readonly accessibilityLabel: string } | null;
++  readonly onOpenAgents?: () => void;
+   readonly queuedCount: number;
+   readonly onOpenQueue: () => void;
+   readonly lift?: SharedValue<number>;
+@@ -87,9 +89,12 @@ export function FloatingWorkingControl(props: {
+       : props.status?.kind === "stop" && props.status.action !== null
+         ? [props.status.action]
+         : [];
++  const [agentsWidth, setAgentsWidth] = useState(0);
+   const hasQueue = props.queuedCount > 0;
+   const hasPreview = props.devicePreview !== null || props.browserPreview !== null;
+   const [previewWidth, setPreviewWidth] = useState(0);
++  const agents = props.agents ?? null;
++  const hasAgents = agents !== null && props.onOpenAgents !== undefined;
+   // Only reserve the scroll button's slot while it is visible; otherwise match the composer's side inset.
+   const reservedWidth = props.showScrollToEnd ? SCROLL_BUTTON_WIDTH + CONTROL_ROW_GAP + 24 : 24;
+   const availableLabelWidth = Math.max(
+@@ -98,6 +103,7 @@ export function FloatingWorkingControl(props: {
+       reservedWidth -
+       (actions.length > 0 ? actionWidth : 0) -
+       (hasQueue ? queueWidth : 0) -
++      (hasAgents ? agentsWidth : 0) -
+       (hasPreview ? previewWidth : 0),
+   );
+   const labelWidth = Math.max(
+@@ -135,7 +141,7 @@ export function FloatingWorkingControl(props: {
+     capsuleWidth.set(first ? width : withTiming(width, CONTROL_TIMING));
+   };
+   const hasStatus = props.status !== null;
+-  const hasCapsule = hasStatus || hasQueue || hasPreview;
++  const hasCapsule = hasStatus || hasQueue || hasAgents || hasPreview;
+   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears the Reanimated capsule width value and measured width when the status goes away
+   useEffect(() => {
+     if (!hasStatus) {
+@@ -157,14 +163,22 @@ export function FloatingWorkingControl(props: {
+   }
+ 
+   const previewCompact =
+-    hasStatus || hasQueue || (props.devicePreview !== null && props.browserPreview !== null);
++    hasStatus ||
++    hasAgents ||
++    hasQueue ||
++    (props.devicePreview !== null && props.browserPreview !== null);
+   const statusInteractive =
+     props.status?.kind === "connection" ||
+     props.status?.kind === "extension" ||
+     props.status?.kind === "child-input" ||
+     props.status?.kind === "goal";
+   const capsuleInteractive =
+-    statusInteractive || extensionStatus !== null || actions.length > 0 || hasQueue || hasPreview;
++    statusInteractive ||
++    extensionStatus !== null ||
++    actions.length > 0 ||
++    hasQueue ||
++    hasAgents ||
++    hasPreview;
+   const statusContent =
+     props.status !== null ? (
+       <View
+@@ -247,6 +261,22 @@ export function FloatingWorkingControl(props: {
+           ) : null}
+         </View>
+       ) : null}
++      {hasAgents && agents !== null ? (
++        <Pressable
++          accessibilityRole="button"
++          accessibilityLabel={gt`Open agents, ${{ agents: agents.accessibilityLabel }}`}
++          accessibilityHint={gt`Opens this turn's subagents`}
++          onPress={props.onOpenAgents}
++          onLayout={(event) => setAgentsWidth(settleWidth(event.nativeEvent.layout.width))}
++          className="h-11 flex-row items-center gap-1.5 px-3 active:opacity-70"
++        >
++          {hasStatus || hasPreview ? <View className="absolute left-0 h-4 w-px bg-border" /> : null}
++          <SymbolView name="person.2" size={13} tintColorClassName="accent-foreground" />
++          <Text className="font-t3-medium text-xs tabular-nums" numberOfLines={1}>
++            {agents.label}
++          </Text>
++        </Pressable>
++      ) : null}
+       {hasQueue ? (
+         <Pressable
+           accessibilityRole="button"
+@@ -263,7 +293,9 @@ export function FloatingWorkingControl(props: {
+           style={{ maxWidth: Math.min(overlayWidth, windowWidth) * 0.45 }}
+           className="h-11 flex-row items-center gap-2 px-3 active:opacity-70"
+         >
+-          {hasStatus || hasPreview ? <View className="absolute left-0 h-4 w-px bg-border" /> : null}
++          {hasStatus || hasPreview || hasAgents ? (
++            <View className="absolute left-0 h-4 w-px bg-border" />
++          ) : null}
+           <SymbolView name="list.number" size={13} tintColorClassName="accent-foreground" />
+           <Text className="shrink font-t3-medium text-xs tabular-nums" numberOfLines={1}>
+             {gt`${plural(

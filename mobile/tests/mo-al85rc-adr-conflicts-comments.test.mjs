@@ -194,7 +194,7 @@ test("mo-al85rc Mobile behaviour: silent refresh preserves draft & inline commen
       .replace(/import\s*\{[^}]*\}\s*from\s*["']\.\.\/\.\.\/components\/ui\/AppText["'];?/, "")
       .replace(/import\s*\{[^}]*\}\s*from\s*["']\.\.\/\.\.\/components\/ui\/useControlTheme["'];?/, "const useControlTheme=()=>({colors:{'--color-foreground':'#111','--color-card':'#fff'},colorScheme:'light'});")
       .replace(/import\s*\{[^}]*\}\s*from\s*["']\.\.\/\.\.\/i18n\/formattingLocale["'];?/, "const useFormattingLocale=()=>'en-GB';")
-      .replace(/import\s*\{[^}]*\}\s*from\s*["']\.\.\/\.\.\/lib\/composerImages["'];?/, "const removeDocumentPickerCacheFiles = async () => {};")
+      .replace(/import\s*\{[^}]*\}\s*from\s*["']\.\.\/\.\.\/lib\/composerImages["'];?/, "const removePickerCacheFiles = async () => {};")
       .replace(/import\s*\{[^}]*\}\s*from\s*["']\.\.\/\.\.\/lib\/uuid["'];?/, "const uuidv4 = () => '00000000-0000-4000-8000-000000000000';")
       .replace(/import\s*\{[^}]*\}\s*from\s*["']\.\.\/voice-input\/VoiceInputProvider["'];?/, "const useGlobalVoiceInput = () => ({ isBusy: false, session: { getSnapshot: () => ({ ownerKey: null, state: { phase: 'idle' } }), cancel() {} } });")
       .replace(/from\s*["']\.\/momento-api-client\.mjs["'];?/g, `from "${momentoUrl}";`)

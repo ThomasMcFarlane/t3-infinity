@@ -1,6 +1,8 @@
+diff --git a/apps/mobile/src/App.tsx b/apps/mobile/src/App.tsx
+index c2f85b4e0..6bc7b58c3 100644
 --- a/apps/mobile/src/App.tsx
 +++ b/apps/mobile/src/App.tsx
-@@ -70,6 +70,7 @@
+@@ -71,6 +71,7 @@ import {
  } from "./state/threads";
  import { environmentShell, shellCachesReadAtom } from "./state/shell";
  import { OverlayPortalHost } from "./components/ui/OverlayPortal";
@@ -8,25 +10,27 @@
  import { useControlTheme } from "./components/ui/useControlTheme";
  import { preloadWelcomeArt } from "./components/ui/WelcomeIntro";
  import {
-@@ -414,6 +415,7 @@
-
+@@ -467,6 +468,7 @@ export default function App() {
+ }
+ 
  function AppContent() {
 +  useEffect(startMomento, []);
    const { themeAppearance, themeMode, isReady } = useAppearancePreferences();
    const navigationTheme = useMobileNavigationTheme();
-
-   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Android draws the next launch splash before JS can restore the saved theme.
+ 
+diff --git a/apps/mobile/src/features/threads/PendingUserInputCard.tsx b/apps/mobile/src/features/threads/PendingUserInputCard.tsx
+index f47c78919..8e9291dfe 100644
 --- a/apps/mobile/src/features/threads/PendingUserInputCard.tsx
 +++ b/apps/mobile/src/features/threads/PendingUserInputCard.tsx
-@@ -46,6 +46,7 @@
- import type { PendingUserInput } from "@t3tools/client-runtime/work-log/thread-feed";
-
- export interface PendingUserInputCardProps {
+@@ -78,6 +78,7 @@ interface PendingUserInputBodyProps {
+ }
+ 
+ export interface PendingUserInputCardProps extends PendingUserInputBodyProps {
 +  readonly embedded?: boolean;
-   readonly environmentId: EnvironmentId;
-   readonly threadId: ThreadId;
-   readonly workspaceRoot: string | null;
-@@ -231,12 +232,12 @@
+   readonly collapsed: boolean;
+   readonly onToggleCollapsed: () => void;
+   readonly onStopThread?: () => void;
+@@ -474,26 +475,29 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
    );
    const card = (
      <Animated.View
@@ -39,33 +43,35 @@
 -      style={cardAnimatedStyle}
 +      style={props.embedded ? undefined : cardAnimatedStyle}
      >
-       <ScrollView
-         bounces={false}
-@@ -376,11 +377,11 @@
-         })}
-       </ScrollView>
-       <View className="flex-row items-center gap-3">
--        <ControlPill
-+        {!props.embedded && <ControlPill
-           accessibilityLabel={gt`Collapse user input`}
-           icon="chevron.down"
-           onPress={props.onToggleCollapsed}
--        />
-+        />}
-         <View className="min-w-0 flex-1">
-           <Button
-             label={count === 1 ? gt`Submit answer` : gt`Submit answers`}
-@@ -407,6 +408,7 @@
-       ) : null}
+       <PendingUserInputBody
+         {...props}
+         leading={
+-          <ControlPill
+-            accessibilityLabel={gt`Collapse user input`}
+-            icon="chevron.down"
+-            onPress={props.onToggleCollapsed}
+-          />
++          props.embedded ? undefined : (
++            <ControlPill
++              accessibilityLabel={gt`Collapse user input`}
++              icon="chevron.down"
++              onPress={props.onToggleCollapsed}
++            />
++          )
+         }
+         trailing={stopButton(false)}
+       />
      </Animated.View>
    );
 +  if (props.embedded) return card;
    return (
      <Animated.View
        className="relative"
+diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
+index 7dba9a1b0..b4d1960ea 100644
 --- a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
 +++ b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
-@@ -2240,7 +2240,8 @@
+@@ -2366,7 +2366,8 @@ function ThreadDetailBody(
                              canOperateThread={props.canOperateThread}
                              pendingUserInput={props.activePendingUserInput}
                              maxHeight={pendingUserInputMaxHeight}
