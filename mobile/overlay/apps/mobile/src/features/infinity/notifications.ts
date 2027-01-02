@@ -700,6 +700,59 @@ export type ThreadShellNotificationLike = {
 };
 
 /**
+ * Compute a lightweight signature of ONLY the notification-relevant fields across
+ * live thread shells, environment statuses, and notification toggles so unrelated
+ * streaming deltas (token text, updatedAt, message counts) skip full candidate
+ * rebuilds, deep-link encoding, and hashing in O(T) cheap property checks.
+ */
+export function buildLiveThreadShellsNotificationSignature(
+  threads: ReadonlyArray<ThreadShellNotificationLike>,
+  envStatuses: ReadonlyMap<string, string>,
+  preferences: NotificationPreferences,
+): string {
+  const parts: string[] = [
+    preferences.enabled ? "1" : "0",
+    preferences.approvals ? "1" : "0",
+    preferences.questions ? "1" : "0",
+    preferences.alerts ? "1" : "0",
+    preferences.prompts ? "1" : "0",
+  ];
+  const liveEnvs: string[] = [];
+  for (const [envId, status] of envStatuses) {
+    if (status === "live") liveEnvs.push(envId);
+  }
+  liveEnvs.sort();
+  parts.push(liveEnvs.join(","));
+
+  for (const thread of threads) {
+    if (nonEmpty(thread.archivedAt)) continue;
+    const envId = nonEmpty(thread.environmentId);
+    if (!envId || envStatuses.get(envId) !== "live") continue;
+    const threadId = nonEmpty(thread.id);
+    if (!threadId) continue;
+    const settled = nonEmpty(thread.settledAt) !== null;
+    const lastError = settled ? null : nonEmpty(thread.runtime?.lastError);
+    const runId = settled ? null : nonEmpty(thread.latestRun?.runId);
+    const runCompleted =
+      runId !== null &&
+      nonEmpty(thread.latestRun?.status) === "completed" &&
+      nonEmpty(thread.latestRun?.completedAt) !== null;
+    const hasApproval = Boolean(thread.hasPendingApprovals);
+    const hasInput = Boolean(thread.hasPendingUserInput);
+    const subagentReq = thread.pendingSubagentRequest ?? null;
+    const hasPlan = Boolean(thread.hasActionableProposedPlan);
+    if (!hasApproval && !hasInput && !subagentReq && !hasPlan && !lastError && !runCompleted) {
+      continue;
+    }
+    const pendingReq = thread.source?.pendingRuntimeRequest ?? null;
+    parts.push(
+      `${envId}:${threadId}|${hasApproval ? 1 : 0}|${hasInput ? 1 : 0}|${subagentReq ?? ""}|${hasPlan ? 1 : 0}|${nonEmpty(thread.pendingUserInputAt) ?? ""}|${nonEmpty(pendingReq?.id) ?? ""}|${nonEmpty(pendingReq?.kind) ?? ""}|${lastError ?? ""}|${runCompleted ? runId : ""}|${nonEmpty(thread.title) ?? ""}`,
+    );
+  }
+  return parts.join("\n");
+}
+
+/**
  * Derive real notification candidates from live T3 thread shells so the
  * `approvals`, `alerts`, and `prompts` toggles control actual native events.
  */
@@ -712,6 +765,26 @@ export function threadShellsToCandidates(
     const envId = nonEmpty(thread.environmentId);
     const threadId = nonEmpty(thread.id);
     if (!envId || !threadId) continue;
+
+    const settled = nonEmpty(thread.settledAt) !== null;
+    const lastError = settled ? null : nonEmpty(thread.runtime?.lastError);
+    const runId = settled ? null : nonEmpty(thread.latestRun?.runId);
+    const runStatus = runId ? nonEmpty(thread.latestRun?.status) : null;
+    const completedAt = runStatus === "completed" ? nonEmpty(thread.latestRun?.completedAt) : null;
+    const hasCompletedRun = Boolean(runId && runStatus === "completed" && completedAt);
+
+    if (
+      !thread.hasPendingApprovals &&
+      thread.pendingSubagentRequest !== "approval" &&
+      !lastError &&
+      !thread.hasPendingUserInput &&
+      thread.pendingSubagentRequest !== "user_input" &&
+      !thread.hasActionableProposedPlan &&
+      !hasCompletedRun
+    ) {
+      continue;
+    }
+
     const title = nonEmpty(thread.title) ?? "Thread update";
     const deepLink = encodeThreadDeepLink(envId, threadId);
     const baseData: Record<string, unknown> = {
@@ -751,8 +824,7 @@ export function threadShellsToCandidates(
       });
     }
 
-    const lastError = nonEmpty(thread.runtime?.lastError);
-    if (lastError && !nonEmpty(thread.settledAt)) {
+    if (lastError) {
       const errorFingerprint = stableHash(lastError);
       candidates.push({
         category: "alerts",
@@ -805,10 +877,7 @@ export function threadShellsToCandidates(
       });
     }
 
-    const runId = nonEmpty(thread.latestRun?.runId);
-    const runStatus = nonEmpty(thread.latestRun?.status);
-    const completedAt = nonEmpty(thread.latestRun?.completedAt);
-    if (runId && runStatus === "completed" && completedAt && !nonEmpty(thread.settledAt)) {
+    if (hasCompletedRun && runId) {
       candidates.push({
         category: "prompts",
         turnId: `run:${runId}`,

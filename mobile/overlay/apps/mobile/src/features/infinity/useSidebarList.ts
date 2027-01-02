@@ -5,7 +5,7 @@ import type {
 } from "@t3tools/client-runtime/state/shell";
 import type { HomeProjectScope } from "../home/homeThreadList";
 import { sortHomeProjectScopes } from "../home/homeThreadList";
-import { useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import Storage from "expo-sqlite/kv-store";
 import { buildThreadListRowItems } from "@t3tools/client-runtime/state/thread-list";
 import { useMessages } from "gt-react-native";
@@ -386,28 +386,55 @@ export function useSidebarList(
     strings,
     fallbackInboxRow,
   ]);
-  const resolveThreadProject = (thread: Thread) => projectByKey.get(projectKeyOf(thread)) ?? null;
-  const sidebar = {
-    prefs,
-    locale,
-    strings,
-    view,
-    open,
-    menu,
-    groups,
-    attention,
-    backgroundStatusMap,
-    rowAttentionMap,
-    owners,
-    ordered,
-    byKey,
-    projectByKey,
-    projectLabelByKey,
-    resolveThreadProject,
-    hiddenCount: totalHidden,
-    custom,
-    searching,
-    settledOpen,
-  };
-  return { ...native, items: rows, sidebar };
+  const resolveThreadProject = useCallback(
+    (thread: Thread) => projectByKey.get(projectKeyOf(thread)) ?? null,
+    [projectByKey],
+  );
+  const sidebar = useMemo(
+    () => ({
+      prefs,
+      locale,
+      strings,
+      view,
+      open,
+      menu,
+      groups,
+      attention,
+      backgroundStatusMap,
+      rowAttentionMap,
+      owners,
+      ordered,
+      byKey,
+      projectByKey,
+      projectLabelByKey,
+      resolveThreadProject,
+      hiddenCount: totalHidden,
+      custom,
+      searching,
+      settledOpen,
+    }),
+    [
+      prefs,
+      locale,
+      strings,
+      view,
+      open,
+      menu,
+      groups,
+      attention,
+      backgroundStatusMap,
+      rowAttentionMap,
+      owners,
+      ordered,
+      byKey,
+      projectByKey,
+      projectLabelByKey,
+      resolveThreadProject,
+      totalHidden,
+      custom,
+      searching,
+      settledOpen,
+    ],
+  );
+  return useMemo(() => ({ ...native, items: rows, sidebar }), [native, rows, sidebar]);
 }

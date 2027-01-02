@@ -392,6 +392,61 @@ export function createInbox(
     }
   }
 
+  function feedTaskListShallowEqual(a: unknown, b: unknown): boolean {
+    if (a === b) return true;
+    if (!Array.isArray(a) || !Array.isArray(b)) return false;
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      const ta = a[i] as Record<string, unknown> | null | undefined;
+      const tb = b[i] as Record<string, unknown> | null | undefined;
+      if (ta === tb) continue;
+      if (!ta || !tb) return false;
+      if (
+        ta.id !== tb.id ||
+        ta.status !== tb.status ||
+        ta.updated_at !== tb.updated_at ||
+        ta.title !== tb.title ||
+        ta.activityLabel !== tb.activityLabel ||
+        ta.priority !== tb.priority
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function feedsEqual(existing: FeedEntry, nextData: unknown, nextCounts: { active: number; waiting: number }): boolean {
+    if (Object.is(existing.data, nextData)) return true;
+    if (
+      existing.counts.active !== nextCounts.active ||
+      existing.counts.waiting !== nextCounts.waiting
+    ) {
+      return false;
+    }
+    if (
+      existing.data &&
+      nextData &&
+      typeof existing.data === "object" &&
+      typeof nextData === "object" &&
+      !Array.isArray(existing.data) &&
+      !Array.isArray(nextData)
+    ) {
+      const a = existing.data as Record<string, unknown>;
+      const b = nextData as Record<string, unknown>;
+      if (
+        a.project !== b.project ||
+        a.unavailable !== b.unavailable ||
+        a.stale !== b.stale ||
+        !feedTaskListShallowEqual(a.activeTasks, b.activeTasks) ||
+        !feedTaskListShallowEqual(a.waitingTasks, b.waitingTasks) ||
+        !feedTaskListShallowEqual(a.allItems, b.allItems)
+      ) {
+        return false;
+      }
+    }
+    return deepEqualJson(existing.data, nextData);
+  }
+
   function readQuestionsEqual(a: Question[], b: Question[]): boolean {
     if (a === b) return true;
     if (a.length !== b.length) return false;
@@ -710,7 +765,8 @@ export function createInbox(
     setFeed<TFeed = unknown>(key: string, data: TFeed, nowMs = Date.now()) {
       if (!key) return;
       const existing = feedByKey.get(key);
-      if (existing && deepEqualJson(existing.data, data)) {
+      const nextCounts = computeFeedCounts(data);
+      if (existing && feedsEqual(existing, data, nextCounts)) {
         const refreshed: FeedEntry = { ...existing, updatedAt: nowMs };
         touchFeedLru(key, refreshed);
         return;
@@ -718,7 +774,7 @@ export function createInbox(
       const entry: FeedEntry = {
         data,
         updatedAt: nowMs,
-        counts: computeFeedCounts(data),
+        counts: nextCounts,
       };
       touchFeedLru(key, entry);
       evictFeedOverflow();

@@ -31,11 +31,9 @@ import { Asked, QuestionText, ThreadLink } from "./QuestionText";
 import { deriveWidgetScope, parseT3ThreadHref } from "./t3-composer-bridge.mjs";
 import { useInlineVoiceDock } from "../voice-input/GlobalVoiceInputControl";
 import {
-  getMomentoSnapshot,
   hasMomentoSynced,
   isMomentoApiIconUrl,
   MOMENTO_ORIGIN,
-  subscribeMomento,
   useMomento,
 } from "./useMomento";
 import {
@@ -151,6 +149,49 @@ const seenKey = "infinity.attention.seen";
 const seenStore = createSeenStore(Storage, seenKey);
 const EMPTY_ITEMS: Item[] = [];
 const EMPTY_SELECTED_PROJECTS: string[] = [];
+const EMPTY_PROJECT_CATALOG: ReturnType<typeof buildInboxProjectCatalog> = [];
+
+function resolveMobileIconUrlWithOrigins(
+  url: unknown,
+  trustedIconOrigins: ReadonlyArray<string>,
+): string | null {
+  if (typeof url !== "string") return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  // Never pass raw unauthenticated Momento /api/... icon URLs to <Image>;
+  // wait for useMomento to resolve them into authenticated data URIs.
+  if (isMomentoApiIconUrl(trimmed, MOMENTO_ORIGIN)) return null;
+  if (trimmed.startsWith("/")) {
+    if (trimmed.startsWith("//") || /[\u0000-\u001f\u007f\\\s]/.test(trimmed)) return null;
+    try {
+      const base = new URL(MOMENTO_ORIGIN);
+      if (base.protocol !== "https:") return null;
+      const resolved = new URL(trimmed, base.origin);
+      if (resolved.origin !== base.origin || resolved.username || resolved.password) return null;
+      if (isMomentoApiIconUrl(resolved.href, MOMENTO_ORIGIN)) return null;
+      return sanitizeInboxIconUrl(resolved.href, trustedIconOrigins);
+    } catch {
+      return null;
+    }
+  }
+  return sanitizeInboxIconUrl(trimmed, trustedIconOrigins);
+}
+
+function matchesDeepLinkRow(
+  row: Item,
+  target: { readonly questionId: string; readonly approvalId?: string | null } | null,
+): boolean {
+  if (!target) return false;
+  if (row.id === `question:${target.questionId}`) return true;
+  if (target.approvalId) {
+    return (
+      row.id === `approval:${target.approvalId}` ||
+      row.id === `host:${target.approvalId}` ||
+      row.id === `question:${target.approvalId}`
+    );
+  }
+  return false;
+}
 
 function CompactChip({
   label,
@@ -339,18 +380,17 @@ function isPendingTargetExpired(expiresAt: number): boolean {
   return Date.now() >= expiresAt;
 }
 
-export function InfinityPill(props: Props) {
-  const { questions, adrs, refreshAdrs, feed, paused, retrying, focused, refresh, resolve, projectIcons: hookProjectIcons } = useMomento(props);
-  const globalMomentoSnapshot = useSyncExternalStore(subscribeMomento, getMomentoSnapshot);
+export const InfinityPill = memo(function InfinityPill(props: Props) {
+  const { questions, adrs, allQuestions, refreshAdrs, feed, paused, retrying, focused, refresh, resolve, projectIcons: hookProjectIcons } = useMomento(props);
   useEffect(() => {
     if (!hasMomentoSynced()) return;
     const openIds = new Set(
-      globalMomentoSnapshot.questions
+      allQuestions
         .filter((q) => !expired(q))
         .map((q) => q.id),
     );
     pruneApprovalReasonDrafts(openIds);
-  }, [globalMomentoSnapshot.questions]);
+  }, [allQuestions]);
   const t3Projects = useProjects();
   const threadShells = useThreadShells();
   const canonicalProjectGroupIndex = useMemo(
@@ -531,8 +571,12 @@ export function InfinityPill(props: Props) {
   const hasActiveProjectFilter = isInboxPill && activeSelectedProjects.length > 0;
   const project =
     resolveProjectKey({ ...props, scope: widgetScope }) ?? "";
+  const hydrateApprovalDetails = Boolean(
+    isInboxPill && (drawer?.tab === "approval" || closingDrawer?.tab === "approval"),
+  );
   const inboxHostApprovals = useInboxHostApprovals({
     enabled: isInboxPill,
+    hydrateDetails: hydrateApprovalDetails,
     ownEnvironmentId: props.environmentId,
     ownThreadId: props.threadId,
     ownApprovals: props.approvals,
@@ -647,37 +691,33 @@ export function InfinityPill(props: Props) {
     feed?.waitingTasks,
     feed?.activeTasks,
   ]);
+  const lastUnfilteredCountsRef = useRef<Record<Tab, number> | null>(null);
   const unfilteredCounts = useMemo(() => {
     const unfilteredCounts = { own: 0, waiting: 0, ready_for_test: 0, input: 0, approval: 0, adr: 0 };
     for (const row of rows) unfilteredCounts[row.tab]++;
+    const prev = lastUnfilteredCountsRef.current;
+    if (
+      prev &&
+      prev.own === unfilteredCounts.own &&
+      prev.waiting === unfilteredCounts.waiting &&
+      prev.ready_for_test === unfilteredCounts.ready_for_test &&
+      prev.input === unfilteredCounts.input &&
+      prev.approval === unfilteredCounts.approval &&
+      prev.adr === unfilteredCounts.adr
+    ) {
+      return prev;
+    }
+    lastUnfilteredCountsRef.current = unfilteredCounts;
     return unfilteredCounts;
   }, [rows]);
   const trustedIconOrigins = useMemo(
     () => (props.allowedIconOrigins?.length ? props.allowedIconOrigins : [MOMENTO_ORIGIN]),
     [props.allowedIconOrigins],
   );
-  const resolveMobileIconUrl = useCallback((url: unknown): string | null => {
-    if (typeof url !== "string") return null;
-    const trimmed = url.trim();
-    if (!trimmed) return null;
-    // Never pass raw unauthenticated Momento /api/... icon URLs to <Image>;
-    // wait for useMomento to resolve them into authenticated data URIs.
-    if (isMomentoApiIconUrl(trimmed, MOMENTO_ORIGIN)) return null;
-    if (trimmed.startsWith("/")) {
-      if (trimmed.startsWith("//") || /[\u0000-\u001f\u007f\\\s]/.test(trimmed)) return null;
-      try {
-        const base = new URL(MOMENTO_ORIGIN);
-        if (base.protocol !== "https:") return null;
-        const resolved = new URL(trimmed, base.origin);
-        if (resolved.origin !== base.origin || resolved.username || resolved.password) return null;
-        if (isMomentoApiIconUrl(resolved.href, MOMENTO_ORIGIN)) return null;
-        return sanitizeInboxIconUrl(resolved.href, trustedIconOrigins);
-      } catch {
-        return null;
-      }
-    }
-    return sanitizeInboxIconUrl(trimmed, trustedIconOrigins);
-  }, [trustedIconOrigins]);
+  const resolveMobileIconUrl = useCallback(
+    (url: unknown): string | null => resolveMobileIconUrlWithOrigins(url, trustedIconOrigins),
+    [trustedIconOrigins],
+  );
   const mergedIconSources = useMemo(
     () => [
       ...(props.projectIcons ? [props.projectIcons] : []),
@@ -685,57 +725,48 @@ export function InfinityPill(props: Props) {
     ],
     [props.projectIcons, hookProjectIcons],
   );
-  const projectCatalog = isInboxPill
-    ? buildInboxProjectCatalog(
-        rows
-          .filter((row) => row.tab === "ready_for_test" || row.tab === "input" || row.tab === "approval" || row.tab === "adr")
-          .map((row) => ({
-            projectKey: row.project || null,
-            iconUrl:
-              row.question?.project_icon_url ??
-              row.question?.icon_url ??
-              row.task?.project_icon_url ??
-              row.task?.icon_url ??
-              null,
-            tab: row.tab,
-          })),
-        {
-          selectedKeys: activeSelectedProjects,
-          iconSources: mergedIconSources,
-          sanitizeIconUrl: resolveMobileIconUrl,
-        },
-      )
-    : [];
-  const filteredCatalog = isInboxPill
-    ? filterInboxProjectsByQuery(projectCatalog, projectSearchQuery)
-    : [];
-  const matchesDeepLinkRow = (
-    row: Item,
-    target: { readonly questionId: string; readonly approvalId?: string | null } | null,
-  ): boolean => {
-    if (!target) return false;
-    if (row.id === `question:${target.questionId}`) return true;
-    if (target.approvalId) {
-      return (
-        row.id === `approval:${target.approvalId}` ||
-        row.id === `host:${target.approvalId}` ||
-        row.id === `question:${target.approvalId}`
-      );
-    }
-    return false;
-  };
-  const displayRows = hasActiveProjectFilter
-    ? rows.filter((row) => {
-        if (row.tab !== "ready_for_test" && row.tab !== "input" && row.tab !== "approval" && row.tab !== "adr") return true;
-        if (
-          matchesDeepLinkRow(row, pendingTarget) ||
-          (drawer?.selected ? matchesDeepLinkRow(row, pinnedDeepLinkTarget) : false)
-        ) {
-          return true;
-        }
-        return matchesSelectedProjects(row.project || null, activeSelectedProjects);
-      })
-    : rows;
+  const projectCatalog = useMemo(() => {
+    if (!isInboxPill || !showProjectPicker) return EMPTY_PROJECT_CATALOG;
+    return buildInboxProjectCatalog(
+      rows
+        .filter((row) => row.tab === "ready_for_test" || row.tab === "input" || row.tab === "approval" || row.tab === "adr")
+        .map((row) => ({
+          projectKey: row.project || null,
+          iconUrl:
+            row.question?.project_icon_url ??
+            row.question?.icon_url ??
+            row.task?.project_icon_url ??
+            row.task?.icon_url ??
+            null,
+          tab: row.tab,
+        })),
+      {
+        selectedKeys: activeSelectedProjects,
+        iconSources: mergedIconSources,
+        sanitizeIconUrl: resolveMobileIconUrl,
+      },
+    );
+  }, [isInboxPill, showProjectPicker, rows, activeSelectedProjects, mergedIconSources, resolveMobileIconUrl]);
+  const filteredCatalog = useMemo(
+    () =>
+      isInboxPill && showProjectPicker
+        ? filterInboxProjectsByQuery(projectCatalog, projectSearchQuery)
+        : EMPTY_PROJECT_CATALOG,
+    [isInboxPill, showProjectPicker, projectCatalog, projectSearchQuery],
+  );
+  const displayRows = useMemo(() => {
+    if (!hasActiveProjectFilter) return rows;
+    return rows.filter((row) => {
+      if (row.tab !== "ready_for_test" && row.tab !== "input" && row.tab !== "approval" && row.tab !== "adr") return true;
+      if (
+        matchesDeepLinkRow(row, pendingTarget) ||
+        (drawer?.selected ? matchesDeepLinkRow(row, pinnedDeepLinkTarget) : false)
+      ) {
+        return true;
+      }
+      return matchesSelectedProjects(row.project || null, activeSelectedProjects);
+    });
+  }, [hasActiveProjectFilter, rows, pendingTarget, drawer?.selected, pinnedDeepLinkTarget, activeSelectedProjects]);
   const counts = useMemo(() => {
     const next = { own: 0, waiting: 0, ready_for_test: 0, input: 0, approval: 0, adr: 0 };
     for (const row of displayRows) next[row.tab]++;
@@ -1035,6 +1066,17 @@ export function InfinityPill(props: Props) {
     if (!defaultTab) return;
     show(activeDrawer ? null : { tab: defaultTab });
   }, [activeDrawer, defaultTab, show]);
+  const handleSelectTab = useCallback(
+    (tab: Tab) => {
+      setShowProjectPicker(false);
+      setProjectSearchQuery("");
+      show(selectTab(activeDrawer, tab));
+    },
+    [activeDrawer, show],
+  );
+  const handlePressPause = useCallback(() => {
+    withAnchor(() => setShowReason((prev) => !prev));
+  }, [withAnchor]);
   const mutedColor = colors["--color-foreground-muted"];
   const accentColor = useCallback(
     (tab: Tab) =>
@@ -1129,8 +1171,8 @@ export function InfinityPill(props: Props) {
   // only mutate the contents rendered inside the expanded popup.
   const bar = (
     <PillBar
-      {...props}
       running={isCurrentThreadActive}
+      activity={props.activity}
       provider={activeProvider}
       startedAt={activeStartedAt}
       counts={unfilteredCounts}
@@ -1140,12 +1182,8 @@ export function InfinityPill(props: Props) {
       voiceDock={voiceDock}
       pauseVisible={pauseVisible}
       current={activeDrawer?.tab}
-      select={(tab) => {
-        setShowProjectPicker(false);
-        setProjectSearchQuery("");
-        show(selectTab(activeDrawer, tab));
-      }}
-      onPause={paused ? () => withAnchor(() => setShowReason(!pauseVisible)) : undefined}
+      select={handleSelectTab}
+      onPause={paused ? handlePressPause : undefined}
     />
   );
   return (
@@ -1431,4 +1469,4 @@ export function InfinityPill(props: Props) {
       )}
     </View>
   );
-}
+});

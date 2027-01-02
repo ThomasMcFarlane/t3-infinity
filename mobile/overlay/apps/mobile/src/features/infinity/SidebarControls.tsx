@@ -6,7 +6,7 @@ import type {
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
 import * as Haptics from "expo-haptics";
-import { useEffect, useLayoutEffect, useState, useSyncExternalStore, type ReactNode } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
   Alert,
   KeyboardAvoidingView,
@@ -158,7 +158,7 @@ function configure(key: string, change: (current: Settings) => Settings) {
   update((p) => ({ ...p, sections: { ...p.sections, [key]: change(p.sections[key] ?? {}) } }));
 }
 
-export function SectionHeader({ sidebar, section }: { sidebar: Sidebar; section: Section }) {
+export const SectionHeader = memo(function SectionHeader({ sidebar, section }: { sidebar: Sidebar; section: Section }) {
   const { key, name, collapsed, count, projectKeys } = section;
   const pinned = sidebar.prefs.sections[key]?.pinned;
   const firstProject = projectKeys
@@ -194,9 +194,9 @@ export function SectionHeader({ sidebar, section }: { sidebar: Sidebar; section:
       />
     </View>
   );
-}
+});
 
-function SidebarDragRow({
+function SidebarDragRowActive({
   thread,
   splitActive,
   children,
@@ -349,7 +349,7 @@ function SidebarDragRow({
   });
   useLayoutEffect(() => {
     pan.update(thread, splitActive);
-  });
+  }, [pan, thread, splitActive]);
   useEffect(() => subscribeSidebarRowMenuOpen(pan.cancelIfOwning), [pan]);
   useEffect(
     () => () => {
@@ -359,13 +359,32 @@ function SidebarDragRow({
   );
   return (
     <View
-      {...(splitActive ? pan.responder.panHandlers : undefined)}
-      onTouchEnd={splitActive ? pan.cancelPending : undefined}
-      onTouchCancel={splitActive ? pan.cancelPending : undefined}
+      {...pan.responder.panHandlers}
+      onTouchEnd={pan.cancelPending}
+      onTouchCancel={pan.cancelPending}
       className="min-w-0 flex-1"
     >
       {children}
     </View>
+  );
+}
+
+function SidebarDragRow({
+  thread,
+  splitActive,
+  children,
+}: {
+  thread: Thread;
+  splitActive: boolean;
+  children: ReactNode;
+}) {
+  if (!splitActive) {
+    return <View className="min-w-0 flex-1">{children}</View>;
+  }
+  return (
+    <SidebarDragRowActive thread={thread} splitActive={splitActive}>
+      {children}
+    </SidebarDragRowActive>
   );
 }
 
@@ -412,9 +431,14 @@ export function ThreadTools({
   const flags = sidebar.attention.get(key);
   const section = sidebar.owners.get(key);
   const pinned = section && sidebar.prefs.sections[section.key]?.pins?.includes(key);
+  const latestRef = useRef({ sidebar, thread });
+  latestRef.current = { sidebar, thread };
   useEffect(
-    () => registerThreadOrganiseHandler(key, () => sidebar.open({ kind: "thread", thread })),
-    [key, sidebar, thread],
+    () =>
+      registerThreadOrganiseHandler(key, () =>
+        latestRef.current.sidebar.open({ kind: "thread", thread: latestRef.current.thread }),
+      ),
+    [key],
   );
   return (
     <View className="min-w-0 flex-row items-center overflow-hidden">

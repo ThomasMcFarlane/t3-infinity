@@ -1,5 +1,5 @@
 import { useIsFocused } from "@react-navigation/native";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { AppState } from "react-native";
 import {
   WATCHED_ISSUES_DEFAULT_LIMIT,
@@ -31,6 +31,31 @@ function isAuthError(err: unknown): boolean {
   if (isMomentoAuthError(err)) return true;
   const status = err && typeof err === "object" && "status" in err ? err.status : null;
   return status === 401 || status === 403;
+}
+
+function watchedIssuesEqual(a: ReadonlyArray<WatchedIssue>, b: ReadonlyArray<WatchedIssue>): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const ia = a[i];
+    const ib = b[i];
+    if (ia === ib) continue;
+    if (!ia || !ib) return false;
+    if (
+      ia.issue_id !== ib.issue_id ||
+      ia.status !== ib.status ||
+      ia.title !== ib.title ||
+      ia.updated_at !== ib.updated_at ||
+      ia.progress !== ib.progress ||
+      ia.priority !== ib.priority ||
+      ia.lease_expired !== ib.lease_expired ||
+      ia.lease_expires_at !== ib.lease_expires_at ||
+      ia.thread_link !== ib.thread_link
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function useWatchedTasks(threadId?: string | null): WatchedTasksState {
@@ -102,11 +127,21 @@ export function useWatchedTasks(threadId?: string | null): WatchedTasksState {
             );
             if (disposed) return;
             needsRecoveryRefresh = false;
-            setSnapshot({
-              threadId: cleanThreadId,
-              items: next,
-              syncPaused: false,
-              loading: false,
+            setSnapshot((prev) => {
+              if (
+                prev.threadId === cleanThreadId &&
+                prev.syncPaused === false &&
+                prev.loading === false &&
+                watchedIssuesEqual(prev.items, next)
+              ) {
+                return prev;
+              }
+              return {
+                threadId: cleanThreadId,
+                items: next,
+                syncPaused: false,
+                loading: false,
+              };
             });
           } catch (err) {
             const isAbort = Boolean(err && typeof err === "object" && "name" in err && err.name === "AbortError");
@@ -180,11 +215,14 @@ export function useWatchedTasks(threadId?: string | null): WatchedTasksState {
   const loading = sameThread ? snapshot.loading : (Boolean(cleanThreadId) && !cachedForThread);
   const syncPaused = sameThread ? snapshot.syncPaused : false;
 
-  return {
-    items,
-    loading,
-    syncPaused,
-    origin: sharedClient.origin,
-    truncated: items.length >= WATCHED_ISSUES_DEFAULT_LIMIT,
-  };
+  return useMemo(
+    () => ({
+      items,
+      loading,
+      syncPaused,
+      origin: sharedClient.origin,
+      truncated: items.length >= WATCHED_ISSUES_DEFAULT_LIMIT,
+    }),
+    [items, loading, syncPaused],
+  );
 }

@@ -259,14 +259,17 @@ export function useMomento({
     inbox.subscribeFeed,
     getFeedSnapshot,
   );
-  const hostDescendantThreadKeysSig =
-    derivedScope === "inbox"
-      ? ""
-      : collectDescendantThreadKeys(threadShells, {
-          threadId,
-          environmentId,
-          chatKey,
-        }).join("\0");
+  const hostDescendantThreadKeysSig = useMemo(
+    () =>
+      derivedScope === "inbox"
+        ? ""
+        : collectDescendantThreadKeys(threadShells, {
+            threadId,
+            environmentId,
+            chatKey,
+          }).join("\0"),
+    [derivedScope, threadShells, threadId, environmentId, chatKey],
+  );
   const hostDescendantThreadKeys = useMemo(
     () => (hostDescendantThreadKeysSig ? hostDescendantThreadKeysSig.split("\0") : []),
     [hostDescendantThreadKeysSig],
@@ -572,6 +575,6 @@ export function useMomento({
   const refresh = inbox.retry;
   const resolve = inbox.resolve;
   return useMemo(() => {
-    return { ...snapshot, questions, adrs, refreshAdrs, feed, focused, refresh, resolve, projectIcons };
+    return { ...snapshot, questions, adrs, allQuestions: snapshot.questions, refreshAdrs, feed, focused, refresh, resolve, projectIcons };
   }, [snapshot, questions, adrs, refreshAdrs, feed, focused, refresh, resolve, projectIcons]);
 }

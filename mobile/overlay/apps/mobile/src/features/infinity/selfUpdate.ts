@@ -131,40 +131,51 @@ function extractErrorCode(error: unknown, fallback: string): string {
   return fallback;
 }
 
-const persistedCandidate = parsePersistedCandidate(readStoredString(AVAILABLE_UPDATE_KEY));
-const persistedVerifiedApk = parsePersistedVerifiedApk(readStoredString(VERIFIED_APK_KEY));
-const initialVerifiedPath =
-  persistedCandidate &&
-  persistedVerifiedApk &&
-  persistedVerifiedApk.versionCode === persistedCandidate.versionCode
-    ? persistedVerifiedApk.path
-    : null;
-const initialVerifiedVersionCode = initialVerifiedPath ? persistedCandidate!.versionCode : null;
+function buildInitialSnapshot(): SelfUpdateSnapshot {
+  const persistedCandidate = parsePersistedCandidate(readStoredString(AVAILABLE_UPDATE_KEY));
+  const persistedVerifiedApk = parsePersistedVerifiedApk(readStoredString(VERIFIED_APK_KEY));
+  const initialVerifiedPath =
+    persistedCandidate &&
+    persistedVerifiedApk &&
+    persistedVerifiedApk.versionCode === persistedCandidate.versionCode
+      ? persistedVerifiedApk.path
+      : null;
+  const initialVerifiedVersionCode = initialVerifiedPath ? persistedCandidate!.versionCode : null;
 
-let snapshot: SelfUpdateSnapshot = {
-  supported: Platform.OS === "android" && nativeModule !== null,
-  status: initialVerifiedPath
-    ? nativeModule?.canRequestPackageInstalls()
-      ? "ready_to_install"
-      : "permission_required"
-    : persistedCandidate
-      ? "update_available"
-      : "idle",
-  installedVersionName: Constants.expoConfig?.version ?? "0.0.0",
-  installedVersionCode: getFallbackBuildCode(),
-  candidate: persistedCandidate,
-  unsignedRelease: null,
-  verifiedApkPath: initialVerifiedPath,
-  verifiedApkVersionCode: initialVerifiedVersionCode,
-  progress: null,
-  lastCheckedAt: readStoredNumber(LAST_CHECKED_KEY),
-  lastFailedCheckAt: readStoredNumber(LAST_FAILED_CHECK_KEY),
-  dismissedVersionCode: readStoredNumber(DISMISSED_VERSION_KEY),
-  errorCode: null,
-  errorMessage: null,
-  errorDetail: null,
-  localeOverride: readStoredLocaleOverride(),
-};
+  return {
+    supported: Platform.OS === "android" && nativeModule !== null,
+    status: initialVerifiedPath
+      ? nativeModule?.canRequestPackageInstalls()
+        ? "ready_to_install"
+        : "permission_required"
+      : persistedCandidate
+        ? "update_available"
+        : "idle",
+    installedVersionName: Constants.expoConfig?.version ?? "0.0.0",
+    installedVersionCode: getFallbackBuildCode(),
+    candidate: persistedCandidate,
+    unsignedRelease: null,
+    verifiedApkPath: initialVerifiedPath,
+    verifiedApkVersionCode: initialVerifiedVersionCode,
+    progress: null,
+    lastCheckedAt: readStoredNumber(LAST_CHECKED_KEY),
+    lastFailedCheckAt: readStoredNumber(LAST_FAILED_CHECK_KEY),
+    dismissedVersionCode: readStoredNumber(DISMISSED_VERSION_KEY),
+    errorCode: null,
+    errorMessage: null,
+    errorDetail: null,
+    localeOverride: readStoredLocaleOverride(),
+  };
+}
+
+let snapshot: SelfUpdateSnapshot | null = null;
+
+function ensureSnapshot(): SelfUpdateSnapshot {
+  if (snapshot === null) {
+    snapshot = buildInitialSnapshot();
+  }
+  return snapshot;
+}
 
 const listeners = new Set<() => void>();
 let initialized = false;
@@ -178,7 +189,7 @@ function isDownloadCancelled(generation: number): boolean {
 }
 
 function emit(patch: Partial<SelfUpdateSnapshot>): void {
-  snapshot = { ...snapshot, ...patch };
+  snapshot = { ...ensureSnapshot(), ...patch };
   for (const listener of listeners) listener();
 }
 
@@ -190,22 +201,23 @@ function subscribe(listener: () => void): () => void {
 }
 
 function getSnapshot(): SelfUpdateSnapshot {
-  return snapshot;
+  return ensureSnapshot();
 }
 
 async function ensureInitialized(): Promise<SelfUpdateSnapshot> {
-  if (initialized) return snapshot;
+  const current = ensureSnapshot();
+  if (initialized) return current;
   initialized = true;
-  if (Platform.OS !== "android" || !nativeModule) return snapshot;
+  if (Platform.OS !== "android" || !nativeModule) return current;
 
   try {
     const info = await nativeModule.getInstalledVersion();
     const versionCode = isValidVersionCode(info.versionCode) ? info.versionCode : null;
 
-    let candidate = snapshot.candidate;
-    let verifiedApkPath = snapshot.verifiedApkPath;
-    let verifiedApkVersionCode = snapshot.verifiedApkVersionCode;
-    let nextStatus = snapshot.status;
+    let candidate = current.candidate;
+    let verifiedApkPath = current.verifiedApkPath;
+    let verifiedApkVersionCode = current.verifiedApkVersionCode;
+    let nextStatus = current.status;
 
     if (versionCode !== null && candidate && candidate.versionCode <= versionCode) {
       candidate = null;
@@ -221,7 +233,7 @@ async function ensureInitialized(): Promise<SelfUpdateSnapshot> {
     }
 
     emit({
-      installedVersionName: info.versionName || snapshot.installedVersionName,
+      installedVersionName: info.versionName || current.installedVersionName,
       installedVersionCode: versionCode,
       candidate,
       verifiedApkPath,
@@ -237,7 +249,7 @@ async function ensureInitialized(): Promise<SelfUpdateSnapshot> {
   }
 
   nativeModule.addListener?.("onDownloadProgress", (event: NativeDownloadProgressEvent) => {
-    if (snapshot.status !== "downloading") return;
+    if (ensureSnapshot().status !== "downloading") return;
     emit({
       progress: {
         bytesWritten: event.bytesWritten,
@@ -250,7 +262,7 @@ async function ensureInitialized(): Promise<SelfUpdateSnapshot> {
     });
   });
 
-  return snapshot;
+  return ensureSnapshot();
 }
 
 export async function checkForSelfUpdate(options?: { readonly force?: boolean }): Promise<void> {
@@ -302,10 +314,11 @@ export async function checkForSelfUpdate(options?: { readonly force?: boolean })
     writeStoredValue(LAST_FAILED_CHECK_KEY, null);
 
     if (candidate) {
-      const sameCandidate = snapshot.candidate?.versionCode === candidate.versionCode;
+      const latest = ensureSnapshot();
+      const sameCandidate = latest.candidate?.versionCode === candidate.versionCode;
       const keepVerifiedPath =
-        sameCandidate && snapshot.verifiedApkVersionCode === candidate.versionCode
-          ? snapshot.verifiedApkPath
+        sameCandidate && latest.verifiedApkVersionCode === candidate.versionCode
+          ? latest.verifiedApkPath
           : null;
       const keepVerifiedVersionCode = keepVerifiedPath ? candidate.versionCode : null;
       writeStoredValue(AVAILABLE_UPDATE_KEY, JSON.stringify(candidate));
@@ -379,15 +392,16 @@ export async function checkForSelfUpdate(options?: { readonly force?: boolean })
             rateLimitResetAt: null,
             message,
           };
+    const latest = ensureSnapshot();
     const hasNewerCandidate =
-      snapshot.candidate !== null &&
-      (!isValidVersionCode(snapshot.installedVersionCode) ||
-        snapshot.candidate.versionCode > snapshot.installedVersionCode);
+      latest.candidate !== null &&
+      (!isValidVersionCode(latest.installedVersionCode) ||
+        latest.candidate.versionCode > latest.installedVersionCode);
     const isBackgroundCheck = !options?.force;
     if (isBackgroundCheck && hasNewerCandidate) {
       // S4: Keep known newer update visible across failed background checks.
       const preservedStatus: SelfUpdateStatus =
-        snapshot.verifiedApkPath && snapshot.verifiedApkVersionCode === snapshot.candidate!.versionCode
+        latest.verifiedApkPath && latest.verifiedApkVersionCode === latest.candidate!.versionCode
           ? nativeModule.canRequestPackageInstalls()
             ? "ready_to_install"
             : "permission_required"
@@ -415,18 +429,19 @@ export async function checkForSelfUpdate(options?: { readonly force?: boolean })
 
 export async function downloadAndInstallSelfUpdate(): Promise<void> {
   if (Platform.OS !== "android" || !nativeModule) return;
-  const candidate = snapshot.candidate;
+  const current = ensureSnapshot();
+  const candidate = current.candidate;
   if (!candidate || downloadInFlight) return;
 
   // S1: Reuse an already verified file for this versionCode (including Retry after installer launch error).
   if (
-    snapshot.verifiedApkPath &&
-    snapshot.verifiedApkVersionCode === candidate.versionCode &&
-    (snapshot.status === "ready_to_install" ||
-      snapshot.status === "permission_required" ||
-      snapshot.status === "error")
+    current.verifiedApkPath &&
+    current.verifiedApkVersionCode === candidate.versionCode &&
+    (current.status === "ready_to_install" ||
+      current.status === "permission_required" ||
+      current.status === "error")
   ) {
-    await triggerInstall(snapshot.verifiedApkPath, candidate.versionCode);
+    await triggerInstall(current.verifiedApkPath, candidate.versionCode);
     return;
   }
 
@@ -630,7 +645,8 @@ export function useSelfUpdate(options?: { readonly autoCheck?: boolean }) {
 
     const subscription = AppState.addEventListener("change", (nextState) => {
       if (nextState !== "active" || !nativeModule) return;
-      if (snapshot.status === "permission_required" && snapshot.verifiedApkPath) {
+      const latest = ensureSnapshot();
+      if (latest.status === "permission_required" && latest.verifiedApkPath) {
         if (nativeModule.canRequestPackageInstalls()) {
           emit({ status: "ready_to_install" });
         }
