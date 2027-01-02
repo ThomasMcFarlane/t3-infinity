@@ -1024,6 +1024,9 @@ def apply_splits(dist: Path, write_changed) -> None:
         "transcript-cards.css",
         "status-view-renderer.mjs",
         "status-view-renderer.css",
+        "agent-orchestrator-core.mjs",
+        "agent-orchestrator-renderer.mjs",
+        "agent-orchestrator.css",
     ):
         shutil.copyfile(Path(__file__).with_name(name), assets / name)
     index = dist / "index.html"
@@ -1043,6 +1046,7 @@ def apply_splits(dist: Path, write_changed) -> None:
         '    <link rel="stylesheet" href="/assets/environments-drawer.css">\n'
         '    <link rel="stylesheet" href="/assets/transcript-cards.css">\n'
         '    <link rel="stylesheet" href="/assets/status-view-renderer.css">\n'
+        '    <link rel="stylesheet" href="/assets/agent-orchestrator.css">\n'
         '    <link rel="stylesheet" href="/assets/toast-upgrade.css">\n'
         '    <link rel="stylesheet" href="/assets/popup-visible-items.css">\n'
         '  </head>',

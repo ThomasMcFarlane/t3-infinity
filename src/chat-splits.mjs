@@ -1,5 +1,6 @@
 import { installMomentoBridge } from "./momento-bridge.mjs";
 import { installStatusViewObserver } from "./status-view-renderer.mjs";
+import { installAgentOrchestratorObserver } from "./agent-orchestrator-renderer.mjs";
 import {
   getSharedComposerBridge,
   installComposerBridge,
@@ -1280,6 +1281,9 @@ export function createSplitWorkspace({
         onAction: handleStatusViewAction,
         canHandleAction: canHandleStatusViewAction,
       });
+      const disposeOrchestrators = installAgentOrchestratorObserver({
+        onOpenThread: openStatusViewThread,
+      });
       return () => {
         warmEmbedRegistry?.syncPanes?.([]);
         feedRegistry.stop();
@@ -1287,6 +1291,7 @@ export function createSplitWorkspace({
         disposeComposer();
         disposeMomento();
         disposeStatusViews();
+        disposeOrchestrators();
       };
     }, []);
 
