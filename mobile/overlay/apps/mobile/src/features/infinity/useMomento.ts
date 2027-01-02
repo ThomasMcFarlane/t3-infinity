@@ -76,7 +76,7 @@ export { makeFeedScopeKey };
 
 const ICON_FETCH_CONCURRENCY = 4;
 const MAX_ICON_CACHE_ENTRIES = 512;
-const MAX_ICON_CACHE_BYTES = 16 * 1024 * 1024;
+const MAX_ICON_CACHE_BYTES = 32 * 1024 * 1024;
 const MAX_ICON_ATTEMPTED_ENTRIES = 512;
 
 export function isMomentoApiIconUrl(url: unknown, baseOrigin: string = origin): boolean {

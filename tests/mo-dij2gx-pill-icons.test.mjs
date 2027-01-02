@@ -17,16 +17,18 @@ import {
   updateResolvedIconDataUris,
 } from "../src/native-bottom-pill.mjs";
 
-test("mo-dij2gx: fetchProjectIconDataUri accepts 200 KiB valid PNG and rejects >256 KiB", async () => {
-  const valid200KiB = Buffer.alloc(200 * 1024, 0x55);
-  const tooLarge260KiB = Buffer.alloc(260 * 1024, 0x66);
+test("mo-dij2gx: fetchProjectIconDataUri accepts 2.5 MiB PNG, caches it, and rejects >10 MiB", async () => {
+  const valid25MiB = Buffer.alloc(Math.round(2.5 * 1024 * 1024), 0x55);
+  const tooLarge10MiB = Buffer.alloc(10 * 1024 * 1024 + 1, 0x66);
+  const fetchCounts = new Map();
 
   const client = createMomentoApiClient({
     origin: "https://momento.example.test",
     tokenExchangeImpl: async () => ({ token: "tok-test", expiresAt: Date.now() + 60_000 }),
     fetchImpl: async (url) => {
       const path = new URL(url).pathname;
-      const body = path.includes("too-large") ? tooLarge260KiB : valid200KiB;
+      fetchCounts.set(path, (fetchCounts.get(path) ?? 0) + 1);
+      const body = path.includes("too-large") ? tooLarge10MiB : valid25MiB;
       return {
         ok: true,
         status: 200,
@@ -36,11 +38,141 @@ test("mo-dij2gx: fetchProjectIconDataUri accepts 200 KiB valid PNG and rejects >
     },
   });
 
-  const accepted = await client.fetchProjectIconDataUri("/api/v1/icons/soiru.png");
+  const accepted = await client.fetchProjectIconDataUri("/api/v1/icons/soirush.png");
   assert.ok(accepted && accepted.startsWith("data:image/png;base64,"));
+  // Verify the 2.5 MiB (~6.67 MiB UTF-16) data URI was cached (second call does not re-fetch).
+  const acceptedAgain = await client.fetchProjectIconDataUri("/api/v1/icons/soirush.png");
+  assert.equal(acceptedAgain, accepted);
+  assert.equal(fetchCounts.get("/api/v1/icons/soirush.png"), 1);
 
   const rejected = await client.fetchProjectIconDataUri("/api/v1/icons/too-large.png");
   assert.equal(rejected, null);
+});
+
+test("mo-dij2gx: fetchProjectIconDataUri downscales >128 KiB raster icons to <=128x128 and closes bitmap", async () => {
+  const oversizedPng = Buffer.alloc(300 * 1024, 0x51);
+  const prevCreateImageBitmap = Object.getOwnPropertyDescriptor(globalThis, "createImageBitmap");
+  const prevOffscreenCanvas = Object.getOwnPropertyDescriptor(globalThis, "OffscreenCanvas");
+
+  let bitmapClosed = 0;
+  let drawnDims = null;
+  let canvasDims = null;
+
+  Object.defineProperty(globalThis, "createImageBitmap", {
+    configurable: true,
+    writable: true,
+    value: async () => ({
+      width: 512,
+      height: 256,
+      close() {
+        bitmapClosed += 1;
+      },
+    }),
+  });
+  Object.defineProperty(globalThis, "OffscreenCanvas", {
+    configurable: true,
+    writable: true,
+    value: class FakeOffscreenCanvas {
+      constructor(width, height) {
+        canvasDims = { width, height };
+        this.width = width;
+        this.height = height;
+      }
+      getContext(kind) {
+        assert.equal(kind, "2d");
+        return {
+          imageSmoothingEnabled: false,
+          imageSmoothingQuality: "low",
+          clearRect() {},
+          drawImage(_bmp, _x, _y, w, h) {
+            drawnDims = { width: w, height: h };
+          },
+        };
+      }
+      async convertToBlob({ type }) {
+        if (type === "image/webp") {
+          return new Blob([new Uint8Array([1, 2, 3, 4])], { type: "image/webp" });
+        }
+        return new Blob([new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])], { type: "image/png" });
+      }
+    },
+  });
+
+  try {
+    const client = createMomentoApiClient({
+      origin: "https://momento.example.test",
+      tokenExchangeImpl: async () => ({ token: "tok-test", expiresAt: Date.now() + 60_000 }),
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        headers: { get: (name) => (name.toLowerCase() === "content-type" ? "image/png" : null) },
+        arrayBuffer: async () => oversizedPng.buffer.slice(oversizedPng.byteOffset, oversizedPng.byteOffset + oversizedPng.byteLength),
+      }),
+    });
+
+    const result = await client.fetchProjectIconDataUri("/api/v1/icons/large-raster.png");
+    assert.equal(result, `data:image/webp;base64,${Buffer.from([1, 2, 3, 4]).toString("base64")}`);
+    assert.deepEqual(canvasDims, { width: 128, height: 64 });
+    assert.deepEqual(drawnDims, { width: 128, height: 64 });
+    assert.equal(bitmapClosed, 1);
+  } finally {
+    if (prevCreateImageBitmap) Object.defineProperty(globalThis, "createImageBitmap", prevCreateImageBitmap);
+    else delete globalThis.createImageBitmap;
+    if (prevOffscreenCanvas) Object.defineProperty(globalThis, "OffscreenCanvas", prevOffscreenCanvas);
+    else delete globalThis.OffscreenCanvas;
+  }
+});
+
+test("mo-dij2gx: fetchProjectIconDataUri bypasses raster downscaling for image/svg+xml and falls back if createImageBitmap fails", async () => {
+  const largeSvg = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg">${" ".repeat(150 * 1024)}</svg>`);
+  const largePng = Buffer.alloc(160 * 1024, 0x44);
+  const prevCreateImageBitmap = Object.getOwnPropertyDescriptor(globalThis, "createImageBitmap");
+  const prevOffscreenCanvas = Object.getOwnPropertyDescriptor(globalThis, "OffscreenCanvas");
+
+  let createImageBitmapCalls = 0;
+  Object.defineProperty(globalThis, "createImageBitmap", {
+    configurable: true,
+    writable: true,
+    value: async () => {
+      createImageBitmapCalls += 1;
+      throw new Error("decode failed");
+    },
+  });
+  Object.defineProperty(globalThis, "OffscreenCanvas", {
+    configurable: true,
+    writable: true,
+    value: class UnusedCanvas {},
+  });
+
+  try {
+    const client = createMomentoApiClient({
+      origin: "https://momento.example.test",
+      tokenExchangeImpl: async () => ({ token: "tok-test", expiresAt: Date.now() + 60_000 }),
+      fetchImpl: async (url) => {
+        const isSvg = new URL(url).pathname.endsWith(".svg");
+        const body = isSvg ? largeSvg : largePng;
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (name) => (name.toLowerCase() === "content-type" ? (isSvg ? "image/svg+xml" : "image/png") : null) },
+          arrayBuffer: async () => body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength),
+        };
+      },
+    });
+
+    const svgUri = await client.fetchProjectIconDataUri("/api/v1/icons/vector.svg");
+    assert.ok(svgUri && svgUri.startsWith("data:image/svg+xml;base64,"));
+    assert.equal(createImageBitmapCalls, 0);
+
+    const pngUri = await client.fetchProjectIconDataUri("/api/v1/icons/fallback.png");
+    assert.ok(pngUri && pngUri.startsWith("data:image/png;base64,"));
+    assert.equal(createImageBitmapCalls, 1);
+  } finally {
+    if (prevCreateImageBitmap) Object.defineProperty(globalThis, "createImageBitmap", prevCreateImageBitmap);
+    else delete globalThis.createImageBitmap;
+    if (prevOffscreenCanvas) Object.defineProperty(globalThis, "OffscreenCanvas", prevOffscreenCanvas);
+    else delete globalThis.OffscreenCanvas;
+  }
 });
 
 test("mo-dij2gx: listProjects follows next_cursor pagination and deduplicates project keys", async () => {
@@ -425,4 +557,323 @@ test("mo-dij2gx: NativeBottomPill fetches catalogue-only displayKey icons and do
       delete globalThis.window;
     }
   }
+});
+
+function installGlobalStubs(stubs) {
+  const previous = new Map();
+  for (const [key, value] of Object.entries(stubs)) {
+    previous.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    if (value === undefined) {
+      delete globalThis[key];
+    } else {
+      Object.defineProperty(globalThis, key, {
+        configurable: true,
+        writable: true,
+        value,
+      });
+    }
+  }
+  return () => {
+    for (const [key, desc] of previous.entries()) {
+      if (desc) Object.defineProperty(globalThis, key, desc);
+      else delete globalThis[key];
+    }
+  };
+}
+
+function createFakeFileReaderClass(counter) {
+  return class FakeFileReader {
+    readAsDataURL(blob) {
+      counter.reads += 1;
+      Promise.resolve(blob.arrayBuffer()).then((buf) => {
+        const mime = (blob.type || "application/octet-stream").split(";")[0].trim();
+        this.result = `data:${mime};base64,${Buffer.from(buf).toString("base64")}`;
+        this.onload?.();
+      }).catch((err) => {
+        this.error = err;
+        this.onerror?.();
+      });
+    }
+  };
+}
+
+test("mo-dij2gx: FileReader + response.blob() rejects >10 MiB blob without calling FileReader or createImageBitmap", async () => {
+  const readerStats = { reads: 0 };
+  let bitmapCalls = 0;
+  const restore = installGlobalStubs({
+    FileReader: createFakeFileReaderClass(readerStats),
+    createImageBitmap: async () => {
+      bitmapCalls += 1;
+      return { width: 64, height: 64, close() {} };
+    },
+    OffscreenCanvas: class UnusedOffscreenCanvas {},
+  });
+
+  try {
+    const oversizedBlob = {
+      size: 10 * 1024 * 1024 + 1,
+      type: "image/png",
+      async arrayBuffer() {
+        throw new Error("should not read oversized blob");
+      },
+    };
+    const client = createMomentoApiClient({
+      origin: "https://momento.example.test",
+      tokenExchangeImpl: async () => ({ token: "tok-test", expiresAt: Date.now() + 60_000 }),
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        headers: { get: (name) => (name.toLowerCase() === "content-type" ? "image/png" : null) },
+        blob: async () => oversizedBlob,
+      }),
+    });
+
+    const result = await client.fetchProjectIconDataUri("/api/v1/icons/too-big-blob.png");
+    assert.equal(result, null);
+    assert.equal(readerStats.reads, 0);
+    assert.equal(bitmapCalls, 0);
+  } finally {
+    restore();
+  }
+});
+
+test("mo-dij2gx: FileReader + response.blob() downscales >128 KiB raster via OffscreenCanvas and document canvas fallback", async () => {
+  const oversizedBytes = new Uint8Array(200 * 1024).fill(0x52);
+  const readerStats = { reads: 0 };
+  let bitmapClosed = 0;
+  let offscreenDims = null;
+
+  const restoreOffscreen = installGlobalStubs({
+    FileReader: createFakeFileReaderClass(readerStats),
+    createImageBitmap: async () => ({
+      width: 256,
+      height: 512,
+      close() {
+        bitmapClosed += 1;
+      },
+    }),
+    OffscreenCanvas: class FakeOffscreenCanvas {
+      constructor(width, height) {
+        offscreenDims = { width, height };
+        this.width = width;
+        this.height = height;
+      }
+      getContext() {
+        return {
+          imageSmoothingEnabled: false,
+          imageSmoothingQuality: "low",
+          clearRect() {},
+          drawImage() {},
+        };
+      }
+      async convertToBlob({ type }) {
+        if (type === "image/png") {
+          return new Blob([new Uint8Array([9, 8, 7])], { type: "image/png" });
+        }
+        return new Blob([new Uint8Array([9, 8, 7, 6, 5])], { type: "image/webp" });
+      }
+    },
+    document: undefined,
+  });
+
+  try {
+    const client = createMomentoApiClient({
+      origin: "https://momento.example.test",
+      tokenExchangeImpl: async () => ({ token: "tok-test", expiresAt: Date.now() + 60_000 }),
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        headers: { get: (name) => (name.toLowerCase() === "content-type" ? "image/png" : null) },
+        blob: async () => new Blob([oversizedBytes], { type: "image/png" }),
+      }),
+    });
+
+    const uri = await client.fetchProjectIconDataUri("/api/v1/icons/offscreen-blob.png");
+    assert.equal(uri, `data:image/png;base64,${Buffer.from([9, 8, 7]).toString("base64")}`);
+    assert.deepEqual(offscreenDims, { width: 64, height: 128 });
+    assert.equal(bitmapClosed, 1);
+    assert.equal(readerStats.reads, 1);
+  } finally {
+    restoreOffscreen();
+  }
+
+  // Now verify document.createElement("canvas") fallback when OffscreenCanvas is unavailable.
+  const docReaderStats = { reads: 0 };
+  let docBitmapClosed = 0;
+  let docCanvasDims = null;
+  const restoreDocCanvas = installGlobalStubs({
+    FileReader: createFakeFileReaderClass(docReaderStats),
+    createImageBitmap: async () => ({
+      width: 400,
+      height: 200,
+      close() {
+        docBitmapClosed += 1;
+      },
+    }),
+    OffscreenCanvas: undefined,
+    document: {
+      createElement(tag) {
+        assert.equal(tag, "canvas");
+        const canvas = {
+          width: 0,
+          height: 0,
+          getContext(kind) {
+            assert.equal(kind, "2d");
+            return {
+              imageSmoothingEnabled: false,
+              imageSmoothingQuality: "low",
+              clearRect() {},
+              drawImage(_bmp, _x, _y, w, h) {
+                docCanvasDims = { width: w, height: h };
+              },
+            };
+          },
+          toDataURL(mime) {
+            if (mime === "image/webp") return "data:image/webp;base64,V0VCUA==";
+            return "data:image/png;base64,UE5HUE5HUE5H";
+          },
+        };
+        return canvas;
+      },
+    },
+  });
+
+  try {
+    const client = createMomentoApiClient({
+      origin: "https://momento.example.test",
+      tokenExchangeImpl: async () => ({ token: "tok-test", expiresAt: Date.now() + 60_000 }),
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        headers: { get: (name) => (name.toLowerCase() === "content-type" ? "image/png" : null) },
+        blob: async () => new Blob([oversizedBytes], { type: "image/png" }),
+      }),
+    });
+
+    const uri = await client.fetchProjectIconDataUri("/api/v1/icons/doc-canvas-blob.png");
+    assert.equal(uri, "data:image/webp;base64,V0VCUA==");
+    assert.deepEqual(docCanvasDims, { width: 128, height: 64 });
+    assert.equal(docBitmapClosed, 1);
+    assert.equal(docReaderStats.reads, 0);
+  } finally {
+    restoreDocCanvas();
+  }
+});
+
+test("mo-dij2gx: FileReader + response.blob() falls back to original blob when canvas APIs are absent or bitmap dimensions are invalid", async () => {
+  const oversizedBytes = new Uint8Array(150 * 1024).fill(0x33);
+  const expectedUri = `data:image/png;base64,${Buffer.from(oversizedBytes).toString("base64")}`;
+
+  // 1) No canvas APIs available -> returns original blob data URI via FileReader.
+  const noCanvasStats = { reads: 0 };
+  const restoreNoCanvas = installGlobalStubs({
+    FileReader: createFakeFileReaderClass(noCanvasStats),
+    createImageBitmap: undefined,
+    OffscreenCanvas: undefined,
+    document: undefined,
+  });
+  try {
+    const client = createMomentoApiClient({
+      origin: "https://momento.example.test",
+      tokenExchangeImpl: async () => ({ token: "tok-test", expiresAt: Date.now() + 60_000 }),
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        headers: { get: (name) => (name.toLowerCase() === "content-type" ? "image/png" : null) },
+        blob: async () => new Blob([oversizedBytes], { type: "image/png" }),
+      }),
+    });
+
+    const uri = await client.fetchProjectIconDataUri("/api/v1/icons/no-canvas.png");
+    assert.equal(uri, expectedUri);
+    assert.equal(noCanvasStats.reads, 1);
+  } finally {
+    restoreNoCanvas();
+  }
+
+  // 2) Zero and negative bitmap dimensions -> falls back to original blob and calls bitmap.close().
+  const badDimsStats = { reads: 0 };
+  let closedCount = 0;
+  let nextDims = { width: 0, height: 128 };
+  const restoreBadDims = installGlobalStubs({
+    FileReader: createFakeFileReaderClass(badDimsStats),
+    createImageBitmap: async () => ({
+      width: nextDims.width,
+      height: nextDims.height,
+      close() {
+        closedCount += 1;
+      },
+    }),
+    OffscreenCanvas: class WorkingCanvas {
+      getContext() { return { drawImage() {} }; }
+      async convertToBlob({ type }) { return new Blob([new Uint8Array([1])], { type }); }
+    },
+  });
+  try {
+    const client = createMomentoApiClient({
+      origin: "https://momento.example.test",
+      tokenExchangeImpl: async () => ({ token: "tok-test", expiresAt: Date.now() + 60_000 }),
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        headers: { get: (name) => (name.toLowerCase() === "content-type" ? "image/png" : null) },
+        blob: async () => new Blob([oversizedBytes], { type: "image/png" }),
+      }),
+    });
+
+    const zeroWidthUri = await client.fetchProjectIconDataUri("/api/v1/icons/zero-width.png");
+    assert.equal(zeroWidthUri, expectedUri);
+    assert.equal(closedCount, 1);
+
+    nextDims = { width: 128, height: -1 };
+    const negHeightUri = await client.fetchProjectIconDataUri("/api/v1/icons/neg-height.png");
+    assert.equal(negHeightUri, expectedUri);
+    assert.equal(closedCount, 2);
+    assert.equal(badDimsStats.reads, 2);
+  } finally {
+    restoreBadDims();
+  }
+});
+
+test("mo-dij2gx: momento-api-client iconDataUriCache evicts oldest large icons past 32 MiB byte budget", async () => {
+  // Each 5 MiB raw PNG produces ~6.67 MiB base64 ASCII -> ~13.33 MiB UTF-16.
+  // 2 entries (~26.67 MiB) fit in 32 MiB; adding a 3rd (~40 MiB) must evict the 1st.
+  const fiveMiBPng = Buffer.alloc(5 * 1024 * 1024, 0x41);
+  const fetchCounts = new Map();
+
+  const client = createMomentoApiClient({
+    origin: "https://momento.example.test",
+    tokenExchangeImpl: async () => ({ token: "tok-test", expiresAt: Date.now() + 60_000 }),
+    fetchImpl: async (url) => {
+      const path = new URL(url).pathname;
+      fetchCounts.set(path, (fetchCounts.get(path) ?? 0) + 1);
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (name) => (name.toLowerCase() === "content-type" ? "image/png" : null) },
+        arrayBuffer: async () => fiveMiBPng.buffer.slice(fiveMiBPng.byteOffset, fiveMiBPng.byteOffset + fiveMiBPng.byteLength),
+      };
+    },
+  });
+
+  const u1 = await client.fetchProjectIconDataUri("/api/v1/icons/big-1.png");
+  const u2 = await client.fetchProjectIconDataUri("/api/v1/icons/big-2.png");
+  assert.ok(u1 && u1.startsWith("data:image/png;base64,"));
+  assert.ok(u2 && u2.startsWith("data:image/png;base64,"));
+  assert.equal(fetchCounts.get("/api/v1/icons/big-1.png"), 1);
+  assert.equal(fetchCounts.get("/api/v1/icons/big-2.png"), 1);
+
+  // Adding big-3 pushes total past 32 MiB and evicts big-1, keeping big-2 and big-3.
+  const u3 = await client.fetchProjectIconDataUri("/api/v1/icons/big-3.png");
+  assert.ok(u3 && u3.startsWith("data:image/png;base64,"));
+
+  // big-2 and big-3 should still be cached (fetch count stays 1).
+  await client.fetchProjectIconDataUri("/api/v1/icons/big-2.png");
+  await client.fetchProjectIconDataUri("/api/v1/icons/big-3.png");
+  assert.equal(fetchCounts.get("/api/v1/icons/big-2.png"), 1);
+  assert.equal(fetchCounts.get("/api/v1/icons/big-3.png"), 1);
+
+  // big-1 was evicted -> re-fetching increments fetch count to 2.
+  await client.fetchProjectIconDataUri("/api/v1/icons/big-1.png");
+  assert.equal(fetchCounts.get("/api/v1/icons/big-1.png"), 2);
 });

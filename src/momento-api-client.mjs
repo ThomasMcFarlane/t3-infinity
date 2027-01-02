@@ -95,6 +95,11 @@ const ALLOWED_ICON_MEDIA_TYPES = new Set([
   "image/gif",
   "image/avif",
 ]);
+const DOWNSCALABLE_RASTER_ICON_MEDIA_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+]);
 const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|webp|gif|svg\+xml|x-icon|vnd\.microsoft\.icon|avif);base64,[A-Za-z0-9+/=]+$/i;
 
 export const MAX_MEDIA_DATA_URI_BYTES = 256 * 1024;
@@ -7248,7 +7253,9 @@ function validateMarkdownReviewPayloadSize(answersMap) {
 
   const MAX_ICON_DATA_URI_ENTRIES = 512;
   const MAX_ICON_DATA_URI_TOTAL_BYTES = 32 * 1024 * 1024;
-  const MAX_SINGLE_ICON_BYTES = 256 * 1024;
+  const MAX_SINGLE_ICON_BYTES = 10 * 1024 * 1024;
+  const ICON_DOWNSCALE_THRESHOLD_BYTES = 128 * 1024;
+  const ICON_DOWNSCALE_MAX_DIM = 128;
   const iconDataUriCache = new Map();
   let iconDataUriCacheBytes = 0;
   const iconFetchInFlight = new Map();
@@ -7268,7 +7275,7 @@ function validateMarkdownReviewPayloadSize(answersMap) {
 
   function writeIconDataUriCache(key, value) {
     const entryBytes = iconCacheEntryBytes(value);
-    if (entryBytes > MAX_SINGLE_ICON_BYTES * 3) {
+    if (entryBytes > MAX_ICON_DATA_URI_TOTAL_BYTES) {
       return;
     }
     if (iconDataUriCache.has(key)) {
@@ -7285,6 +7292,155 @@ function validateMarkdownReviewPayloadSize(answersMap) {
       if (oldestKey === undefined || oldestKey === key) break;
       iconDataUriCacheBytes -= iconCacheEntryBytes(iconDataUriCache.get(oldestKey));
       iconDataUriCache.delete(oldestKey);
+    }
+  }
+
+  async function blobToIconDataUri(blob, fallbackMediaType) {
+    if (typeof FileReader === "function") {
+      let dataUri = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (typeof reader.result === "string") resolve(reader.result);
+          else reject(new Error("Icon could not be read."));
+        };
+        reader.onerror = () => reject(reader.error ?? new Error("Icon could not be read."));
+        reader.readAsDataURL(blob);
+      });
+      if (typeof dataUri === "string" && /^data:[^;,]*;base64,/i.test(dataUri)) {
+        const uriMime = dataUri.slice(5, dataUri.indexOf(";")).trim().toLowerCase();
+        if (!ALLOWED_ICON_MEDIA_TYPES.has(uriMime)) {
+          dataUri = `data:${fallbackMediaType};base64,${dataUri.slice(dataUri.indexOf(",") + 1)}`;
+        }
+      }
+      return dataUri;
+    }
+    if (typeof blob?.arrayBuffer === "function") {
+      const buf = await blob.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      let b64 = "";
+      if (typeof Buffer !== "undefined") {
+        b64 = Buffer.from(bytes).toString("base64");
+      } else if (typeof btoa === "function") {
+        let bin = "";
+        for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+        b64 = btoa(bin);
+      }
+      if (b64) {
+        const blobType = (blob.type || "").split(";")[0]?.trim().toLowerCase() ?? "";
+        const mime = ALLOWED_ICON_MEDIA_TYPES.has(blobType) ? blobType : fallbackMediaType;
+        return `data:${mime};base64,${b64}`;
+      }
+    }
+    return null;
+  }
+
+  async function maybeDownscaleRasterIconBlob(sourceBlob, mediaType) {
+    if (!DOWNSCALABLE_RASTER_ICON_MEDIA_TYPES.has(mediaType)) return null;
+    const sourceSize = typeof sourceBlob?.size === "number" && Number.isFinite(sourceBlob.size)
+      ? sourceBlob.size
+      : 0;
+    if (sourceSize <= ICON_DOWNSCALE_THRESHOLD_BYTES) return null;
+    if (typeof globalThis.createImageBitmap !== "function") return null;
+    const hasOffscreenCanvas = typeof globalThis.OffscreenCanvas === "function";
+    const hasDocumentCanvas = typeof globalThis.document?.createElement === "function";
+    if (!hasOffscreenCanvas && !hasDocumentCanvas) return null;
+
+    let bitmap = null;
+    try {
+      bitmap = await globalThis.createImageBitmap(sourceBlob);
+      const srcWidth = Number(bitmap?.width);
+      const srcHeight = Number(bitmap?.height);
+      if (!Number.isFinite(srcWidth) || !Number.isFinite(srcHeight) || srcWidth <= 0 || srcHeight <= 0) {
+        return null;
+      }
+      const scale = Math.min(1, ICON_DOWNSCALE_MAX_DIM / Math.max(srcWidth, srcHeight));
+      const targetWidth = Math.max(1, Math.round(srcWidth * scale));
+      const targetHeight = Math.max(1, Math.round(srcHeight * scale));
+
+      if (hasOffscreenCanvas) {
+        try {
+          const canvas = new globalThis.OffscreenCanvas(targetWidth, targetHeight);
+          const ctx = canvas.getContext?.("2d");
+          if (ctx && typeof ctx.drawImage === "function" && typeof canvas.convertToBlob === "function") {
+            if (typeof ctx.clearRect === "function") ctx.clearRect(0, 0, targetWidth, targetHeight);
+            if ("imageSmoothingEnabled" in ctx) ctx.imageSmoothingEnabled = true;
+            if ("imageSmoothingQuality" in ctx) ctx.imageSmoothingQuality = "high";
+            ctx.drawImage(bitmap, 0, 0, targetWidth, targetHeight);
+
+            let pngBlob = null;
+            let webpBlob = null;
+            try {
+              const candidate = await canvas.convertToBlob({ type: "image/png" });
+              if (candidate && candidate.size > 0) pngBlob = candidate;
+            } catch { /* ignore */ }
+            try {
+              const candidate = await canvas.convertToBlob({ type: "image/webp", quality: 0.9 });
+              const candidateType = (candidate?.type ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+              if (candidate && candidate.size > 0 && candidateType === "image/webp") {
+                webpBlob = candidate;
+              }
+            } catch { /* ignore */ }
+
+            const bestBlob = (webpBlob && (!pngBlob || webpBlob.size < pngBlob.size))
+              ? webpBlob
+              : pngBlob;
+            if (bestBlob && bestBlob.size < sourceSize) {
+              const bestType = (bestBlob.type || "image/png").split(";")[0]?.trim().toLowerCase() || "image/png";
+              return {
+                blob: bestBlob,
+                mediaType: ALLOWED_ICON_MEDIA_TYPES.has(bestType) ? bestType : "image/png",
+              };
+            }
+          }
+        } catch { /* fall through to document canvas */ }
+      }
+
+      if (hasDocumentCanvas) {
+        try {
+          const canvas = globalThis.document.createElement("canvas");
+          if (canvas) {
+            canvas.width = targetWidth;
+            canvas.height = targetHeight;
+            const ctx = canvas.getContext?.("2d");
+            if (ctx && typeof ctx.drawImage === "function" && typeof canvas.toDataURL === "function") {
+              if (typeof ctx.clearRect === "function") ctx.clearRect(0, 0, targetWidth, targetHeight);
+              if ("imageSmoothingEnabled" in ctx) ctx.imageSmoothingEnabled = true;
+              if ("imageSmoothingQuality" in ctx) ctx.imageSmoothingQuality = "high";
+              ctx.drawImage(bitmap, 0, 0, targetWidth, targetHeight);
+
+              let pngUri = null;
+              let webpUri = null;
+              try {
+                const candidate = canvas.toDataURL("image/png");
+                if (typeof candidate === "string" && /^data:image\/png;base64,/i.test(candidate)) {
+                  pngUri = candidate;
+                }
+              } catch { /* ignore */ }
+              try {
+                const candidate = canvas.toDataURL("image/webp", 0.9);
+                if (typeof candidate === "string" && /^data:image\/webp;base64,/i.test(candidate)) {
+                  webpUri = candidate;
+                }
+              } catch { /* ignore */ }
+
+              const bestUri = (webpUri && (!pngUri || webpUri.length < pngUri.length))
+                ? webpUri
+                : pngUri;
+              if (bestUri) {
+                return { dataUri: bestUri };
+              }
+            }
+          }
+        } catch { /* ignore */ }
+      }
+
+      return null;
+    } catch {
+      return null;
+    } finally {
+      try {
+        bitmap?.close?.();
+      } catch { /* ignore */ }
     }
   }
 
@@ -7324,20 +7480,13 @@ function validateMarkdownReviewPayloadSize(answersMap) {
             if (rawByteLength > MAX_SINGLE_ICON_BYTES) {
               return null;
             }
-            dataUri = await new Promise((resolve, reject) => {
-              const reader = new FileReader();
-              reader.onload = () => {
-                if (typeof reader.result === "string") resolve(reader.result);
-                else reject(new Error("Icon could not be read."));
-              };
-              reader.onerror = () => reject(reader.error ?? new Error("Icon could not be read."));
-              reader.readAsDataURL(blob);
-            });
-            if (typeof dataUri === "string" && /^data:[^;,]*;base64,/i.test(dataUri)) {
-              const uriMime = dataUri.slice(5, dataUri.indexOf(";")).trim().toLowerCase();
-              if (!ALLOWED_ICON_MEDIA_TYPES.has(uriMime)) {
-                dataUri = `data:${mediaType};base64,${dataUri.slice(dataUri.indexOf(",") + 1)}`;
-              }
+            const downscaled = await maybeDownscaleRasterIconBlob(blob, mediaType);
+            if (downscaled?.dataUri) {
+              dataUri = downscaled.dataUri;
+            } else {
+              const targetBlob = downscaled?.blob ?? blob;
+              const targetMediaType = downscaled?.mediaType ?? mediaType;
+              dataUri = await blobToIconDataUri(targetBlob, targetMediaType);
             }
           } else if (typeof response.arrayBuffer === "function") {
             const buf = await response.arrayBuffer();
@@ -7346,15 +7495,30 @@ function validateMarkdownReviewPayloadSize(answersMap) {
             if (rawByteLength > MAX_SINGLE_ICON_BYTES) {
               return null;
             }
-            let b64 = "";
-            if (typeof Buffer !== "undefined") {
-              b64 = Buffer.from(bytes).toString("base64");
-            } else if (typeof btoa === "function") {
-              let bin = "";
-              for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
-              b64 = btoa(bin);
+            if (
+              rawByteLength > ICON_DOWNSCALE_THRESHOLD_BYTES
+              && DOWNSCALABLE_RASTER_ICON_MEDIA_TYPES.has(mediaType)
+              && typeof Blob === "function"
+            ) {
+              const sourceBlob = new Blob([bytes], { type: mediaType });
+              const downscaled = await maybeDownscaleRasterIconBlob(sourceBlob, mediaType);
+              if (downscaled?.dataUri) {
+                dataUri = downscaled.dataUri;
+              } else if (downscaled?.blob) {
+                dataUri = await blobToIconDataUri(downscaled.blob, downscaled.mediaType ?? mediaType);
+              }
             }
-            if (b64) dataUri = `data:${mediaType};base64,${b64}`;
+            if (!dataUri) {
+              let b64 = "";
+              if (typeof Buffer !== "undefined") {
+                b64 = Buffer.from(bytes).toString("base64");
+              } else if (typeof btoa === "function") {
+                let bin = "";
+                for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+                b64 = btoa(bin);
+              }
+              if (b64) dataUri = `data:${mediaType};base64,${b64}`;
+            }
           }
           writeIconDataUriCache(safeUrl, dataUri);
           return dataUri;
