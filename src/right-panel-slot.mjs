@@ -1089,24 +1089,32 @@ export function sanitizeRightPanelLightboxPayload(payload, { expectedOrigin = nu
       : (typeof payload.activeIndex === "number" && Number.isFinite(payload.activeIndex)
         ? Math.floor(payload.activeIndex)
         : 0);
+    const clampedRequestedIdx = Math.max(0, Math.min(rawGallery.length - 1, rawRequestedIdx));
+    const windowStart = rawGallery.length > MAX_LIGHTBOX_GALLERY_ITEMS
+      ? Math.max(
+        0,
+        Math.min(
+          clampedRequestedIdx - Math.floor(MAX_LIGHTBOX_GALLERY_ITEMS / 2),
+          rawGallery.length - MAX_LIGHTBOX_GALLERY_ITEMS,
+        ),
+      )
+      : 0;
+    const windowEnd = Math.min(rawGallery.length, windowStart + MAX_LIGHTBOX_GALLERY_ITEMS);
     const validItems = [];
-    let mappedIndex = -1;
-    const scanLimit = Math.min(rawGallery.length, MAX_LIGHTBOX_GALLERY_ITEMS);
-    for (let i = 0; i < scanLimit; i += 1) {
+    let validBeforeRequested = 0;
+    for (let i = windowStart; i < windowEnd; i += 1) {
       const entry = rawGallery[i];
       const normalized = typeof entry === "string"
         ? sanitizeRightPanelLightboxItem({ src: entry }, { expectedOrigin })
         : sanitizeRightPanelLightboxItem(entry, { expectedOrigin });
       if (!normalized) continue;
-      if (i === rawRequestedIdx) {
-        mappedIndex = validItems.length;
+      if (i < clampedRequestedIdx) {
+        validBeforeRequested += 1;
       }
       validItems.push(normalized);
     }
     if (validItems.length > 1) {
-      const safeIndex = mappedIndex >= 0
-        ? mappedIndex
-        : Math.max(0, Math.min(validItems.length - 1, rawRequestedIdx));
+      const safeIndex = Math.max(0, Math.min(validItems.length - 1, validBeforeRequested));
       const active = validItems[safeIndex];
       return {
         ...active,
@@ -2456,6 +2464,21 @@ export function RightPanelSurfaceFrame({
     };
   }, [isImageLightboxActive, lightboxKey, lightboxObjectUrl]);
 
+  const shouldIgnoreLightboxArrowKey = (event) => {
+    if (event?.altKey || event?.ctrlKey || event?.metaKey) return true;
+    const targetEl = event?.target;
+    if (!targetEl || typeof targetEl !== "object") return false;
+    const tag = typeof targetEl.tagName === "string" ? targetEl.tagName.toUpperCase() : "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || tag === "VIDEO") return true;
+    if (targetEl.isContentEditable) return true;
+    const ce = typeof targetEl.getAttribute === "function" ? targetEl.getAttribute("contenteditable") : null;
+    if (ce === "" || (typeof ce === "string" && ce.toLowerCase() !== "false")) return true;
+    if (typeof targetEl.closest === "function" && targetEl.closest("input, textarea, select, video, [contenteditable]:not([contenteditable='false'])")) {
+      return true;
+    }
+    return false;
+  };
+
   React.useEffect(() => {
     if (!isLightboxOpen) return undefined;
     const target = globalThis?.window ?? globalThis?.document ?? null;
@@ -2470,12 +2493,14 @@ export function RightPanelSurfaceFrame({
         return;
       }
       if (key === "ArrowLeft" && lightboxHasGallery) {
+        if (shouldIgnoreLightboxArrowKey(event)) return;
         event?.preventDefault?.();
         event?.stopPropagation?.();
         stepLightboxGallery(-1);
         return;
       }
       if (key === "ArrowRight" && lightboxHasGallery) {
+        if (shouldIgnoreLightboxArrowKey(event)) return;
         event?.preventDefault?.();
         event?.stopPropagation?.();
         stepLightboxGallery(1);
@@ -2821,7 +2846,7 @@ export function RightPanelSurfaceFrame({
           event?.preventDefault?.();
           event?.stopPropagation?.();
           const cur = lightboxZoomRef.current;
-          if (isZoomed(cur.scale) && Date.now() - lightboxClickZoomedAtRef.current < 400) {
+          if (isZoomed(cur.scale) && Date.now() - lightboxClickZoomedAtRef.current < 550) {
             lightboxClickZoomedAtRef.current = 0;
             return;
           }
@@ -3001,8 +3026,8 @@ export function RightPanelSurfaceFrame({
         setLightbox(null);
       },
       children: jsx("div", {
-        className: `mo-preview-lightbox-card${lightboxIsZoomed ? " is-zoomed" : ""}`,
-        "data-t3-pill-lightbox-expanded": lightboxIsZoomed ? "true" : undefined,
+        className: `mo-preview-lightbox-card${isImageLightboxActive ? " is-image" : ""}${lightboxIsZoomed ? " is-zoomed" : ""}`,
+        "data-t3-pill-lightbox-expanded": isImageLightboxActive || lightboxIsZoomed ? "true" : undefined,
         onClick: (event) => {
           event?.stopPropagation?.();
           lightboxSuppressBackdropClickRef.current = false;

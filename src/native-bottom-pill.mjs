@@ -12702,6 +12702,21 @@ export function NativeBottomPill({
     };
   }, [isImageLightboxActive, lightboxIndexKey]);
 
+  const shouldIgnoreLightboxArrowKey = (event) => {
+    if (event?.altKey || event?.ctrlKey || event?.metaKey) return true;
+    const targetEl = event?.target;
+    if (!targetEl || typeof targetEl !== "object") return false;
+    const tag = typeof targetEl.tagName === "string" ? targetEl.tagName.toUpperCase() : "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || tag === "VIDEO") return true;
+    if (targetEl.isContentEditable) return true;
+    const ce = typeof targetEl.getAttribute === "function" ? targetEl.getAttribute("contenteditable") : null;
+    if (ce === "" || (typeof ce === "string" && ce.toLowerCase() !== "false")) return true;
+    if (typeof targetEl.closest === "function" && targetEl.closest("input, textarea, select, video, [contenteditable]:not([contenteditable='false'])")) {
+      return true;
+    }
+    return false;
+  };
+
   // Trap Tab/ArrowLeft/ArrowRight/Space/Enter and close lightbox on Escape even if focus moved outside the pill root.
   useEffect(() => {
     if (!lightbox) return undefined;
@@ -12717,6 +12732,7 @@ export function NativeBottomPill({
         return;
       }
       if (key === "ArrowLeft") {
+        if (shouldIgnoreLightboxArrowKey(event)) return;
         if (Array.isArray(lightbox.items) && lightbox.items.length > 1) {
           event?.preventDefault?.();
           event?.stopPropagation?.();
@@ -12732,6 +12748,7 @@ export function NativeBottomPill({
         return;
       }
       if (key === "ArrowRight") {
+        if (shouldIgnoreLightboxArrowKey(event)) return;
         if (Array.isArray(lightbox.items) && lightbox.items.length > 1) {
           event?.preventDefault?.();
           event?.stopPropagation?.();
@@ -18595,6 +18612,7 @@ export function NativeBottomPill({
         return;
       }
       if (key === "ArrowLeft" || key === "ArrowRight") {
+        if (shouldIgnoreLightboxArrowKey(event)) return;
         if (Array.isArray(lightbox.items) && lightbox.items.length > 1) {
           event?.preventDefault?.();
           event?.stopPropagation?.();
@@ -23542,8 +23560,8 @@ export function NativeBottomPill({
         setLightbox(null);
       },
       children: jsx("div", {
-        className: `mo-preview-lightbox-card${lightboxIsZoomed ? " is-zoomed" : ""}`,
-        "data-t3-pill-lightbox-expanded": lightboxIsZoomed ? "true" : undefined,
+        className: `mo-preview-lightbox-card${lightboxIsImage ? " is-image" : ""}${lightboxIsZoomed ? " is-zoomed" : ""}`,
+        "data-t3-pill-lightbox-expanded": lightboxIsImage || lightboxIsZoomed ? "true" : undefined,
         onClick: (event) => {
           event?.stopPropagation?.();
           lightboxSuppressBackdropClickRef.current = false;
@@ -23692,7 +23710,7 @@ export function NativeBottomPill({
                       event?.preventDefault?.();
                       event?.stopPropagation?.();
                       const cur = lightboxZoomRef.current;
-                      if (isZoomed(cur.scale) && Date.now() - lightboxClickZoomedAtRef.current < 400) {
+                      if (isZoomed(cur.scale) && Date.now() - lightboxClickZoomedAtRef.current < 550) {
                         lightboxClickZoomedAtRef.current = 0;
                         return;
                       }

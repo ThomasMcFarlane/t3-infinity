@@ -2050,12 +2050,16 @@
   transition: width 160ms ease-out, height 160ms ease-out, max-width 160ms ease-out, max-height 160ms ease-out;
 }
 
+.mo-preview-lightbox:has(.mo-preview-lightbox-card.is-image),
 .mo-preview-lightbox:has(.mo-preview-lightbox-card.is-zoomed),
+.t3-native-bottom-pill .mo-preview-lightbox:has(.mo-preview-lightbox-card.is-image),
 .t3-native-bottom-pill .mo-preview-lightbox:has(.mo-preview-lightbox-card.is-zoomed) {
   padding: 2vh 2vw;
 }
 
+.mo-preview-lightbox-card.is-image,
 .mo-preview-lightbox-card.is-zoomed,
+.t3-native-bottom-pill .mo-preview-lightbox-card.is-image,
 .t3-native-bottom-pill .mo-preview-lightbox-card.is-zoomed {
   width: 96vw;
   max-width: 96vw;
@@ -2063,7 +2067,9 @@
   max-height: 94vh;
 }
 
+.mo-preview-lightbox-card.is-image .mo-preview-lightbox-stage,
 .mo-preview-lightbox-card.is-zoomed .mo-preview-lightbox-stage,
+.t3-native-bottom-pill .mo-preview-lightbox-card.is-image .mo-preview-lightbox-stage,
 .t3-native-bottom-pill .mo-preview-lightbox-card.is-zoomed .mo-preview-lightbox-stage {
   flex: 1 1 auto;
   width: 100%;
@@ -2072,7 +2078,9 @@
   max-height: 100%;
 }
 
+.mo-preview-lightbox-card.is-image .mo-preview-lightbox-viewport,
 .mo-preview-lightbox-card.is-zoomed .mo-preview-lightbox-viewport,
+.t3-native-bottom-pill .mo-preview-lightbox-card.is-image .mo-preview-lightbox-viewport,
 .t3-native-bottom-pill .mo-preview-lightbox-card.is-zoomed .mo-preview-lightbox-viewport {
   flex: 1 1 auto;
   width: 100%;
@@ -2081,10 +2089,13 @@
   max-height: 100%;
 }
 
+.mo-preview-lightbox-card.is-image .mo-preview-lightbox-img,
 .mo-preview-lightbox-card.is-zoomed .mo-preview-lightbox-img,
+.t3-native-bottom-pill .mo-preview-lightbox-card.is-image .mo-preview-lightbox-img,
 .t3-native-bottom-pill .mo-preview-lightbox-card.is-zoomed .mo-preview-lightbox-img {
   max-width: 100%;
   max-height: 100%;
+  object-fit: contain;
 }
 
 .mo-preview-lightbox-topbar,
