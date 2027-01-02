@@ -42,6 +42,7 @@ import {
   publishHostQuestionSync,
   resolveContextProjectIconUrl,
 } from "./momento-api-client.mjs";
+import { getOrchestratorTelemetryStore } from "./agent-orchestrator-core.mjs";
 import {
   NativeBottomPill,
 } from "./native-bottom-pill.mjs";
@@ -5624,6 +5625,15 @@ export function ComposerWidgetSlot({
   latestRenderDataRef.current.projectedSubagents = projectedSubagents;
   latestRenderDataRef.current.childSubagentShells = childSubagentShells;
   latestRenderDataRef.current.reopenedRemoteTaskIds = reopenedRemoteTaskIds;
+
+  useEffect(() => {
+    const rd = latestRenderDataRef.current;
+    getOrchestratorTelemetryStore().update({
+      threadShells: rd.threadShells,
+      projectedSubagents: rd.projectedSubagents,
+      childSubagentShells: rd.childSubagentShells,
+    });
+  }, [threadShells, projectedSubagents, childSubagentShells]);
 
   useEffect(() => {
     if (!faviconCache || typeof faviconCache.hydrate !== "function") return undefined;
