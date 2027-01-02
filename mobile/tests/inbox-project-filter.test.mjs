@@ -501,3 +501,24 @@ test("Android InboxProjectsPicker auto-focuses search input on mount/reopen with
   assert.equal(focusCalls.length, 3, "follow-up rAF reinforces focus when still mounted");
   cleanup2();
 });
+
+test("mo-dij2gx: mobile useMomento icon cache cap is 32 MiB and accepts an unresized 10 MiB icon (~26.7 MiB UTF-16)", () => {
+  const useMomentoSource = fs.readFileSync(
+    path.join(repoRoot, "mobile/overlay/apps/mobile/src/features/infinity/useMomento.ts"),
+    "utf8",
+  );
+  const capMatch = useMomentoSource.match(/const MAX_ICON_CACHE_BYTES\s*=\s*(\d+)\s*\*\s*1024\s*\*\s*1024\s*;/);
+  assert.ok(capMatch, "MAX_ICON_CACHE_BYTES constant must be defined in useMomento.ts");
+  const capBytes = Number(capMatch[1]) * 1024 * 1024;
+  assert.equal(capBytes, 32 * 1024 * 1024);
+
+  // Verify an unresized 10 MiB raw PNG encoded as base64 data URI fits inside MAX_ICON_CACHE_BYTES.
+  const tenMiBRawBytes = 10 * 1024 * 1024;
+  const base64Chars = Math.ceil(tenMiBRawBytes / 3) * 4;
+  const dataUriUtf16Bytes = ("data:image/png;base64,".length + base64Chars) * 2;
+  assert.ok(
+    dataUriUtf16Bytes <= capBytes,
+    `10 MiB icon UTF-16 size (${dataUriUtf16Bytes}) must fit within MAX_ICON_CACHE_BYTES (${capBytes})`,
+  );
+  assert.match(useMomentoSource, /if \(entryBytes > MAX_ICON_CACHE_BYTES\) return prev;/);
+});
