@@ -804,7 +804,10 @@ test("mo-dij2gx: FileReader + response.blob() falls back to original blob when c
         closedCount += 1;
       },
     }),
-    OffscreenCanvas: class UnusedCanvas {},
+    OffscreenCanvas: class WorkingCanvas {
+      getContext() { return { drawImage() {} }; }
+      async convertToBlob({ type }) { return new Blob([new Uint8Array([1])], { type }); }
+    },
   });
   try {
     const client = createMomentoApiClient({
