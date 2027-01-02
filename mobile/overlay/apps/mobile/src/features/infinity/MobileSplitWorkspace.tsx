@@ -1,6 +1,9 @@
 import {
+  memo,
+  useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -58,7 +61,7 @@ type Props = {
   active: Thread;
   expanded: boolean;
   focused?: boolean;
-  choices: readonly Choice[];
+  choices?: readonly Choice[];
   colors: Colors;
   sidebarToggle?: { accessibilityLabel: string; onPress: () => void } | null;
   onSelect: (thread: Thread) => void;
@@ -176,6 +179,212 @@ function Handle({
   );
 }
 
+type SplitPaneProps = {
+  thread: Thread;
+  box: { left: number; top: number; width: number; height: number };
+  selected: boolean;
+  visiblePane: boolean;
+  isFirstPane: boolean;
+  edge: Edge | null;
+  expanded: boolean;
+  fits: boolean;
+  multi: boolean;
+  windowHeight: number;
+  originY: number;
+  insets: ReturnType<typeof useSafeAreaInsets>;
+  colors: Colors;
+  sidebarToggle: { accessibilityLabel: string; onPress: () => void } | null;
+  splitCopy: ReturnType<typeof getSplitCopy>;
+  onBack: (() => void) | null;
+  onSelect: (thread: Thread) => void;
+  onClosePane: (thread: Thread, selected: boolean) => void;
+  onOpenThread: (source: Thread, target: Thread) => void;
+  onDragStart: () => void;
+  drag: Drag;
+  cancel: () => void;
+  renderThread: Props["renderThread"];
+};
+
+const SplitPane = memo(function SplitPane({
+  thread,
+  box,
+  selected,
+  visiblePane,
+  isFirstPane,
+  edge,
+  expanded,
+  fits,
+  multi,
+  windowHeight,
+  originY,
+  insets,
+  colors,
+  sidebarToggle,
+  splitCopy,
+  onBack,
+  onSelect,
+  onClosePane,
+  onOpenThread,
+  onDragStart,
+  drag,
+  cancel,
+  renderThread,
+}: SplitPaneProps) {
+  const bottomGap = paneBottomGap(windowHeight, originY, box, expanded, fits);
+  const paneInsets = useMemo(
+    () => (expanded && fits && box.top > 0 ? { ...insets, top: 0 } : insets),
+    [expanded, fits, box.top, insets],
+  );
+  const handleClose = useCallback(() => {
+    onClosePane(thread, selected);
+  }, [onClosePane, thread, selected]);
+  const headerControls = useMemo(
+    () =>
+      expanded && multi
+        ? {
+            dragHandle: (
+              <Handle
+                thread={thread}
+                color={colors.text}
+                accessibilityLabel={splitCopy.dragPaneEdge}
+                onStart={onDragStart}
+                drag={drag}
+                cancel={cancel}
+              />
+            ),
+            onClose: handleClose,
+            isFirstPane,
+          }
+        : null,
+    [
+      expanded,
+      multi,
+      thread,
+      colors.text,
+      splitCopy.dragPaneEdge,
+      onDragStart,
+      drag,
+      cancel,
+      handleClose,
+      isFirstPane,
+    ],
+  );
+  const iosPaneHeader = Platform.OS === "ios" && headerControls !== null;
+  const contentInsets = useMemo(
+    () => (iosPaneHeader ? { ...paneInsets, top: 0 } : paneInsets),
+    [iosPaneHeader, paneInsets],
+  );
+  const openThread = useCallback(
+    (target: Thread) => {
+      // Accessibility actions can fire without a preceding touch to focus this pane.
+      onOpenThread(thread, target);
+    },
+    [onOpenThread, thread],
+  );
+  const handleTouchStart = useCallback(() => {
+    if (!selected) onSelect(thread);
+  }, [selected, onSelect, thread]);
+
+  return (
+    <View
+      accessibilityElementsHidden={!visiblePane}
+      importantForAccessibility={visiblePane ? "auto" : "no-hide-descendants"}
+      pointerEvents={visiblePane ? "auto" : "none"}
+      style={[
+        styles.absolute,
+        expanded && fits ? box : StyleSheet.absoluteFill,
+        !visiblePane && styles.hiddenPane,
+        {
+          backgroundColor: colors.background,
+        },
+      ]}
+    >
+      {iosPaneHeader && headerControls ? (
+        <View
+          style={[
+            styles.iosHeader,
+            {
+              paddingTop: paneInsets.top,
+              backgroundColor: colors.background,
+              borderBottomColor: colors.border,
+            },
+          ]}
+        >
+          {headerControls.isFirstPane && sidebarToggle ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={sidebarToggle.accessibilityLabel}
+              onPress={sidebarToggle.onPress}
+              style={[styles.control, styles.centre]}
+            >
+              <Text style={{ color: colors.text, fontSize: 16 }}>◫</Text>
+            </Pressable>
+          ) : null}
+          {headerControls.dragHandle}
+          <View style={styles.spacer} />
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={splitCopy.closePane}
+            onPress={headerControls.onClose}
+            style={[styles.control, styles.centre]}
+          >
+            <Text style={{ color: colors.text, fontSize: 20 }}>×</Text>
+          </Pressable>
+        </View>
+      ) : null}
+      <View style={styles.flex} onTouchStart={handleTouchStart}>
+        <SafeAreaInsetsContext.Provider value={contentInsets}>
+          <PaneVisibleContext value={visiblePane}>
+            <PaneBottomGapContext value={bottomGap}>
+              <PaneBackActionContext value={onBack}>
+                <PaneHeaderControlsContext value={iosPaneHeader ? null : headerControls}>
+                  {renderThread(thread, multi, openThread)}
+                </PaneHeaderControlsContext>
+              </PaneBackActionContext>
+            </PaneBottomGapContext>
+          </PaneVisibleContext>
+        </SafeAreaInsetsContext.Provider>
+      </View>
+      {expanded && multi ? (
+        <View
+          pointerEvents="none"
+          style={[
+            StyleSheet.absoluteFill,
+            {
+              borderWidth: selected ? 1 : StyleSheet.hairlineWidth,
+              borderColor: colors.border,
+              opacity: selected ? 1 : 0.4,
+            },
+          ]}
+        />
+      ) : null}
+      {edge && (
+        <View
+          pointerEvents="none"
+          style={[
+            styles.absolute,
+            styles[edge],
+            styles.centre,
+            { borderWidth: 1, borderColor: colors.border },
+          ]}
+        >
+          <View
+            style={[
+              StyleSheet.absoluteFill,
+              { backgroundColor: colors.text, opacity: 0.1 },
+            ]}
+          />
+          <Text
+            style={[styles.preview, { backgroundColor: colors.card, color: colors.text }]}
+          >
+            {splitCopy.edges[edge]}
+          </Text>
+        </View>
+      )}
+    </View>
+  );
+});
+
 export function MobileSplitWorkspace({
   active,
   expanded,
@@ -194,7 +403,7 @@ export function MobileSplitWorkspace({
     readSidebarLocale,
     readSidebarLocale,
   );
-  const splitCopy = getSplitCopy(sidebarLocale);
+  const splitCopy = useMemo(() => getSplitCopy(sidebarLocale), [sidebarLocale]);
   const [state, setState] = useState<{ tree: Tree; current: Thread }>({
     tree: active,
     current: active,
@@ -218,46 +427,86 @@ export function MobileSplitWorkspace({
   // Keep the same keyed preview routes mounted across folds, including inactive drafts.
   // A vertical stack needs room for each pane header, composer and a transcript line.
   // If the viewport cannot provide that, show the active pane while retaining the tree state.
-  const { panes, dividers } = layoutTree(tree, { left: 0, top: 0, ...size });
-  const fits =
-    !expanded ||
-    size.width <= 0 ||
-    size.height <= 0 ||
-    canFitTree(tree, { left: 0, top: 0, ...size });
-  const display = fits
-    ? { panes, dividers }
-    : layoutTree(state.current, { left: 0, top: 0, ...size });
+  const { panes, dividers } = useMemo(
+    () => layoutTree(tree, { left: 0, top: 0, ...size }),
+    [tree, size],
+  );
+  const fits = useMemo(
+    () =>
+      !expanded ||
+      size.width <= 0 ||
+      size.height <= 0 ||
+      canFitTree(tree, { left: 0, top: 0, ...size }),
+    [expanded, size, tree],
+  );
+  const display = useMemo(
+    () => (fits ? { panes, dividers } : layoutTree(state.current, { left: 0, top: 0, ...size })),
+    [fits, panes, dividers, state.current, size],
+  );
   const multi = panes.length > 1;
-  const cancel = () => setDragging(null);
-  function commit(next: Tree, selected: Thread) {
+  const cancel = useCallback(() => {
+    setDragging((prev) => (prev === null ? prev : null));
+  }, []);
+  const latestRef = useRef({ tree, active, onSelect, size, display });
+  latestRef.current = { tree, active, onSelect, size, display };
+  const commit = useCallback((next: Tree, selected: Thread) => {
     setState({ tree: next, current: selected });
-    if (!same(selected, active)) onSelect(selected);
-  }
-  const measureOrigin = () => {
+    if (!same(selected, latestRef.current.active)) latestRef.current.onSelect(selected);
+  }, []);
+  const measureOrigin = useCallback(() => {
     root.current?.measure((_x, _y, _w, _h, x, y) => {
       if (Number.isFinite(x) && Number.isFinite(y)) {
         origin.current = { x, y };
         setOriginState((prev) => (prev.x === x && prev.y === y ? prev : { x, y }));
       }
     });
-  };
-  const drag: Drag = (source, x, y, release) => {
-    let drop: Drop | null = null;
-    if (isPointInBounds(x, y, origin.current.x, origin.current.y, size.width, size.height)) {
-      for (const { thread, box } of display.panes) {
-        if (same(source, thread)) continue;
-        const edge = edgeAt(box, x - origin.current.x, y - origin.current.y);
-        if (edge) {
-          drop = { target: thread, edge };
-          break;
+  }, []);
+  const drag: Drag = useCallback(
+    (source, x, y, release) => {
+      const { size: currentSize, display: currentDisplay, tree: currentTree } = latestRef.current;
+      let drop: Drop | null = null;
+      if (
+        isPointInBounds(
+          x,
+          y,
+          origin.current.x,
+          origin.current.y,
+          currentSize.width,
+          currentSize.height,
+        )
+      ) {
+        for (const { thread, box } of currentDisplay.panes) {
+          if (same(source, thread)) continue;
+          const edge = edgeAt(box, x - origin.current.x, y - origin.current.y);
+          if (edge) {
+            drop = { target: thread, edge };
+            break;
+          }
         }
       }
-    }
-    if (release) {
-      cancel();
-      if (drop) commit(place(tree, source, drop.target, drop.edge), source);
-    } else setDragging((prev) => nextDragState(prev, drop));
-  };
+      if (release) {
+        cancel();
+        if (drop) commit(place(currentTree, source, drop.target, drop.edge), source);
+      } else setDragging((prev) => nextDragState(prev, drop));
+    },
+    [cancel, commit],
+  );
+
+  const handleClosePane = useCallback(
+    (thread: Thread, selected: boolean) => {
+      const { tree: currentTree, active: currentActive } = latestRef.current;
+      const next = close(currentTree, thread);
+      commit(next, selected ? threads(next)[0]! : currentActive);
+    },
+    [commit],
+  );
+
+  const handleOpenThread = useCallback(
+    (source: Thread, target: Thread) => {
+      commit(navigate(latestRef.current.tree, source, target), target);
+    },
+    [commit],
+  );
 
   useEffect(() => {
     onMultiChange?.(multi);
@@ -303,164 +552,79 @@ export function MobileSplitWorkspace({
       onOpen: (source, edge) => bridgeRef.current.onOpen(source, edge),
       onDrag: (event) => bridgeRef.current.onDrag(event),
     });
-  }, [expanded, focused]);
+  }, [expanded, focused, measureOrigin]);
+
+  const handleLayout = useCallback(
+    ({ nativeEvent: { layout } }: { nativeEvent: { layout: { width: number; height: number } } }) => {
+      setSize((prev) =>
+        prev.width === layout.width && prev.height === layout.height
+          ? prev
+          : { width: layout.width, height: layout.height },
+      );
+      if (expanded) measureOrigin();
+      cancel();
+    },
+    [expanded, measureOrigin, cancel],
+  );
+
+  const firstVisibleIndex = useMemo(
+    () =>
+      Math.max(
+        0,
+        panes.findIndex(({ thread }) =>
+          expanded ? fits || same(thread, active) : same(thread, active),
+        ),
+      ),
+    [panes, expanded, fits, active],
+  );
+
+  const rootStyle = useMemo(
+    () => [styles.flex, { backgroundColor: colors.background }],
+    [colors.background],
+  );
 
   return (
     <View
       ref={root}
       collapsable={false}
       testID="mobile-split-workspace"
-      style={[styles.flex, { backgroundColor: colors.background }]}
-      onStartShouldSetResponderCapture={() => {
-        measureOrigin();
-        return false;
-      }}
-      onLayout={({ nativeEvent: { layout } }) => {
-        setSize({ width: layout.width, height: layout.height });
-        measureOrigin();
-        cancel();
-      }}
+      style={rootStyle}
+      onLayout={handleLayout}
     >
-      {(() => {
-        const firstVisibleIndex = Math.max(
-          0,
-          panes.findIndex(({ thread }) =>
-            expanded ? fits || same(thread, active) : same(thread, active),
-          ),
+      {panes.map(({ thread, box }, index) => {
+        const selected = same(thread, active);
+        const visiblePane = expanded ? fits || selected : selected;
+        const edge =
+          dragging?.drop && same(dragging.drop.target, thread) ? dragging.drop.edge : null;
+        return (
+          <SplitPane
+            key={keyOf(thread)}
+            thread={thread}
+            box={box}
+            selected={selected}
+            visiblePane={visiblePane}
+            isFirstPane={index === firstVisibleIndex}
+            edge={edge}
+            expanded={expanded}
+            fits={fits}
+            multi={multi}
+            windowHeight={windowHeight}
+            originY={originState.y}
+            insets={insets}
+            colors={colors}
+            sidebarToggle={sidebarToggle}
+            splitCopy={splitCopy}
+            onBack={onBack ?? null}
+            onSelect={onSelect}
+            onClosePane={handleClosePane}
+            onOpenThread={handleOpenThread}
+            onDragStart={measureOrigin}
+            drag={drag}
+            cancel={cancel}
+            renderThread={renderThread}
+          />
         );
-        return panes.map(({ thread, box }, index) => {
-          const selected = same(thread, active);
-          const visiblePane = expanded ? fits || selected : selected;
-          const edge =
-            dragging?.drop && same(dragging.drop.target, thread) ? dragging.drop.edge : null;
-          const bottomGap = paneBottomGap(windowHeight, originState.y, box, expanded, fits);
-          const paneInsets = expanded && fits && box.top > 0 ? { ...insets, top: 0 } : insets;
-          const headerControls =
-            expanded && multi
-              ? {
-                  dragHandle: (
-                    <Handle
-                      thread={thread}
-                      color={colors.text}
-                      accessibilityLabel={splitCopy.dragPaneEdge}
-                      onStart={measureOrigin}
-                      drag={drag}
-                      cancel={cancel}
-                    />
-                  ),
-                  onClose: () => {
-                    const next = close(tree, thread);
-                    commit(next, selected ? threads(next)[0]! : active);
-                  },
-                  isFirstPane: index === firstVisibleIndex,
-                }
-              : null;
-          const iosPaneHeader = Platform.OS === "ios" && headerControls !== null;
-          const contentInsets = iosPaneHeader ? { ...paneInsets, top: 0 } : paneInsets;
-          return (
-            <View
-              key={keyOf(thread)}
-              accessibilityElementsHidden={!visiblePane}
-              importantForAccessibility={visiblePane ? "auto" : "no-hide-descendants"}
-              pointerEvents={visiblePane ? "auto" : "none"}
-              style={[
-                styles.absolute,
-                expanded && fits ? box : StyleSheet.absoluteFill,
-                !visiblePane && styles.hiddenPane,
-                {
-                  backgroundColor: colors.background,
-                },
-              ]}
-            >
-              {iosPaneHeader && headerControls ? (
-                <View
-                  style={[
-                    styles.iosHeader,
-                    {
-                      paddingTop: paneInsets.top,
-                      backgroundColor: colors.background,
-                      borderBottomColor: colors.border,
-                    },
-                  ]}
-                >
-                  {headerControls.isFirstPane && sidebarToggle ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={sidebarToggle.accessibilityLabel}
-                      onPress={sidebarToggle.onPress}
-                      style={[styles.control, styles.centre]}
-                    >
-                      <Text style={{ color: colors.text, fontSize: 16 }}>◫</Text>
-                    </Pressable>
-                  ) : null}
-                  {headerControls.dragHandle}
-                  <View style={styles.spacer} />
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={splitCopy.closePane}
-                    onPress={headerControls.onClose}
-                    style={[styles.control, styles.centre]}
-                  >
-                    <Text style={{ color: colors.text, fontSize: 20 }}>×</Text>
-                  </Pressable>
-                </View>
-              ) : null}
-              <View style={styles.flex} onTouchStart={() => !selected && onSelect(thread)}>
-                <SafeAreaInsetsContext.Provider value={contentInsets}>
-                  <PaneVisibleContext value={visiblePane}>
-                    <PaneBottomGapContext value={bottomGap}>
-                      <PaneBackActionContext value={onBack ?? null}>
-                        <PaneHeaderControlsContext value={iosPaneHeader ? null : headerControls}>
-                          {renderThread(thread, multi, (target) => {
-                            // Accessibility actions can fire without a preceding touch to focus this pane.
-                            commit(navigate(tree, thread, target), target);
-                          })}
-                        </PaneHeaderControlsContext>
-                      </PaneBackActionContext>
-                    </PaneBottomGapContext>
-                  </PaneVisibleContext>
-                </SafeAreaInsetsContext.Provider>
-              </View>
-              {expanded && multi ? (
-                <View
-                  pointerEvents="none"
-                  style={[
-                    StyleSheet.absoluteFill,
-                    {
-                      borderWidth: selected ? 1 : StyleSheet.hairlineWidth,
-                      borderColor: colors.border,
-                      opacity: selected ? 1 : 0.4,
-                    },
-                  ]}
-                />
-              ) : null}
-              {edge && (
-                <View
-                  pointerEvents="none"
-                  style={[
-                    styles.absolute,
-                    styles[edge],
-                    styles.centre,
-                    { borderWidth: 1, borderColor: colors.border },
-                  ]}
-                >
-                  <View
-                    style={[
-                      StyleSheet.absoluteFill,
-                      { backgroundColor: colors.text, opacity: 0.1 },
-                    ]}
-                  />
-                  <Text
-                    style={[styles.preview, { backgroundColor: colors.card, color: colors.text }]}
-                  >
-                    {splitCopy.edges[edge]}
-                  </Text>
-                </View>
-              )}
-            </View>
-          );
-        });
-      })()}
+      })}
       {expanded &&
         fits &&
         dividers.map((line) => (

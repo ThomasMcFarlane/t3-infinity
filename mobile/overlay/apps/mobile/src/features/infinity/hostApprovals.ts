@@ -8,7 +8,14 @@ export type HostApprovalThreadRef = {
 
 export type HostPendingRuntimeRequestSummary = {
   readonly id?: string | null;
+  readonly kind?: string | null;
+  readonly requestKind?: string | null;
+  readonly title?: string | null;
+  readonly appName?: string | null;
+  readonly detail?: string | null;
+  readonly reason?: string | null;
   readonly status?: string | null;
+  readonly createdAt?: string | null;
   readonly expiresAt?: string | number | null;
   readonly expires_at?: string | number | null;
   readonly expiry?: string | number | null;
@@ -21,6 +28,12 @@ export type HostApprovalThreadCandidate = {
   readonly projectId?: string | null;
   readonly hasPendingApprovals?: boolean | null;
   readonly hasPendingUserInput?: boolean | null;
+  readonly pendingApprovalCount?: number | null;
+  readonly pendingUserInputCount?: number | null;
+  readonly pendingRequestCount?: number | null;
+  readonly updatedAt?: string | number | null;
+  readonly lastActivityAt?: string | number | null;
+  readonly pendingUserInputAt?: string | number | null;
   readonly archivedAt?: unknown;
   readonly deletedAt?: unknown;
   readonly settledOverride?: string | null;
@@ -35,6 +48,7 @@ export type HostApprovalThreadCandidate = {
     readonly settledOverride?: string | null;
     readonly settled?: boolean | null;
     readonly settledAt?: unknown;
+    readonly updatedAt?: string | number | null;
     readonly pendingRuntimeRequest?: HostPendingRuntimeRequestSummary | null;
   } | null;
 };
@@ -233,6 +247,9 @@ export function selectInboxApprovalThreads<T extends HostApprovalThreadCandidate
     const hasPendingRequest =
       thread.hasPendingApprovals === true ||
       thread.hasPendingUserInput === true ||
+      (typeof thread.pendingApprovalCount === "number" && thread.pendingApprovalCount > 0) ||
+      (typeof thread.pendingUserInputCount === "number" && thread.pendingUserInputCount > 0) ||
+      (typeof thread.pendingRequestCount === "number" && thread.pendingRequestCount > 0) ||
       Boolean(thread.source?.pendingRuntimeRequest);
     if (!hasPendingRequest) continue;
     const key = threadKey(envId, tid);
@@ -494,4 +511,164 @@ export function summarizeHostPendingRequests(
   }
 
   return { loadedThreadKeys, approvalCountsByThread, userInputCountsByThread };
+}
+
+export const MAX_HYDRATED_HOST_APPROVAL_THREADS = 16;
+
+function candidateRecencyMs(thread: HostApprovalThreadCandidate): number {
+  const raw =
+    thread.pendingUserInputAt ??
+    thread.lastActivityAt ??
+    thread.updatedAt ??
+    thread.source?.updatedAt ??
+    null;
+  if (raw === null || raw === undefined || raw === "") return 0;
+  const ms = typeof raw === "number" ? raw : Date.parse(String(raw));
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+/**
+ * Caps on-demand background thread-detail hydration to the most recently active
+ * candidate threads so opening the Approvals tab never storms WS syncs across
+ * the whole fleet.
+ */
+export function capHydratedApprovalThreads<T extends HostApprovalThreadCandidate>(
+  candidates: ReadonlyArray<T>,
+  maxCount: number = MAX_HYDRATED_HOST_APPROVAL_THREADS,
+): T[] {
+  if (!Array.isArray(candidates) || candidates.length === 0) return [];
+  const cap = Math.max(0, Math.floor(maxCount));
+  if (cap === 0) return [];
+  if (candidates.length <= cap) return candidates.slice();
+  return candidates
+    .slice()
+    .sort((a, b) => candidateRecencyMs(b) - candidateRecencyMs(a))
+    .slice(0, cap);
+}
+
+export type ShellDerivedHostApproval = {
+  readonly thread: HostApprovalThreadRef;
+  readonly title: string;
+  readonly projectId: string;
+  readonly approval: HostApprovalSummary & {
+    readonly createdAt: string;
+  };
+  readonly expiresAtMs: number | null;
+};
+
+export type ShellHostPendingSnapshot = {
+  readonly loadedThreadKeys: ReadonlySet<string>;
+  readonly approvals: ReadonlyArray<ShellDerivedHostApproval>;
+  readonly userInputs: ReadonlyArray<HostPendingRequestItem>;
+};
+
+function clampShellPendingCount(raw: number | null | undefined, fallbackFlag: boolean): number {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return Math.min(20, Math.floor(raw));
+  }
+  return fallbackFlag ? 1 : 0;
+}
+
+/**
+ * Derives lightweight host pending approval and user-input summaries strictly
+ * from thread shell metadata without mounting any per-thread detail atoms or
+ * opening background thread-detail WS subscriptions.
+ */
+export function deriveShellHostPendingSnapshot<T extends HostApprovalThreadCandidate>(
+  threads: ReadonlyArray<T> | null | undefined,
+  options?: {
+    readonly connectedEnvironmentIds?: ReadonlySet<string> | null;
+    readonly ownRef?: { readonly environmentId?: string | null; readonly threadId?: string | null } | null;
+  },
+): ShellHostPendingSnapshot {
+  const candidates = selectInboxApprovalThreads(threads, options?.ownRef ?? null, {
+    connectedEnvironmentIds: options?.connectedEnvironmentIds ?? null,
+  });
+  const loadedThreadKeys = new Set<string>();
+  const approvals: ShellDerivedHostApproval[] = [];
+  const userInputs: HostPendingRequestItem[] = [];
+
+  for (const thread of candidates) {
+    const envId = clean(thread.environmentId);
+    const tid = clean(thread.id);
+    if (!envId || !tid) continue;
+    const key = threadKey(envId, tid);
+    const ref: HostApprovalThreadRef = { environmentId: envId, threadId: tid };
+    const summary = thread.source?.pendingRuntimeRequest ?? null;
+    const summaryKind = clean(summary?.kind ?? summary?.requestKind).toLowerCase();
+    const summaryId = clean(summary?.id);
+    const summaryStatus = clean(summary?.status) || null;
+    const summaryExpiryMs = summary
+      ? normaliseExpiryMs(summary.expiresAt ?? summary.expires_at ?? summary.expiry)
+      : null;
+
+    if (summary) {
+      // Only treat the shell summary as authoritative over boolean flags when the
+      // shell actually carries a pendingRuntimeRequest summary (for expiry filtering).
+      loadedThreadKeys.add(key);
+    }
+
+    const summaryIsUserInput =
+      summaryKind === "user_input" || summaryKind === "user-input" || summaryKind === "input";
+    const summaryIsApproval = Boolean(summary) && !summaryIsUserInput;
+
+    const approvalCount = clampShellPendingCount(
+      thread.pendingApprovalCount,
+      thread.hasPendingApprovals === true ||
+        summaryIsApproval ||
+        (!summaryIsUserInput &&
+          thread.hasPendingUserInput !== true &&
+          typeof thread.pendingRequestCount === "number" &&
+          thread.pendingRequestCount > 0),
+    );
+    const userInputCount = clampShellPendingCount(
+      thread.pendingUserInputCount,
+      thread.hasPendingUserInput === true || summaryIsUserInput,
+    );
+
+    const threadTitle = clean(thread.title);
+    const projectId = clean(thread.projectId);
+    const createdAt = clean(summary?.createdAt) || "";
+
+    for (let i = 0; i < approvalCount; i += 1) {
+      const requestId =
+        i === 0 && summaryId && summaryIsApproval
+          ? summaryId
+          : `shell-approval:${envId}:${tid}:${i}`;
+      const appName = clean(summary?.appName ?? summary?.title);
+      const detail = clean(summary?.detail);
+      const reason = clean(summary?.reason);
+      const requestKind = clean(summary?.requestKind) || "permission";
+      approvals.push({
+        thread: ref,
+        title: threadTitle,
+        projectId,
+        approval: {
+          requestId,
+          requestKind,
+          createdAt,
+          ...(appName ? { appName } : {}),
+          ...(detail ? { detail } : {}),
+          ...(reason ? { reason } : {}),
+          ...(summaryStatus ? { status: summaryStatus } : {}),
+        },
+        expiresAtMs: i === 0 && summaryIsApproval ? summaryExpiryMs : null,
+      });
+    }
+
+    for (let i = 0; i < userInputCount; i += 1) {
+      const requestId =
+        i === 0 && summaryId && summaryIsUserInput
+          ? summaryId
+          : `shell-input:${envId}:${tid}:${i}`;
+      userInputs.push({
+        thread: ref,
+        requestId,
+        status: i === 0 && summaryIsUserInput ? summaryStatus : null,
+        expiresAtMs: i === 0 && summaryIsUserInput ? summaryExpiryMs : null,
+      });
+    }
+  }
+
+  return { loadedThreadKeys, approvals, userInputs };
 }
