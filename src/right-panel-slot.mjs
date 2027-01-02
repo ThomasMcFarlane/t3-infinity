@@ -788,6 +788,7 @@ const MAX_LIGHTBOX_URL_CHARS = 65_536;
 const MAX_LIGHTBOX_DATA_URI_BYTES = 16 * 1024 * 1024;
 const MAX_LIGHTBOX_BLOB_BYTES = 100 * 1024 * 1024;
 const MAX_LIGHTBOX_FILENAME_CHARS = 128;
+const MAX_LIGHTBOX_GALLERY_ITEMS = 64;
 
 const SAFE_LIGHTBOX_RASTER_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|webp|gif|avif);base64,[A-Za-z0-9+/]+=*$/i;
 const SAFE_LIGHTBOX_IMAGE_MIMES = new Set([
@@ -965,7 +966,7 @@ function canDownloadLightboxUrl(src) {
   }
 }
 
-export function sanitizeRightPanelLightboxPayload(payload, { expectedOrigin = null } = {}) {
+function sanitizeRightPanelLightboxItem(payload, { expectedOrigin = null } = {}) {
   if (!payload || typeof payload !== "object") return null;
   const clipText = (value) => (typeof value === "string" ? value.trim().slice(0, MAX_LIGHTBOX_TEXT_CHARS) : "");
   const alt = clipText(payload.alt);
@@ -1073,6 +1074,52 @@ export function sanitizeRightPanelLightboxPayload(payload, { expectedOrigin = nu
     label,
     caption,
   };
+}
+
+export function sanitizeRightPanelLightboxPayload(payload, { expectedOrigin = null } = {}) {
+  if (!payload || typeof payload !== "object") return null;
+  const rawGallery = Array.isArray(payload.items)
+    ? payload.items
+    : (Array.isArray(payload.images)
+      ? payload.images
+      : (Array.isArray(payload.gallery) ? payload.gallery : null));
+  if (rawGallery && rawGallery.length > 0) {
+    const rawRequestedIdx = typeof payload.index === "number" && Number.isFinite(payload.index)
+      ? Math.floor(payload.index)
+      : (typeof payload.activeIndex === "number" && Number.isFinite(payload.activeIndex)
+        ? Math.floor(payload.activeIndex)
+        : 0);
+    const validItems = [];
+    let mappedIndex = -1;
+    const scanLimit = Math.min(rawGallery.length, MAX_LIGHTBOX_GALLERY_ITEMS);
+    for (let i = 0; i < scanLimit; i += 1) {
+      const entry = rawGallery[i];
+      const normalized = typeof entry === "string"
+        ? sanitizeRightPanelLightboxItem({ src: entry }, { expectedOrigin })
+        : sanitizeRightPanelLightboxItem(entry, { expectedOrigin });
+      if (!normalized) continue;
+      if (i === rawRequestedIdx) {
+        mappedIndex = validItems.length;
+      }
+      validItems.push(normalized);
+    }
+    if (validItems.length > 1) {
+      const safeIndex = mappedIndex >= 0
+        ? mappedIndex
+        : Math.max(0, Math.min(validItems.length - 1, rawRequestedIdx));
+      const active = validItems[safeIndex];
+      return {
+        ...active,
+        items: validItems,
+        index: safeIndex,
+      };
+    }
+    if (validItems.length === 1) {
+      return validItems[0];
+    }
+    // Fall through to single-item fields if gallery entries were all invalid.
+  }
+  return sanitizeRightPanelLightboxItem(payload, { expectedOrigin });
 }
 
 export async function handleRightPanelMessage(event, {
@@ -1634,6 +1681,7 @@ export function RightPanelSurfaceFrame({
   const lightboxZoomRef = React.useRef(lightboxZoom);
   const lightboxPanDragRef = React.useRef(null);
   const lightboxSuppressBackdropClickRef = React.useRef(false);
+  const lightboxClickZoomedAtRef = React.useRef(0);
   const lightboxPrevFocusRef = React.useRef(null);
   const lightboxOpenRef = React.useRef(false);
   lightboxZoomRef.current = lightboxZoom;
@@ -2182,8 +2230,13 @@ export function RightPanelSurfaceFrame({
     : () => {};
 
   // All lightbox hooks MUST stay above every early return (React 19 hook-order invariant).
-  const isLightboxOpen = Boolean(lightbox);
-  const activeLightboxBlob = lightbox?.blob ?? null;
+  const lightboxHasGallery = Boolean(Array.isArray(lightbox?.items) && lightbox.items.length > 1);
+  const lightboxIndex = lightboxHasGallery
+    ? Math.max(0, Math.min(lightbox.items.length - 1, Math.floor(Number.isFinite(lightbox.index) ? lightbox.index : 0)))
+    : 0;
+  const activeLightboxItem = lightboxHasGallery ? lightbox.items[lightboxIndex] : lightbox;
+  const isLightboxOpen = Boolean(activeLightboxItem);
+  const activeLightboxBlob = activeLightboxItem?.blob ?? null;
 
   React.useEffect(() => {
     setLightbox(null);
@@ -2272,10 +2325,35 @@ export function RightPanelSurfaceFrame({
       lightboxZoomRef.current = initial;
       lightboxPanDragRef.current = null;
       lightboxSuppressBackdropClickRef.current = false;
+      lightboxClickZoomedAtRef.current = 0;
       setLightboxPanning(false);
       setLightboxZoom(initial);
     }, [])
     : () => {};
+
+  const stepLightboxGallery = (delta, event) => {
+    event?.stopPropagation?.();
+    event?.preventDefault?.();
+    setLightbox((prev) => {
+      if (!prev || !Array.isArray(prev.items) || prev.items.length <= 1) return prev;
+      const len = prev.items.length;
+      const cur = typeof prev.index === "number" && Number.isFinite(prev.index) ? Math.floor(prev.index) : 0;
+      const nextIdx = ((cur + delta) % len + len) % len;
+      const nextItem = prev.items[nextIdx];
+      return nextItem ? { ...nextItem, items: prev.items, index: nextIdx } : prev;
+    });
+  };
+
+  const selectLightboxGalleryIndex = (targetIdx, event) => {
+    event?.stopPropagation?.();
+    event?.preventDefault?.();
+    setLightbox((prev) => {
+      if (!prev || !Array.isArray(prev.items) || prev.items.length <= 1) return prev;
+      const safeIdx = Math.max(0, Math.min(prev.items.length - 1, Math.floor(targetIdx)));
+      const nextItem = prev.items[safeIdx];
+      return nextItem ? { ...nextItem, items: prev.items, index: safeIdx } : prev;
+    });
+  };
 
   const getLightboxViewportSize = (targetEl) => {
     const vpEl = targetEl ?? lightboxViewportRef.current;
@@ -2316,12 +2394,40 @@ export function RightPanelSurfaceFrame({
     );
   };
 
-  const lightboxKey = lightbox ? `${lightbox.kind ?? "image"}:${lightbox.src ?? ""}:${Boolean(lightbox.blob)}` : "";
+  const lightboxKey = activeLightboxItem
+    ? `${activeLightboxItem.kind ?? "image"}:${lightboxIndex}:${activeLightboxItem.src ?? ""}:${Boolean(activeLightboxItem.blob)}`
+    : "";
   React.useEffect(() => {
     resetLightboxZoom();
-  }, [lightboxKey, resetLightboxZoom]);
+  }, [lightboxKey, activeLightboxBlob, resetLightboxZoom]);
 
-  const isImageLightboxActive = Boolean(lightbox && lightbox.kind !== "html" && lightbox.kind !== "video");
+  const isImageLightboxActive = Boolean(
+    activeLightboxItem && activeLightboxItem.kind !== "html" && activeLightboxItem.kind !== "video",
+  );
+  const lightboxZoomExpanded = Boolean(isImageLightboxActive && isZoomed(lightboxZoom.scale));
+  React.useEffect(() => {
+    if (!lightboxZoomExpanded) return undefined;
+    const reclamp = () => {
+      const cur = lightboxZoomRef.current;
+      if (!isZoomed(cur.scale)) return;
+      const vp = getLightboxViewportSize();
+      const clamped = clampPanOffset(cur.offsetX, cur.offsetY, cur.scale, vp.width, vp.height);
+      if (clamped.offsetX !== cur.offsetX || clamped.offsetY !== cur.offsetY) {
+        applyLightboxZoom({ scale: cur.scale, offsetX: clamped.offsetX, offsetY: clamped.offsetY });
+      }
+    };
+    const raf = globalThis?.window?.requestAnimationFrame;
+    const caf = globalThis?.window?.cancelAnimationFrame;
+    if (typeof raf === "function") {
+      const id = raf(reclamp);
+      return () => {
+        if (typeof caf === "function") caf(id);
+      };
+    }
+    reclamp();
+    return undefined;
+  }, [lightboxZoomExpanded]);
+
   React.useEffect(() => {
     if (!isImageLightboxActive) return undefined;
     const vpEl = lightboxViewportRef.current;
@@ -2354,8 +2460,8 @@ export function RightPanelSurfaceFrame({
     if (!isLightboxOpen) return undefined;
     const target = globalThis?.window ?? globalThis?.document ?? null;
     if (!target || typeof target.addEventListener !== "function") return undefined;
-    const isImageLightbox = Boolean(lightbox && lightbox.kind !== "html" && lightbox.kind !== "video");
     const onKeyDown = (event) => {
+      if (event?.isComposing || event?.keyCode === 229) return;
       const key = event?.key;
       if (key === "Escape") {
         event?.preventDefault?.();
@@ -2363,20 +2469,32 @@ export function RightPanelSurfaceFrame({
         setLightbox(null);
         return;
       }
+      if (key === "ArrowLeft" && lightboxHasGallery) {
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        stepLightboxGallery(-1);
+        return;
+      }
+      if (key === "ArrowRight" && lightboxHasGallery) {
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        stepLightboxGallery(1);
+        return;
+      }
       const hasZoomModifier = Boolean(event?.ctrlKey || event?.metaKey || event?.altKey);
-      if (isImageLightbox && !hasZoomModifier && (key === "+" || key === "=")) {
+      if (isImageLightboxActive && !hasZoomModifier && (key === "+" || key === "=")) {
         event?.preventDefault?.();
         event?.stopPropagation?.();
         stepLightboxZoom(1);
         return;
       }
-      if (isImageLightbox && !hasZoomModifier && (key === "-" || key === "_")) {
+      if (isImageLightboxActive && !hasZoomModifier && (key === "-" || key === "_")) {
         event?.preventDefault?.();
         event?.stopPropagation?.();
         stepLightboxZoom(-1);
         return;
       }
-      if (isImageLightbox && !hasZoomModifier && key === "0") {
+      if (isImageLightboxActive && !hasZoomModifier && key === "0") {
         event?.preventDefault?.();
         event?.stopPropagation?.();
         resetLightboxZoom();
@@ -2415,7 +2533,7 @@ export function RightPanelSurfaceFrame({
     return () => {
       target.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [isLightboxOpen]);
+  }, [isLightboxOpen, lightboxHasGallery, isImageLightboxActive]);
 
   if (!activePanel || !resolvedPanel) {
     const emptyText = panelsLoaded
@@ -2628,37 +2746,39 @@ export function RightPanelSurfaceFrame({
     ]
     : iframeEl;
 
-  const activeLightboxSrc = lightbox
-    ? (lightbox.blob ? lightboxObjectUrl : (lightbox.src ?? null))
+  const activeLightboxSrc = activeLightboxItem
+    ? (activeLightboxItem.blob ? lightboxObjectUrl : (activeLightboxItem.src ?? null))
     : null;
-  const lightboxDownloadName = lightbox && lightbox.kind !== "html"
-    ? sanitizeLightboxFilename(lightbox.filename, {
-      kind: lightbox.kind,
-      mimeType: lightbox.mimeType,
-      src: lightbox.src ?? "",
+  const lightboxDownloadName = activeLightboxItem && activeLightboxItem.kind !== "html"
+    ? sanitizeLightboxFilename(activeLightboxItem.filename, {
+      kind: activeLightboxItem.kind,
+      mimeType: activeLightboxItem.mimeType,
+      src: activeLightboxItem.src ?? "",
     })
     : "";
-  const lightboxIsImage = Boolean(lightbox && lightbox.kind !== "html" && lightbox.kind !== "video" && activeLightboxSrc);
+  const lightboxIsImage = Boolean(
+    activeLightboxItem && activeLightboxItem.kind !== "html" && activeLightboxItem.kind !== "video" && activeLightboxSrc,
+  );
   const lightboxIsZoomed = lightboxIsImage && isZoomed(lightboxZoom.scale);
   const lightboxMediaEl = (() => {
-    if (!lightbox) return [];
-    if (lightbox.kind === "html" && lightbox.html) {
+    if (!activeLightboxItem) return [];
+    if (activeLightboxItem.kind === "html" && activeLightboxItem.html) {
       return [jsx("iframe", {
         className: "mo-preview-lightbox-iframe",
-        srcDoc: lightbox.html,
+        srcDoc: activeLightboxItem.html,
         sandbox: "",
-        title: lightbox.alt || lightbox.label || "Option preview",
-        style: lightbox.aspectRatio ? { aspectRatio: lightbox.aspectRatio } : undefined,
+        title: activeLightboxItem.alt || activeLightboxItem.label || "Option preview",
+        style: activeLightboxItem.aspectRatio ? { aspectRatio: activeLightboxItem.aspectRatio } : undefined,
       }, "lb-iframe")];
     }
     if (!activeLightboxSrc) return [];
-    if (lightbox.kind === "video") {
+    if (activeLightboxItem.kind === "video") {
       return [jsx("video", {
         className: "mo-preview-lightbox-video",
         src: activeLightboxSrc,
         controls: true,
         playsInline: true,
-        "aria-label": lightbox.alt || lightbox.label || "Video preview",
+        "aria-label": activeLightboxItem.alt || activeLightboxItem.label || "Video preview",
       }, "lb-video")];
     }
     return [jsx("div", {
@@ -2668,21 +2788,49 @@ export function RightPanelSurfaceFrame({
         ref: lightboxImgRef,
         className: `mo-preview-lightbox-img${lightboxIsZoomed ? " is-zoomed" : ""}${lightboxPanning ? " is-panning" : ""}`,
         src: activeLightboxSrc,
-        alt: lightbox.alt || lightbox.label || "",
+        alt: activeLightboxItem.alt || activeLightboxItem.label || "",
         referrerPolicy: "no-referrer",
         draggable: false,
         style: {
           transform: buildZoomTransformStyle(lightboxZoom),
           transformOrigin: "center center",
         },
+        onClick: (event) => {
+          event?.stopPropagation?.();
+          if (lightboxSuppressBackdropClickRef.current) {
+            lightboxSuppressBackdropClickRef.current = false;
+            return;
+          }
+          const cur = lightboxZoomRef.current;
+          if (!isZoomed(cur.scale)) {
+            const vp = getLightboxViewportSize();
+            const focalX = typeof event?.clientX === "number" ? event.clientX - vp.centerX : 0;
+            const focalY = typeof event?.clientY === "number" ? event.clientY - vp.centerY : 0;
+            lightboxClickZoomedAtRef.current = Date.now();
+            applyLightboxZoom(
+              toggleZoomAtPoint(cur, {
+                focalX,
+                focalY,
+                viewportWidth: vp.width,
+                viewportHeight: vp.height,
+              }),
+            );
+          }
+        },
         onDoubleClick: (event) => {
           event?.preventDefault?.();
           event?.stopPropagation?.();
+          const cur = lightboxZoomRef.current;
+          if (isZoomed(cur.scale) && Date.now() - lightboxClickZoomedAtRef.current < 400) {
+            lightboxClickZoomedAtRef.current = 0;
+            return;
+          }
+          lightboxClickZoomedAtRef.current = 0;
           const vp = getLightboxViewportSize();
           const focalX = typeof event?.clientX === "number" ? event.clientX - vp.centerX : 0;
           const focalY = typeof event?.clientY === "number" ? event.clientY - vp.centerY : 0;
           applyLightboxZoom(
-            toggleZoomAtPoint(lightboxZoomRef.current, {
+            toggleZoomAtPoint(cur, {
               focalX,
               focalY,
               viewportWidth: vp.width,
@@ -2750,14 +2898,59 @@ export function RightPanelSurfaceFrame({
       }, "lb-img"),
     }, "lb-viewport")];
   })();
+  const lightboxStageEl = activeLightboxItem
+    ? jsx("div", {
+      className: "mo-preview-lightbox-stage",
+      children: [
+        ...(lightboxHasGallery
+          ? [jsx("button", {
+            type: "button",
+            className: "mo-preview-lightbox-nav is-prev",
+            "aria-label": "Previous image",
+            title: "Previous image",
+            "data-t3-pill-lightbox-prev": "true",
+            onClick: (event) => stepLightboxGallery(-1, event),
+            children: "‹",
+          }, "lb-prev")]
+          : []),
+        ...lightboxMediaEl,
+        ...(lightboxHasGallery
+          ? [jsx("button", {
+            type: "button",
+            className: "mo-preview-lightbox-nav is-next",
+            "aria-label": "Next image",
+            title: "Next image",
+            "data-t3-pill-lightbox-next": "true",
+            onClick: (event) => stepLightboxGallery(1, event),
+            children: "›",
+          }, "lb-next")]
+          : []),
+      ],
+    }, "lb-stage")
+    : null;
   const lightboxFooterChildren = [
-    ...(lightbox?.caption
+    ...(activeLightboxItem?.caption
       ? [jsx("div", {
         className: "mo-preview-lightbox-caption",
-        children: lightbox.caption,
+        children: activeLightboxItem.caption,
       }, "lb-cap")]
       : []),
-    ...(lightbox && lightbox.kind !== "html" && activeLightboxSrc
+    ...(lightboxHasGallery
+      ? [jsx("div", {
+        className: "mo-preview-lightbox-dots",
+        role: "tablist",
+        "aria-label": "Screenshots",
+        children: lightbox.items.map((_item, idx) => jsx("button", {
+          type: "button",
+          role: "tab",
+          "aria-selected": idx === lightboxIndex ? "true" : "false",
+          "aria-label": `${idx + 1} / ${lightbox.items.length}`,
+          className: `mo-preview-lightbox-dot${idx === lightboxIndex ? " is-active" : ""}`,
+          onClick: (event) => selectLightboxGalleryIndex(idx, event),
+        }, `lb-dot-${idx}`)),
+      }, "lb-dots")]
+      : []),
+    ...(activeLightboxItem && activeLightboxItem.kind !== "html" && activeLightboxSrc
       ? [canDownloadLightboxUrl(activeLightboxSrc)
         ? jsx("a", {
           className: "mo-preview-lightbox-download",
@@ -2782,15 +2975,17 @@ export function RightPanelSurfaceFrame({
       : []),
   ];
 
-  const lightboxDialogEl = lightbox
+  const lightboxDialogEl = activeLightboxItem
     ? jsx("dialog", {
       ref: lightboxDialogRef,
       className: "mo-preview-lightbox",
       role: "dialog",
       "aria-modal": "true",
-      "aria-label": lightbox.alt || lightbox.label || (lightbox.kind === "video" ? "Video preview" : "Image preview"),
+      "aria-label": activeLightboxItem.alt || activeLightboxItem.label || (activeLightboxItem.kind === "video" ? "Video preview" : "Image preview"),
       "data-t3-pill-lightbox": "true",
       "data-t3-right-panel-lightbox": "true",
+      "data-t3-pill-lightbox-count": lightboxHasGallery ? String(lightbox.items.length) : "1",
+      "data-t3-pill-lightbox-index": lightboxHasGallery ? String(lightboxIndex) : "0",
       "data-t3-pill-lightbox-zoom": lightboxIsImage ? formatZoomPercent(lightboxZoom.scale) : undefined,
       onCancel: (event) => {
         event?.preventDefault?.();
@@ -2806,7 +3001,8 @@ export function RightPanelSurfaceFrame({
         setLightbox(null);
       },
       children: jsx("div", {
-        className: "mo-preview-lightbox-card",
+        className: `mo-preview-lightbox-card${lightboxIsZoomed ? " is-zoomed" : ""}`,
+        "data-t3-pill-lightbox-expanded": lightboxIsZoomed ? "true" : undefined,
         onClick: (event) => {
           event?.stopPropagation?.();
           lightboxSuppressBackdropClickRef.current = false;
@@ -2815,12 +3011,18 @@ export function RightPanelSurfaceFrame({
           jsx("div", {
             className: "mo-preview-lightbox-topbar",
             children: [
-              jsx("span", { className: "mo-preview-lightbox-spacer" }, "lb-spacer"),
-              ...(lightbox.label && lightbox.label !== lightbox.caption
+              ...(lightboxHasGallery
+                ? [jsx("span", {
+                  className: "mo-preview-lightbox-counter",
+                  "data-t3-pill-lightbox-counter": "true",
+                  children: `${lightboxIndex + 1} / ${lightbox.items.length}`,
+                }, "lb-counter")]
+                : [jsx("span", { className: "mo-preview-lightbox-spacer" }, "lb-spacer")]),
+              ...(activeLightboxItem.label && activeLightboxItem.label !== activeLightboxItem.caption
                 ? [jsx("span", {
                   className: "mo-preview-lightbox-title",
-                  title: lightbox.label,
-                  children: lightbox.label,
+                  title: activeLightboxItem.label,
+                  children: activeLightboxItem.label,
                 }, "lb-title")]
                 : []),
               ...(lightboxIsImage
@@ -2884,7 +3086,7 @@ export function RightPanelSurfaceFrame({
               }, "lb-close"),
             ],
           }, "lb-top"),
-          ...lightboxMediaEl,
+          ...(lightboxStageEl ? [lightboxStageEl] : []),
           ...(lightboxFooterChildren.length > 0
             ? [jsx("div", {
               className: "mo-preview-lightbox-footer",

@@ -2047,10 +2047,49 @@
   box-shadow: var(--ast-shadow-open);
   min-width: 0;
   overflow: hidden;
+  transition: width 160ms ease-out, height 160ms ease-out, max-width 160ms ease-out, max-height 160ms ease-out;
+}
+
+.mo-preview-lightbox:has(.mo-preview-lightbox-card.is-zoomed),
+.t3-native-bottom-pill .mo-preview-lightbox:has(.mo-preview-lightbox-card.is-zoomed) {
+  padding: 2vh 2vw;
+}
+
+.mo-preview-lightbox-card.is-zoomed,
+.t3-native-bottom-pill .mo-preview-lightbox-card.is-zoomed {
+  width: 96vw;
+  max-width: 96vw;
+  height: 94vh;
+  max-height: 94vh;
+}
+
+.mo-preview-lightbox-card.is-zoomed .mo-preview-lightbox-stage,
+.t3-native-bottom-pill .mo-preview-lightbox-card.is-zoomed .mo-preview-lightbox-stage {
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  max-width: 100%;
+  max-height: 100%;
+}
+
+.mo-preview-lightbox-card.is-zoomed .mo-preview-lightbox-viewport,
+.t3-native-bottom-pill .mo-preview-lightbox-card.is-zoomed .mo-preview-lightbox-viewport {
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  max-width: 100%;
+  max-height: 100%;
+}
+
+.mo-preview-lightbox-card.is-zoomed .mo-preview-lightbox-img,
+.t3-native-bottom-pill .mo-preview-lightbox-card.is-zoomed .mo-preview-lightbox-img {
+  max-width: 100%;
+  max-height: 100%;
 }
 
 .mo-preview-lightbox-topbar,
 .t3-native-bottom-pill .mo-preview-lightbox-topbar {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2226,6 +2265,7 @@
   max-height: calc(92vh - 116px);
   overflow: hidden;
   border-radius: 8px;
+  transition: width 160ms ease-out, height 160ms ease-out, max-width 160ms ease-out, max-height 160ms ease-out;
 }
 
 .mo-preview-lightbox-zoom-controls,
@@ -2300,6 +2340,7 @@
 
 .mo-preview-lightbox-footer,
 .t3-native-bottom-pill .mo-preview-lightbox-footer {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: center;
