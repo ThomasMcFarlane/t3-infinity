@@ -691,25 +691,29 @@ export const InfinityPill = memo(function InfinityPill(props: Props) {
     feed?.waitingTasks,
     feed?.activeTasks,
   ]);
-  const lastUnfilteredCountsRef = useRef<Record<Tab, number> | null>(null);
-  const unfilteredCounts = useMemo(() => {
+  const rawUnfilteredCounts = useMemo(() => {
     const unfilteredCounts = { own: 0, waiting: 0, ready_for_test: 0, input: 0, approval: 0, adr: 0 };
     for (const row of rows) unfilteredCounts[row.tab]++;
-    const prev = lastUnfilteredCountsRef.current;
-    if (
-      prev &&
-      prev.own === unfilteredCounts.own &&
-      prev.waiting === unfilteredCounts.waiting &&
-      prev.ready_for_test === unfilteredCounts.ready_for_test &&
-      prev.input === unfilteredCounts.input &&
-      prev.approval === unfilteredCounts.approval &&
-      prev.adr === unfilteredCounts.adr
-    ) {
-      return prev;
-    }
-    lastUnfilteredCountsRef.current = unfilteredCounts;
     return unfilteredCounts;
   }, [rows]);
+  const unfilteredCounts = useMemo(
+    () => ({
+      own: rawUnfilteredCounts.own,
+      waiting: rawUnfilteredCounts.waiting,
+      ready_for_test: rawUnfilteredCounts.ready_for_test,
+      input: rawUnfilteredCounts.input,
+      approval: rawUnfilteredCounts.approval,
+      adr: rawUnfilteredCounts.adr,
+    }),
+    [
+      rawUnfilteredCounts.own,
+      rawUnfilteredCounts.waiting,
+      rawUnfilteredCounts.ready_for_test,
+      rawUnfilteredCounts.input,
+      rawUnfilteredCounts.approval,
+      rawUnfilteredCounts.adr,
+    ],
+  );
   const trustedIconOrigins = useMemo(
     () => (props.allowedIconOrigins?.length ? props.allowedIconOrigins : [MOMENTO_ORIGIN]),
     [props.allowedIconOrigins],

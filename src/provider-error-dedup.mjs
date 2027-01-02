@@ -32,9 +32,10 @@ let promotedReasonCacheVersion = 0;
 // repeated renders over historical error cards keep stable object references.
 const promotedEntryCloneCache = new WeakMap();
 
-// Bounded multi-slot incremental prefix cache so tail appends / streaming deltas
-// on 15,000-item feeds avoid rescanning unchanged historical entries.
-const MAX_FEED_PREFIX_CACHE = 6;
+// Bounded multi-slot incremental prefix cache (active thread + split pane)
+// so tail appends / streaming deltas on 15,000-item feeds avoid rescanning
+// unchanged historical entries without retaining >2 large feeds in heap.
+const MAX_FEED_PREFIX_CACHE = 2;
 const feedPrefixCache = [];
 const exactResultCache = new WeakMap();
 

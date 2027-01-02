@@ -415,11 +415,12 @@ export function createInbox(
     return true;
   }
 
-  function feedsEqual(existing: FeedEntry, nextData: unknown, nextCounts: { active: number; waiting: number }): boolean {
+  function feedsEqual(existing: FeedEntry, nextData: unknown, nextCounts: FeedCounts): boolean {
     if (Object.is(existing.data, nextData)) return true;
     if (
-      existing.counts.active !== nextCounts.active ||
-      existing.counts.waiting !== nextCounts.waiting
+      existing.counts.running !== nextCounts.running ||
+      existing.counts.waiting !== nextCounts.waiting ||
+      existing.counts.readyForTest !== nextCounts.readyForTest
     ) {
       return false;
     }

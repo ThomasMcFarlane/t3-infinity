@@ -432,7 +432,9 @@ export function ThreadTools({
   const section = sidebar.owners.get(key);
   const pinned = section && sidebar.prefs.sections[section.key]?.pins?.includes(key);
   const latestRef = useRef({ sidebar, thread });
-  latestRef.current = { sidebar, thread };
+  useLayoutEffect(() => {
+    latestRef.current = { sidebar, thread };
+  });
   useEffect(
     () =>
       registerThreadOrganiseHandler(key, () =>

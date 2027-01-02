@@ -11,18 +11,26 @@ import {
 import { createMomentoApiClient } from "../../src/momento-api-client.mjs";
 import {
   MAX_HYDRATED_HOST_APPROVAL_THREADS,
+  MAX_HYDRATED_USER_INPUT_PROBE_THREADS,
   capHydratedApprovalThreads,
   deriveShellHostPendingSnapshot,
   isHostApprovalExpired,
+  isInternalRuntimeRequestKind,
+  isUserInputApprovalCandidateThread,
+  mergeHydratedHostApprovalsWithShellFallback,
+  selectInboxApprovalThreads,
 } from "../overlay/apps/mobile/src/features/infinity/hostApprovals.ts";
 import {
   DEFAULT_NOTIFICATION_PREFERENCES,
   buildLiveThreadShellsNotificationSignature,
   createNotificationEngine,
   ingestLiveEnvironmentThreadShells,
+  shouldFlushThreadShellsNotificationImmediately,
   threadShellsToCandidates,
 } from "../overlay/apps/mobile/src/features/infinity/notifications.ts";
 import { createInbox } from "../overlay/apps/mobile/src/features/infinity/inbox.ts";
+import { watchedIssuesEqual } from "../overlay/apps/mobile/src/features/infinity/watchedTasks.ts";
+import { reconcile } from "../overlay/apps/mobile/src/features/infinity/attention.ts";
 
 const OVERLAY_INFINITY = "mobile/overlay/apps/mobile/src/features/infinity/";
 const OVERLAY_HOME = "mobile/overlay/apps/mobile/src/features/home/";
@@ -373,8 +381,10 @@ test("mo-xyf6sj P0-2: shell-only host pending derivation avoids detail WS leaks 
   assert.match(hookSrc, /capHydratedApprovalThreads/);
   assert.match(
     hookSrc,
-    /export function useSidebarHostPendingRequests[\s\S]*?useAtomValue\(shellHostPendingSnapshotAtom\)/,
+    /export function useSidebarHostPendingRequests[\s\S]*?useAtomValue\(shellWithBridgedUserInputsSnapshotAtom\)/,
   );
+  assert.match(hookSrc, /mergeHydratedHostApprovalsWithShellFallback/);
+  assert.match(hookSrc, /MAX_HYDRATED_USER_INPUT_PROBE_THREADS/);
   assert.match(hookSrc, /hydrateDetails\?: boolean/);
   assert.match(hookSrc, /const sourceAtom = !enabled\s*\?\s*emptyRawApprovalsAtom\s*:\s*hydrateDetails\s*\?\s*hydratedPendingApprovalsAtom\s*:\s*shellPendingApprovalsAtom/);
 
@@ -671,8 +681,9 @@ test("mo-xyf6sj P1-4: Momento SSE prevents RN response.text() socket hang, canon
 
   // 4. useWatchedTasks.ts shallow equality + memoized return value
   const watchedSrc = readFileSync(`${OVERLAY_INFINITY}useWatchedTasks.ts`, "utf8");
-  assert.match(watchedSrc, /function watchedIssuesEqual\(/);
+  assert.match(watchedSrc, /watchedIssuesEqual/);
   assert.match(watchedSrc, /return useMemo\(/);
+  assert.doesNotMatch(watchedSrc, /\bthread_link\b/, "WatchedIssue has no top-level thread_link field");
 });
 
 test("mo-xyf6sj P2-5: selfUpdate.ts performs zero synchronous SQLite KV reads at module import time", async () => {
@@ -699,4 +710,300 @@ test("mo-xyf6sj P2-5: selfUpdate.ts performs zero synchronous SQLite KV reads at
 
   // Ensure file URL resolves cleanly (smoke check)
   assert.ok(pathToFileURL(`${OVERLAY_INFINITY}selfUpdate.ts`).href.endsWith("selfUpdate.ts"));
+});
+
+test("mo-xyf6sj R1 B2 & 16-thread cap: Approvals tab stays open while details are null and retains >16 shell fallbacks", () => {
+  // Cold open: 20 pending approval threads in shell snapshot, hydrated details still loading (null -> empty)
+  const shellApprovals = Array.from({ length: 20 }, (_, i) => ({
+    thread: { environmentId: "hq0", threadId: `t-${i}` },
+    title: `Worker ${i}`,
+    projectId: "proj-1",
+    approval: {
+      requestId: `shell-approval:hq0:t-${i}:0`,
+      requestKind: "permission",
+      createdAt: "2027-01-02T00:00:00.000Z",
+    },
+    expiresAtMs: null,
+  }));
+
+  // Step 1: cold open from collapsed -> Approvals tab while all hydrated details are null
+  const coldMerged = mergeHydratedHostApprovalsWithShellFallback(
+    shellApprovals,
+    [],
+    new Set(),
+  );
+  assert.equal(coldMerged.length, 20, "cold open with null details must retain all shell fallback rows");
+  const coldRows = coldMerged.map((entry) => ({
+    id: `host:${entry.approval.requestId}`,
+    tab: "approval",
+  }));
+  const reconciledCold = reconcile({ tab: "approval" }, coldRows);
+  assert.deepEqual(
+    reconciledCold,
+    { tab: "approval" },
+    "Approvals drawer must stay open on cold open while details are null",
+  );
+
+  // Step 2: top 16 threads finish hydrating (t-0..t-14 hydrated with real requestIds, t-15 live-empty/resolved)
+  const hydratedLoaded = new Set(Array.from({ length: 16 }, (_, i) => `hq0:t-${i}`));
+  const hydratedRows = Array.from({ length: 15 }, (_, i) => ({
+    thread: { environmentId: "hq0", threadId: `t-${i}` },
+    title: `Worker ${i}`,
+    projectId: "proj-1",
+    approval: {
+      requestId: `real-req-${i}`,
+      requestKind: "command",
+      createdAt: "2027-01-02T00:00:00.000Z",
+    },
+    expiresAtMs: null,
+  }));
+  const warmMerged = mergeHydratedHostApprovalsWithShellFallback(
+    shellApprovals,
+    hydratedRows,
+    hydratedLoaded,
+  );
+  // 15 real hydrated approvals + 4 overflow threads beyond the 16 cap (t-16..t-19); t-15 dropped cleanly
+  assert.equal(warmMerged.length, 19);
+  assert.equal(
+    warmMerged.some((e) => e.thread.threadId === "t-15"),
+    false,
+    "live-empty hydrated thread must drop its shell fallback",
+  );
+  assert.equal(
+    warmMerged.filter((e) => e.thread.threadId === "t-0").length,
+    1,
+    "hydrated thread must replace (not duplicate) its shell fallback",
+  );
+  assert.equal(
+    warmMerged.find((e) => e.thread.threadId === "t-0")?.approval.requestId,
+    "real-req-0",
+  );
+  assert.equal(
+    warmMerged.some((e) => e.thread.threadId === "t-19"),
+    true,
+    "threads beyond MAX_HYDRATED_HOST_APPROVAL_THREADS must stay visible as shell summaries",
+  );
+});
+
+test("mo-xyf6sj R1 B3 & B4: Keywarden user_input candidates are boundedly probed while auth_refresh and dynamic_tool_call produce 0 approvals", () => {
+  const connected = new Set(["hq0"]);
+  const utcLike = { epochMilliseconds: Date.parse("2027-01-02T00:00:00.000Z") };
+  const threads = [
+    {
+      environmentId: "hq0",
+      id: "t-auth",
+      title: "Auth refresh thread",
+      hasPendingApprovals: true,
+      pendingRequestCount: 1,
+      source: {
+        updatedAt: utcLike,
+        pendingRuntimeRequest: {
+          id: "req-auth-1",
+          kind: "auth_refresh",
+          createdAt: utcLike,
+        },
+      },
+    },
+    {
+      environmentId: "hq0",
+      id: "t-dyn",
+      title: "Dynamic tool call thread",
+      hasPendingApprovals: true,
+      pendingRequestCount: 1,
+      source: {
+        updatedAt: utcLike,
+        pendingRuntimeRequest: {
+          id: "req-dyn-1",
+          kind: "dynamic_tool_call",
+          createdAt: utcLike,
+        },
+      },
+    },
+    {
+      environmentId: "hq0",
+      id: "t-ssh",
+      title: "Keywarden SSH prompt",
+      hasPendingApprovals: false,
+      hasPendingUserInput: true,
+      source: {
+        updatedAt: utcLike,
+        pendingRuntimeRequest: {
+          id: "req-kw-1",
+          kind: "user_input",
+          createdAt: utcLike,
+        },
+      },
+    },
+    {
+      environmentId: "hq0",
+      id: "t-cmd",
+      title: "Normal command approval",
+      hasPendingApprovals: true,
+      hasPendingUserInput: false,
+      source: {
+        updatedAt: utcLike,
+        pendingRuntimeRequest: {
+          id: "req-cmd-1",
+          kind: "command",
+          title: "Run tests",
+          createdAt: utcLike,
+        },
+      },
+    },
+  ];
+
+  assert.equal(isInternalRuntimeRequestKind("auth_refresh"), true);
+  assert.equal(isInternalRuntimeRequestKind("dynamic_tool_call"), true);
+  assert.equal(isInternalRuntimeRequestKind("command"), false);
+
+  const selected = selectInboxApprovalThreads(threads, null, {
+    connectedEnvironmentIds: connected,
+  });
+  assert.deepEqual(
+    selected.map((t) => t.id),
+    ["t-ssh", "t-cmd"],
+    "auth_refresh and dynamic_tool_call must be excluded from candidate threads",
+  );
+
+  const snapshot = deriveShellHostPendingSnapshot(threads, {
+    connectedEnvironmentIds: connected,
+  });
+  assert.deepEqual(
+    snapshot.approvals.map((a) => a.approval.requestId),
+    ["req-cmd-1"],
+    "auth_refresh and dynamic_tool_call must produce 0 phantom approvals",
+  );
+  assert.equal(
+    snapshot.approvals[0].approval.createdAt,
+    "2027-01-02T00:00:00.000Z",
+    "Effect DateTime.Utc-like createdAt must normalise cleanly to ISO string",
+  );
+
+  // Only user_input threads (e.g., Keywarden SSH) are probed in collapsed/sidebar mode, never normal approvals.
+  const userInputProbes = selected.filter(isUserInputApprovalCandidateThread);
+  assert.deepEqual(userInputProbes.map((t) => t.id), ["t-ssh"]);
+  assert.ok(MAX_HYDRATED_USER_INPUT_PROBE_THREADS <= 8);
+});
+
+test("mo-xyf6sj R1 B5: watchedIssuesEqual detects open_question_count, eta, and lease changes", () => {
+  const base = {
+    issue_id: "mo-1",
+    ref: "mo-1",
+    project: "org/repo",
+    title: "Fix overlay perf",
+    kind: "task",
+    status: "in_progress",
+    priority: "P0",
+    parent_ref: null,
+    updated_at: "2027-01-02T00:00:00Z",
+    finished_at: null,
+    watched_at: "2027-01-02T00:00:00Z",
+    note: null,
+    open_question_count: 0,
+    progress: 0.5,
+    progress_pct: 50,
+    eta: "2027-01-02T01:00:00Z",
+    lease_expired: false,
+    lease_expires_at: "2027-01-02T00:30:00Z",
+    lease_state: "active",
+    lease: { t3_thread_link: "t3://thread/1", state: "active", outcome: null, expires_at: null },
+    url: "https://momento.example/issues/mo-1",
+  };
+  assert.equal(watchedIssuesEqual([base], [{ ...base, lease: { ...base.lease } }]), true);
+  assert.equal(
+    watchedIssuesEqual([base], [{ ...base, open_question_count: 1 }]),
+    false,
+    "open_question_count change must trigger watched tasks update",
+  );
+  assert.equal(
+    watchedIssuesEqual([base], [{ ...base, eta: "2027-01-02T02:00:00Z" }]),
+    false,
+    "eta change must trigger watched tasks update",
+  );
+  assert.equal(
+    watchedIssuesEqual([base], [{ ...base, lease: { ...base.lease, t3_thread_link: "t3://thread/2" } }]),
+    false,
+    "lease.t3_thread_link change must trigger watched tasks update",
+  );
+});
+
+test("mo-xyf6sj R1 B6: notifications flush immediately when backgrounded and debounce only when active", () => {
+  assert.equal(shouldFlushThreadShellsNotificationImmediately("active"), false);
+  assert.equal(shouldFlushThreadShellsNotificationImmediately("background"), true);
+  assert.equal(shouldFlushThreadShellsNotificationImmediately("inactive"), true);
+  assert.equal(shouldFlushThreadShellsNotificationImmediately(undefined), true);
+
+  const useNotifSrc = readFileSync(`${OVERLAY_INFINITY}useNotifications.ts`, "utf8");
+  assert.match(
+    useNotifSrc,
+    /if \(shouldFlushThreadShellsNotificationImmediately\(AppState\.currentState\)\) \{\s*handleThreadShellsSnapshot\(\);\s*return;\s*\}/,
+  );
+});
+
+test("mo-xyf6sj R1 Should-Fix: dedup cache caps at 2 feeds, invalidates on promotion version bump, and components avoid render-phase ref writes", () => {
+  const dedupSrc = readFileSync("src/provider-error-dedup.mjs", "utf8");
+  assert.match(dedupSrc, /const MAX_FEED_PREFIX_CACHE = 2;/);
+
+  // Version invalidation: feedA with unpromoted error cached at version V must re-promote
+  // once feedB promotes the same error cacheKey (bumping promotedReasonCacheVersion).
+  const sharedErrId = "err-version-test-unique-r1";
+  const unpromotedErr = {
+    id: sharedErrId,
+    kind: "event",
+    runId: "run-v1",
+    projectedItem: {
+      item: {
+        id: sharedErrId,
+        type: "error",
+        status: "failed",
+        runId: "run-v1",
+        failure: { message: "Provider turn failed." },
+      },
+    },
+  };
+  const feedA = [unpromotedErr];
+  const resBefore = deduplicateProviderErrorEntries(feedA);
+  assert.equal(resBefore[0].projectedItem.item.failure.message, "Provider turn failed.");
+
+  const feedB = [
+    unpromotedErr,
+    {
+      id: "notice-v1",
+      kind: "message",
+      runId: "run-v1",
+      message: {
+        id: "m-notice-v1",
+        role: "assistant",
+        runId: "run-v1",
+        text: "[Turn failed: Quota exceeded on worker node. This reply was not completed.]",
+      },
+    },
+  ];
+  const resB = deduplicateProviderErrorEntries(feedB);
+  assert.equal(resB.length, 1);
+  assert.match(resB[0].projectedItem.item.failure.message, /Quota exceeded on worker node/);
+
+  // Re-running exact same feedA reference must NOT return stale unpromoted cache entry!
+  const resAfter = deduplicateProviderErrorEntries(feedA);
+  assert.match(
+    resAfter[0].projectedItem.item.failure.message,
+    /Quota exceeded on worker node/,
+    "exactResultCache must invalidate when promotedReasonCacheVersion increments",
+  );
+
+  // React Compiler safety: zero render-phase ref.current writes in InfinityPill, MobileSplitWorkspace, SidebarControls.
+  const pillSrc = readFileSync(`${OVERLAY_INFINITY}InfinityPill.tsx`, "utf8");
+  assert.doesNotMatch(pillSrc, /lastUnfilteredCountsRef/);
+
+  const splitSrc = readFileSync(`${OVERLAY_INFINITY}MobileSplitWorkspace.tsx`, "utf8");
+  assert.match(
+    splitSrc,
+    /useLayoutEffect\(\(\) => \{\s*latestRef\.current = \{ tree, active, onSelect, size, display \};\s*\}\);/,
+  );
+
+  const controlsSrc = readFileSync(`${OVERLAY_INFINITY}SidebarControls.tsx`, "utf8");
+  assert.match(
+    controlsSrc,
+    /useLayoutEffect\(\(\) => \{\s*latestRef\.current = \{ sidebar, thread \};\s*\}\);/,
+  );
 });

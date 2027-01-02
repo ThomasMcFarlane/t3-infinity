@@ -448,7 +448,9 @@ export function MobileSplitWorkspace({
     setDragging((prev) => (prev === null ? prev : null));
   }, []);
   const latestRef = useRef({ tree, active, onSelect, size, display });
-  latestRef.current = { tree, active, onSelect, size, display };
+  useLayoutEffect(() => {
+    latestRef.current = { tree, active, onSelect, size, display };
+  });
   const commit = useCallback((next: Tree, selected: Thread) => {
     setState({ tree: next, current: selected });
     if (!same(selected, latestRef.current.active)) latestRef.current.onSelect(selected);

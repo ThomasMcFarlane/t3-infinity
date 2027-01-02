@@ -9,6 +9,7 @@ import {
   type WatchedIssue,
 } from "./momento-api-client.mjs";
 import { client as sharedClient } from "./useMomento";
+import { watchedIssuesEqual } from "./watchedTasks";
 
 const SSE_FALLBACK_COALESCE_MS = 500;
 
@@ -31,31 +32,6 @@ function isAuthError(err: unknown): boolean {
   if (isMomentoAuthError(err)) return true;
   const status = err && typeof err === "object" && "status" in err ? err.status : null;
   return status === 401 || status === 403;
-}
-
-function watchedIssuesEqual(a: ReadonlyArray<WatchedIssue>, b: ReadonlyArray<WatchedIssue>): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    const ia = a[i];
-    const ib = b[i];
-    if (ia === ib) continue;
-    if (!ia || !ib) return false;
-    if (
-      ia.issue_id !== ib.issue_id ||
-      ia.status !== ib.status ||
-      ia.title !== ib.title ||
-      ia.updated_at !== ib.updated_at ||
-      ia.progress !== ib.progress ||
-      ia.priority !== ib.priority ||
-      ia.lease_expired !== ib.lease_expired ||
-      ia.lease_expires_at !== ib.lease_expires_at ||
-      ia.thread_link !== ib.thread_link
-    ) {
-      return false;
-    }
-  }
-  return true;
 }
 
 export function useWatchedTasks(threadId?: string | null): WatchedTasksState {

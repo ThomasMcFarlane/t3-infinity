@@ -700,6 +700,17 @@ export type ThreadShellNotificationLike = {
 };
 
 /**
+ * React Native pauses JS `setTimeout` timers while Android is backgrounded, so
+ * shell notification ingestion must flush immediately when outside the active
+ * foreground state and only debounce rapid foreground streaming deltas (mo-xyf6sj R1 B6).
+ */
+export function shouldFlushThreadShellsNotificationImmediately(
+  appState: string | null | undefined,
+): boolean {
+  return appState !== "active";
+}
+
+/**
  * Compute a lightweight signature of ONLY the notification-relevant fields across
  * live thread shells, environment statuses, and notification toggles so unrelated
  * streaming deltas (token text, updatedAt, message counts) skip full candidate

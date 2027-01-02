@@ -29,7 +29,10 @@ import {
   deriveShellHostPendingSnapshot,
   earliestHostApprovalExpiryMs,
   filterExternalInboxHostApprovals,
+  isUserInputApprovalCandidateThread,
   MAX_HYDRATED_HOST_APPROVAL_THREADS,
+  MAX_HYDRATED_USER_INPUT_PROBE_THREADS,
+  mergeHydratedHostApprovalsWithShellFallback,
   resolveHostApprovalExpiryMs,
   resolveHostApprovalProjectLabel,
   selectInboxApprovalThreads,
@@ -70,6 +73,7 @@ const EMPTY_SNAPSHOT: HostPendingSnapshot = {
 const emptyRawApprovalsAtom = Atom.make<ReadonlyArray<RawInboxHostApproval>>(EMPTY_RAW_APPROVALS);
 
 let previousShellSnapshot: HostPendingSnapshot = EMPTY_SNAPSHOT;
+let previousShellWithBridgedSnapshot: HostPendingSnapshot = EMPTY_SNAPSHOT;
 let previousHydratedSnapshot: HostPendingSnapshot = EMPTY_SNAPSHOT;
 
 const MAX_EXPIRY_TIMER_MS = 2_147_483_647;
@@ -182,19 +186,133 @@ const shellHostPendingSnapshotAtom = Atom.make((get): HostPendingSnapshot => {
   return snapshot;
 });
 
+/**
+ * Collapsed Inbox pill approvals atom (mo-xyf6sj P0-2 + R1 B3).
+ * Starts from shell-derived approval summaries (0 detail WS syncs for normal
+ * approval threads or idle threads) and probes ONLY the tiny bounded set of
+ * threads with pending `user_input` requests (capped to 8) so approval-style
+ * `user_input` prompts (Keywarden SSH, Cloudwarden `secret_request`,
+ * agent-resource limit raises) still surface accurately on the Inbox pill.
+ */
+const shellWithBridgedUserInputsSnapshotAtom = Atom.make((get): HostPendingSnapshot => {
+  const shellSnapshot = get(shellHostPendingSnapshotAtom);
+  const threads = get(environmentThreadShells.threadShellsAtom);
+  const connectedEnvironmentIds = get(connectedEnvironmentIdsAtom);
+  const userInputCandidates = capHydratedApprovalThreads(
+    selectInboxApprovalThreads(threads, null, {
+      connectedEnvironmentIds: new Set(connectedEnvironmentIds),
+    }).filter(isUserInputApprovalCandidateThread),
+    MAX_HYDRATED_USER_INPUT_PROBE_THREADS,
+  );
+  if (userInputCandidates.length === 0) {
+    previousShellWithBridgedSnapshot = shellSnapshot;
+    return shellSnapshot;
+  }
+
+  const probedLoadedKeys = new Set<string>(shellSnapshot.loadedThreadKeys);
+  const probedKeys = new Set<string>();
+  const bridgedApprovals: RawInboxHostApproval[] = [];
+  const hydratedUserInputs: HostPendingRequestItem[] = [];
+  for (const thread of userInputCandidates) {
+    const ref = { environmentId: thread.environmentId, threadId: thread.id };
+    const pendingRequests = get(environmentThreadDetails.pendingRequestsAtom(ref));
+    if (!pendingRequests) continue;
+    const detailStatus = get(environmentThreadDetails.statusAtom(ref));
+    const key = `${thread.environmentId}:${thread.id}`;
+    const hasAnyRequest =
+      (pendingRequests.approvals?.length ?? 0) > 0 ||
+      (pendingRequests.userInputs?.length ?? 0) > 0;
+    if (detailStatus === "live" || hasAnyRequest) {
+      probedLoadedKeys.add(key);
+      probedKeys.add(key);
+    }
+    const summary = thread.source?.pendingRuntimeRequest ?? null;
+    for (const userInput of pendingRequests.userInputs ?? []) {
+      const bridged = bridgeApprovalUserInput(
+        userInput,
+        serialiseApprovalUserInput,
+        {
+          environmentId: thread.environmentId,
+          threadId: thread.id,
+          threadTitle: thread.title ?? "",
+        },
+        summary,
+      );
+      if (!bridged) {
+        hydratedUserInputs.push({
+          thread: ref,
+          requestId: userInput.requestId,
+          status:
+            "status" in userInput && typeof userInput.status === "string"
+              ? userInput.status
+              : null,
+          expiresAtMs: resolveHostApprovalExpiryMs(userInput, summary),
+        });
+        continue;
+      }
+      const syntheticApproval: ThreadPendingApproval = {
+        requestId: userInput.requestId as RuntimeRequestId,
+        requestKind: "permission",
+        createdAt: bridged.approval.createdAt,
+        ...(bridged.approval.appName ? { appName: bridged.approval.appName } : {}),
+        ...(bridged.approval.detail ? { detail: bridged.approval.detail } : {}),
+        ...(bridged.approval.reason ? { reason: bridged.approval.reason } : {}),
+        options: bridged.approval.options as ReadonlyArray<ProviderApprovalOption>,
+        responseCapability: bridged.approval.responseCapability,
+      };
+      bridgedApprovals.push({
+        thread: ref,
+        title: thread.title ?? "",
+        projectId: thread.projectId ?? "",
+        approval: syntheticApproval,
+        userInputResponse: bridged.userInputResponse,
+        expiresAtMs: bridged.expiresAtMs,
+      });
+    }
+  }
+
+  if (probedKeys.size === 0 && bridgedApprovals.length === 0) {
+    previousShellWithBridgedSnapshot = shellSnapshot;
+    return shellSnapshot;
+  }
+
+  const nextApprovals =
+    bridgedApprovals.length > 0
+      ? [...shellSnapshot.approvals, ...bridgedApprovals]
+      : shellSnapshot.approvals;
+  const nextUserInputs = [
+    ...shellSnapshot.userInputs.filter(
+      (item) => !probedKeys.has(`${item.thread.environmentId}:${item.thread.threadId}`),
+    ),
+    ...hydratedUserInputs,
+  ];
+  const snapshot = stabilizeHostPendingSnapshot(
+    previousShellWithBridgedSnapshot,
+    probedLoadedKeys,
+    nextApprovals,
+    nextUserInputs,
+  );
+  previousShellWithBridgedSnapshot = snapshot;
+  return snapshot;
+});
+
 const shellPendingApprovalsAtom = Atom.make(
-  (get) => get(shellHostPendingSnapshotAtom).approvals,
+  (get) => get(shellWithBridgedUserInputsSnapshotAtom).approvals,
 );
 
 /**
- * On-demand hydrated host pending snapshot atom (mo-xyf6sj P0-2).
+ * On-demand hydrated host pending snapshot atom (mo-xyf6sj P0-2 + R1 B2).
  * Mounted ONLY while the user has the Inbox Approvals tab open, and capped to
  * the most recently active candidate threads so background detail WS syncs stay
  * strictly bounded and tear down immediately on collapse or tab switch.
+ * While a thread's details are still loading (`null`), or for candidates beyond
+ * the hydration cap, shell-derived fallback rows are retained so the Approvals
+ * drawer never flashes empty or self-closes on cold open.
  */
 const hydratedHostPendingSnapshotAtom = Atom.make((get): HostPendingSnapshot => {
   // Use the unfiltered threadShellsAtom (matching Desktop src/patch-pending.py) so
   // subagents, delegated tasks, side chats, workflow steps, and scratch threads are included.
+  const shellSnapshot = get(shellWithBridgedUserInputsSnapshotAtom);
   const threads = get(environmentThreadShells.threadShellsAtom);
   const connectedEnvironmentIds = get(connectedEnvironmentIdsAtom);
   const candidates = capHydratedApprovalThreads(
@@ -204,7 +322,7 @@ const hydratedHostPendingSnapshotAtom = Atom.make((get): HostPendingSnapshot => 
     MAX_HYDRATED_HOST_APPROVAL_THREADS,
   );
   const loadedThreadKeys = new Set<string>();
-  const nextApprovals: RawInboxHostApproval[] = [];
+  const hydratedApprovals: RawInboxHostApproval[] = [];
   const nextUserInputs: HostPendingRequestItem[] = [];
   for (const thread of candidates) {
     const ref = { environmentId: thread.environmentId, threadId: thread.id };
@@ -222,10 +340,10 @@ const hydratedHostPendingSnapshotAtom = Atom.make((get): HostPendingSnapshot => 
     }
     const summary = thread.source?.pendingRuntimeRequest ?? null;
     for (const approval of pendingRequests.approvals ?? []) {
-      nextApprovals.push({
+      hydratedApprovals.push({
         thread: ref,
-        title: thread.title,
-        projectId: thread.projectId,
+        title: thread.title ?? "",
+        projectId: thread.projectId ?? "",
         approval,
         userInputResponse: null,
         expiresAtMs: resolveHostApprovalExpiryMs(approval, summary),
@@ -238,7 +356,7 @@ const hydratedHostPendingSnapshotAtom = Atom.make((get): HostPendingSnapshot => 
         {
           environmentId: thread.environmentId,
           threadId: thread.id,
-          threadTitle: thread.title,
+          threadTitle: thread.title ?? "",
         },
         summary,
       );
@@ -264,16 +382,21 @@ const hydratedHostPendingSnapshotAtom = Atom.make((get): HostPendingSnapshot => 
         options: bridged.approval.options as ReadonlyArray<ProviderApprovalOption>,
         responseCapability: bridged.approval.responseCapability,
       };
-      nextApprovals.push({
+      hydratedApprovals.push({
         thread: ref,
-        title: thread.title,
-        projectId: thread.projectId,
+        title: thread.title ?? "",
+        projectId: thread.projectId ?? "",
         approval: syntheticApproval,
         userInputResponse: bridged.userInputResponse,
         expiresAtMs: bridged.expiresAtMs,
       });
     }
   }
+  const nextApprovals = mergeHydratedHostApprovalsWithShellFallback(
+    shellSnapshot.approvals,
+    hydratedApprovals,
+    loadedThreadKeys,
+  );
   const snapshot = stabilizeHostPendingSnapshot(
     previousHydratedSnapshot,
     loadedThreadKeys,
@@ -289,7 +412,7 @@ const hydratedPendingApprovalsAtom = Atom.make(
 );
 
 export function useSidebarHostPendingRequests(nowMs: number): ResolvedHostPendingCounts {
-  const snapshot = useAtomValue(shellHostPendingSnapshotAtom);
+  const snapshot = useAtomValue(shellWithBridgedUserInputsSnapshotAtom);
   const [tickNowMs, setTickNowMs] = useState(() => Date.now());
   const effectiveNowMs = Math.max(nowMs, tickNowMs);
   const nextExpiryMs = useMemo(() => {

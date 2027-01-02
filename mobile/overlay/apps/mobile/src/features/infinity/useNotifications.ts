@@ -32,6 +32,7 @@ import {
   resolveNotificationLocale,
   resolveNotificationTapDestination,
   shouldAutoPromptNotificationPermission,
+  shouldFlushThreadShellsNotificationImmediately,
   type InboxThreadRef,
   type NotificationCandidate,
   type NotificationCategory,
@@ -821,6 +822,13 @@ export function startInfinityNotifications(): () => void {
 
   const scheduleThreadShellsSnapshot = () => {
     if (disposed || !areNotificationPreferencesReady()) return;
+    // React Native pauses setTimeout while Android is backgrounded; flush
+    // immediately outside the foreground active state so approval/error/turn
+    // notifications are never delayed until the app reopens (mo-xyf6sj R1 B6).
+    if (shouldFlushThreadShellsNotificationImmediately(AppState.currentState)) {
+      handleThreadShellsSnapshot();
+      return;
+    }
     if (threadShellsDebounceTimer !== null) return;
     threadShellsDebounceTimer = setTimeout(() => {
       threadShellsDebounceTimer = null;
