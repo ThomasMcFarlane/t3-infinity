@@ -1,3 +1,5 @@
+diff --git a/apps/mobile/src/features/connection/ConnectionsNewRouteScreen.test.tsx b/apps/mobile/src/features/connection/ConnectionsNewRouteScreen.test.tsx
+index 4027e7f5d..6f47175a0 100644
 --- a/apps/mobile/src/features/connection/ConnectionsNewRouteScreen.test.tsx
 +++ b/apps/mobile/src/features/connection/ConnectionsNewRouteScreen.test.tsx
 @@ -9,6 +9,7 @@ const { Children, harness } = vi.hoisted(() => ({
@@ -51,7 +53,7 @@
  }));
  vi.mock("expo-haptics", () => ({
    notificationAsync: harness.haptics,
-@@ -168,3 +192,240 @@ it("splits a pasted pairing link and preserves the code during address edits", (
+@@ -172,3 +196,240 @@ it("splits a pasted pairing link and preserves the code during address edits", (
      act(() => root.unmount());
    }
  });
@@ -292,6 +294,8 @@
 +    error.mockRestore();
 +  }
 +});
+diff --git a/apps/mobile/src/features/connection/ConnectionsNewRouteScreen.tsx b/apps/mobile/src/features/connection/ConnectionsNewRouteScreen.tsx
+index 7661d2e32..051451dc6 100644
 --- a/apps/mobile/src/features/connection/ConnectionsNewRouteScreen.tsx
 +++ b/apps/mobile/src/features/connection/ConnectionsNewRouteScreen.tsx
 @@ -1,5 +1,4 @@
@@ -321,7 +325,7 @@
    const gt = useGT();
    const { connectionPairingUrl, onChangeConnectionPairingUrl, onConnectPress } =
      useRemoteConnections();
-@@ -114,24 +115,39 @@ function PairingForm({
+@@ -114,25 +115,40 @@ function PairingForm({
    const pairingConnectionError = submitError ?? autoConnect.error;
    const [cameraPermission, requestCameraPermission] = useCameraPermissions();
    const screenFocused = useIsFocused();
@@ -340,7 +344,8 @@
 -  }, []);
 -  const [scannerLocked, setScannerLocked] = useState(false);
 +  }, [batch]);
-   const showSignIn = account === "signed-out" || account === "loading";
+   const addsRoute = routeFor !== undefined && linked === null;
+   const showSignIn = !addsRoute && (account === "signed-out" || account === "loading");
    const signInFirst = showSignIn && !routeFor && !routePairingUrl;
 -  // Wait for a tap when sign-in comes first, and park the camera after a good scan.
 -  const [scannerPaused, setScannerPaused] = useState(signInFirst);
@@ -359,17 +364,17 @@
 +    scannerSession !== null &&
 +    !connecting &&
 +    !pairing;
-
+ 
    const headerIconColor = useUniwindTheme()["--color-icon"];
-
+ 
 -  const connectDisabled = connecting || hostInput.trim().length === 0;
 +  const connectDisabled = connecting || pairing || hostInput.trim().length === 0;
-
+ 
    const clearError = () => {
      setSubmitError(null);
-@@ -155,9 +171,12 @@ function PairingForm({
+@@ -159,9 +175,12 @@ function PairingForm({
    };
-
+ 
    const handleScanPress = async () => {
 +    if (pairing || connecting) return;
 +    const session = ++scanGeneration.current;
@@ -381,10 +386,10 @@
        return;
      }
      if (permission.canAskAgain) return;
-@@ -171,36 +190,34 @@ function PairingForm({
+@@ -175,36 +194,34 @@ function PairingForm({
      );
    };
-
+ 
 -  const handleQrScan = ({ data }: { readonly data: string }) => {
 -    if (scannerLocked) {
 -      return;
@@ -398,7 +403,7 @@
 +      setItems(batch.snapshot());
      }
 +  };
-
+ 
 -    setScannerLocked(true);
 -
 -    try {
@@ -429,7 +434,7 @@
 +      leaveSettingsPage(navigation, workspaceHasColumns(), "SettingsEnvironments");
      }
    };
-
+ 
 -  const handleSubmit = async () => {
 +  const submit = async (source: "manual" | "scanner") => {
 +    if (source === "scanner") {
@@ -441,7 +446,7 @@
      const pairingUrl = buildPairingUrl(hostInput, codeInput);
      setOwnAttempt(true);
      setSubmitError(null);
-@@ -208,7 +225,6 @@ function PairingForm({
+@@ -212,7 +229,6 @@ function PairingForm({
      onChangeConnectionPairingUrl(pairingUrl);
      const outcome = await onConnectPress(pairingUrl, routeFor);
      if (!mountedRef.current) return;
@@ -449,7 +454,7 @@
      setSubmitError(outcome.error);
      if (!navigation.isFocused()) return;
      void Haptics.notificationAsync(
-@@ -216,15 +232,17 @@ function PairingForm({
+@@ -220,15 +236,17 @@ function PairingForm({
          ? Haptics.NotificationFeedbackType.Success
          : Haptics.NotificationFeedbackType.Error,
      );
@@ -474,9 +479,9 @@
 +      if (source === "manual" && mountedRef.current) setIsSubmitting(false);
 +    });
    };
-
+ 
    const signIn = showSignIn ? (
-@@ -255,7 +273,7 @@ function PairingForm({
+@@ -267,7 +285,7 @@ function PairingForm({
            tintColor: headerIconColor,
            disabled: connectDisabled,
            onPress: () => {
@@ -485,10 +490,10 @@
            },
          },
        ]}
-@@ -282,6 +300,19 @@ function PairingForm({
+@@ -294,6 +312,19 @@ function PairingForm({
              onScanPress={() => void handleScanPress()}
            />
-
+ 
 +          <PairingBatchPanel
 +            items={items}
 +            disabled={connecting}
@@ -505,7 +510,7 @@
            <View collapsable={false} className="gap-2">
              <Text className="px-4 text-sm font-t3-medium text-foreground-muted">
                {gt`Or enter the address and code`}
-@@ -308,7 +339,7 @@ function PairingForm({
+@@ -320,7 +351,7 @@ function PairingForm({
                  value={codeInput}
                  onChangeText={handleCodeChange}
                  onSubmitEditing={() => {
@@ -514,7 +519,7 @@
                  }}
                />
              </View>
-@@ -347,7 +378,9 @@ function PairingScanCard(props: {
+@@ -359,7 +390,9 @@ function PairingScanCard(props: {
  }) {
    const gt = useGT();
    const light = useAppearancePreferences().themeAppearance === "light";
@@ -525,6 +530,8 @@
    if (props.compact && !props.cameraActive) {
      return (
        <View className="overflow-hidden rounded-[26px] border-continuous">
+diff --git a/apps/mobile/src/state/use-remote-environment-registry.ts b/apps/mobile/src/state/use-remote-environment-registry.ts
+index 5f6be5aee..6ad4cd97c 100644
 --- a/apps/mobile/src/state/use-remote-environment-registry.ts
 +++ b/apps/mobile/src/state/use-remote-environment-registry.ts
 @@ -60,18 +60,21 @@ export interface PairingOutcome {
@@ -561,7 +568,7 @@
 @@ -181,8 +185,11 @@ export function useRemoteConnections() {
      appAtomRegistry.set(connectionPairingUrlAtom, pairingUrl);
    };
-
+ 
 -  const onConnectPress = (pairingUrl?: string, expectedEnvironmentId?: EnvironmentId) =>
 -    pairEnvironment(pairingUrl ?? connectionPairingUrl, expectedEnvironmentId);
 +  const onConnectPress = (
@@ -569,6 +576,6 @@
 +    expectedEnvironmentId?: EnvironmentId,
 +    source?: "scanner",
 +  ) => pairEnvironment(pairingUrl ?? connectionPairingUrl, expectedEnvironmentId, source);
-
+ 
    const onReconnectEnvironment = useRetryEnvironment();
    const onSetEnvironmentEnabled = (environmentId: EnvironmentId, enabled: boolean) =>

@@ -1,5 +1,5 @@
 diff --git a/apps/mobile/src/features/home/HomeScreen.tsx b/apps/mobile/src/features/home/HomeScreen.tsx
-index 4e6ba18..93d56f9 100644
+index 20a6a6783..1941bd76a 100644
 --- a/apps/mobile/src/features/home/HomeScreen.tsx
 +++ b/apps/mobile/src/features/home/HomeScreen.tsx
 @@ -1,3 +1,4 @@
@@ -7,7 +7,7 @@ index 4e6ba18..93d56f9 100644
  import {
    createListedThreadGroupsCache,
    createThreadGroupDestinationsCache,
-@@ -289,6 +290,7 @@ export function HomeScreen(props: HomeScreenProps) {
+@@ -312,6 +313,7 @@ export function HomeScreen(props: HomeScreenProps) {
    const selectedThreadKey = activeNewTask ? null : sidebarRowThreadKey;
    const fullSwipeWidth = primaryColumn && columnMetrics ? columnMetrics.width - 20 : undefined;
    const queuedThreadKeys = useQueuedThreadKeys();
@@ -15,7 +15,7 @@ index 4e6ba18..93d56f9 100644
    const openSwipeableRef = useRef<SwipeableMethods | null>(null);
    const homeScrollGesture = useNativeGesture();
    const insets = useSafeAreaInsets();
-@@ -836,6 +843,7 @@ export function HomeScreen(props: HomeScreenProps) {
+@@ -847,6 +849,7 @@ export function HomeScreen(props: HomeScreenProps) {
        rowPermissionsByEnvironmentId.get(thread.environmentId) ?? DEFAULT_THREAD_ROW_PERMISSIONS;
      return (
        <ThreadListRow
@@ -24,16 +24,17 @@ index 4e6ba18..93d56f9 100644
          rowLayout={rowLayout}
          pane={sidebarSurface ? "sidebar" : "screen"}
 diff --git a/apps/mobile/src/features/threads/thread-list-items.tsx b/apps/mobile/src/features/threads/thread-list-items.tsx
-index 0e93d83..e96cd8a 100644
+index fb18d0b00..00adc5924 100644
 --- a/apps/mobile/src/features/threads/thread-list-items.tsx
 +++ b/apps/mobile/src/features/threads/thread-list-items.tsx
-@@ -1,3 +1,5 @@
+@@ -1,4 +1,6 @@
+ import * as Atom from "effect/reactivity/Atom";
 +import { ThreadRowAttentionBadges } from "../infinity/ThreadRowAttentionBadges";
 +import type { RowAttentionSummary } from "../infinity/rowAttention";
  import {
    threadGroupRowLayout,
    type ThreadGroupDestination,
-@@ -1475,6 +1477,7 @@ export const ThreadListPendingRow = memo(function ThreadListPendingRow(props: {
+@@ -1491,6 +1493,7 @@ export const ThreadListPendingRow = memo(function ThreadListPendingRow(props: {
  
  export const ThreadListRow = memo(function ThreadListRow(props: {
    readonly outline?: ThreadGroupRow | undefined;
@@ -41,7 +42,7 @@ index 0e93d83..e96cd8a 100644
    /** The last row under its group's heading: the connector ends here. */
    readonly groupEnd?: boolean;
    /** The group holds the selected thread, which brightens its connector. */
-@@ -2426,7 +2429,12 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
+@@ -2517,7 +2520,12 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
    };
    const showsError =
      (rawStatus === "failed" || rawStatus === "limited") && Boolean(thread.runtime?.lastError);
@@ -55,7 +56,7 @@ index 0e93d83..e96cd8a 100644
    const statusNode = pendingSync ? (
      <Text className={cn("text-xs", rowItemContent.tone.time)}>{pendingLabel}</Text>
    ) : showsWoke ? (
-@@ -2517,6 +2525,9 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
+@@ -2609,6 +2617,9 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
        topTrailing={
          hasTopTrailing ? (
            <>

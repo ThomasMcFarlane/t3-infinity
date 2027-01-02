@@ -28,7 +28,7 @@ import { uuidv4 } from "../../lib/uuid";
 import { File, Paths } from "expo-file-system";
 import { getDocumentAsync } from "expo-document-picker";
 import Storage from "expo-sqlite/kv-store";
-import { removeDocumentPickerCacheFiles } from "../../lib/composerImages";
+import { removePickerCacheFiles } from "../../lib/composerImages";
 import { useGlobalVoiceInput } from "../voice-input/VoiceInputProvider";
 import { AttachmentStrip, PaperclipButton } from "./QuestionAttachmentStrip";
 import {
@@ -491,7 +491,7 @@ async function pickAndAttachToMdrComment({
       ),
     }));
   } finally {
-    await removeDocumentPickerCacheFiles([asset.uri]);
+    await removePickerCacheFiles([asset.uri]);
   }
 }
 
@@ -1110,7 +1110,7 @@ async function pickAndReadSecretIntakeFile(): Promise<PickedSecretFileResult> {
     };
   } finally {
     try {
-      await removeDocumentPickerCacheFiles([asset.uri]);
+      await removePickerCacheFiles([asset.uri]);
     } catch {
       // Best-effort cleanup of picker cache copy.
     }
@@ -1145,7 +1145,7 @@ async function cleanupAttachmentCacheFiles(uris: ReadonlyArray<string | null | u
   await removeAttachmentCacheFiles(uris, {
     cacheDirUri: Paths.cache.uri,
     createFile: (uri) => new File(uri),
-    removePickerCacheFiles: (pickerUris) => removeDocumentPickerCacheFiles(pickerUris),
+    removePickerCacheFiles: (pickerUris) => removePickerCacheFiles(pickerUris),
   });
 }
 

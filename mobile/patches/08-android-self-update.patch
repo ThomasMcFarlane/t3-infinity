@@ -1,3 +1,5 @@
+diff --git a/apps/mobile/src/features/home/HomeRouteScreen.tsx b/apps/mobile/src/features/home/HomeRouteScreen.tsx
+index 765b83dc5..ba0df1985 100644
 --- a/apps/mobile/src/features/home/HomeRouteScreen.tsx
 +++ b/apps/mobile/src/features/home/HomeRouteScreen.tsx
 @@ -1,4 +1,5 @@
@@ -6,7 +8,7 @@
  import { useAtomValue } from "@effect/atom-react";
  import { uuidv4 } from "../../lib/uuid";
  import { use, useEffect } from "react";
-@@ -242,6 +243,7 @@
+@@ -242,6 +243,7 @@ export function HomeRouteScreen() {
        />
  
        <UnofficialNotice dismissible />
@@ -14,16 +16,19 @@
        <HomeScreen
          bulkActions={threadListActions}
          catalogState={catalogState}
+diff --git a/apps/mobile/src/features/settings/SettingsAboutRouteScreen.tsx b/apps/mobile/src/features/settings/SettingsAboutRouteScreen.tsx
+index ec48118f5..a4404527c 100644
 --- a/apps/mobile/src/features/settings/SettingsAboutRouteScreen.tsx
 +++ b/apps/mobile/src/features/settings/SettingsAboutRouteScreen.tsx
-@@ -1,5 +1,6 @@
+@@ -1,6 +1,7 @@
  import { useAtomValue } from "@effect/atom-react";
+ import { appCommitUrl, COMMIT_TAP_COUNT } from "@t3tools/client-runtime/app-commit";
  import { UnofficialNotice } from "../infinity/UnofficialNotice";
 +import { SelfUpdateSection } from "../infinity/SelfUpdateSection";
  import { T, useGT } from "gt-react-native";
  import * as Dialog from "../../components/ui/Dialog";
  import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
-@@ -39,6 +40,7 @@
+@@ -40,6 +41,7 @@ export function SettingsAboutRouteScreen() {
          contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
        >
          <UnofficialNotice />

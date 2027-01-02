@@ -84,10 +84,10 @@ describe("Android Watched Tasks helpers and parity (mo-aenf56)", () => {
     assert.match(patch, /<WatchedTasksPanel key=\{target\.threadId\} threadId=\{target\.threadId\}/);
     assert.match(patch, /a\/apps\/mobile\/src\/features\/threads\/ThreadDetailScreen\.tsx/);
     assert.match(patch, /import \{ getWatchedTasksCopy, resolveWatchedTasksLocale \} from "\.\.\/infinity\/watchedTasks"/);
-    assert.match(patch, /-  const agentsSegment = hasSubagents \? resolveSubagentPillSegment\(turnSubagents, messages\) : null;/);
+    assert.match(patch, /\+  const agentsSegment =/);
     assert.match(patch, /\+    props\.draftMode \|\| !props\.selectedThreadDetailRef/);
-    assert.match(patch, /\+          label: watchedTasksCopy\.tasksPillLabel,/);
-    assert.match(patch, /\+          accessibilityLabel: watchedTasksCopy\.tasksPillAccessibilityLabel,/);
+    assert.match(patch, /\+\s+label: watchedTasksCopy\.tasksPillLabel,/);
+    assert.match(patch, /\+\s+accessibilityLabel: watchedTasksCopy\.tasksPillAccessibilityLabel,/);
     assert.doesNotMatch(patch, /-    onOpenAgents: hasSubagents/);
     assert.match(patch, /Agents & Tasks/);
 

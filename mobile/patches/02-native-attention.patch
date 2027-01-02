@@ -1,3 +1,5 @@
+diff --git a/apps/mobile/src/features/home/HomeRouteScreen.tsx b/apps/mobile/src/features/home/HomeRouteScreen.tsx
+index 397dee876..765b83dc5 100644
 --- a/apps/mobile/src/features/home/HomeRouteScreen.tsx
 +++ b/apps/mobile/src/features/home/HomeRouteScreen.tsx
 @@ -1,3 +1,4 @@
@@ -5,14 +7,16 @@
  import { useAtomValue } from "@effect/atom-react";
  import { uuidv4 } from "../../lib/uuid";
  import { use, useEffect } from "react";
-@@ -240,6 +241,7 @@
+@@ -240,6 +241,7 @@ export function HomeRouteScreen() {
          }}
        />
-
+ 
 +      <UnofficialNotice dismissible />
        <HomeScreen
          bulkActions={threadListActions}
          catalogState={catalogState}
+diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
+index b7e2c6b1c..7dba9a1b0 100644
 --- a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
 +++ b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
 @@ -1,3 +1,4 @@
@@ -20,7 +24,7 @@
  import { leadingBoundary } from "@t3tools/client-runtime/composer-editor/inline-context-references";
  import { ChildThreadApprovals } from "./ChildThreadApprovals";
  import { useFormattingLocale } from "../../i18n/formattingLocale";
-@@ -1251,9 +1252,9 @@
+@@ -1366,9 +1367,9 @@ function ThreadDetailBody(
      readonly collapsed: boolean;
    } | null>(null);
    const activeUserInputRequestId = props.activePendingUserInput?.requestId ?? null;
@@ -32,12 +36,10 @@
      props.creationState?.kind === "failed" ||
      threadHandoffClosesComposer(props.selectedThread.handoff);
    const pendingMessageEditBlocked =
-@@ -1387,16 +1388,6 @@
-   const questionBottomInset = activeUserInputRequestId !== null ? composerBottomInset : 0;
-   const composerPanelsHeightStyle = useAnimatedStyle(() => ({
+@@ -1509,17 +1510,6 @@ function ThreadDetailBody(
      maxHeight: pendingUserInputMaxHeight.value + questionBottomInset,
--    flexGrow: 0,
--  }));
+     flexGrow: 0,
+   }));
 -  // Questions overlay the composer on iOS; an approval sits above it, so it gives up its height.
 -  const approvalHeightStyle = useAnimatedStyle(() => ({
 -    maxHeight: derivePendingUserInputMaxHeight({
@@ -45,11 +47,14 @@
 -      keyboardHeight: keyboardStickyEnabled ? -keyboardTranslation.value : 0,
 -      navigationHeaderHeight,
 -      composerOverlapHeight,
+-      growthReserve: null,
 -    }),
-     flexGrow: 0,
-   }));
+-    flexGrow: 0,
+-  }));
    // The usage panel stacks with the composer and any approval card, so it gets
-@@ -2214,40 +2205,36 @@
+   // whatever room they leave below the header. Measured only while it is open
+   // so typing in the composer does not re-render the screen.
+@@ -2340,40 +2330,36 @@ function ThreadDetailBody(
                        environmentId={props.environmentId}
                        threadId={props.selectedThread.id}
                      />
@@ -114,7 +119,7 @@
                              environmentId={props.environmentId}
                              threadId={props.selectedThread.id}
                              workspaceRoot={props.threadCwd}
-@@ -2259,11 +2245,6 @@
+@@ -2385,11 +2371,6 @@ function ThreadDetailBody(
                              onStopThread={props.onStopThread}
                              cardProgress={userInputCardProgress}
                              cardCoverage={userInputCardCoverage}
@@ -126,7 +131,7 @@
                              onInputFocusChange={handleOwnedInputFocusChange}
                              drafts={props.activePendingUserInputDrafts}
                              answers={props.activePendingUserInputAnswers}
-@@ -2273,8 +2254,9 @@
+@@ -2399,8 +2380,9 @@ function ThreadDetailBody(
                              onSubmit={props.onSubmitUserInput}
                              onDismiss={props.onDismissUserInput}
                            />

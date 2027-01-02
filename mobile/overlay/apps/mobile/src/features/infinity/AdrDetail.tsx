@@ -5,7 +5,7 @@ import { getDocumentAsync } from "expo-document-picker";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useControlTheme } from "../../components/ui/useControlTheme";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
-import { removeDocumentPickerCacheFiles } from "../../lib/composerImages";
+import { removePickerCacheFiles } from "../../lib/composerImages";
 import { uuidv4 } from "../../lib/uuid";
 import { useGlobalVoiceInput } from "../voice-input/VoiceInputProvider";
 import {
@@ -151,7 +151,7 @@ async function pickAndUploadProjectAttachmentFile(
       ),
     );
   } finally {
-    await removeDocumentPickerCacheFiles([asset.uri]);
+    await removePickerCacheFiles([asset.uri]);
   }
 }
 

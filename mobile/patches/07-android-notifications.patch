@@ -1,6 +1,8 @@
+diff --git a/apps/mobile/app.config.ts b/apps/mobile/app.config.ts
+index 5d2aef237..e7f73deac 100644
 --- a/apps/mobile/app.config.ts
 +++ b/apps/mobile/app.config.ts
-@@ -297,6 +297,7 @@
+@@ -294,6 +294,7 @@ const config: ExpoConfig = {
      predictiveBackGestureEnabled: true,
      // expo-sensors declares this for its pedometer, which the app does not use.
      blockedPermissions: ["android.permission.ACTIVITY_RECOGNITION"],
@@ -8,10 +10,11 @@
    },
    web: {
      favicon: variant.assets.appIcon,
+diff --git a/apps/mobile/src/App.tsx b/apps/mobile/src/App.tsx
+index 6bc7b58c3..01eace2ff 100644
 --- a/apps/mobile/src/App.tsx
 +++ b/apps/mobile/src/App.tsx
-@@ -70,7 +70,8 @@
- } from "./state/threads";
+@@ -72,6 +72,7 @@ import {
  import { environmentShell, shellCachesReadAtom } from "./state/shell";
  import { OverlayPortalHost } from "./components/ui/OverlayPortal";
  import { startMomento } from "./features/infinity/useMomento";
@@ -19,7 +22,7 @@
  import { useControlTheme } from "./components/ui/useControlTheme";
  import { preloadWelcomeArt } from "./components/ui/WelcomeIntro";
  import {
-@@ -415,6 +416,7 @@
+@@ -469,6 +470,7 @@ export default function App() {
  
  function AppContent() {
    useEffect(startMomento, []);
@@ -27,11 +30,38 @@
    const { themeAppearance, themeMode, isReady } = useAppearancePreferences();
    const navigationTheme = useMobileNavigationTheme();
  
+diff --git a/apps/mobile/src/features/agent-awareness/notificationNavigation.ts b/apps/mobile/src/features/agent-awareness/notificationNavigation.ts
+index cf97fa58b..bb2cfa56b 100644
+--- a/apps/mobile/src/features/agent-awareness/notificationNavigation.ts
++++ b/apps/mobile/src/features/agent-awareness/notificationNavigation.ts
+@@ -4,6 +4,10 @@ import { whenRootNavigationReady } from "../../lib/rootNavigation";
+ import { consumeAndroidLaunchIntent } from "../../native/androidLaunchIntent";
+ import { setAndroidThreadOnScreen } from "./androidNotifications";
+ import { foregroundNotificationBehavior } from "./foregroundNotificationBehavior";
++import {
++  handleInfinityNotificationResponse,
++  setInfinityNotificationNavigator,
++} from "../infinity/useNotifications";
+ import { routeAgentNotificationResponseOnce, threadDeepLinkOnScreen } from "./notificationPayload";
+ import { consumeLastAgentNotificationResponse } from "./notificationResponseConsumer";
+ 
+@@ -28,7 +32,11 @@ export function installAgentNotificationNavigation(navigate: (href: string) => v
+       Promise.resolve(foregroundNotificationBehavior(notification, deepLinkOnScreen)),
+   });
+ 
++  setInfinityNotificationNavigator(navigate);
+   const handleResponse = (response: Notifications.NotificationResponse): void => {
++    if (handleInfinityNotificationResponse(response, navigate, { handledResponseIds })) {
++      return;
++    }
+     routeAgentNotificationResponseOnce({ handledResponseIds, response, navigate });
+   };
+   const subscription = Notifications.addNotificationResponseReceivedListener(handleResponse);
 diff --git a/apps/mobile/src/features/settings/SettingsNotificationsRouteScreen.tsx b/apps/mobile/src/features/settings/SettingsNotificationsRouteScreen.tsx
-index 755b6bd..051a942 100644
+index 77900be12..b0f773b9e 100644
 --- a/apps/mobile/src/features/settings/SettingsNotificationsRouteScreen.tsx
 +++ b/apps/mobile/src/features/settings/SettingsNotificationsRouteScreen.tsx
-@@ -20,7 +20,6 @@ import { useRef, useState, useSyncExternalStore } from "react";
+@@ -35,7 +35,6 @@ import { useRef, useState, useSyncExternalStore } from "react";
  import { Linking, Platform } from "react-native";
  import { useSafeAreaInsets } from "react-native-safe-area-context";
  
@@ -39,7 +69,7 @@ index 755b6bd..051a942 100644
  import {
    createEnvironmentCommand,
    isAtomCommandInterrupted,
-@@ -54,6 +53,7 @@ import {
+@@ -69,6 +68,7 @@ import {
  } from "../cloud/linkEnvironment";
  import { refreshManagedRelayEnvironments } from "../cloud/managedRelayState";
  import { hasCloudPublicConfig, resolveRelayClerkTokenOptions } from "../cloud/publicConfig";
@@ -47,7 +77,7 @@ index 755b6bd..051a942 100644
  import { makePermissionStatusAtom } from "../../lib/permissionStatusAtom";
  import { runtime } from "../../lib/runtime";
  import { mobilePreferencesAtom, saveMobilePreferences } from "../../state/preferences";
-@@ -188,20 +188,8 @@ function useNotificationsReady(): boolean {
+@@ -233,20 +233,8 @@ function PhoneAlertHoldRow() {
  }
  
  export function SettingsNotificationsRouteScreen() {
@@ -70,10 +100,10 @@ index 755b6bd..051a942 100644
  
    return <ConfiguredSettingsNotificationsRouteScreen />;
 diff --git a/apps/mobile/src/features/settings/SettingsRouteScreen.tsx b/apps/mobile/src/features/settings/SettingsRouteScreen.tsx
-index c7dbfbb..23a83f6 100644
+index 8ae80e73d..9a88e41c9 100644
 --- a/apps/mobile/src/features/settings/SettingsRouteScreen.tsx
 +++ b/apps/mobile/src/features/settings/SettingsRouteScreen.tsx
-@@ -154,6 +154,12 @@ function LocalSettingsRouteScreen() {
+@@ -158,6 +158,12 @@ function LocalSettingsRouteScreen() {
        connections={[
          environmentsRow(gt`Environments`, Object.keys(savedConnectionsById).length),
          accessRow(gt`Sharing & access`, Object.keys(savedConnectionsById).length),
@@ -87,10 +117,10 @@ index c7dbfbb..23a83f6 100644
      />
    );
 diff --git a/apps/mobile/src/persistence/mobile-preferences.ts b/apps/mobile/src/persistence/mobile-preferences.ts
-index 3f4b341..b93d015 100644
+index 7c8098a61..3b6791b5d 100644
 --- a/apps/mobile/src/persistence/mobile-preferences.ts
 +++ b/apps/mobile/src/persistence/mobile-preferences.ts
-@@ -143,6 +143,16 @@ export interface Preferences {
+@@ -153,6 +153,16 @@ export interface Preferences {
    readonly liveActivitiesEnabled?: boolean;
    /** Push only approvals, questions and failures; finished turns stay quiet. */
    readonly notificationsOnlyWhenNeeded?: boolean;
@@ -107,7 +137,7 @@ index 3f4b341..b93d015 100644
    readonly themeId?: MobileThemeId;
    readonly lightThemeId?: MobileThemeId;
    readonly darkThemeId?: MobileThemeId;
-@@ -277,6 +286,7 @@ function sanitizePreferences(parsed: Preferences): Preferences {
+@@ -300,6 +310,7 @@ function sanitizePreferences(parsed: Preferences): Preferences {
      pullRequestMergeMethod?: PullRequestMergeMethod;
      liveActivitiesEnabled?: boolean;
      notificationsOnlyWhenNeeded?: boolean;
@@ -115,7 +145,7 @@ index 3f4b341..b93d015 100644
      themeId?: MobileThemeId;
      lightThemeId?: MobileThemeId;
      darkThemeId?: MobileThemeId;
-@@ -381,6 +391,20 @@ function sanitizePreferences(parsed: Preferences): Preferences {
+@@ -408,6 +419,22 @@ function sanitizePreferences(parsed: Preferences): Preferences {
    if (typeof parsed.notificationsOnlyWhenNeeded === "boolean") {
      preferences.notificationsOnlyWhenNeeded = parsed.notificationsOnlyWhenNeeded;
    }
@@ -130,34 +160,11 @@ index 3f4b341..b93d015 100644
 +      ...(raw.tapDestination === "inbox" || raw.tapDestination === "thread"
 +        ? { tapDestination: raw.tapDestination }
 +        : {}),
-+      ...(typeof raw.autoPromptAttempted === "boolean" ? { autoPromptAttempted: raw.autoPromptAttempted } : {}),
++      ...(typeof raw.autoPromptAttempted === "boolean"
++        ? { autoPromptAttempted: raw.autoPromptAttempted }
++        : {}),
 +    };
 +  }
-   if (
-     typeof parsed.themeId === "string" &&
-     (MOBILE_THEME_IDS as readonly string[]).includes(parsed.themeId)
-diff --git a/apps/mobile/src/features/agent-awareness/notificationNavigation.ts b/apps/mobile/src/features/agent-awareness/notificationNavigation.ts
---- a/apps/mobile/src/features/agent-awareness/notificationNavigation.ts
-+++ b/apps/mobile/src/features/agent-awareness/notificationNavigation.ts
-@@ -4,6 +4,10 @@ import { whenRootNavigationReady } from "../../lib/rootNavigation";
- import { consumeAndroidLaunchIntent } from "../../native/androidLaunchIntent";
- import { setAndroidThreadOnScreen } from "./androidNotifications";
- import { foregroundNotificationBehavior } from "./foregroundNotificationBehavior";
-+import {
-+  handleInfinityNotificationResponse,
-+  setInfinityNotificationNavigator,
-+} from "../infinity/useNotifications";
- import { routeAgentNotificationResponseOnce, threadDeepLinkOnScreen } from "./notificationPayload";
- import { consumeLastAgentNotificationResponse } from "./notificationResponseConsumer";
- 
-@@ -29,6 +33,10 @@ export function installAgentNotificationNavigation(navigate: (href: string) => v
-   });
- 
-+  setInfinityNotificationNavigator(navigate);
-   const handleResponse = (response: Notifications.NotificationResponse): void => {
-+    if (handleInfinityNotificationResponse(response, navigate, { handledResponseIds })) {
-+      return;
-+    }
-     routeAgentNotificationResponseOnce({ handledResponseIds, response, navigate });
-   };
-   const subscription = Notifications.addNotificationResponseReceivedListener(handleResponse);
+   if (parsed.customThemes !== undefined) {
+     preferences.customThemes = readSavedMobileThemes(parsed.customThemes);
+   }

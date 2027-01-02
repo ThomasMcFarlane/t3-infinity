@@ -1,6 +1,8 @@
+diff --git a/apps/mobile/src/features/home/HomeScreen.tsx b/apps/mobile/src/features/home/HomeScreen.tsx
+index 4d74a7bb1..a04057144 100644
 --- a/apps/mobile/src/features/home/HomeScreen.tsx
 +++ b/apps/mobile/src/features/home/HomeScreen.tsx
-@@ -846,6 +846,7 @@
+@@ -858,6 +858,7 @@ export function HomeScreen(props: HomeScreenProps) {
        <ThreadListRow
          attention={sidebar.rowAttentionMap.get(threadKey) ?? null}
          attentionStatus={attentionStatus(sidebar.attention.get(keyOf(thread)))}
@@ -8,48 +10,11 @@
          threadSwipes={threadSwipes}
          rowLayout={rowLayout}
          pane={sidebarSurface ? "sidebar" : "screen"}
---- a/apps/mobile/src/features/threads/ThreadNavigationSidebar.tsx
-+++ b/apps/mobile/src/features/threads/ThreadNavigationSidebar.tsx
-@@ -655,6 +655,7 @@
-           <ThreadListRow
-             attention={sidebar.rowAttentionMap.get(keyOf(thread)) ?? null}
-             attentionStatus={attentionStatus(sidebar.attention.get(keyOf(thread)))}
-+            backgroundStatus={sidebar.backgroundStatusMap.get(keyOf(thread)) ?? null}
-             threadSwipes={threadSwipes}
-             rowLayout={rowLayout}
-             selectionMode={selectionMode}
---- a/apps/mobile/src/features/threads/thread-list-items.tsx
-+++ b/apps/mobile/src/features/threads/thread-list-items.tsx
-@@ -1489,6 +1489,7 @@
-   readonly groupActive?: boolean;
-   readonly thread: EnvironmentThreadShell;
-   readonly attentionStatus?: "approval" | "input" | "adr" | "ready_for_test" | undefined;
-+  readonly backgroundStatus?: "working" | "waiting" | null | undefined;
-   readonly variant: ThreadListVariant;
-   readonly hasQueuedMessages?: boolean;
-   readonly snoozed?: boolean;
-@@ -1655,10 +1656,16 @@
-       : rowAppearance.swipeContainerStyle;
- 
-   const rawStatus = resolveThreadListStatus(thread);
-+  const baseRowStatus = resolveThreadListRowStatus(thread);
-   const status =
-     props.attentionStatus === "approval" || props.attentionStatus === "input"
-       ? props.attentionStatus
--      : resolveThreadListRowStatus(thread);
-+      : (baseRowStatus === "ready" || baseRowStatus === "waiting") &&
-+          props.backgroundStatus === "working"
-+        ? "working"
-+        : baseRowStatus === "ready" && props.backgroundStatus === "waiting"
-+          ? "waiting"
-+          : baseRowStatus;
-   const isUnread = status === "ready" && threadHasUnseenCompletion(thread);
-   const showsWoke = status === "ready" && props.wokeAt !== null;
-   const liveSyncing = useAtomValue(staleThreadRowEnvironmentIdsAtom, (ids) =>
+diff --git a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
+index fee6fefd2..59b8ac91f 100644
 --- a/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
 +++ b/apps/mobile/src/features/threads/ThreadDetailScreen.tsx
-@@ -2260,7 +2260,12 @@
-                         threadTitle={props.selectedThread.title}
+@@ -2423,6 +2423,11 @@ function ThreadDetailBody(
                          environmentId={props.environmentId}
                          workspacePath={props.projectWorkspaceRoot}
                          running={props.activityRun?.status === "running" || props.runlessWorkActive}
@@ -61,3 +26,41 @@
                          activity={extensionStatus?.label ?? props.activityRun?.providerStartingLabel}
                          startedAt={props.activeWorkStartedAt}
                          provider={props.serverConfig?.providers.find(p => p.instanceId === props.selectedThread.modelSelection.instanceId)?.driver}
+diff --git a/apps/mobile/src/features/threads/ThreadNavigationSidebar.tsx b/apps/mobile/src/features/threads/ThreadNavigationSidebar.tsx
+index 600a625a1..5cd356e85 100644
+--- a/apps/mobile/src/features/threads/ThreadNavigationSidebar.tsx
++++ b/apps/mobile/src/features/threads/ThreadNavigationSidebar.tsx
+@@ -657,6 +657,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
+           <ThreadListRow
+             attention={sidebar.rowAttentionMap.get(keyOf(thread)) ?? null}
+             attentionStatus={attentionStatus(sidebar.attention.get(keyOf(thread)))}
++            backgroundStatus={sidebar.backgroundStatusMap.get(keyOf(thread)) ?? null}
+             threadSwipes={threadSwipes}
+             rowLayout={rowLayout}
+             selectionMode={selectionMode}
+diff --git a/apps/mobile/src/features/threads/thread-list-items.tsx b/apps/mobile/src/features/threads/thread-list-items.tsx
+index 665f6471b..ca902411e 100644
+--- a/apps/mobile/src/features/threads/thread-list-items.tsx
++++ b/apps/mobile/src/features/threads/thread-list-items.tsx
+@@ -1512,6 +1512,7 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
+   readonly groupActive?: boolean;
+   readonly thread: EnvironmentThreadShell;
+   readonly attentionStatus?: "approval" | "input" | "adr" | "ready_for_test" | undefined;
++  readonly backgroundStatus?: "working" | "waiting" | null | undefined;
+   readonly variant: ThreadListVariant;
+   readonly hasQueuedMessages?: boolean;
+   readonly snoozed?: boolean;
+@@ -1692,7 +1693,12 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
+   const status =
+     props.attentionStatus === "approval" || props.attentionStatus === "input"
+       ? props.attentionStatus
+-      : baseStatus;
++      : (baseStatus === "ready" || baseStatus === "waiting") &&
++          props.backgroundStatus === "working"
++        ? "working"
++        : baseStatus === "ready" && props.backgroundStatus === "waiting"
++          ? "waiting"
++          : baseStatus;
+   const captainLine = captainRowLine(thread, captainNeeds, m);
+   const isUnread = status === "ready" && threadHasUnseenCompletion(thread);
+   const showsWoke = status === "ready" && props.wokeAt !== null;

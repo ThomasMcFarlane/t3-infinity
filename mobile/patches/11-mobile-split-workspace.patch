@@ -1,5 +1,5 @@
 diff --git a/apps/mobile/src/Stack.tsx b/apps/mobile/src/Stack.tsx
-index 90dbaad..543af99 100644
+index d1c24d61e..99b9f65df 100644
 --- a/apps/mobile/src/Stack.tsx
 +++ b/apps/mobile/src/Stack.tsx
 @@ -80,8 +80,8 @@ import { ThreadBackgroundWorkSheet } from "./features/threads/ThreadBackgroundWo
@@ -12,7 +12,7 @@ index 90dbaad..543af99 100644
  import { McpAppFullscreenScreen } from "./features/threads/McpAppFullscreenScreen";
  import { ConnectionsRouteScreen } from "./features/connection/ConnectionsRouteScreen";
  import { WelcomeRouteScreen } from "./features/connection/WelcomeRouteScreen";
-@@ -766,7 +766,7 @@ const RootStackConfig = createWorkspaceStackNavigator({
+@@ -829,7 +829,7 @@ const RootStackConfig = createWorkspaceStackNavigator({
        options: SEARCH_SHEET_ROUTE,
      }),
      Thread: createNativeStackScreen({
@@ -22,12 +22,12 @@ index 90dbaad..543af99 100644
        options: pageRoute({ duoMinimize: "onScrollUp" }),
      }),
 diff --git a/apps/mobile/vite.config.ts b/apps/mobile/vite.config.ts
-index d749b17..917ff26 100644
+index 31a4c262f..910a8f35a 100644
 --- a/apps/mobile/vite.config.ts
 +++ b/apps/mobile/vite.config.ts
-@@ -6,6 +6,8 @@ import "vite-plus/test/config";
- import { testWorkerLimit } from "../../packages/shared/src/testing/workerLimit.ts";
-
+@@ -14,6 +14,8 @@ const unitSetup = [
+ ];
+ 
  const reactTests = [
 +  "src/features/infinity/MobileSplitWorkspace.test.tsx",
 +  "src/features/infinity/SplitThreadRoute.test.tsx",

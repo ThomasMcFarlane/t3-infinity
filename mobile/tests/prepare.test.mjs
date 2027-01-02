@@ -28,7 +28,7 @@ function fixture(t) {
 test("a moved branch, wrong origin and non-empty workspace fail closed", (t) => {
   const root = fixture(t);
   const pin = readUpstreamPin("mobile/upstream.json");
-  assert.equal(pin.commit, "8f88ab7b7c497713360bb7b6cd888e9d49809b8a");
+  assert.equal(pin.commit, "afed833cbc84ee56883b998e7a1826ce3c8f8458");
   const file = join(root, "pin.json");
   for (const change of [{ commit: "main" }, { repository: "file:///unknown" }]) {
     writeFileSync(file, JSON.stringify({ ...pin, ...change }));

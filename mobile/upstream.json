@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/pingdotgg/t3code.git",
-  "tag": "v0.1.19-nightly.20261227.6885",
-  "commit": "8f88ab7b7c497713360bb7b6cd888e9d49809b8a",
+  "tag": "v0.1.19-nightly.20270101.7146",
+  "commit": "afed833cbc84ee56883b998e7a1826ce3c8f8458",
   "sparse": [
     ".github/actions",
     "apps/mobile",
