@@ -665,4 +665,44 @@ export function safeWatchedTaskUrl(
   }
 }
 
+export function watchedIssuesEqual(
+  a: ReadonlyArray<WatchedIssue>,
+  b: ReadonlyArray<WatchedIssue>,
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const ia = a[i];
+    const ib = b[i];
+    if (ia === ib) continue;
+    if (!ia || !ib) return false;
+    if (
+      ia.issue_id !== ib.issue_id ||
+      ia.status !== ib.status ||
+      ia.title !== ib.title ||
+      ia.updated_at !== ib.updated_at ||
+      ia.finished_at !== ib.finished_at ||
+      ia.note !== ib.note ||
+      ia.open_question_count !== ib.open_question_count ||
+      ia.eta !== ib.eta ||
+      ia.progress !== ib.progress ||
+      ia.progress_pct !== ib.progress_pct ||
+      ia.priority !== ib.priority ||
+      ia.lease_expired !== ib.lease_expired ||
+      ia.lease_expires_at !== ib.lease_expires_at ||
+      ia.lease_state !== ib.lease_state ||
+      ia.last_lease_outcome !== ib.last_lease_outcome ||
+      ia.last_lease_ended_at !== ib.last_lease_ended_at ||
+      ia.lease?.t3_thread_link !== ib.lease?.t3_thread_link ||
+      ia.lease?.state !== ib.lease?.state ||
+      ia.lease?.outcome !== ib.lease?.outcome ||
+      ia.lease?.expires_at !== ib.lease?.expires_at ||
+      ia.url !== ib.url
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export type { WatchedIssue };

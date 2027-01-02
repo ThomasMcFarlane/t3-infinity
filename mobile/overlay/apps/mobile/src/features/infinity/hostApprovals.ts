@@ -8,10 +8,17 @@ export type HostApprovalThreadRef = {
 
 export type HostPendingRuntimeRequestSummary = {
   readonly id?: string | null;
+  readonly kind?: string | null;
+  readonly requestKind?: string | null;
+  readonly title?: string | null;
+  readonly appName?: string | null;
+  readonly detail?: string | null;
+  readonly reason?: string | null;
   readonly status?: string | null;
-  readonly expiresAt?: string | number | null;
-  readonly expires_at?: string | number | null;
-  readonly expiry?: string | number | null;
+  readonly createdAt?: unknown;
+  readonly expiresAt?: unknown;
+  readonly expires_at?: unknown;
+  readonly expiry?: unknown;
 };
 
 export type HostApprovalThreadCandidate = {
@@ -21,6 +28,12 @@ export type HostApprovalThreadCandidate = {
   readonly projectId?: string | null;
   readonly hasPendingApprovals?: boolean | null;
   readonly hasPendingUserInput?: boolean | null;
+  readonly pendingApprovalCount?: number | null;
+  readonly pendingUserInputCount?: number | null;
+  readonly pendingRequestCount?: number | null;
+  readonly updatedAt?: unknown;
+  readonly lastActivityAt?: unknown;
+  readonly pendingUserInputAt?: unknown;
   readonly archivedAt?: unknown;
   readonly deletedAt?: unknown;
   readonly settledOverride?: string | null;
@@ -35,6 +48,7 @@ export type HostApprovalThreadCandidate = {
     readonly settledOverride?: string | null;
     readonly settled?: boolean | null;
     readonly settledAt?: unknown;
+    readonly updatedAt?: unknown;
     readonly pendingRuntimeRequest?: HostPendingRuntimeRequestSummary | null;
   } | null;
 };
@@ -79,11 +93,63 @@ function threadKey(environmentId: string, threadId: string): string {
   return `${clean(environmentId)}:${clean(threadId)}`;
 }
 
-function normaliseExpiryMs(raw: unknown): number | null {
+function extractEpochMs(raw: unknown): number | null {
   if (raw === null || raw === undefined || raw === "") return null;
-  const ms = typeof raw === "number" ? raw : Date.parse(String(raw));
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : null;
+  }
+  if (raw instanceof Date) {
+    const ms = raw.getTime();
+    return Number.isFinite(ms) && ms > 0 ? Math.round(ms) : null;
+  }
+  if (typeof raw === "object") {
+    const obj = raw as { epochMillis?: unknown; epochMilliseconds?: unknown };
+    const candidate =
+      typeof obj.epochMillis === "number"
+        ? obj.epochMillis
+        : typeof obj.epochMilliseconds === "number"
+          ? obj.epochMilliseconds
+          : null;
+    if (candidate !== null && Number.isFinite(candidate) && candidate > 0) {
+      return Math.round(candidate);
+    }
+  }
+  const ms = Date.parse(String(raw));
   if (!Number.isFinite(ms) || ms <= 0) return null;
   return Math.round(ms);
+}
+
+function normaliseExpiryMs(raw: unknown): number | null {
+  return extractEpochMs(raw);
+}
+
+function normaliseCreatedAtString(raw: unknown): string {
+  if (typeof raw === "string") return raw.trim();
+  const ms = extractEpochMs(raw);
+  return ms !== null ? new Date(ms).toISOString() : "";
+}
+
+const INTERNAL_RUNTIME_REQUEST_KINDS = new Set(["auth_refresh", "dynamic_tool_call"]);
+
+export function isInternalRuntimeRequestKind(kind: unknown): boolean {
+  return INTERNAL_RUNTIME_REQUEST_KINDS.has(clean(kind).toLowerCase());
+}
+
+export function isUserInputRuntimeRequestKind(kind: unknown): boolean {
+  const normalized = clean(kind).toLowerCase();
+  return normalized === "user_input" || normalized === "user-input" || normalized === "input";
+}
+
+export function isUserInputApprovalCandidateThread(
+  thread: HostApprovalThreadCandidate | null | undefined,
+): boolean {
+  if (!thread) return false;
+  if (thread.hasPendingUserInput === true) return true;
+  if (typeof thread.pendingUserInputCount === "number" && thread.pendingUserInputCount > 0) {
+    return true;
+  }
+  const summary = thread.source?.pendingRuntimeRequest ?? null;
+  return Boolean(summary && isUserInputRuntimeRequestKind(summary.kind ?? summary.requestKind));
 }
 
 /**
@@ -230,10 +296,23 @@ export function selectInboxApprovalThreads<T extends HostApprovalThreadCandidate
     const tid = clean(thread.id);
     if (!envId || !tid) continue;
     if (connectedIds && !connectedIds.has(envId)) continue;
+    const summary = thread.source?.pendingRuntimeRequest ?? null;
+    const summaryIsInternal = Boolean(
+      summary && isInternalRuntimeRequestKind(summary.kind ?? summary.requestKind),
+    );
+    const hasExplicitApprovalCount =
+      typeof thread.pendingApprovalCount === "number" && thread.pendingApprovalCount > 0;
+    const hasExplicitUserInputCount =
+      typeof thread.pendingUserInputCount === "number" && thread.pendingUserInputCount > 0;
     const hasPendingRequest =
-      thread.hasPendingApprovals === true ||
+      (!summaryIsInternal &&
+        (thread.hasPendingApprovals === true ||
+          hasExplicitApprovalCount ||
+          (typeof thread.pendingRequestCount === "number" && thread.pendingRequestCount > 0) ||
+          Boolean(summary))) ||
       thread.hasPendingUserInput === true ||
-      Boolean(thread.source?.pendingRuntimeRequest);
+      hasExplicitUserInputCount ||
+      (summaryIsInternal && hasExplicitApprovalCount);
     if (!hasPendingRequest) continue;
     const key = threadKey(envId, tid);
     if (ownKey && key === ownKey) continue;
@@ -494,4 +573,197 @@ export function summarizeHostPendingRequests(
   }
 
   return { loadedThreadKeys, approvalCountsByThread, userInputCountsByThread };
+}
+
+export const MAX_HYDRATED_HOST_APPROVAL_THREADS = 16;
+export const MAX_HYDRATED_USER_INPUT_PROBE_THREADS = 8;
+
+function candidateRecencyMs(thread: HostApprovalThreadCandidate): number {
+  const raw =
+    thread.pendingUserInputAt ??
+    thread.lastActivityAt ??
+    thread.updatedAt ??
+    thread.source?.updatedAt ??
+    null;
+  return extractEpochMs(raw) ?? 0;
+}
+
+/**
+ * Caps on-demand background thread-detail hydration to the most recently active
+ * candidate threads so opening the Approvals tab never storms WS syncs across
+ * the whole fleet.
+ */
+export function capHydratedApprovalThreads<T extends HostApprovalThreadCandidate>(
+  candidates: ReadonlyArray<T>,
+  maxCount: number = MAX_HYDRATED_HOST_APPROVAL_THREADS,
+): T[] {
+  if (!Array.isArray(candidates) || candidates.length === 0) return [];
+  const cap = Math.max(0, Math.floor(maxCount));
+  if (cap === 0) return [];
+  if (candidates.length <= cap) return candidates.slice();
+  return candidates
+    .slice()
+    .sort((a, b) => candidateRecencyMs(b) - candidateRecencyMs(a))
+    .slice(0, cap);
+}
+
+export type ShellDerivedHostApproval = {
+  readonly thread: HostApprovalThreadRef;
+  readonly title: string;
+  readonly projectId: string;
+  readonly approval: HostApprovalSummary & {
+    readonly createdAt: string;
+  };
+  readonly expiresAtMs: number | null;
+};
+
+export type ShellHostPendingSnapshot = {
+  readonly loadedThreadKeys: ReadonlySet<string>;
+  readonly approvals: ReadonlyArray<ShellDerivedHostApproval>;
+  readonly userInputs: ReadonlyArray<HostPendingRequestItem>;
+};
+
+function clampShellPendingCount(raw: number | null | undefined, fallbackFlag: boolean): number {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return Math.min(20, Math.floor(raw));
+  }
+  return fallbackFlag ? 1 : 0;
+}
+
+/**
+ * Derives lightweight host pending approval and user-input summaries strictly
+ * from thread shell metadata without mounting any per-thread detail atoms or
+ * opening background thread-detail WS subscriptions.
+ */
+export function deriveShellHostPendingSnapshot<T extends HostApprovalThreadCandidate>(
+  threads: ReadonlyArray<T> | null | undefined,
+  options?: {
+    readonly connectedEnvironmentIds?: ReadonlySet<string> | null;
+    readonly ownRef?: { readonly environmentId?: string | null; readonly threadId?: string | null } | null;
+  },
+): ShellHostPendingSnapshot {
+  const candidates = selectInboxApprovalThreads(threads, options?.ownRef ?? null, {
+    connectedEnvironmentIds: options?.connectedEnvironmentIds ?? null,
+  });
+  const loadedThreadKeys = new Set<string>();
+  const approvals: ShellDerivedHostApproval[] = [];
+  const userInputs: HostPendingRequestItem[] = [];
+
+  for (const thread of candidates) {
+    const envId = clean(thread.environmentId);
+    const tid = clean(thread.id);
+    if (!envId || !tid) continue;
+    const key = threadKey(envId, tid);
+    const ref: HostApprovalThreadRef = { environmentId: envId, threadId: tid };
+    const summary = thread.source?.pendingRuntimeRequest ?? null;
+    const summaryKind = clean(summary?.kind ?? summary?.requestKind).toLowerCase();
+    const summaryId = clean(summary?.id);
+    const summaryStatus = clean(summary?.status) || null;
+    const summaryExpiryMs = summary
+      ? normaliseExpiryMs(summary.expiresAt ?? summary.expires_at ?? summary.expiry)
+      : null;
+
+    if (summary) {
+      // Only treat the shell summary as authoritative over boolean flags when the
+      // shell actually carries a pendingRuntimeRequest summary (for expiry filtering).
+      loadedThreadKeys.add(key);
+    }
+
+    const summaryIsInternal = Boolean(summary && isInternalRuntimeRequestKind(summaryKind));
+    const summaryIsUserInput = Boolean(summary && isUserInputRuntimeRequestKind(summaryKind));
+    const summaryIsApproval = Boolean(summary) && !summaryIsUserInput && !summaryIsInternal;
+
+    const approvalCount = summaryIsInternal
+      ? clampShellPendingCount(thread.pendingApprovalCount, false)
+      : clampShellPendingCount(
+          thread.pendingApprovalCount,
+          thread.hasPendingApprovals === true ||
+            summaryIsApproval ||
+            (!summaryIsUserInput &&
+              thread.hasPendingUserInput !== true &&
+              typeof thread.pendingRequestCount === "number" &&
+              thread.pendingRequestCount > 0),
+        );
+    const userInputCount = clampShellPendingCount(
+      thread.pendingUserInputCount,
+      thread.hasPendingUserInput === true || summaryIsUserInput,
+    );
+
+    const threadTitle = clean(thread.title);
+    const projectId = clean(thread.projectId);
+    const createdAt = normaliseCreatedAtString(summary?.createdAt);
+
+    for (let i = 0; i < approvalCount; i += 1) {
+      const requestId =
+        i === 0 && summaryId && summaryIsApproval
+          ? summaryId
+          : `shell-approval:${envId}:${tid}:${i}`;
+      const appName = clean(summary?.appName ?? summary?.title);
+      const detail = clean(summary?.detail);
+      const reason = clean(summary?.reason);
+      const requestKind = clean(summary?.requestKind) || "permission";
+      approvals.push({
+        thread: ref,
+        title: threadTitle,
+        projectId,
+        approval: {
+          requestId,
+          requestKind,
+          createdAt,
+          ...(appName ? { appName } : {}),
+          ...(detail ? { detail } : {}),
+          ...(reason ? { reason } : {}),
+          ...(summaryStatus ? { status: summaryStatus } : {}),
+        },
+        expiresAtMs: i === 0 && summaryIsApproval ? summaryExpiryMs : null,
+      });
+    }
+
+    for (let i = 0; i < userInputCount; i += 1) {
+      const requestId =
+        i === 0 && summaryId && summaryIsUserInput
+          ? summaryId
+          : `shell-input:${envId}:${tid}:${i}`;
+      userInputs.push({
+        thread: ref,
+        requestId,
+        status: i === 0 && summaryIsUserInput ? summaryStatus : null,
+        expiresAtMs: i === 0 && summaryIsUserInput ? summaryExpiryMs : null,
+      });
+    }
+  }
+
+  return { loadedThreadKeys, approvals, userInputs };
+}
+
+/**
+ * Merges hydrated per-thread host approvals with lightweight shell-derived
+ * fallback rows so:
+ * 1. Cold-opening the Approvals tab while details are still loading (`null`)
+ *    never flashes an empty list or self-closes the drawer (mo-xyf6sj R1 B2).
+ * 2. Candidate threads beyond `MAX_HYDRATED_HOST_APPROVAL_THREADS` stay visible
+ *    as shell summaries so the list count always matches the pill badge.
+ * Once a thread's detail projection is loaded (`hydratedLoadedThreadKeys`), its
+ * hydrated entries replace (or drop, if live-empty) the shell fallback.
+ */
+export function mergeHydratedHostApprovalsWithShellFallback<
+  TEntry extends { readonly thread: HostApprovalThreadRef },
+>(
+  shellApprovals: ReadonlyArray<TEntry>,
+  hydratedApprovals: ReadonlyArray<TEntry>,
+  hydratedLoadedThreadKeys: ReadonlySet<string>,
+): TEntry[] {
+  if (shellApprovals.length === 0) return hydratedApprovals.slice();
+  const coveredThreadKeys = new Set<string>(hydratedLoadedThreadKeys);
+  for (const entry of hydratedApprovals) {
+    const key = threadKey(entry.thread.environmentId, entry.thread.threadId);
+    if (key !== ":") coveredThreadKeys.add(key);
+  }
+  const merged: TEntry[] = hydratedApprovals.slice();
+  for (const fallback of shellApprovals) {
+    const key = threadKey(fallback.thread.environmentId, fallback.thread.threadId);
+    if (key === ":" || coveredThreadKeys.has(key)) continue;
+    merged.push(fallback);
+  }
+  return merged;
 }

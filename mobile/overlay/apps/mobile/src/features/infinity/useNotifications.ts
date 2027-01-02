@@ -20,6 +20,7 @@ import { deriveWidgetScope, parseT3ThreadHref } from "./t3-composer-bridge.mjs";
 import {
   DEFAULT_NOTIFICATION_PREFERENCES,
   NOTIFICATION_CHANNELS,
+  buildLiveThreadShellsNotificationSignature,
   createNotificationEngine,
   createPendingDeepLinkStore,
   ingestLiveEnvironmentThreadShells,
@@ -31,6 +32,7 @@ import {
   resolveNotificationLocale,
   resolveNotificationTapDestination,
   shouldAutoPromptNotificationPermission,
+  shouldFlushThreadShellsNotificationImmediately,
   type InboxThreadRef,
   type NotificationCandidate,
   type NotificationCategory,
@@ -127,6 +129,7 @@ export function findInboxThread(
 
 const TAP_RESOLUTION_WAIT_TIMEOUT_MS = 5_000;
 const BG_TAP_DEDUP_WINDOW_MS = 2_000;
+const THREAD_SHELLS_NOTIFICATION_DEBOUNCE_MS = 300;
 
 let latestNavigationHandler: ((href: string) => void) | null = null;
 let lastBgTapDedup: { readonly key: string; readonly at: number } | null = null;
@@ -785,19 +788,52 @@ export function startInfinityNotifications(): () => void {
     );
   };
 
+  let threadShellsDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastThreadShellsNotificationSignature: string | null = null;
+
+  const cancelScheduledThreadShellsSnapshot = () => {
+    if (threadShellsDebounceTimer !== null) {
+      clearTimeout(threadShellsDebounceTimer);
+      threadShellsDebounceTimer = null;
+    }
+  };
+
   const handleThreadShellsSnapshot = () => {
-    if (!areNotificationPreferencesReady()) return;
+    cancelScheduledThreadShellsSnapshot();
+    if (disposed || !areNotificationPreferencesReady()) return;
     const threads = appAtomRegistry.get(searchThreadShellsAtom);
     if (!Array.isArray(threads)) return;
     const envStatuses = collectEnvironmentStatuses(threads);
+    const prefs = readNotificationPreferences();
+    const signature = buildLiveThreadShellsNotificationSignature(threads, envStatuses, prefs);
+    if (signature === lastThreadShellsNotificationSignature) {
+      return;
+    }
+    lastThreadShellsNotificationSignature = signature;
     const dispatches = ingestLiveEnvironmentThreadShells(
       engine,
       threads,
       envStatuses,
-      readNotificationPreferences(),
+      prefs,
       { preferencesReady: true },
     );
     dispatchAll(dispatches);
+  };
+
+  const scheduleThreadShellsSnapshot = () => {
+    if (disposed || !areNotificationPreferencesReady()) return;
+    // React Native pauses setTimeout while Android is backgrounded; flush
+    // immediately outside the foreground active state so approval/error/turn
+    // notifications are never delayed until the app reopens (mo-xyf6sj R1 B6).
+    if (shouldFlushThreadShellsNotificationImmediately(AppState.currentState)) {
+      handleThreadShellsSnapshot();
+      return;
+    }
+    if (threadShellsDebounceTimer !== null) return;
+    threadShellsDebounceTimer = setTimeout(() => {
+      threadShellsDebounceTimer = null;
+      handleThreadShellsSnapshot();
+    }, THREAD_SHELLS_NOTIFICATION_DEBOUNCE_MS);
   };
 
   const envStatusUnsubs = new Map<string, () => void>();
@@ -867,7 +903,7 @@ export function startInfinityNotifications(): () => void {
     searchThreadShellsAtom,
     () => {
       flushQueuedNotificationTap(false);
-      handleThreadShellsSnapshot();
+      scheduleThreadShellsSnapshot();
     },
   );
   const unsubscribeBgTap = subscribeBgNotificationTap((payload) => {
@@ -906,6 +942,7 @@ export function startInfinityNotifications(): () => void {
 
   return () => {
     disposed = true;
+    cancelScheduledThreadShellsSnapshot();
     clearQueuedTap();
     unsubscribePrefs();
     unsubscribeCatalog();

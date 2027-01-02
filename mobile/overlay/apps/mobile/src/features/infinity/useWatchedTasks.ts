@@ -1,5 +1,5 @@
 import { useIsFocused } from "@react-navigation/native";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { AppState } from "react-native";
 import {
   WATCHED_ISSUES_DEFAULT_LIMIT,
@@ -9,6 +9,7 @@ import {
   type WatchedIssue,
 } from "./momento-api-client.mjs";
 import { client as sharedClient } from "./useMomento";
+import { watchedIssuesEqual } from "./watchedTasks";
 
 const SSE_FALLBACK_COALESCE_MS = 500;
 
@@ -102,11 +103,21 @@ export function useWatchedTasks(threadId?: string | null): WatchedTasksState {
             );
             if (disposed) return;
             needsRecoveryRefresh = false;
-            setSnapshot({
-              threadId: cleanThreadId,
-              items: next,
-              syncPaused: false,
-              loading: false,
+            setSnapshot((prev) => {
+              if (
+                prev.threadId === cleanThreadId &&
+                prev.syncPaused === false &&
+                prev.loading === false &&
+                watchedIssuesEqual(prev.items, next)
+              ) {
+                return prev;
+              }
+              return {
+                threadId: cleanThreadId,
+                items: next,
+                syncPaused: false,
+                loading: false,
+              };
             });
           } catch (err) {
             const isAbort = Boolean(err && typeof err === "object" && "name" in err && err.name === "AbortError");
@@ -180,11 +191,14 @@ export function useWatchedTasks(threadId?: string | null): WatchedTasksState {
   const loading = sameThread ? snapshot.loading : (Boolean(cleanThreadId) && !cachedForThread);
   const syncPaused = sameThread ? snapshot.syncPaused : false;
 
-  return {
-    items,
-    loading,
-    syncPaused,
-    origin: sharedClient.origin,
-    truncated: items.length >= WATCHED_ISSUES_DEFAULT_LIMIT,
-  };
+  return useMemo(
+    () => ({
+      items,
+      loading,
+      syncPaused,
+      origin: sharedClient.origin,
+      truncated: items.length >= WATCHED_ISSUES_DEFAULT_LIMIT,
+    }),
+    [items, loading, syncPaused],
+  );
 }

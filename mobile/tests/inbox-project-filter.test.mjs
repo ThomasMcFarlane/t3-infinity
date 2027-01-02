@@ -31,7 +31,7 @@ test("Android InfinityPill gates Option A Projects button/picker strictly on inb
     path.join(repoRoot, "mobile/overlay/apps/mobile/src/features/infinity/InfinityPill.tsx"),
     "utf8",
   );
-  assert.match(source, /const isInboxPill = isInboxFilterScope\(widgetScope\);/);
+  assert.match(source, /const isInboxPill = Boolean\(isInboxFilterScope\(widgetScope\)\);/);
   assert.match(source, /const showInboxFilterHeader = Boolean\(\s*isInboxPill && current && !selected && \(current\.tab === "ready_for_test" \|\| current\.tab === "input" \|\| current\.tab === "approval" \|\| current\.tab === "adr"\),/);
   assert.match(source, /readPersistedInboxProjectFilter\(Storage\)/);
   assert.match(source, /writePersistedInboxProjectFilter\(Storage, next\)/);
@@ -362,7 +362,8 @@ test("mo-064j5y (R2-B3): active project filter keeps pinned deep-link item open 
   );
   assert.match(pillSource, /const \[pinnedDeepLinkTarget, setPinnedDeepLinkTarget\] = useState/);
   assert.match(pillSource, /matchesDeepLinkRow\(row, pendingTarget\)/);
-  assert.match(pillSource, /drawer\?\.selected \? matchesDeepLinkRow\(row, pinnedDeepLinkTarget\) : false/);
+  assert.match(pillSource, /const hasSelectedDrawer = Boolean\(drawer\?\.selected\);/);
+  assert.match(pillSource, /hasSelectedDrawer \? matchesDeepLinkRow\(row, pinnedDeepLinkTarget\) : false/);
   assert.match(pillSource, /setPinnedDeepLinkTarget\(\{\s*questionId: consumed\.questionId,/);
 
   // Behavioural state-machine simulation matching InfinityPill displayRows + reconcile + close/back.
