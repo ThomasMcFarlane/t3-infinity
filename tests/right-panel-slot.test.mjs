@@ -4196,8 +4196,9 @@ test("mo-iljuv3: RightPanelSurfaceFrame keeps strict React hook order across loa
     const imgDlg = portalNodes.at(-1)?.node;
     assert.ok(imgDlg, "expected portaled dialog");
     const imgCardKids = imgDlg.props.children.props.children;
-    const viewportEl = imgCardKids.find((c) => c?.props?.className?.includes?.("mo-preview-lightbox-viewport"));
-    const imgEl = viewportEl?.props?.children ?? imgCardKids.find((c) => c?.type === "img");
+    const imgStageKids = imgCardKids.find((c) => c?.props?.className === "mo-preview-lightbox-stage")?.props?.children ?? imgCardKids;
+    const viewportEl = imgStageKids.find((c) => c?.props?.className?.includes?.("mo-preview-lightbox-viewport"));
+    const imgEl = viewportEl?.props?.children ?? imgStageKids.find((c) => c?.type === "img");
     assert.equal(imgEl?.props?.src, "https://momento.dynacom.dev/api/v1/projects/org/repo/attachments/a.png");
     assert.equal(imgEl?.props?.referrerPolicy, "no-referrer");
     const footerEl = imgCardKids.find((c) => c?.props?.className === "mo-preview-lightbox-footer");
@@ -4247,7 +4248,9 @@ test("mo-iljuv3: RightPanelSurfaceFrame keeps strict React hook order across loa
     portalNodes.length = 0;
     render("blob video 1 ready", { chatKey: "hq0:thr-2", threadId: "thr-2" });
     assert.equal(createdUrls.length, 1);
-    const vidEl = portalNodes.at(-1)?.node?.props?.children?.props?.children?.find((c) => c?.type === "video");
+    const vidCardKids = portalNodes.at(-1)?.node?.props?.children?.props?.children ?? [];
+    const vidStageKids = vidCardKids.find((c) => c?.props?.className === "mo-preview-lightbox-stage")?.props?.children ?? vidCardKids;
+    const vidEl = vidStageKids.find((c) => c?.type === "video");
     assert.equal(vidEl?.props?.controls, true);
     assert.equal(vidEl?.props?.playsInline, true);
     assert.equal(vidEl?.props?.className, "mo-preview-lightbox-video");
